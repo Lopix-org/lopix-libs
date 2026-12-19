@@ -1,3 +1,5 @@
+import lopix.ui.settings
+import lopix.ui.setting_paint
 import lopix.ui.title
 import std.testing
 import lopix.draw.canvas
@@ -17,7 +19,7 @@ fn pixel(c: *const Canvas, x: i64, y: i64) -> u32 {
 fn pixels(percent: i64) {
     let scale = percent as f64 / 100.0
     var c: Canvas
-    if !image((640*percent/100) as i32, (320*percent/100) as i32, scale, &c) {
+    if !image((640*percent/100) as i32, (GALLERY_HEIGHT*percent/100) as i32, scale, &c) {
         test_expect(false, "image"); return
     }
     defer finish(&c)
@@ -68,6 +70,8 @@ fn main() -> i64 {
     test_expect(left.w == 34 && right.x+right.w == 109 && row_cell(area, 30, 0, 4).w == 0, "layout remainder and overflow")
     pixels(100); pixels(150); pixels(200)
     settings_pixels()
+    setting_events()
+    setting_images(100); setting_images(125); setting_images(150); setting_images(200)
     caption_tests()
     title_edges()
     return test_finish()
@@ -171,5 +175,125 @@ fn caption_tests() {
         button(&c, &t, &toggle)
         test_expect(flush(&c) && pixel(&c, 130, 65) == t.action && pixel(&c, 11, 65) == t.on_action,
             "press preserves selection")
+    }
+}
+
+fn tap(s: *Setting, sym: u32) -> bool {
+    let key = Shortcut { sym: sym }
+    let changed = setting_key(s, key, true)
+    return setting_key(s, key, false) || changed
+}
+fn setting_events() {
+    let area = Box { x: 5, y: 6, w: 124, h: 36 }
+    var slider = range_setting(Control { role: Role.Slider, id: 4, name: "Level", bounds: area },
+        -20, 80, 5, 120)
+    test_expect(slider.value == 80 && !tap(&slider, 0xff51), "clamp initial and ignore unfocused key")
+    test_expect(setting_pointer(&slider, Pointer.Down, 68, 10) && slider.value == 30, "nearest step")
+    let info = setting_info(&slider)
+    test_expect(info.state.focused && info.state.pressed && info.state.id == 4 &&
+        info.low == -20 && info.high == 80 && info.step == 5 && info.value == 30, "slider semantics")
+    test_expect(setting_pointer(&slider, Pointer.Move, -30, 90) && slider.value == -20 &&
+        setting_pointer(&slider, Pointer.Up, 160, 90) && slider.value == 80, "drag clamps outside")
+    test_expect(!tap(&slider, 0xff53) && tap(&slider, 0xff54) && slider.value == 75 &&
+        tap(&slider, 0xff50) && slider.value == -20 && tap(&slider, 0xff57), "range keyboard")
+    var fixed = range_setting(Control { role: Role.Slider, bounds: area }, 4, 0, 0, -1)
+    test_expect(!setting_pointer(&fixed, Pointer.Down, 60, 8) && fixed.value == 4 &&
+        fixed.step == 1, "normalize reversed range and step")
+    var uneven = range_setting(Control { role: Role.Slider, bounds: area }, 0, 10, 6, 0)
+    test_expect(setting_pointer(&uneven, Pointer.Down, 99, 10) && uneven.value == 10, "short final slider interval")
+    var spin = range_setting(Control { role: Role.Numeric, bounds: area }, -10, 10, 3, 9)
+    setting_pointer(&spin, Pointer.Down, 120, 10)
+    test_expect(setting_pointer(&spin, Pointer.Up, 120, 10) && spin.value == 10, "plus saturates")
+    setting_pointer(&spin, Pointer.Down, 10, 10)
+    test_expect(!setting_pointer(&spin, Pointer.Up, 120, 10) && spin.value == 10, "crossing cancels")
+    setting_pointer(&spin, Pointer.Down, 10, 10)
+    test_expect(setting_pointer(&spin, Pointer.Up, 10, 10) && spin.value == 7 &&
+        tap(&spin, 0xff52) && spin.value == 10, "minus and keyboard")
+    let labels = ["First", "Second", "Third"]
+    for role in Role.Choice..(Role.List+1) {
+        var group = option_setting(Control { role: role, bounds: area }, labels[..], -1)
+        let first = setting_part(&group, 0)
+        let last = setting_part(&group, 2)
+        test_expect(setting_hit(&group, first.x+first.w, first.y+first.h) == -1 &&
+            setting_hit(&group, last.x+last.w-1, last.y+last.h-1) == 2, "gap and half-open cells")
+        setting_pointer(&group, Pointer.Down, last.x, last.y)
+        setting_pointer(&group, Pointer.Move, first.x, first.y)
+        test_expect(!setting_info(&group).state.pressed &&
+            !setting_pointer(&group, Pointer.Up, first.x, first.y), "release on sibling cancels")
+        setting_pointer(&group, Pointer.Down, last.x, last.y)
+        test_expect(setting_pointer(&group, Pointer.Up, last.x, last.y) && group.value == 2 &&
+            setting_info(&group).text[0] == 'T', "select option and expose name")
+        let option = setting_part_info(&group, 2)
+        test_expect(option.focused && option.selected && option.name[0] == 84 &&
+            option.bounds.x == last.x && !setting_part_info(&group, 1).selected, "child semantics")
+        test_expect(tap(&group, 0xff52) && group.value == 1 && tap(&group, 0xff54) &&
+            !tap(&group, 0xff53) && tap(&group, 0xff50), "option navigation")
+        setting_pointer(&group, Pointer.Down, last.x, last.y)
+        setting_disable(&group, true)
+        test_expect(!setting_pointer(&group, Pointer.Up, last.x, last.y) &&
+            !tap(&group, 0xff53) && setting_hit(&group, last.x, last.y) == -1, "disabled group")
+    }
+    var empty = option_setting(Control { role: Role.List, bounds: area }, labels[..0], 1)
+    setting_disable(&empty, false)
+    test_expect(empty.value == -1 && !setting_info(&empty).state.actionable, "empty list")
+    var capture = shortcut_setting(Control { role: Role.Shortcut, focused: true, bounds: area }, Shortcut {})
+    let chord = Shortcut { sym: 75, modifiers: 3, display: "Ctrl + Shift + K" }
+    test_expect(!tap(&capture, 0xff0d) && capture.capturing && !tap(&capture, 0) &&
+        !setting_key(&capture, chord, false) && setting_key(&capture, chord, true) &&
+        capture.binding.modifiers == 3 && !capture.capturing, "capture mapped chord once")
+    tap(&capture, 32)
+    test_expect(!tap(&capture, 0xff1b) && !capture.capturing && capture.binding.sym == 75, "cancel retains chord")
+    tap(&capture, 32)
+    test_expect(tap(&capture, 0xff08) && capture.binding.sym == 0, "clear shortcut")
+    tap(&capture, 32)
+    setting_disable(&capture, true)
+    test_expect(!capture.capturing && !setting_key(&capture, chord, true), "disable cancels capture")
+}
+
+fn sample(c: *const Canvas, percent: i64, x: i64, y: i64) -> u32 {
+    return pixel(c, x*percent/100, y*percent/100)
+}
+fn setting_images(percent: i64) {
+    var c: Canvas
+    if !image((640*percent/100) as i32, (GALLERY_HEIGHT*percent/100) as i32,
+            percent as f64/100.0, &c) { test_expect(false, "settings image"); return }
+    defer finish(&c)
+    for contrast in 0..2 {
+        test_expect(showcase(&c, percent, contrast == 1), "render settings")
+        for light in 0..2 {
+            var t: Theme
+            if !resolve(Appearance { scale: percent, light: light == 1, high_contrast: contrast == 1 },
+                &t) { test_expect(false, "resolve settings"); return }
+            let x = light*320
+            test_expect(sample(&c, percent, x+60, 397) == t.action &&
+                sample(&c, percent, x+260, 397) == t.frame &&
+                sample(&c, percent, x+200, 393) == t.action, "slider fill, rail and thumb")
+            test_expect(sample(&c, percent, x+190, 462) == t.action, "selected choice")
+            if light == 0 {
+                test_expect(sample(&c, percent, 84, 380) == t.focus &&
+                    sample(&c, percent, 80, 460) == t.hover &&
+                    sample(&c, percent, 279, 710) == t.selection, "focus, hover and pressed step")
+                if contrast == 1 { test_expect(sample(&c, percent, 13, 460) == t.ink, "strong hover edge") }
+            } else {
+                test_expect(sample(&c, percent, x+270, 530) == t.selection &&
+                    sample(&c, percent, x+270, 580) == t.base &&
+                    sample(&c, percent, x+270, 645) == t.action, "disabled rows and live capture")
+            }
+            let starts = [124, 24, 24, 58]
+            let tops = [453, 522, 637, 703]
+            let widths = [50, 145, 140, 40]
+            for i in 0..4 {
+                var fg = t.ink
+                if i == 0 || (i == 1 && light == 0) || (i == 2 && light == 1) { fg = t.on_action }
+                if i == 1 && light == 1 { fg = t.sub }
+                var ink: i64
+                for y in (tops[i]*percent/100)..((tops[i]+21)*percent/100) {
+                    for col in ((x+starts[i])*percent/100)..((x+starts[i]+widths[i])*percent/100) {
+                        if pixel(&c, col, y) == fg { ink += 1 }
+                    }
+                }
+                test_expect(ink >= 5*percent/100, "readable glyph cores in choice, list, shortcut and number")
+            }
+        }
     }
 }

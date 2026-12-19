@@ -1,0 +1,197 @@
+import lopix.ui.control
+import lopix.draw.canvas
+
+struct Shortcut {
+    sym: u32, modifiers: u32, display: *const u8,
+}
+struct Setting {
+    item: Control, low: i64, high: i64, value: i64, step: i64,
+    options: []const *const u8, binding: Shortcut, capturing: bool,
+    hot: i64, origin: i64,
+}
+struct SettingInfo {
+    state: Semantics, low: i64, high: i64, value: i64, step: i64,
+    text: *const u8, binding: Shortcut, capturing: bool,
+}
+
+fn limited(value: i64, low: i64, high: i64) -> i64 {
+    if value < low { return low }
+    if value > high { return high }
+    return value
+}
+fn range_setting(item: Control, low: i32, high: i32, step: i32, value: i32) -> Setting {
+    var s = Setting { item: item, low: low as i64, high: high as i64,
+        step: step as i64, hot: -1, origin: -1 }
+    if s.high < s.low { s.high = s.low }
+    if s.step < 1 { s.step = 1 }
+    s.value = limited(value as i64, s.low, s.high)
+    return s
+}
+fn option_setting(item: Control, options: []const *const u8, index: i64) -> Setting {
+    var s = Setting { item: item, options: options, high: options.len-1,
+        step: 1, hot: -1, origin: -1 }
+    s.value = limited(index, 0, s.high)
+    if options.len == 0 { s.value = -1; disable(&s.item, true) }
+    return s
+}
+fn shortcut_setting(item: Control, binding: Shortcut) -> Setting {
+    return Setting { item: item, binding: binding, hot: -1, origin: -1 }
+}
+fn setting_info(s: *const Setting) -> SettingInfo {
+    var info = SettingInfo { state: semantics(&s.item), low: s.low, high: s.high,
+        value: s.value, step: s.step, binding: s.binding, capturing: s.capturing }
+    if s.value >= 0 && s.value < s.options.len {
+        info.text = s.options[s.value]
+        info.state.selected = true
+    }
+    if s.item.role == Role.Shortcut {
+        info.text = s.binding.display
+        info.state.selected = s.binding.sym != 0
+        if !info.state.selected { info.text = "Unassigned" }
+        if s.capturing { info.text = "Press a key…" }
+    }
+    if s.item.armed && s.hot != s.origin && s.item.role != Role.Slider { info.state.pressed = false }
+    return info
+}
+fn setting_blur(s: *Setting) {
+    blur(&s.item)
+    s.capturing = false
+    s.origin = -1
+}
+fn setting_disable(s: *Setting, value: bool) {
+    if value { setting_blur(s); s.hot = -1 }
+    disable(&s.item, value || s.high < s.low)
+}
+
+fn setting_count(s: *const Setting) -> i64 {
+    if s.item.role == Role.List || s.item.role == Role.Choice { return s.options.len }
+    if s.item.role == Role.Numeric { return 3 }
+    return 1
+}
+fn setting_part(s: *const Setting, i: i64) -> Box {
+    let b = s.item.bounds
+    let n = setting_count(s)
+    if i < 0 || i >= n || b.w <= 0 || b.h <= 0 { return Box {} }
+    if s.item.role == Role.List {
+        let r = row_cell(Box { w: b.h, h: b.w }, n, i, 3)
+        return Box { x: b.x, y: b.y+r.x, w: r.h, h: r.w }
+    }
+    if s.item.role == Role.Numeric {
+        let w = limited(b.h, 0, b.w/3)
+        if i == 1 { return Box { x: b.x+w, y: b.y, w: b.w-2*w, h: b.h } }
+        return Box { x: b.x+(i/2)*(b.w-w), y: b.y, w: w, h: b.h }
+    }
+    return row_cell(b, n, i, 4)
+}
+// One focus stop per setting. Expose the active child and its actual hit box.
+fn setting_part_info(s: *const Setting, i: i64) -> Semantics {
+    if i < 0 || i >= setting_count(s) { return Semantics {} }
+    var part = setting_info(s).state
+    part.bounds = setting_part(s, i)
+    if part.role == Role.Choice || part.role == Role.List {
+        part.name = s.options[i]
+        part.selected = i == s.value
+        part.focused = part.focused && part.selected
+    } else if part.role == Role.Numeric {
+        part.focused = part.focused && i == 1
+        if i != 1 {
+            part.role = Role.Button
+            part.name = "Decrease"
+            if i == 2 { part.name = "Increase" }
+        }
+    }
+    if s.item.key != 0 { part.pressed = part.pressed && part.focused }
+    else { part.pressed = part.pressed && s.hot == i }
+    return part
+}
+fn setting_hit(s: *const Setting, x: i64, y: i64) -> i64 {
+    if !enabled(&s.item) || !contains(s.item.bounds, x, y) { return -1 }
+    for i in 0..setting_count(s) {
+        if contains(setting_part(s, i), x, y) { return i }
+    }
+    return -1
+}
+fn setting_value(s: *Setting, value: i64) -> bool {
+    if s.high < s.low || s.item.role == Role.Shortcut { return false }
+    let old = s.value
+    s.value = limited(value, s.low, s.high)
+    return old != s.value
+}
+
+// Reserve the same end padding for pointer mapping and thumb placement.
+fn slider_track(b: Box) -> Box {
+    return Box { x: b.x+12, y: b.y+b.h/2-2, w: b.w-24, h: 4 }
+}
+fn slider_move(s: *Setting, x: i64) -> bool {
+    let track = slider_track(s.item.bounds)
+    if track.w <= 0 || s.high == s.low { return false }
+    let pos = limited(x, track.x, track.x+track.w)-track.x
+    let scaled = pos*(s.high-s.low)
+    let lower = (scaled/track.w/s.step)*s.step
+    let upper = limited(lower+s.step, 0, s.high-s.low)
+    if scaled-lower*track.w < upper*track.w-scaled { return setting_value(s, s.low+lower) }
+    return setting_value(s, s.low+upper)
+}
+fn setting_pointer(s: *Setting, action: i64, x: i64, y: i64) -> bool {
+    let c = &s.item
+    s.hot = setting_hit(s, x, y)
+    if action == Pointer.Leave { s.hot = -1 }
+    let dragging = c.armed
+    let fire = pointer(c, action, x, y)
+    c.hovered = s.hot >= 0
+    if action == Pointer.Down {
+        if !c.hovered { c.armed = false; return false }
+        c.focused = true
+        s.origin = s.hot
+    }
+    if c.role == Role.Slider && enabled(c) && action != Pointer.Leave &&
+        (c.armed || (dragging && action == Pointer.Up)) { return slider_move(s, x) }
+    if !fire || s.hot < 0 || s.hot != s.origin { return false }
+    if c.role == Role.Shortcut { s.capturing = true; return false }
+    if c.role == Role.Numeric { return setting_value(s, s.value+(s.hot-1)*s.step) }
+    return setting_value(s, s.hot)
+}
+
+// The caller supplies a mapped symbol and a stable, localized chord label.
+// Pass a zero symbol for modifier-only events.
+fn setting_key(s: *Setting, key: Shortcut, down: bool) -> bool {
+    let c = &s.item
+    let sym = key.sym
+    if !enabled(c) || !c.focused || sym == 0xff1b {
+        cancel(c); s.capturing = false; return false
+    }
+    if sym == 0 || c.armed { return false }
+    if c.role == Role.Shortcut {
+        if !s.capturing {
+            if keyboard(c, sym, down) { s.capturing = true }
+            return false
+        }
+        if !down { return false }
+        var next = key
+        if sym == 0xff08 || sym == 0xffff { next = Shortcut {} }
+        else if key.display == null || key.display[0] == 0 { return false }
+        s.capturing = false
+        let changed = next.sym != s.binding.sym || next.modifiers != s.binding.modifiers
+        s.binding = next
+        return changed
+    }
+    if !down {
+        if c.key == sym { c.key = 0 }
+        return false
+    }
+    if c.key != 0 && c.key != sym { return false }
+    var value = s.value
+    var vertical = s.step
+    if c.role == Role.List || c.role == Role.Choice { vertical = -vertical }
+    match sym {
+        0xff50 => { value = s.low }
+        0xff57 => { value = s.high }
+        0xff51 => { value -= s.step }
+        0xff53 => { value += s.step }
+        0xff52 => { value += vertical }
+        0xff54 => { value -= vertical }
+        _ => { return false }
+    }
+    c.key = sym
+    return setting_value(s, value)
+}
