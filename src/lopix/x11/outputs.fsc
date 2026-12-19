@@ -1,0 +1,402 @@
+// Active RandR 1.3 connectors. Native XCB reply layouts from xcb/randr.h.
+import lopix.x11.core
+import lopix.x11.windows
+import lopix.x11.monitors
+import std.mem
+
+struct Mode { id: u32, width: i64, height: i64 }
+struct Output {
+    id: u32, name: [128]u8, crtc: u32, x: i64, y: i64, mode: u32,
+    rotation: u16, rotations: u16, count: i64, modes: [128]Mode,
+}
+struct State {
+    width: i64, height: i64, primary: u32, count: i64, outputs: [16]Output,
+    config: u32, minw: i64, minh: i64, maxw: i64, maxh: i64,
+}
+
+extern "libxcb-randr.so.0" fn xcb_randr_get_screen_resources_current(c: *void, root: u32) -> u32
+extern "libxcb-randr.so.0" fn xcb_randr_get_screen_resources_current_reply(c: *void, s: u32, e: **u8) -> *Reply
+extern "libxcb-randr.so.0" fn xcb_randr_get_output_info(c: *void, id: u32, t: u32) -> u32
+extern "libxcb-randr.so.0" fn xcb_randr_get_output_info_reply(c: *void, s: u32, e: **u8) -> *Reply
+extern "libxcb-randr.so.0" fn xcb_randr_get_crtc_info(c: *void, id: u32, t: u32) -> u32
+extern "libxcb-randr.so.0" fn xcb_randr_get_crtc_info_reply(c: *void, s: u32, e: **u8) -> *Reply
+extern "libxcb-randr.so.0" fn xcb_randr_get_output_primary(c: *void, root: u32) -> u32
+extern "libxcb-randr.so.0" fn xcb_randr_get_output_primary_reply(c: *void, s: u32, e: **u8) -> *Reply
+extern "libxcb-randr.so.0" fn xcb_randr_get_screen_size_range(c: *void, root: u32) -> u32
+extern "libxcb-randr.so.0" fn xcb_randr_get_screen_size_range_reply(c: *void, s: u32, e: **u8) -> *Reply
+extern "libxcb-randr.so.0" fn xcb_randr_set_output_primary_checked(c: *void, root: u32, id: u32) -> u32
+extern "libxcb-randr.so.0" fn xcb_randr_set_screen_size_checked(c: *void, root: u32,
+    w: u16, h: u16, mw: u32, mh: u32) -> u32
+extern "libxcb-randr.so.0" fn xcb_randr_set_crtc_config(c: *void, id: u32, time: u32,
+    config: u32, x: i16, y: i16, mode: u32, rotation: u16, n: u32, ids: *const u32) -> u32
+extern "libxcb-randr.so.0" fn xcb_randr_set_crtc_config_reply(c: *void, s: u32, e: **u8) -> *Reply
+
+fn index_of(s: *const State, id: u32) -> i64 {
+    for i in 0..s.count { if s.outputs[i].id == id { return i } }
+    return -1
+}
+
+fn mode_index(o: *const Output, id: u32) -> i64 {
+    for i in 0..o.count { if o.modes[i].id == id { return i } }
+    return -1
+}
+
+fn identity(a: *const Output, b: *const Output) -> bool {
+    return a.id == b.id && a.crtc == b.crtc && mem_cmp_bytes(a.name[..].ptr,b.name[..].ptr,128) == 0
+}
+
+fn placement(a: *const Output, b: *const Output) -> bool {
+    return identity(a,b) && a.x == b.x && a.y == b.y && a.mode == b.mode && a.rotation == b.rotation
+}
+
+fn same(a: *const State, b: *const State) -> bool {
+    if a.count != b.count || a.count < 0 || a.count > 16 || a.width != b.width ||
+        a.height != b.height || a.primary != b.primary { return false }
+    for i in 0..a.count {
+        let o = &a.outputs[i]
+        let j = index_of(b,o.id)
+        if j < 0 || index_of(a,o.id) != i { return false }
+        let p = &b.outputs[j]
+        if !placement(o,p) || o.rotations != p.rotations || o.count != p.count ||
+            o.count < 1 || o.count > 128 { return false }
+        for k in 0..o.count {
+            let m = &o.modes[k]
+            let n = mode_index(p,m.id)
+            if n < 0 || mode_index(o,m.id) != k || m.width != p.modes[n].width || m.height != p.modes[n].height { return false }
+        }
+    }
+    return true
+}
+
+fn supported(o: *const Output, mode: u32, r: u16) -> bool {
+    return (r == 1 || r == 2 || r == 4 || r == 8) && (o.rotations & r) != 0 &&
+        mode != 0 && mode_index(o,mode) >= 0
+}
+
+fn valid_name(bytes: []const u8) -> bool {
+    var i = 0i64
+    while i < bytes.len {
+        let c = bytes[i]
+        i += 1
+        if c < 32 || c == 127 { return false }
+        if c < 128 { continue }
+        if c < 194 || c > 244 { return false }
+        var n = 1i64
+        if c >= 224 { n = 2 }
+        if c >= 240 { n = 3 }
+        if i+n > bytes.len { return false }
+        let next = bytes[i]
+        if (c == 224 && next < 160) || (c == 237 && next >= 160) ||
+            (c == 240 && next < 144) || (c == 244 && next >= 144) { return false }
+        for k in 0..n {
+            if (bytes[i+k] & 192) != 128 { return false }
+        }
+        i += n
+    }
+    return true
+}
+
+fn connector(d: *const Display, s: *State, id: u32, table: []const u32) -> bool {
+    let c = d.conn
+    let r = xcb_randr_get_output_info_reply(c,xcb_randr_get_output_info(c,id,s.config),null)
+    if r == null { return false }
+    defer d.release(r as *void)
+    if r.bytes[1] != 0 || r.words[1] < 1 { return false }
+    if r.words[3] == 0 { return true }
+    if r.bytes[24] != 0 || s.count >= 16 || id == 0 || index_of(s,id) >= 0 { return false }
+    let offset = r.shorts[13] as i64
+    let count = r.shorts[14] as i64
+    let end = offset+count+(r.shorts[16] as i64)
+    let n = r.shorts[17] as i64
+    if n < 1 || n > 127 || count < 1 || count > 128 || 1+end+(n+3)/4 != r.words[1] as i64 { return false }
+    let data = (r as *u32)+9
+    let name = (data+end) as *u8
+    if !valid_name(name[0..n]) { return false }
+    let o = &s.outputs[s.count]
+    o.id = id
+    o.crtc = r.words[3]
+    mem_copy_bytes(o.name[..].ptr,name,n)
+    for i in 0..count {
+        let key = data[offset+i]
+        if key == 0 || mode_index(o,key) >= 0 { return false }
+        for k in 0..(table.len/8) {
+            if table[k*8] == key {
+                let wh = table[k*8+1]
+                let w = (wh & 65535) as i64
+                let h = (wh >> 16) as i64
+                if w == 0 || h == 0 { return false }
+                o.modes[o.count] = Mode { id: key, width: w, height: h }
+                o.count += 1
+                break
+            }
+        }
+        if o.count != i+1 { return false }
+    }
+    let t = xcb_randr_get_crtc_info_reply(c,xcb_randr_get_crtc_info(c,o.crtc,s.config),null)
+    if t == null { return false }
+    defer d.release(t as *void)
+    if t.bytes[1] != 0 || t.shorts[14] != 1 || t.words[1] != 1+(t.shorts[15] as u32) ||
+        ((t as *u32)+8)[0] != id { return false }
+    o.x = t.shorts[6] as i16 as i64
+    o.y = t.shorts[7] as i16 as i64
+    o.mode = t.words[5]
+    o.rotation = t.shorts[12]
+    o.rotations = t.shorts[13] & 15
+    if o.x < 0 || o.y < 0 || !supported(o,o.mode,o.rotation) { return false }
+    let m = &o.modes[mode_index(o,o.mode)]
+    var w = m.width
+    var h = m.height
+    if (o.rotation & 10) != 0 { w = m.height; h = m.width }
+    if w != t.shorts[8] as i64 || h != t.shorts[9] as i64 || o.x+w > s.width || o.y+h > s.height { return false }
+    s.count += 1
+    return true
+}
+
+fn read(d: *const Display, out: *State) -> bool {
+    let c = d.conn
+    let root = d.screen.root
+    let ext = xcb_query_extension_reply(c,xcb_query_extension(c,5,"RANDR"),null)
+    if ext == null { return false }
+    defer d.release(ext as *void)
+    if ext.bytes[8] != 1 { return false }
+    let v = xcb_randr_query_version_reply(c,xcb_randr_query_version(c,1,5),null)
+    if v == null { return false }
+    defer d.release(v as *void)
+    if v.words[2] != 1 || v.words[3] < 3 { return false }
+    var g: Geometry
+    if geometry(d,root,&g) != 0 { return false }
+    let r = xcb_randr_get_screen_resources_current_reply(c,xcb_randr_get_screen_resources_current(c,root),null)
+    if r == null { return false }
+    defer d.release(r as *void)
+    let p = xcb_randr_get_output_primary_reply(c,xcb_randr_get_output_primary(c,root),null)
+    if p == null { return false }
+    defer d.release(p as *void)
+    let b = xcb_randr_get_screen_size_range_reply(c,xcb_randr_get_screen_size_range(c,root),null)
+    if b == null { return false }
+    defer d.release(b as *void)
+    var s = State { width: g.width as i64, height: g.height as i64, config: r.words[3],
+        primary: p.words[2], minw: b.shorts[4] as i64, minh: b.shorts[5] as i64,
+        maxw: b.shorts[6] as i64, maxh: b.shorts[7] as i64 }
+    let nc = r.shorts[8] as i64
+    let no = r.shorts[9] as i64
+    let nm = r.shorts[10] as i64
+    if no > 128 || nm > 4096 || nc+no+8*nm+((r.shorts[11] as i64)+3)/4 != r.words[1] as i64 { return false }
+    let ids = (r as *u32)+8+nc
+    let modes = ids+no
+    for i in 0..no {
+        if !connector(d,&s,ids[i],modes[0..8*nm]) { return false }
+    }
+    if s.primary != 0 && index_of(&s,s.primary) < 0 { return false }
+    *out = s
+    return true
+}
+
+fn larger(a: i64, b: i64) -> i64 {
+    if a > b { return a }
+    return b
+}
+
+struct Bounds { right: i64, bottom: i64 }
+
+fn bounds(o: *const Output) -> Bounds {
+    let m = &o.modes[mode_index(o,o.mode)]
+    if (o.rotation & 10) != 0 { return Bounds { right: o.x+m.height, bottom: o.y+m.width } }
+    return Bounds { right: o.x+m.width, bottom: o.y+m.height }
+}
+
+fn extent(s: *const State) -> Bounds {
+    var size = Bounds { right: s.minw, bottom: s.minh }
+    for i in 0..s.count {
+        let b = bounds(&s.outputs[i])
+        size.right = larger(size.right,b.right)
+        size.bottom = larger(size.bottom,b.bottom)
+    }
+    return size
+}
+
+fn fits(s: *const State) -> bool {
+    let size = extent(s)
+    if size.right > s.width || size.bottom > s.height || s.width > s.maxw || s.height > s.maxh { return false }
+    for i in 0..s.count {
+        let a = &s.outputs[i]
+        let ab = bounds(a)
+        for j in 0..i {
+            let b = &s.outputs[j]
+            let bb = bounds(b)
+            if a.x < bb.right && b.x < ab.right && a.y < bb.bottom && b.y < ab.bottom { return false }
+        }
+    }
+    return true
+}
+
+fn millimeters(px: i64, original: u16, mm: u16) -> u32 {
+    if original == 0 || mm == 0 { return larger(1,(px*254+480)/960) as u32 }
+    let n = original as i64
+    return larger(1,(px*(mm as i64)+n/2)/n) as u32
+}
+
+fn resize(d: *const Display, w: i64, h: i64) -> bool {
+    let s = d.screen
+    return check(d,xcb_randr_set_screen_size_checked(d.conn,s.root,w as u16,h as u16,
+        millimeters(w,s.width,s.mm_width),millimeters(h,s.height,s.mm_height))) == 0
+}
+
+// Caller holds the server grab. Keep the intermediate framebuffer large
+// enough for both configurations, even when only one axis grows.
+fn apply(d: *const Display, current: *const State, goal: *const State, result: *State, staged: *State) -> bool {
+    *staged = *current
+    if !fits(goal) { return false }
+    let w = larger(current.width,goal.width)
+    let h = larger(current.height,goal.height)
+    var config = current.config
+    if w != current.width || h != current.height {
+        if !resize(d,w,h) { return false }
+        staged.width = w
+        staged.height = h
+        var grown: State
+        if !read(d,&grown) || grown.width != w || grown.height != h { return false }
+        grown.width = current.width
+        grown.height = current.height
+        if !same(current,&grown) { return false }
+        config = grown.config
+    }
+    for i in 0..goal.count {
+        let o = &goal.outputs[i]
+        if placement(o,&current.outputs[i]) { continue }
+        let seq = xcb_randr_set_crtc_config(d.conn,o.crtc,0,config,o.x as i16,o.y as i16,
+            o.mode,o.rotation,1,&o.id)
+        let r = xcb_randr_set_crtc_config_reply(d.conn,seq,null)
+        if r == null { return false }
+        defer d.release(r as *void)
+        if r.bytes[1] != 0 { return false }
+        staged.outputs[i] = *o
+    }
+    var g: Geometry
+    if geometry(d,d.screen.root,&g) != 0 { return false }
+    staged.width = g.width as i64
+    staged.height = g.height as i64
+    if (staged.width != goal.width || staged.height != goal.height) &&
+        !resize(d,goal.width,goal.height) { return false }
+    staged.width = goal.width
+    staged.height = goal.height
+    if current.primary != goal.primary &&
+        check(d,xcb_randr_set_output_primary_checked(d.conn,d.screen.root,goal.primary)) != 0 { return false }
+    staged.primary = goal.primary
+    return read(d,result) && same(goal,result)
+}
+
+fn valid_snapshot(s: *const State) -> bool {
+    if s.count < 1 || s.count > 16 || s.width < 1 || s.height < 1 ||
+        s.width > 65535 || s.height > 65535 { return false }
+    for i in 0..s.count {
+        let o = &s.outputs[i]
+        if o.id == 0 || index_of(s,o.id) != i || o.count < 1 || o.count > 128 ||
+            !supported(o,o.mode,o.rotation) { return false }
+    }
+    return s.primary == 0 || index_of(s,s.primary) >= 0
+}
+
+fn survives(s: *const State, live: *const State, id: u32) -> bool {
+    if id == 0 { return true }
+    let i = index_of(s,id)
+    let j = index_of(live,id)
+    return i >= 0 && j >= 0 && identity(&s.outputs[i],&live.outputs[j])
+}
+
+// Merge just the preview's edits into a fresh snapshot. A new connector
+// never inherits a vanished connector's configuration.
+fn recovery(before: *const State, preview: *const State, live: *const State, goal: *State) -> bool {
+    if !valid_snapshot(before) || !valid_snapshot(preview) { return false }
+    *goal = *live
+    var changed_elsewhere = false
+    var edited = false
+    for i in 0..live.count {
+        let o = &goal.outputs[i]
+        let j = index_of(preview,o.id)
+        let k = index_of(before,o.id)
+        if j < 0 || k < 0 || !placement(o,&preview.outputs[j]) || !identity(o,&before.outputs[k]) {
+            changed_elsewhere = true
+            continue
+        }
+        let old = &before.outputs[k]
+        if old.mode == o.mode && old.rotation == o.rotation { continue }
+        if edited || old.x != o.x || old.y != o.y || !supported(o,old.mode,old.rotation) { return false }
+        let m = &old.modes[mode_index(old,old.mode)]
+        let n = &o.modes[mode_index(o,old.mode)]
+        if m.width != n.width || m.height != n.height { return false }
+        o.mode = old.mode
+        o.rotation = old.rotation
+        edited = true
+    }
+    if live.primary == preview.primary && before.primary != preview.primary &&
+        survives(preview,live,preview.primary) && survives(before,live,before.primary) {
+        goal.primary = before.primary
+    }
+    if live.count == preview.count && !changed_elsewhere &&
+        live.width == preview.width && live.height == preview.height {
+        goal.width = before.width
+        goal.height = before.height
+    }
+    let size = extent(goal)
+    goal.width = larger(goal.width,size.right)
+    goal.height = larger(goal.height,size.bottom)
+    return fits(goal)
+}
+
+fn revert(d: *const Display, before: *const State, preview: *const State) -> bool {
+    var live: State
+    var goal: State
+    if !read(d,&live) || !recovery(before,preview,&live,&goal) { return false }
+    if same(&live,&goal) { return true }
+    var result: State
+    var staged: State
+    if apply(d,&live,&goal,&result,&staged) { return true }
+    // Undo a preparatory expansion if the CRTC rejected the old mode.
+    // Once it switched, a smaller root may no longer be safe.
+    if (staged.width != live.width || staged.height != live.height) &&
+        read(d,&result) && same(&staged,&result) {
+        result.width = live.width
+        result.height = live.height
+        if same(&live,&result) { resize(d,live.width,live.height) }
+    }
+    return false
+}
+
+fn restore(d: *const Display, before: *const State, preview: *const State) -> bool {
+    if check(d,xcb_grab_server_checked(d.conn)) != 0 { return false }
+    defer check(d,xcb_ungrab_server_checked(d.conn))
+    return revert(d,before,preview)
+}
+
+// Internal transaction boundary, with validated snapshots and the grab held.
+fn commit_change(d: *const Display, live: *const State, goal: *const State, after: *State) -> bool {
+    var result: State
+    var staged: State
+    if !apply(d,live,goal,&result,&staged) {
+        revert(d,live,&staged)
+        return false
+    }
+    *after = result
+    return true
+}
+
+fn change(d: *const Display, before: *const State, output: u32, mode: u32,
+          rotation: u16, primary: u32, after: *State) -> bool {
+    if check(d,xcb_grab_server_checked(d.conn)) != 0 { return false }
+    defer check(d,xcb_ungrab_server_checked(d.conn))
+    var live: State
+    if !read(d,&live) || !same(&live,before) || !fits(&live) { return false }
+    let i = index_of(&live,output)
+    if i < 0 || !supported(&live.outputs[i],mode,rotation) ||
+        (primary != 0 && index_of(&live,primary) < 0) { return false }
+    var goal = live
+    goal.primary = primary
+    goal.outputs[i].mode = mode
+    goal.outputs[i].rotation = rotation
+    let old = extent(&live)
+    let size = extent(&goal)
+    if old.right == live.width || size.right > live.width { goal.width = size.right }
+    if old.bottom == live.height || size.bottom > live.height { goal.height = size.bottom }
+    if !fits(&goal) { return false }
+    return commit_change(d,&live,&goal,after)
+}

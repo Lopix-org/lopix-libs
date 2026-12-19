@@ -1,0 +1,163 @@
+import lopix.x11.outputs as rr
+import lopix.x11.core
+import lopix.x11.windows
+import std.env
+import std.process
+import std.testing
+
+// Independent LP64 Xlib observer, Xrandr.h.
+struct Crtc {
+    time: u64, x: i32, y: i32, width: u32, height: u32, mode: u64,
+    rotation: u16, count: i32, outputs: *u64, rotations: u16, possible: i32, ids: *u64,
+}
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(c: *void) -> i32
+extern "libX11.so.6" fn XGetGeometry(c: *void, id: u64, root: *u64, x: *i32, y: *i32,
+    w: *u32, h: *u32, border: *u32, depth: *u32) -> i32
+extern "libXrandr.so.2" fn XRRGetScreenResourcesCurrent(c: *void, root: u64) -> *void
+extern "libXrandr.so.2" fn XRRFreeScreenResources(r: *void)
+extern "libXrandr.so.2" fn XRRGetCrtcInfo(c: *void, r: *void, id: u64) -> *Crtc
+extern "libXrandr.so.2" fn XRRFreeCrtcInfo(t: *Crtc)
+extern "libXrandr.so.2" fn XRRGetOutputPrimary(c: *void, root: u64) -> u64
+
+fn observed(c: *void, root: u64, s: *const rr.State, w: i64, h: i64, primary: u32) -> bool {
+    var r: u64
+    var x: i32
+    var y: i32
+    var width: u32
+    var height: u32
+    var border: u32
+    var depth: u32
+    if XGetGeometry(c,root,&r,&x,&y,&width,&height,&border,&depth) == 0 ||
+        width as i64 != w || height as i64 != h || s.width != w || s.height != h ||
+        s.primary != primary || XRRGetOutputPrimary(c,root) != primary as u64 { return false }
+    let resources = XRRGetScreenResourcesCurrent(c,root)
+    if resources == null { return false }
+    defer XRRFreeScreenResources(resources)
+    let o = &s.outputs[0]
+    let t = XRRGetCrtcInfo(c,resources,o.crtc as u64)
+    if t == null { return false }
+    defer XRRFreeCrtcInfo(t)
+    return t.count == 1 && t.outputs[0] == o.id as u64 && t.mode == o.mode as u64 &&
+        t.width as i64 == w && t.height as i64 == h && t.rotation == 1 && t.rotations == 1
+}
+
+fn fixtures(s: *const rr.State, small: u32) {
+    var before = *s
+    before.config += 1
+    test_expect(rr.same(&before,s),"timestamps ignored")
+    let o = &before.outputs[0]
+    o.rotations = 11
+    test_expect(rr.supported(o,small,2) && rr.supported(o,small,8) && !rr.supported(o,small,4) &&
+        !rr.supported(o,small,3) && !rr.supported(o,small,16),"only single advertised quarter turns")
+    o.mode = small
+    o.rotation = 2
+    let box = rr.bounds(o)
+    test_expect(box.right == 600 && box.bottom == 800 && !rr.fits(&before),"rotated extents exceed root")
+    before = *s
+    before.maxw = 4096
+    before.width = 2048
+    before.count = 2
+    before.outputs[1] = before.outputs[0]
+    before.outputs[1].id = 80
+    before.outputs[1].crtc = 81
+    before.outputs[1].x = 1024
+    before.outputs[1].name[0] = 88
+    before.primary = 80
+    var preview = before
+    preview.outputs[0].mode = small
+    preview.primary = o.id
+    var live = preview
+    live.count = 1
+    live.width = 800
+    live.height = 600
+    var goal: rr.State
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && goal.count == 1 &&
+        goal.outputs[0].mode == o.mode && goal.primary == o.id && goal.width == 1024 &&
+        goal.height == 768,"restore surviving mode without selecting vanished primary")
+    live = preview
+    live.outputs[0] = live.outputs[1]
+    live.count = 1
+    live.primary = 80
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && rr.same(&goal,&live),"target vanished")
+    live = preview
+    live.outputs[0].name[0] = 89
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && rr.same(&goal,&live),"reused XID")
+    live = preview
+    live.outputs[1].x = 800
+    test_expect(!rr.recovery(&before,&preview,&live,&goal),"refuse overlap with moved neighbor")
+    live = preview
+    live.outputs[1].mode = small
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && goal.outputs[0].mode == o.mode &&
+        goal.outputs[1].mode == small,"preserve external mode on neighbor")
+    test_expect(rr.valid_name("DP-1"[..]) && rr.valid_name("Écran"[..]) &&
+        !rr.valid_name("\xc0\x80"[..]) && !rr.valid_name("\xed\xa0\x80"[..]),"connector UTF-8")
+}
+
+fn resolution(o: *const rr.Output, w: i64, h: i64) -> u32 {
+    for i in 0..o.count {
+        if o.modes[i].width == w && o.modes[i].height == h { return o.modes[i].id }
+    }
+    return 0
+}
+
+// Inject an invalid final XID below change's normal preflight, so the
+// server rejects primary only after mode and framebuffer have changed.
+fn partial(d: *const Display, small: u32) -> bool {
+    if check(d,xcb_grab_server_checked(d.conn)) != 0 { return false }
+    defer check(d,xcb_ungrab_server_checked(d.conn))
+    var live: rr.State
+    if !rr.read(d,&live) { return false }
+    var goal = live
+    goal.width = 800
+    goal.height = 600
+    goal.outputs[0].mode = small
+    goal.primary = 0xffffffff
+    var result: rr.State
+    return !rr.commit_change(d,&live,&goal,&result) && result.count == 0
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("LOPIX_ISOLATED") { return 1 }
+    var d: Display
+    if !connect(null,&d) { return 2 }
+    defer disconnect(&d)
+    let c = XOpenDisplay(null)
+    if c == null { return 3 }
+    defer XCloseDisplay(c)
+    let root = d.screen.root as u64
+    var s: rr.State
+    if !rr.read(&d,&s) || s.count != 1 || !observed(c,root,&s,1024,768,0) { return 4 }
+    let o = &s.outputs[0]
+    let small = resolution(o,800,600)
+    let wide = resolution(o,1024,576)
+    if small == 0 || wide == 0 || o.rotations != 1 { return 5 }
+    fixtures(&s,small)
+    test_expect(partial(&d,small) && observed(c,root,&s,1024,768,0),"rollback after checked primary failure")
+    var a: rr.State
+    var b: rr.State
+    test_expect(!rr.change(&d,&s,o.id,0,1,0,&a) && !rr.change(&d,&s,o.id,small,2,0,&a) &&
+        !rr.change(&d,&s,o.id,small,1,99,&a) && !rr.change(&d,&s,99,small,1,0,&a) &&
+        observed(c,root,&s,1024,768,0),"invalid requests leave CRTC and root intact")
+    test_expect(rr.change(&d,&s,o.id,small,1,o.id,&a) && observed(c,root,&a,800,600,o.id),"shrink and primary")
+    test_expect(!rr.change(&d,&s,o.id,wide,1,0,&b) && observed(c,root,&a,800,600,o.id),"reject stale edit")
+    test_expect(rr.change(&d,&a,o.id,wide,1,0,&b) && observed(c,root,&b,1024,576,0),"mixed axis resize")
+    test_expect(rr.restore(&d,&a,&b) && observed(c,root,&a,800,600,o.id),"reverse mixed resize")
+    test_expect(rr.restore(&d,&s,&a) && observed(c,root,&s,1024,768,0),"restore mode and primary")
+    test_expect(rr.change(&d,&s,o.id,small,1,0,&a),"second preview")
+    let args = ["/usr/bin/xrandr","--output","Lopix-0","--primary"]
+    var status: ProcStatus
+    test_expect(proc_run(args[..],null,&status) == 0 && status.exited && status.exit_code == 0 &&
+        rr.read(&d,&b) && observed(c,root,&b,800,600,o.id),"external primary")
+    test_expect(rr.restore(&d,&s,&a) && rr.read(&d,&b) && observed(c,root,&b,1024,768,o.id),
+        "restore preview mode and retain external primary")
+    test_expect(rr.change(&d,&b,o.id,o.mode,1,0,&a) && rr.same(&s,&a),"primary only")
+    test_expect(rr.change(&d,&s,o.id,small,1,o.id,&a),"third preview")
+    let external = ["/usr/bin/xrandr","--output","Lopix-0","--mode","640x480"]
+    test_expect(proc_run(external[..],null,&status) == 0 && status.exited && status.exit_code == 0 &&
+        rr.read(&d,&b) && observed(c,root,&b,640,480,o.id),"external mode")
+    test_expect(rr.restore(&d,&s,&a) && rr.read(&d,&b) && observed(c,root,&b,640,480,0),
+        "retain external mode and restore primary")
+    test_expect(rr.change(&d,&b,o.id,o.mode,1,0,&a) && rr.same(&s,&a),"recover original")
+    return test_finish()
+}
