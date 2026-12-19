@@ -10,6 +10,8 @@ extern "libatspi.so.0" fn atspi_init() -> i32
 extern "libatspi.so.0" fn atspi_exit() -> i32
 extern "libatspi.so.0" fn atspi_get_desktop(i: i32) -> *void
 extern "libatspi.so.0" fn atspi_accessible_get_child_count(o: *void, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_accessible_get_parent(o: *void, e: *void) -> *void
+extern "libatspi.so.0" fn atspi_accessible_get_index_in_parent(o: *void, e: *void) -> i32
 extern "libatspi.so.0" fn atspi_accessible_get_child_at_index(o: *void, i: i32, e: *void) -> *void
 extern "libatspi.so.0" fn atspi_accessible_get_name(o: *void, e: *void) -> *u8
 extern "libatspi.so.0" fn atspi_accessible_get_role(o: *void, e: *void) -> i32
@@ -43,10 +45,12 @@ extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, de
 
 const FOCUS = "object:state-changed:focused"
 const VALUE = "object:property-change:accessible-value"
-struct Seen { slider: *void, focused: bool, changed: bool }
+const ACTIVATE = "window:activate"
+struct Seen { slider: *void, focused: bool, changed: bool, frame: *void, activated: bool }
 fn notified(event: *Event, data: *void) {
     defer g_boxed_free(atspi_event_get_type(), event)
     let seen = data as *Seen
+    if event.source == seen.frame && str_equal(event.kind, ACTIVATE) { seen.activated = true }
     if event.source != seen.slider { return }
     if str_equal(event.kind, FOCUS) && event.detail == 1 { seen.focused = true }
     if str_equal(event.kind, VALUE) { seen.changed = true }
@@ -73,14 +77,14 @@ fn selected(o: *void, expected: *const u8) -> bool {
     defer g_object_unref(item)
     return named(item, expected) && state(item, 23)
 }
-fn bounds(o: *void, x: i32) -> bool {
+fn bounds(o: *void, x: i32, y: i32, width: i32, height: i32) -> bool {
     let component = atspi_accessible_get_component_iface(o)
     if component == null { return false }
     defer g_object_unref(component)
     let r = atspi_component_get_extents(component, 0, null)
     if r == null { return false }
     defer g_free(r)
-    return r.x == x && r.y == 70 && r.width == 300 && r.height == 40
+    return r.x == x && r.y == y && r.width == width && r.height == height
 }
 fn press(d: *void, sym: u64) -> bool {
     let code = XKeysymToKeycode(d, sym) as u32
@@ -93,26 +97,62 @@ fn count(o: *void, expected: i32) -> bool {
     }
     return false
 }
-fn observe(app: *void, seen: *Seen) -> i64 {
-    if !named(app, "Lopix gallery") || atspi_accessible_get_role(app, null) != 75 || !count(app, 5) { return 10 }
-    let start = atspi_accessible_get_child_at_index(app, 0, null)
+fn under(o: *void, owner: *void, index: i32) -> bool {
+    let parent = atspi_accessible_get_parent(o, null)
+    if parent == null { return false }
+    defer g_object_unref(parent)
+    return parent == owner && atspi_accessible_get_index_in_parent(o, null) == index
+}
+fn option(group: *void, owner: *void, index: i32) -> bool {
+    if !under(group, owner, index) || atspi_accessible_get_role(group, null) != 98 || !count(group, 2) { return false }
+    let item = atspi_accessible_get_child_at_index(group, 1, null)
+    if item == null { return false }
+    defer g_object_unref(item)
+    if !under(item, group, 1) || atspi_accessible_get_role(item, null) != 32 || !named(item, "Silver") { return false }
+    let action = atspi_accessible_get_action_iface(item)
+    if action == null { return false }
+    defer g_object_unref(action)
+    let choice = atspi_accessible_get_selection_iface(group)
+    if choice == null { return false }
+    defer g_object_unref(choice)
+    if !selected(choice, "Graphite") || atspi_action_do_action(action, 0, null) == 0 { return false }
+    tick()
+    return selected(choice, "Silver")
+}
+fn cycle(d: *void, seen: *Seen, start: *void) -> bool {
+    let f = seen.frame
+    if !press(d, 0xffc3) { return false }
+    for i in 0..200 { tick(); if !state(start, 12) { break } }
+    if state(start, 12) || state(start, 25) || state(f, 1) || state(f, 25) ||
+       !named(f, "Hidden") || !bounds(f, 10, 20, 400, 310) { return false }
+    if !press(d, 0xffc3) { return false }
+    for i in 0..200 { tick(); if seen.activated && state(start, 12) { break } }
+    return seen.activated && state(f, 1) && state(f, 25) && named(f, "Controls") && state(start, 12) && state(start, 25)
+}
+fn observe(owner: *void, seen: *Seen) -> i64 {
+    if !count(owner, 6) { return 10 }
+    let start = atspi_accessible_get_child_at_index(owner, 0, null)
     if start == null { return 11 }
     defer g_object_unref(start)
-    let slider = atspi_accessible_get_child_at_index(app, 1, null)
+    if !under(start, owner, 0) { return 42 }
+    let slider = atspi_accessible_get_child_at_index(owner, 1, null)
     if slider == null { return 12 }
     defer g_object_unref(slider)
     seen.slider = slider
-    let mode = atspi_accessible_get_child_at_index(app, 2, null)
+    let mode = atspi_accessible_get_child_at_index(owner, 2, null)
     if mode == null { return 13 }
     defer g_object_unref(mode)
-    let locked = atspi_accessible_get_child_at_index(app, 3, null)
+    let locked = atspi_accessible_get_child_at_index(owner, 3, null)
     if locked == null { return 14 }
     defer g_object_unref(locked)
-    let task = atspi_accessible_get_child_at_index(app, 4, null)
+    let list = atspi_accessible_get_child_at_index(owner, 4, null)
+    if list == null { return 43 }
+    defer g_object_unref(list)
+    let task = atspi_accessible_get_child_at_index(owner, 5, null)
     if task == null { return 15 }
     defer g_object_unref(task)
     if !named(start, "Start") || !state(start, 12) || !state(start, 8) || atspi_accessible_get_role(start, null) != 62 { return 16 }
-    if !named(slider, "Volume") || atspi_accessible_get_role(slider, null) != 51 || !bounds(slider, 20) { return 17 }
+    if !named(slider, "Volume") || atspi_accessible_get_role(slider, null) != 51 || !bounds(slider, 20, 70, 300, 40) { return 17 }
     if !named(task, "Old task") || state(locked, 8) || state(locked, 24) { return 18 }
     let denied = atspi_accessible_get_action_iface(locked)
     if denied == null { return 19 }
@@ -121,6 +161,7 @@ fn observe(app: *void, seen: *Seen) -> i64 {
     let d = XOpenDisplay(null)
     if d == null { return 21 }
     defer XCloseDisplay(d)
+    if seen.frame != null && !cycle(d, seen, start) { return 44 }
     if !press(d, 0xff09) { return 22 }
     for i in 0..200 { tick(); if seen.focused { break } }
     if !seen.focused || !state(slider, 12) || state(start, 12) { return 23 }
@@ -134,6 +175,9 @@ fn observe(app: *void, seen: *Seen) -> i64 {
     let choice = atspi_accessible_get_selection_iface(mode)
     if choice == null { return 28 }
     defer g_object_unref(choice)
+    if !option(mode, owner, 2) || !option(list, owner, 4) { return 45 }
+    if atspi_selection_select_child(choice, 0, null) == 0 { return 46 }
+    tick()
     if !selected(choice, "Graphite") || atspi_selection_select_child(choice, 1, null) == 0 { return 29 }
     tick()
     if !selected(choice, "Silver") { return 30 }
@@ -143,13 +187,13 @@ fn observe(app: *void, seen: *Seen) -> i64 {
     let stale = atspi_accessible_get_action_iface(task)
     if stale == null { return 32 }
     defer g_object_unref(stale)
-    if atspi_action_get_n_actions(action, null) != 1 || atspi_action_do_action(action, 0, null) == 0 || !count(app, 4) { return 33 }
-    if !state(start, 4) || !bounds(slider, 40) { return 34 }
-    if atspi_action_do_action(action, 0, null) == 0 || !count(app, 5) { return 35 }
-    let next = atspi_accessible_get_child_at_index(app, 4, null)
+    if atspi_action_get_n_actions(action, null) != 1 || atspi_action_do_action(action, 0, null) == 0 || !count(owner, 5) { return 33 }
+    if !state(start, 4) || !bounds(slider, 40, 70, 300, 40) { return 34 }
+    if atspi_action_do_action(action, 0, null) == 0 || !count(owner, 6) { return 35 }
+    let next = atspi_accessible_get_child_at_index(owner, 5, null)
     if next == null { return 36 }
     defer g_object_unref(next)
-    if next == task || !named(next, "New task") || atspi_action_do_action(stale, 0, null) != 0 { return 37 }
+    if next == task || !under(next, owner, 5) || !named(next, "New task") || atspi_action_do_action(stale, 0, null) != 0 { return 37 }
     let component = atspi_accessible_get_component_iface(next)
     if component == null { return 38 }
     defer g_object_unref(component)
@@ -173,11 +217,22 @@ fn main() -> i64 {
     defer atspi_event_listener_deregister(listener, FOCUS, null)
     if atspi_event_listener_register(listener, VALUE, null) == 0 { return 5 }
     defer atspi_event_listener_deregister(listener, VALUE, null)
+    if atspi_event_listener_register(listener, ACTIVATE, null) == 0 { return 47 }
+    defer atspi_event_listener_deregister(listener, ACTIVATE, null)
     if !count(desktop, 0) { return 6 }
     io_print("R")
     if !count(desktop, 1) { return 7 }
     let app = atspi_accessible_get_child_at_index(desktop, 0, null)
     if app == null { return 8 }
     defer g_object_unref(app)
-    return observe(app, &seen)
+    if !named(app, "Lopix gallery") || atspi_accessible_get_role(app, null) != 75 { return 48 }
+    if !env_has("LOPIX_TEST_FRAME") { return observe(app, &seen) }
+    if !count(app, 1) { return 49 }
+    let f = atspi_accessible_get_child_at_index(app, 0, null)
+    if f == null { return 50 }
+    defer g_object_unref(f)
+    if !under(f, app, 0) || !named(f, "Controls") || atspi_accessible_get_role(f, null) != 23 ||
+       !state(f, 1) || !state(f, 25) || !state(f, 30) || state(f, 12) || !bounds(f, 10, 20, 400, 300) { return 51 }
+    seen.frame = f
+    return observe(f, &seen)
 }
