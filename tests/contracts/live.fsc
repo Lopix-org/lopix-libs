@@ -1,0 +1,101 @@
+import std.testing
+import std.env
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+import lopix.draw.canvas
+import lopix.draw.xcb
+import scene
+import lopix.ui.control
+
+// Independent observer. No production Xlib dependency.
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(image: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(image: *void) -> i32
+
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+
+fn observe(id: u32) -> bool {
+    let observer = XOpenDisplay(null)
+    if observer == null { return false }
+    defer XCloseDisplay(observer)
+    let im = XGetImage(observer, id as u64, 0, 0, 960, 360, 0xffffffff, 2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    test_expect(XGetPixel(im, 180, 16) == 0xff895a, "live dark focus")
+    test_expect(XGetPixel(im, 180, 196) == 0xb9410d, "live light focus")
+    test_expect(XGetPixel(im, 120, 174) == 0xff814c, "live task selection")
+    test_expect(XGetPixel(im, 900, 330) == 0xf4f5f7, "live disabled")
+    var ink: i64
+    for y in 27..68 {
+        for col in 33..225 {
+            if XGetPixel(im, col as i32, y as i32) != 0x222326 { ink += 1 }
+        }
+    }
+    test_expect(ink > 135, "live text")
+    if XTestFakeMotionEvent(observer, 0, 60, 145, 0) == 0 ||
+       XTestFakeButtonEvent(observer, 1, 1, 0) == 0 || XTestFakeButtonEvent(observer, 1, 0, 0) == 0 { return false }
+    XSync(observer, 0)
+    return true
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
+    var d: x.Display
+    if !x.connect(null, &d) { return 2 }
+    defer x.disconnect(&d)
+    let id = x.window(&d, d.screen.root, 0, 0, 960, 360, d.screen.black,
+        ev.POINTER | ev.EXPOSURE | ev.STRUCTURE | ev.PROPERTY, false)
+    if id == 0 { return 3 }
+    defer x.destroy(&d, id)
+    let key = prop.atom(&d, "_LOPIX_TEST"[..])
+    let title = prop.atom(&d, "_NET_WM_NAME"[..])
+    let utf = prop.atom(&d, "UTF8_STRING"[..])
+    if key == 0 || title == 0 || utf == 0 { return 4 }
+    let values: [2]u32 = [0xdeadbeef, 42]
+    var readback: [2]u32
+    var text: [32]u8
+    test_expect(prop.put32(&d, id, key, 6, values[..]), "set CARDINAL")
+    test_expect(prop.get32(&d, id, key, 6, readback[..1]) == -1 &&
+        prop.get32(&d, id, key, 33, readback[..]) == -1 && readback[0] == 0, "reject partial and wrong type")
+    test_expect(prop.get32(&d, id, key, 6, readback[..]) == 2 &&
+        readback[0] == 0xdeadbeef && readback[1] == 42, "CARDINAL round trip")
+    test_expect(prop.put8(&d, id, title, utf, "Index"[..]) &&
+        prop.get8(&d, id, title, utf, text[..]) == 5 && text[4] == 'x', "UTF8 title")
+    var owner: u32
+    test_expect(x.check(&d, prop.xcb_set_selection_owner_checked(d.conn, id, key, 0)) == 0 &&
+        prop.owner(&d, key, &owner) && owner == id, "selection")
+    if !x.map_window(&d, id) { return 5 }
+    var event: ev.Event
+    var notified: bool
+    loop {
+        if ev.next(&d, true, &event) != 1 || event.kind == 0 { return 6 }
+        if event.kind == 28 && event.atom == key && event.window == id { notified = true }
+        if event.kind == 12 && event.window == id { break }
+    }
+    test_expect(notified && event.width == 960, "PropertyNotify and Expose")
+    var c: Canvas
+    if !target(&d, id, 960, 360, 1.5, &c) { return 7 }
+    defer finish(&c)
+    if !gallery(&c, 150) || !present(&d, &c) { return 8 }
+    // A reply on the drawing connection orders the independent readback.
+    if prop.get8(&d, id, title, utf, text[..]) != 5 || !observe(id) { return 9 }
+    var task = Control { role: Role.Task, name: "Appearance",
+        bounds: Box { y: 72, w: 160, h: 48 } }
+    loop {
+        if ev.next(&d, true, &event) != 1 || event.kind == 0 { return 10 }
+        if event.window != id || event.detail != 1 { continue }
+        let px = event.x as i64 * 100 / 150; let py = event.y as i64 * 100 / 150
+        if event.kind == 4 { pointer(&task, Pointer.Down, px, py) }
+        if event.kind == 5 {
+            test_expect(pointer(&task, Pointer.Up, px, py), "scaled XTEST click")
+            break
+        }
+    }
+    test_expect(x.select_events(&d, 0, ev.EXPOSURE) == 3, "checked BadWindow")
+    return test_finish()
+}
