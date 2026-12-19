@@ -158,6 +158,89 @@ fn coupled_resize(s: *const rr.State) {
     test_expect(!rr.can_resize_with_crtc(&current,&current,&goal),"no direct resize across outputs")
 }
 
+fn layouts(pair: *const rr.State, small: u32) {
+    var before = *pair
+    before.width = 2304
+    before.maxh = 4096
+    before.outputs[0].rotations = 15
+    before.outputs[1].rotations = 15
+    var desired = before
+    desired.width = -1
+    desired.height = 0
+    desired.primary = before.outputs[0].id
+    desired.outputs[0] = before.outputs[1]
+    desired.outputs[1] = before.outputs[0]
+    desired.outputs[0].x = 0
+    desired.outputs[0].rotation = 8
+    desired.outputs[1].x = 768
+    desired.outputs[1].y = 224
+    desired.outputs[1].mode = small
+    desired.outputs[1].rotation = 2
+    var preview: rr.State
+    var goal: rr.State
+    test_expect(rr.arrangement(&before,&desired,&preview) && preview.width == 1368 &&
+        preview.height == 1024 && preview.outputs[0].x == 768 && preview.outputs[1].x == 0 &&
+        preview.primary == desired.primary,"reordered rotated pair fits tight root")
+    test_expect(rr.recovery(&before,&preview,&preview,&goal) && rr.same(&before,&goal),
+        "restore both placements, rotations, primary and original slack")
+    var staged = before
+    staged.height = 1024
+    staged.outputs[0] = preview.outputs[0]
+    test_expect(!rr.fits(&staged) && rr.recovery(&before,&staged,&staged,&goal) &&
+        rr.same(&goal,&before),"recover overlapping intermediate swap")
+    var live = preview
+    live.count = 1
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && goal.count == 1 &&
+        rr.placement(&before.outputs[0],&goal.outputs[0]),"undo surviving move after removal")
+    live = preview
+    live.width = 3000
+    live.outputs[1].x = 1800
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && goal.width == 3000 &&
+        rr.placement(&before.outputs[0],&goal.outputs[0]) && rr.placement(&live.outputs[1],&goal.outputs[1]),
+        "preserve external move and root")
+    var bad = desired
+    bad.outputs[1].x -= 1
+    test_expect(!rr.arrangement(&before,&bad,&goal),"reject one pixel overlap")
+    bad = desired
+    bad.outputs[1].y = -1
+    test_expect(!rr.arrangement(&before,&bad,&goal),"reject negative origin")
+    before.maxw = 65535
+    bad = desired
+    bad.maxw = 65535
+    bad.outputs[1].x = 32768
+    test_expect(!rr.arrangement(&before,&bad,&goal),"reject signed coordinate overflow")
+    before.maxw = desired.maxw
+    bad = desired
+    bad.outputs[1].x = 4000
+    test_expect(!rr.arrangement(&before,&bad,&goal),"reject oversized framebuffer")
+    bad = desired
+    bad.outputs[1].crtc += 1
+    test_expect(!rr.arrangement(&before,&bad,&goal),"reject reassignment")
+    bad = desired
+    bad.outputs[1].name[0] += 1
+    test_expect(!rr.arrangement(&before,&bad,&goal),"reject renamed connector")
+    bad = desired
+    bad.outputs[0].mode = 0
+    test_expect(!rr.arrangement(&before,&bad,&goal),"reject disabling")
+    bad = desired
+    bad.outputs[0].rotation = 3
+    test_expect(!rr.arrangement(&before,&bad,&goal),"reject combined rotations")
+    bad = desired
+    bad.outputs[0].modes[0].width += 1
+    test_expect(!rr.arrangement(&before,&bad,&goal),"reject modified mode data")
+    bad = desired
+    bad.outputs[0].count = 129
+    test_expect(!rr.arrangement(&before,&bad,&goal) && !rr.recovery(&before,&bad,&live,&goal),
+        "reject invalid mode count")
+    bad = desired
+    bad.count = 17
+    test_expect(!rr.arrangement(&before,&bad,&goal) && !rr.recovery(&before,&preview,&bad,&goal),
+        "reject invalid output count")
+    bad = desired
+    bad.outputs[1] = bad.outputs[0]
+    test_expect(!rr.arrangement(&before,&bad,&goal),"reject duplicate connector")
+}
+
 fn fixtures(s: *const rr.State, small: u32, wide: u32) {
     coupled_resize(s)
     var before = *s
@@ -181,6 +264,7 @@ fn fixtures(s: *const rr.State, small: u32, wide: u32) {
     before.outputs[1].x = 1024
     before.outputs[1].name[0] = 88
     before.primary = 80
+    layouts(&before,small)
     removed_primary(&before,small,wide)
     var preview = before
     preview.outputs[0].mode = small
@@ -235,11 +319,55 @@ fn partial(d: *const Display, small: u32) -> bool {
     return !rr.commit_change(d,&live,&goal,&result) && result.count == 0
 }
 
+fn dual(d: *const Display) -> i64 {
+    let add = ["/usr/bin/xrandr","--addmode","DUMMY1","800x600"]
+    let enable = ["/usr/bin/xrandr","--output","DUMMY1","--mode","800x600","--right-of","DUMMY0"]
+    // Force a resource probe before reading the dummy driver's current modes.
+    let query = ["/usr/bin/xrandr","--query"]
+    var status: ProcStatus
+    if proc_run(add[..],null,&status) != 0 || !status.exited || status.exit_code != 0 ||
+        proc_run(enable[..],null,&status) != 0 || !status.exited || status.exit_code != 0 ||
+        proc_run(query[..],null,&status) != 0 || !status.exited || status.exit_code != 0 { return 10 }
+    var s: rr.State
+    if !rr.read(d,&s) || s.count != 2 || s.width != 2080 || s.height != 800 { return 11 }
+    var desired = s
+    desired.outputs[0].x = 640
+    desired.outputs[0].mode = resolution(&s.outputs[0],1024,768)
+    desired.outputs[1].x = 0
+    desired.outputs[1].mode = resolution(&s.outputs[1],640,480)
+    desired.primary = s.outputs[1].id
+    var a: rr.State
+    var b: rr.State
+    if check(d,xcb_grab_server_checked(d.conn)) != 0 { return 12 }
+    var broken = desired
+    broken.outputs[1].crtc = 0xffffffff
+    let rejected = !rr.commit_change(d,&s,&broken,&a)
+    if check(d,xcb_ungrab_server_checked(d.conn)) != 0 { return 13 }
+    test_expect(rejected && rr.read(d,&b) && rr.same(&s,&b),"repair rejected second CRTC")
+    s = b
+    desired.config = s.config
+    test_expect(rr.arrange(d,&s,&desired,&a) && a.width == 1664 && a.height == 768 &&
+        rr.same_outputs(&desired,&a),"live two-CRTC swap")
+    test_expect(rr.restore(d,&s,&a) && rr.read(d,&b) && rr.same(&s,&b),"live inverse swap")
+    s = b
+    desired.config = s.config
+    desired.outputs[0].x = 0
+    desired.outputs[1].y = 768
+    test_expect(rr.arrange(d,&s,&desired,&a) && a.width == 1024 && a.height == 1248 &&
+        rr.same_outputs(&desired,&a),"live vertical layout")
+    let remove = ["/usr/bin/xrandr","--output","DUMMY1","--off","--fb","1024x1248"]
+    test_expect(proc_run(remove[..],null,&status) == 0 && status.exited && status.exit_code == 0 &&
+        rr.restore(d,&s,&a) && rr.read(d,&b) && b.count == 1 && b.primary == s.primary &&
+        rr.placement(&s.outputs[0],&b.outputs[0]),"restore survivor after external removal")
+    return test_finish()
+}
+
 fn main() -> i64 {
     if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("LOPIX_ISOLATED") { return 1 }
     var d: Display
     if !connect(null,&d) { return 2 }
     defer disconnect(&d)
+    if env_has("LOPIX_DUMMY_PAIR") { return dual(&d) }
     let c = XOpenDisplay(null)
     if c == null { return 3 }
     defer XCloseDisplay(c)
@@ -255,6 +383,15 @@ fn main() -> i64 {
     test_expect(partial(&d,small) && observed(c,root,&s,1024,768,0),"rollback after checked primary failure")
     var a: rr.State
     var b: rr.State
+    var desired = s
+    desired.outputs[0].mode = small
+    desired.primary = o.id
+    var stale = s
+    stale.config += 1
+    test_expect(!rr.arrange(&d,&stale,&desired,&a) && a.count == 0,"reject stale generation")
+    test_expect(rr.arrange(&d,&s,&desired,&a) && observed(c,root,&a,800,600,o.id) &&
+        !rr.arrange(&d,&s,&desired,&b) && b.count == 0,"arrange and reject stale retry")
+    test_expect(rr.restore(&d,&s,&a) && observed(c,root,&s,1024,768,0),"restore arrangement")
     test_expect(!rr.change(&d,&s,o.id,0,1,0,&a) && !rr.change(&d,&s,o.id,small,2,0,&a) &&
         !rr.change(&d,&s,o.id,small,1,99,&a) && !rr.change(&d,&s,99,small,1,0,&a) &&
         observed(c,root,&s,1024,768,0),"invalid requests leave CRTC and root intact")
