@@ -7,7 +7,7 @@ struct Tree { root: u32, parent: u32, count: i64 }
 struct Geometry { root: u32, x: i16, y: i16, width: u16, height: u16, border: u16, depth: u8 }
 struct Attributes {
     visual: u32, class_id: u16, map_state: u8, override_redirect: bool,
-    all_events: u32, your_events: u32,
+    all_events: u32, your_events: u32, colormap: u32,
 }
 struct Focus { window: u32, revert: u8 }
 union Reply { words: [11]u32, shorts: [22]u16, bytes: [44]u8 }
@@ -63,7 +63,7 @@ fn attributes(d: *const Display, id: u32, out: *Attributes) -> i32 {
     defer d.release(r as *void)
     if r.words[1] < 3 { return -1 }
     *out = Attributes { visual: r.words[2], class_id: r.shorts[6], map_state: r.bytes[26],
-        override_redirect: r.bytes[27] != 0, all_events: r.words[8], your_events: r.words[9] }
+        override_redirect: r.bytes[27] != 0, colormap: r.words[7], all_events: r.words[8], your_events: r.words[9] }
     return 0
 }
 
@@ -137,4 +137,44 @@ fn key_range(d: *const Display, out: *KeyRange) -> i32 {
     if setup == null || setup[34] < 8 || setup[35] < setup[34] { return -1 }
     *out = KeyRange { first: setup[34], count: setup[35]-setup[34]+1 }
     return 0
+}
+
+extern "libxcb.so.1" fn xcb_change_save_set_checked(c: *void, mode: u8, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_reparent_window_checked(c: *void, id: u32, parent: u32, x: i16, y: i16) -> u32
+extern "libxcb.so.1" fn xcb_grab_server_checked(c: *void) -> u32
+extern "libxcb.so.1" fn xcb_ungrab_server_checked(c: *void) -> u32
+
+// Insert a foreign window before moving it under an owned window. Remove
+// protection only once it has left the owned subtree.
+fn save_set(d: *const Display, id: u32, insert: bool) -> i32 {
+    var mode: u8 = 1
+    if insert { mode = 0 }
+    return check(d, xcb_change_save_set_checked(d.conn, mode, id))
+}
+fn reparent(d: *const Display, id: u32, parent: u32, x: i16, y: i16) -> i32 {
+    return check(d, xcb_reparent_window_checked(d.conn, id, parent, x, y))
+}
+
+// Briefly serialize only the empty check and destruction. DestroyWindow
+// recursively destroys even foreign children. Never race a new arrival.
+fn destroy_empty(d: *const Display, id: u32) -> bool {
+    if check(d, xcb_grab_server_checked(d.conn)) != 0 { return false }
+    defer check(d, xcb_ungrab_server_checked(d.conn))
+    var t: Tree
+    var buf: [1]u32
+    return query_tree(d, id, buf[..0], &t) == 0 && t.count == 0 && destroy(d, id)
+}
+
+// Borrow the visual and colormap from attributes of a window on this
+// screen. Explicit transparent black background and zero-width border.
+fn visual_window(d: *const Display, parent: u32, a: Attributes, g: Geometry,
+                 events: u32, override_redirect: bool) -> u32 {
+    if g.width == 0 || g.height == 0 || a.colormap == 0 ||
+       xcb_aux_find_visual_by_id(d.screen, a.visual) == null { return 0 }
+    let id = xcb_generate_id(d.conn)
+    var values: [5]u32 = [0, 0, 0, events, a.colormap]
+    if override_redirect { values[2] = 1 }
+    if check(d, xcb_create_window_checked(d.conn, g.depth, id, parent, g.x, g.y,
+        g.width, g.height, 0, 1, a.visual, 0x2a0a, &values)) != 0 { return 0 }
+    return id
 }
