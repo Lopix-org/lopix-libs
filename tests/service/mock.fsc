@@ -1,0 +1,83 @@
+// Independent peer. Only the raw ABI is shared with the client.
+import lopix.service.bus
+import std.env
+import std.os
+
+extern "libsystemd.so.0" fn sd_bus_request_name(bus: *void, name: *const u8, flags: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_release_name(bus: *void, name: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_wait(bus: *void, us: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_flush(bus: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_is_method_call(m: *void, interface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_method_return(m: *void, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_reply_method_error(m: *void, e: *const BusError) -> i32
+
+const NAME = "org.lopix.Fixture"
+fn answer(m: *void, value: u32) -> bool {
+    var reply: *void
+    if sd_bus_message_new_method_return(m, &reply) < 0 { return false }
+    defer sd_bus_message_unref(reply)
+    return sd_bus_message_append_basic(reply, 'u', &value) >= 0 && sd_bus_send(null, reply, null) >= 0
+}
+
+fn serve(bus: *void, value: u32, replacement: *void) -> bool {
+    var held: *void
+    var late: i64
+    defer sd_bus_message_unref(held)
+    let limit = os_clock_ns() + 5000000000
+    loop {
+        let left = limit - os_clock_ns()
+        if left <= 0 { return false }
+        var m: *void
+        let rc = sd_bus_process(bus, &m)
+        if rc < 0 { return false }
+        if rc == 0 {
+            if sd_bus_wait(bus, (left/1000) as u64) < 0 { return false }
+            continue
+        }
+        if m == null { continue }
+        defer sd_bus_message_unref(m)
+        if sd_bus_message_is_method_call(m, NAME, "Hold") > 0 {
+            if held != null { return false }
+            held = sd_bus_message_ref(m)
+        } else if sd_bus_message_is_method_call(m, NAME, "Read") > 0 {
+            // Deliver an obsolete serial while a new call is pending.
+            if held != null {
+                if !answer(held, 999) { return false }
+                late += 1
+                held = sd_bus_message_unref(held)
+            }
+            if !answer(m, value) { return false }
+        } else if sd_bus_message_is_method_call(m, NAME, "Echo") > 0 {
+            var input: u32
+            if sd_bus_message_read_basic(m, 'u', &input) <= 0 || !answer(m, input) { return false }
+        } else if sd_bus_message_is_method_call(m, NAME, "Deny") > 0 {
+            let e = BusError { name: "org.freedesktop.DBus.Error.AccessDenied", message: "Fixture denial" }
+            if sd_bus_reply_method_error(m, &e) < 0 { return false }
+        } else if sd_bus_message_is_method_call(m, NAME, "Replace") > 0 {
+            return replacement != null && sd_bus_request_name(replacement, NAME, 1) > 0 &&
+                answer(m, 999) && sd_bus_flush(bus) >= 0
+        } else if sd_bus_message_is_method_call(m, NAME, "Stop") > 0 {
+            if value == 11 && late != 2 { return false }
+            return sd_bus_release_name(bus, NAME) >= 0 && answer(m, 999) && sd_bus_flush(bus) >= 0
+        } else if sd_bus_message_is_method_call(m, NAME, "Unknown") > 0 {
+            let e = BusError { name: "org.lopix.Fixture.Broken", message: "Backend error" }
+            if sd_bus_reply_method_error(m, &e) < 0 { return false }
+        }
+    }
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DBUS_SESSION_BUS_ADDRESS") { return 1 }
+    var bus: *void
+    if sd_bus_open_user(&bus) < 0 { return 2 }
+    defer sd_bus_close_unref(bus)
+    if sd_bus_request_name(bus, NAME, 2) <= 0 { return 3 }
+    if env_has("SECOND") {
+        var other: *void
+        if sd_bus_open_user(&other) < 0 { return 4 }
+        defer sd_bus_close_unref(other)
+        if !serve(bus, 22, other) || !serve(other, 33, null) { return 5 }
+    } else if !serve(bus, 11, null) { return 6 }
+    return 0
+}

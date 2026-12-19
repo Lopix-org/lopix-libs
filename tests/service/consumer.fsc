@@ -1,0 +1,191 @@
+import lopix.service.client as svc
+import lopix.service.bus
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.ui.control
+import lopix.ui.paint
+import lopix.draw.canvas
+import lopix.draw.xcb
+import lopix.theme.index
+import std.os
+import std.io
+import std.env
+import std.mem
+
+const NAME = "org.lopix.Fixture"
+struct PollFd { fd: i32, events: i16, returned: i16 }
+extern "libc.so.6" fn poll(fds: *PollFd, n: u64, ms: i32) -> i32
+
+struct Panel {
+    display: x.Display, canvas: Canvas, theme: Theme,
+    item: Control, local: Control, clicks: i64, client: svc.Client,
+}
+fn repaint(p: *Panel) -> bool {
+    button(&p.canvas, &p.theme, &p.item)
+    button(&p.canvas, &p.theme, &p.local)
+    return present(&p.display, &p.canvas)
+}
+fn update(p: *Panel, value: u32) -> bool {
+    let item = &p.item
+    pointer(item, Pointer.Leave, 0, 0)
+    disable(item, value == 0)
+    item.name = "Unavailable"
+    if value == 11 { item.name = "First" }
+    if value == 22 { item.name = "Restarted" }
+    if value == 33 { item.name = "Replacement" }
+    item.selected = value == 22
+    let s = semantics(item)
+    if s.id != 7 || s.actionable != (value != 0) || !enabled(&p.local) || !repaint(p) { return false }
+    if value == 0 {
+        return !item.armed && !item.focused && !pointer(item, Pointer.Up, 12, 12)
+    }
+    pointer(item, Pointer.Down, 12, 12)
+    let fired = pointer(item, Pointer.Up, 12, 12)
+    pointer(item, Pointer.Leave, 0, 0)
+    return fired
+}
+
+fn method(member: *const u8) -> svc.Method {
+    return svc.Method { path: "/Fixture", interface: NAME, member: member, signature: "u" }
+}
+
+// The only wait multiplexes X input and service readiness/deadlines.
+fn until(p: *Panel, wanted: i64) -> bool { return drive(p, &p.client, wanted) }
+fn drive(p: *Panel, c: *svc.Client, wanted: i64) -> bool {
+    loop {
+        if c.state == wanted { return true }
+        if wanted >= 0 && c.state != svc.State.Pending && c.state != svc.State.Discovering &&
+           c.state != svc.State.Absent { return false }
+        var event: ev.Event
+        let xrc = ev.next(&p.display, false, &event)
+        if xrc < 0 || (xrc > 0 && event.kind == 0) { return false }
+        if xrc > 0 && event.kind == 12 && !repaint(p) { return false }
+        if xrc > 0 && event.detail == 1 && c.state == svc.State.Pending {
+            if event.kind == 4 { pointer(&p.local, Pointer.Down, event.x as i64, event.y as i64) }
+            if event.kind == 5 && pointer(&p.local, Pointer.Up, event.x as i64, event.y as i64) { p.clicks += 1 }
+        }
+        let rc = svc.dispatch(c)
+        if rc < 0 { return false }
+        if rc > 0 || xrc > 0 { continue }
+        var watch: svc.Interest
+        if !svc.interest(c, &watch) { return false }
+        var ms = -1i32
+        if watch.deadline_us != 0xffffffffffffffffu64 {
+            let remaining = watch.deadline_us as i64 - os_clock_ns()/1000
+            if remaining <= 0 { continue }
+            ms = ((remaining+999)/1000) as i32
+        }
+        var fds = [PollFd { fd: watch.fd, events: watch.events },
+                   PollFd { fd: x.xcb_get_file_descriptor(p.display.conn), events: 1 },
+                   PollFd { fd: -1, events: 1 }]
+        if wanted < 0 { fds[2].fd = 0 }
+        if poll(&fds, 3, ms) < 0 { return false }
+        if fds[2].returned != 0 {
+            var ack: u8
+            return os_read(0, &ack, 1) == 1 && ack == 'A'
+        }
+    }
+}
+fn read_value(p: *Panel, expected: u32) -> bool {
+    let c = &p.client
+    var value: u32
+    return svc.request(c, method("Read"), 1000) == svc.Error.None && until(p, svc.State.Complete) &&
+        c.error == svc.Error.None && c.reply != null && sd_bus_message_read_basic(c.reply, 'u', &value) > 0 &&
+        value == expected && update(p, value)
+}
+fn negative(p: *Panel) -> bool {
+    let c = &p.client
+    if svc.request(c, method("Read"), 0) != svc.Error.Invalid ||
+       svc.request(c, method("Read"), 60001) != svc.Error.Invalid ||
+       svc.request(c, method("Deny"), 1000) != svc.Error.None || !until(p, svc.State.Complete) ||
+       c.error != svc.Error.Denied || c.reply != null || !svc.available(c) { return false }
+    if svc.request(c, method("Unknown"), 1000) != svc.Error.None || !until(p, svc.State.Complete) ||
+       c.error != svc.Error.Remote || !str_equal(sd_bus_message_get_error(c.reply).name, "org.lopix.Fixture.Broken") { return false }
+    var wrong = method("Read")
+    wrong.signature = "s"
+    if svc.request(c, wrong, 1000) != svc.Error.None || !until(p, svc.State.Complete) ||
+       c.error != svc.Error.Protocol || c.reply != null { return false }
+    if svc.request(c, method("Hold"), 1000) != svc.Error.None ||
+       svc.request(c, method("Read"), 1000) != svc.Error.Busy || !svc.cancel(c) ||
+       svc.cancel(c) || c.error != svc.Error.Cancelled || !read_value(p, 11) { return false }
+    let start = os_clock_ns()
+    if svc.request(c, method("Hold"), 300) != svc.Error.None { return false }
+    io_print("T")
+    if !until(p, svc.State.Complete) || p.clicks != 1 ||
+       c.error != svc.Error.Timeout || c.reply != null || os_clock_ns()-start < 290000000 ||
+       os_clock_ns()-start > 1500000000 { return false }
+    pointer(&p.local, Pointer.Leave, 0, 0)
+    return read_value(p, 11)
+}
+
+fn exercise(p: *Panel) -> i64 {
+    let c = &p.client
+    if svc.open(c, "bad", false) != svc.Error.Invalid || svc.open(c, NAME, false) != svc.Error.None { return 10 }
+    defer svc.close(c)
+    if !until(p, svc.State.Absent) || svc.available(c) || !update(p, 0) ||
+       svc.request(c, method("Read"), 1000) != svc.Error.Unavailable { return 11 }
+    if !snapshot(p) { return 19 }
+    if !until(p, svc.State.Ready) || !read_value(p, 11) || !snapshot(p) || !existing(p) { return 12 }
+    if !negative(p) { return 13 }
+    let first = c.generation
+    p.item.focused = true
+    pointer(&p.item, Pointer.Down, 12, 12)
+    if svc.request(c, method("Stop"), 1000) != svc.Error.None || !until(p, svc.State.Absent) ||
+       c.reply != null || c.error != svc.Error.Unavailable || !update(p, 0) { return 14 }
+    if !snapshot(p) { return 19 }
+    if !until(p, svc.State.Ready) || c.generation != first+2 || !read_value(p, 22) ||
+       !semantics(&p.item).selected || !snapshot(p) { return 15 }
+    if svc.request(c, method("Replace"), 1000) != svc.Error.None || !until(p, svc.State.Ready) ||
+       c.generation != first+3 || c.reply != null || !read_value(p, 33) || !snapshot(p) { return 16 }
+    if svc.request(c, method("Stop"), 1000) != svc.Error.None || !until(p, svc.State.Absent) ||
+       !update(p, 0) { return 17 }
+    svc.close(c)
+    if svc.dispatch(c) != -1 || svc.open(c, NAME, false) != svc.Error.None { return 18 }
+    return 0
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DBUS_SESSION_BUS_ADDRESS") { return 1 }
+    var p: Panel
+    let d = &p.display
+    if !x.connect(null, d) { return 2 }
+    defer x.disconnect(d)
+    let id = x.window(d, d.screen.root, 0, 0, 360, 40, d.screen.black, ev.EXPOSURE | ev.POINTER, false)
+    if id == 0 { return 3 }
+    defer x.destroy(d, id)
+    if !x.map_window(d, id) || !target(d, id, 360, 40, 1.0, &p.canvas) { return 4 }
+    defer finish(&p.canvas)
+    if !resolve(Appearance { scale: 100 }, &p.theme) { return 5 }
+    p.item = Control { id: 7, bounds: Box { w: 200, h: 40 } }
+    p.local = Control { id: 8, name: "Local", bounds: Box { x: 200, w: 160, h: 40 } }
+    io_write_all(1, (&id) as *const u8, 4)
+    disable(&p.item, true)
+    p.item.name = "Discovering"
+    return exercise(&p)
+}
+
+// Acknowledge independent readback via the same readiness loop.
+fn snapshot(p: *Panel) -> bool {
+    io_print("R")
+    return until(p, -1)
+}
+fn encode(m: *void, data: *void) -> bool { return sd_bus_message_append_basic(m, 'u', data) >= 0 }
+fn existing(p: *Panel) -> bool {
+    var other: svc.Client
+    if svc.open(&other, NAME, false) != svc.Error.None { return false }
+    defer svc.close(&other)
+    var value = 42u32
+    var echo = method("Echo")
+    echo.encode = encode
+    echo.data = &value
+    if !drive(p, &other, svc.State.Ready) || svc.request(&other, echo, 1000) != svc.Error.None ||
+       !drive(p, &other, svc.State.Complete) || other.error != svc.Error.None { return false }
+    value = 0
+    if sd_bus_message_read_basic(other.reply, 'u', &value) <= 0 || value != 42 ||
+       svc.request(&other, method("Read"), 1000) != svc.Error.None { return false }
+    var interest: svc.Interest
+    if !svc.interest(&other, &interest) { return false }
+    svc.close(&other)
+    var closed = PollFd { fd: interest.fd }
+    return poll(&closed, 1, 0) == 1 && closed.returned == 32 && other.reply == null && other.state == svc.State.Closed
+}

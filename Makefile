@@ -46,3 +46,10 @@ sync: $(BUILD)/tests/sync/live $(BUILD)/tests/private $(BUILD)/tests/contracts/l
 sync-xvfb: $(BUILD)/tests/sync/live
 	$(ISOLATE) --chdir /tmp/home --setenv PATH /usr/bin --symlink usr/bin /bin --dir /var/lib/xkb \
 		--setenv LOPIX_XVFB 1 /suite/tests/sync/live
+
+.PHONY: service
+SERVICE_PROGRAMS := tests/service/consumer tests/service/mock tests/service/run
+service: $(addprefix $(BUILD)/,$(SERVICE_PROGRAMS)) $(BUILD)/tests/private $(BUILD)/tests/contracts/live
+	$(ISOLATE) --chdir /tmp/home --setenv PATH /usr/bin --ro-bind "$(abspath $(SERVER))" /server \
+		--ro-bind "$(abspath $(BUILD))/tests/service/run" /suite/tests/contracts/live \
+		/usr/bin/dbus-run-session -- /suite/tests/private

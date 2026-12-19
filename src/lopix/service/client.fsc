@@ -1,0 +1,196 @@
+import lopix.service.bus
+import std.mem
+
+enum State { Closed, Discovering, Absent, Ready, Pending, Complete, Failed }
+enum Error { None, Unavailable, Denied, Timeout, Cancelled, Remote, Protocol, Transport, Busy, Invalid }
+
+struct Client {
+    state: State, error: Error, generation: u64, reply: *void,
+    bus: *void, watch: *void, lookup: *void, pending: *void,
+    name: *const u8, owner: [256]u8, expected: *const u8,
+}
+struct Interest { fd: i32, events: i16, deadline_us: u64 }
+const DRIVER = "org.freedesktop.DBus"
+const DRIVER_PATH = "/org/freedesktop/DBus"
+const DISCOVERY_US = 3000000u64
+const OWNER_RULE = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='"
+
+fn available(c: *const Client) -> bool {
+    return c.state == State.Ready || c.state == State.Pending || c.state == State.Complete
+}
+
+fn discard(c: *Client) {
+    // Removing the slot unregisters this particular serial, even on reuse.
+    c.pending = sd_bus_slot_unref(c.pending)
+    c.reply = sd_bus_message_unref(c.reply)
+    c.expected = null
+}
+fn close(c: *Client) {
+    discard(c)
+    sd_bus_slot_unref(c.lookup)
+    sd_bus_slot_unref(c.watch)
+    sd_bus_close_unref(c.bus)
+    *c = Client {}
+}
+fn fail(c: *Client, error: Error) {
+    discard(c)
+    c.state = State.Failed
+    c.error = error
+}
+
+fn classify(m: *void) -> Error {
+    let e = sd_bus_message_get_error(m)
+    if e == null { return Error.None }
+    if str_equal(e.name, "org.freedesktop.DBus.Error.AccessDenied") ||
+       str_equal(e.name, "org.freedesktop.DBus.Error.AuthFailed") ||
+       str_equal(e.name, "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired") { return Error.Denied }
+    if str_equal(e.name, "org.freedesktop.DBus.Error.NoReply") ||
+       str_equal(e.name, "org.freedesktop.DBus.Error.Timeout") ||
+       str_equal(e.name, "org.freedesktop.DBus.Error.TimedOut") { return Error.Timeout }
+    if str_equal(e.name, "org.freedesktop.DBus.Error.NameHasNoOwner") ||
+       str_equal(e.name, "org.freedesktop.DBus.Error.ServiceUnknown") { return Error.Unavailable }
+    if str_equal(e.name, "org.freedesktop.DBus.Error.Disconnected") { return Error.Transport }
+    return Error.Remote
+}
+
+fn set_owner(c: *Client, unique: *const u8) {
+    discard(c)
+    c.generation += 1
+    c.owner[0] = 0
+    if unique == null || unique[0] == 0 {
+        c.state = State.Absent
+        c.error = Error.Unavailable
+        return
+    }
+    let n = str_len(unique)
+    if unique[0] != ':' || n > 255 { fail(c, Error.Protocol); return }
+    mem_copy_bytes(&c.owner, unique, n+1)
+    c.state = State.Ready
+    c.error = Error.None
+}
+
+fn changed(m: *void, data: *void, err: *void) -> i32 {
+    let c = data as *Client
+    var name: *const u8
+    var old: *const u8
+    var owner: *const u8
+    if c.state != State.Failed && sd_bus_message_read_basic(m, 's', &name) > 0 && str_equal(name, c.name) {
+        // A signal supersedes any outstanding initial snapshot.
+        c.lookup = sd_bus_slot_unref(c.lookup)
+        if sd_bus_message_read_basic(m, 's', &old) <= 0 || sd_bus_message_read_basic(m, 's', &owner) <= 0 {
+            fail(c, Error.Protocol)
+        } else { set_owner(c, owner) }
+    }
+    return 0
+}
+fn discovered(m: *void, data: *void, err: *void) -> i32 {
+    let c = data as *Client
+    c.lookup = sd_bus_slot_unref(c.lookup)
+    let error = classify(m)
+    var owner: *const u8
+    if error == Error.Unavailable { set_owner(c, null) }
+    else if error != Error.None { fail(c, error) }
+    else if sd_bus_message_read_basic(m, 's', &owner) > 0 { set_owner(c, owner) }
+    else { fail(c, Error.Protocol) }
+    return 1
+}
+fn installed(m: *void, data: *void, err: *void) -> i32 {
+    let c = data as *Client
+    let error = classify(m)
+    if error != Error.None { fail(c, error); return 1 }
+    if c.state != State.Discovering { return 1 }
+    var query: *void
+    if sd_bus_message_new_method_call(c.bus, &query, DRIVER, DRIVER_PATH, DRIVER, "GetNameOwner") < 0 {
+        fail(c, Error.Transport); return 1
+    }
+    defer sd_bus_message_unref(query)
+    if sd_bus_message_append_basic(query, 's', c.name) < 0 ||
+       sd_bus_call_async(c.bus, &c.lookup, query, discovered, data, DISCOVERY_US) < 0 { fail(c, Error.Transport) }
+    return 1
+}
+
+fn open(c: *Client, name: *const u8, system: bool) -> Error {
+    if c.bus != null { return Error.Busy }
+    if name == null || name[0] == ':' || str_equal(name, DRIVER) || sd_bus_service_name_is_valid(name) <= 0 { return Error.Invalid }
+    // A validated name is at most 255 bytes and cannot contain match syntax.
+    var rule: [512]u8
+    let prefix = str_len(OWNER_RULE)
+    let n = str_len(name)
+    mem_copy_bytes(&rule, OWNER_RULE, prefix)
+    mem_copy_bytes(&rule[prefix], name, n)
+    rule[prefix+n] = 39
+    var rc: i32
+    if system { rc = sd_bus_open_system(&c.bus) } else { rc = sd_bus_open_user(&c.bus) }
+    if rc < 0 || sd_bus_set_method_call_timeout(c.bus, DISCOVERY_US) < 0 ||
+       sd_bus_add_match_async(c.bus, &c.watch, &rule, changed, installed, c) < 0 {
+        close(c); return Error.Transport
+    }
+    c.name = name
+    c.state = State.Discovering
+    return Error.None
+}
+
+fn completed(m: *void, data: *void, err: *void) -> i32 {
+    let c = data as *Client
+    c.pending = sd_bus_slot_unref(c.pending)
+    c.error = classify(m)
+    let sender = sd_bus_message_get_sender(m)
+    if c.error == Error.None && (sender == null || !str_equal(sender, &c.owner) ||
+       sd_bus_message_has_signature(m, c.expected) <= 0) { c.error = Error.Protocol }
+    if c.error == Error.None || c.error == Error.Remote { c.reply = sd_bus_message_ref(m) }
+    c.state = State.Complete
+    return 1
+}
+
+// Optional encoder runs immediately. The destination is always the observed unique owner.
+struct Method {
+    path: *const u8, interface: *const u8, member: *const u8, signature: *const u8,
+    encode: fn(*void, *void) -> bool, data: *void,
+}
+fn request(c: *Client, method: Method, timeout_ms: i64) -> Error {
+    if !available(c) { return Error.Unavailable }
+    if c.state == State.Pending { return Error.Busy }
+    if timeout_ms < 1 || timeout_ms > 60000 || method.signature == null ||
+       method.path == null || method.interface == null || method.member == null { return Error.Invalid }
+    var m: *void
+    if sd_bus_message_new_method_call(c.bus, &m, &c.owner, method.path, method.interface, method.member) < 0 {
+        return Error.Invalid
+    }
+    defer sd_bus_message_unref(m)
+    if method.encode != null && !method.encode(m, method.data) { return Error.Invalid }
+    if sd_bus_call_async(c.bus, &c.pending, m, completed, c, timeout_ms as u64 * 1000) < 0 {
+        return Error.Transport
+    }
+    c.reply = sd_bus_message_unref(c.reply)
+    c.expected = method.signature
+    c.error = Error.None
+    c.state = State.Pending
+    return Error.None
+}
+fn cancel(c: *Client) -> bool {
+    if c.state != State.Pending { return false }
+    discard(c)
+    c.state = State.Complete
+    c.error = Error.Cancelled
+    return true
+}
+
+// Process at most one step. Inspect state between steps, wait only after zero.
+fn dispatch(c: *Client) -> i32 {
+    if c.bus == null || c.state == State.Failed { return -1 }
+    let rc = sd_bus_process(c.bus, null)
+    if rc < 0 { fail(c, Error.Transport) }
+    if c.state == State.Failed { return -1 }
+    return rc
+}
+fn interest(c: *Client, out: *Interest) -> bool {
+    if c.bus == null || c.state == State.Failed { return false }
+    let fd = sd_bus_get_fd(c.bus)
+    let events = sd_bus_get_events(c.bus)
+    var deadline: u64
+    if fd < 0 || events < 0 || sd_bus_get_timeout(c.bus, &deadline) < 0 {
+        fail(c, Error.Transport); return false
+    }
+    *out = Interest { fd: fd, events: events as i16, deadline_us: deadline }
+    return true
+}

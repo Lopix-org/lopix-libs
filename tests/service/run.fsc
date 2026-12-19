@@ -1,0 +1,84 @@
+// tests/private bounds this entire process tree. Start each peer only once
+// the same client has observed absence and repainted its window.
+import std.process
+import std.env
+import std.io
+import std.os
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DBUS_SESSION_BUS_ADDRESS") { return 1 }
+    let args = ["/suite/tests/service/consumer"]
+    let opts = ProcOpts { stdout_mode: PROC_STDIO_PIPE, stdin_mode: PROC_STDIO_PIPE }
+    let p = proc_spawn(args[..], &opts)
+    if p == null { return 2 }
+    let passed = supervise(p)
+    if !passed { proc_kill(p) }
+    var status: ProcStatus
+    if proc_wait(p, &status) != 0 || !passed || !status.exited || status.exit_code != 0 {
+        io_print("consumer failed at stage "); io_print_i64(status.exit_code); io_println("")
+        return 6
+    }
+    io_println("Private service passed: absence, denial, cancellation, timeout, stale replies, restart, replacement")
+    return 0
+}
+
+// Xlib readback lives outside the event-loop process.
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(image: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(image: *void) -> i32
+
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XFlush(d: *void) -> i32
+
+fn click(p: *Process, d: *void) -> bool {
+    var signal: u8
+    if proc_read_stdout(p, &signal, 1) != 1 || signal != 'T' { return false }
+    return XTestFakeMotionEvent(d, 0, 220, 12, 0) != 0 && XTestFakeButtonEvent(d, 1, 1, 0) != 0 &&
+        XTestFakeButtonEvent(d, 1, 0, 0) != 0 && XFlush(d) != 0
+}
+
+fn observe(p: *Process, d: *void, id: u32, rgb: u64) -> bool {
+    var signal: u8
+    if proc_read_stdout(p, &signal, 1) != 1 || signal != 'R' { return false }
+    // Independent connections can reach the server in either order.
+    for i in 0..100 {
+        let im = XGetImage(d, id as u64, 0, 0, 360, 40, 0xffffffff, 2)
+        if im == null { return false }
+        defer XDestroyImage(im)
+        if XGetPixel(im, 180, 10) == rgb && XGetPixel(im, 340, 10) == 0x303135 {
+            return proc_write_stdin(p, "A", 1) == 1
+        }
+        os_sleep_ms(5)
+    }
+    io_println("Unexpected service or local control pixels")
+    return false
+}
+
+fn supervise(p: *Process) -> bool {
+    let d = XOpenDisplay(null)
+    if d == null { return false }
+    defer XCloseDisplay(d)
+    var id: u32
+    if proc_read_stdout(p, (&id) as *u8, 4) != 4 || id == 0 { return false }
+    for i in 0..2 {
+        if !observe(p, d, id, 0x222326) { return false }
+        let mock = ["/suite/tests/service/mock"]
+        let vars = [ProcEnvPair { key: "SECOND", val: "1" }]
+        let options = ProcOpts { env_overrides: vars[0..i] }
+        let peer = proc_spawn(mock[..], &options)
+        if peer == null { return false }
+        var ok: bool
+        if i == 0 { ok = observe(p, d, id, 0x303135) && click(p, d) }
+        else { ok = observe(p, d, id, 0xff814c) && observe(p, d, id, 0x303135) }
+        if !ok { proc_kill(peer) }
+        var status: ProcStatus
+        if proc_wait(peer, &status) != 0 || !ok || !status.exited || status.exit_code != 0 {
+            io_print("mock failed "); io_print_i64(status.exit_code); io_println("")
+            return false
+        }
+    }
+    return true
+}
