@@ -1,0 +1,165 @@
+import std.testing
+import lopix.x11.windows
+import lopix.x11.monitors
+import std.env
+import lopix.x11.core
+import lopix.x11.events
+
+struct Info {
+    name: u64, primary: i32, automatic: i32, count: i32,
+    x: i32, y: i32, width: i32, height: i32, mmw: i32, mmh: i32, outputs: *u64,
+}
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(c: *void) -> i32
+extern "libX11.so.6" fn XInternAtom(c: *void, name: *const u8, existing: i32) -> u64
+extern "libXrandr.so.2" fn XRRGetMonitors(c: *void, root: u64, active: i32, count: *i32) -> *Info
+extern "libXrandr.so.2" fn XRRFreeMonitors(p: *Info)
+extern "libXrandr.so.2" fn XRRSetMonitor(c: *void, root: u64, m: *Info)
+extern "libXrandr.so.2" fn XRRDeleteMonitor(c: *void, root: u64, name: u64)
+
+// A separate connection both configures the fixture and reads it back.
+// Query completion also fences the writer before the consumer blocks.
+fn observe(c: *void, root: u64, a: *const Info, b: *const Info) -> bool {
+    var n: i32
+    let p = XRRGetMonitors(c,root,1,&n)
+    if p == null { return false }
+    defer XRRFreeMonitors(p)
+    if (b == null && n != 1) || (b != null && n != 2) { return false }
+    var seen = false
+    for i in 0..n as i64 {
+        let m = p[i]
+        var expected = a
+        if m.name == a.name {
+            if seen { return false }
+            seen = true
+        } else {
+            if b == null || m.name != b.name { return false }
+            expected = b
+        }
+        if m.x != expected.x || m.y != expected.y || m.width != expected.width ||
+            m.height != expected.height || m.primary != expected.primary ||
+            m.count != expected.count || (m.count == 1 && m.outputs[0] != expected.outputs[0]) { return false }
+    }
+    return seen
+}
+
+fn changed(d: *const Display, w: *Watch) -> bool {
+    var e: Event
+    while next(d,true,&e) == 1 {
+        let status = update_monitors(d,w,&e)
+        if status < 0 || e.kind == 0 { return false }
+        if status == 1 {
+            // Fence the reader and drain already queued duplicates before the
+            // next mutation. A stale event must never satisfy a later test.
+            var g: Geometry
+            if geometry(d,w.root,&g) != 0 { return false }
+            while next(d,false,&e) == 1 {
+                if e.kind == 0 || update_monitors(d,w,&e) != 0 { return false }
+            }
+            return true
+        }
+    }
+    return false
+}
+
+fn matches(w: *const Watch, id: []const u8, expected: *const Info) -> bool {
+    let i = find_monitor(&w.current,id)
+    if i < 0 { return false }
+    let m = w.current.items[i]
+    return m.x as i32 == expected.x && m.y as i32 == expected.y && m.width as i32 == expected.width &&
+        m.height as i32 == expected.height && m.primary == (expected.primary == 1)
+}
+
+fn fixtures(d: *const Display, w: *const Watch, atom: u32) {
+    var old = w.current
+    var words: [12]u32
+    words[0] = atom
+    words[3] = 0x03000200
+    words[6] = atom
+    words[9] = words[3]
+    test_expect(!decode_monitors(d,2,0,words[..],&old),"duplicate ID")
+    words[6] = 0
+    test_expect(!decode_monitors(d,2,0,words[..],&old),"bad second atom")
+    words[1] = 0x10000
+    test_expect(!decode_monitors(d,1,0,words[..6],&old),"truncated output list")
+    words[1] = 2
+    test_expect(!decode_monitors(d,1,0,words[..6],&old),"invalid primary")
+    words[1] = 0
+    words[3] = 0
+    test_expect(!decode_monitors(d,1,0,words[..6],&old) &&
+        !decode_monitors(d,0,0,words[..0],&old) && same_layout(&old,&w.current),"keep last good on invalid or empty reply")
+
+    var missing = Watch { root: w.root, current: w.current }
+    var event = Event { kind: 22, window: w.root }
+    test_expect(update_monitors(d,&missing,&event) == -1 && same_layout(&missing.current,&w.current),"failed refresh cannot overwrite a non-fallback layout")
+    missing.current = Layout { fallback: true }
+    test_expect(update_monitors(d,&missing,&event) == 1 && missing.current.count == 1 &&
+        missing.current.items[0].width == 1024 && missing.current.items[0].height == 768 &&
+        missing.current.items[0].primary && missing.current.items[0].length == 0,"missing extension uses current root")
+    event.kind = w.base+1
+    event.detail = 5
+    event.raw.words[2] = w.root
+    test_expect(monitor_event(w,&event) && !monitor_event(&missing,&event),"RandR resource event")
+    event.detail = 0
+    test_expect(monitor_event(w,&event),"CRTC change")
+    event.detail = 1
+    test_expect(!monitor_event(w,&event),"foreign output change")
+    event.raw.words[3] = w.root
+    test_expect(monitor_event(w,&event),"output hotplug")
+    event.kind = w.base
+    test_expect(monitor_event(w,&event),"screen change")
+    event.synthetic = true
+    test_expect(!monitor_event(w,&event),"ignore SendEvent")
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("LOPIX_ISOLATED") { return 1 }
+    var d: Display
+    if !connect(null,&d) { return 2 }
+    defer disconnect(&d)
+    let c = XOpenDisplay(null)
+    if c == null { return 3 }
+    defer XCloseDisplay(c)
+    let root = d.screen.root as u64
+    var n: i32
+    let initial = XRRGetMonitors(c,root,1,&n)
+    if initial == null { return 4 }
+    defer XRRFreeMonitors(initial)
+    if n != 1 || initial.count != 1 || initial.width != 1024 || initial.height != 768 { return 5 }
+    var output = initial.outputs[0]
+    var w: Watch
+    var attr: Attributes
+    if select_events(&d,d.screen.root,PROPERTY) != 0 || !watch_monitors(&d,&w) || w.current.fallback { return 6 }
+    test_expect(attributes(&d,w.root,&attr) == 0 && (attr.your_events & PROPERTY) != 0,"preserve existing selection")
+    test_expect(w.current.count == 1 && w.current.items[0].width == 1024,"initial screen")
+    var a = Info { name: XInternAtom(c,"Left",0), primary: 1, width: 512, height: 768, mmw: 150, mmh: 200, count: 1, outputs: &output }
+    var b = Info { name: XInternAtom(c,"Right",0), x: 512, width: 512, height: 768, mmw: 150, mmh: 200 }
+    XRRSetMonitor(c,root,&a)
+    XRRSetMonitor(c,root,&b)
+    test_expect(observe(c,root,&a,&b) && changed(&d,&w) && w.current.count == 2 &&
+        matches(&w,"Left"[..],&a) && matches(&w,"Right"[..],&b),"one output split into two 512x768 monitors")
+    fixtures(&d,&w,a.name as u32)
+    a.primary = 0
+    b.primary = 1
+    XRRSetMonitor(c,root,&b)
+    test_expect(observe(c,root,&a,&b) && changed(&d,&w) && matches(&w,"Right"[..],&b) &&
+        matches(&w,"Left"[..],&a),"primary switches without changing IDs")
+    b.x = 600
+    b.width = 424
+    XRRSetMonitor(c,root,&b)
+    test_expect(observe(c,root,&a,&b) && changed(&d,&w) && matches(&w,"Right"[..],&b),"move and resize")
+    XRRDeleteMonitor(c,root,b.name)
+    let before = w.current
+    b.name = XInternAtom(c,"East",0)
+    XRRSetMonitor(c,root,&b)
+    test_expect(observe(c,root,&a,&b) && changed(&d,&w) && find_monitor(&w.current,"Right"[..]) < 0 &&
+        matches(&w,"East"[..],&b) && matches(&w,"Left"[..],&a),"rename removes old ID and adds new ID")
+    let right = find_monitor(&before,"Right"[..])
+    let east = find_monitor(&w.current,"East"[..])
+    test_expect(right >= 0 && east >= 0 && removed_monitors(&before,&w.current) == (1u32 << (right as u32)) &&
+        removed_monitors(&w.current,&before) == (1u32 << (east as u32)),"rename delta")
+    XRRDeleteMonitor(c,root,b.name)
+    test_expect(observe(c,root,&a,null) && changed(&d,&w) && w.current.count == 1 &&
+        matches(&w,"Left"[..],&a) && find_monitor(&w.current,"East"[..]) < 0,"remove primary")
+    return test_finish()
+}
