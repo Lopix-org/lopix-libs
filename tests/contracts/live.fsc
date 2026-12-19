@@ -1,3 +1,6 @@
+import lopix.x11.windows as win
+import lopix.ui.title
+import lopix.theme.index
 import std.testing
 import std.env
 import lopix.x11.core as x
@@ -23,13 +26,17 @@ fn observe(id: u32) -> bool {
     let observer = XOpenDisplay(null)
     if observer == null { return false }
     defer XCloseDisplay(observer)
-    let im = XGetImage(observer, id as u64, 0, 0, 960, 360, 0xffffffff, 2)
+    let im = XGetImage(observer, id as u64, 0, 0, 960, 480, 0xffffffff, 2)
     if im == null { return false }
     defer XDestroyImage(im)
     test_expect(XGetPixel(im, 180, 16) == 0xff895a, "live dark focus")
     test_expect(XGetPixel(im, 180, 196) == 0xb9410d, "live light focus")
     test_expect(XGetPixel(im, 120, 174) == 0xff814c, "live task selection")
     test_expect(XGetPixel(im, 900, 330) == 0xf4f5f7, "live disabled")
+    test_expect(XGetPixel(im, 146, 402) == 0xff814c && XGetPixel(im, 626, 402) == 0xb9410d, "selected hover in both themes")
+    test_expect(XGetPixel(im, 890, 40) == 0xd63f33 && XGetPixel(im, 890, 220) == 0xb62e26, "close feedback")
+    test_expect(XGetPixel(im, 300, 54) != 0x222326 && XGetPixel(im, 359, 48) != 0x222326 &&
+        XGetPixel(im, 432, 48) != 0x222326 && XGetPixel(im, 832, 55) != 0x222326, "vector controls")
     var ink: i64
     for y in 27..68 {
         for col in 33..225 {
@@ -38,6 +45,8 @@ fn observe(id: u32) -> bool {
     }
     test_expect(ink > 135, "live text")
     if XTestFakeMotionEvent(observer, 0, 60, 145, 0) == 0 ||
+       XTestFakeButtonEvent(observer, 1, 1, 0) == 0 || XTestFakeButtonEvent(observer, 1, 0, 0) == 0 { return false }
+    if XTestFakeMotionEvent(observer, 0, 432, 48, 0) == 0 ||
        XTestFakeButtonEvent(observer, 1, 1, 0) == 0 || XTestFakeButtonEvent(observer, 1, 0, 0) == 0 { return false }
     XSync(observer, 0)
     return true
@@ -48,7 +57,7 @@ fn main() -> i64 {
     var d: x.Display
     if !x.connect(null, &d) { return 2 }
     defer x.disconnect(&d)
-    let id = x.window(&d, d.screen.root, 0, 0, 960, 360, d.screen.black,
+    let id = x.window(&d, d.screen.root, 0, 0, 960, 480, d.screen.black,
         ev.POINTER | ev.EXPOSURE | ev.STRUCTURE | ev.PROPERTY, false)
     if id == 0 { return 3 }
     defer x.destroy(&d, id)
@@ -79,7 +88,7 @@ fn main() -> i64 {
     }
     test_expect(notified && event.width == 960, "PropertyNotify and Expose")
     var c: Canvas
-    if !target(&d, id, 960, 360, 1.5, &c) { return 7 }
+    if !target(&d, id, 960, 480, 1.5, &c) { return 7 }
     defer finish(&c)
     if !gallery(&c, 150) || !present(&d, &c) { return 8 }
     // A reply on the drawing connection orders the independent readback.
@@ -96,6 +105,111 @@ fn main() -> i64 {
             break
         }
     }
+    var t: Theme
+    if !resolve(Appearance { scale: 150 }, &t) { return 11 }
+    var bar = title_layout(&t, Control { bounds: Box { x: 12, y: 10, w: 300, h: 44 } }, false)
+    loop {
+        if ev.next(&d, true, &event) != 1 || event.kind == 0 { return 12 }
+        if event.kind != 4 && event.kind != 5 { continue }
+        let px = event.x as i64*2/3; let py = event.y as i64*2/3
+        let index = title_hit(&bar, px, py)
+        if index != Caption.Close || event.root != d.screen.root || event.root_x != 432 { return 13 }
+        if event.kind == 4 { pointer(&bar.buttons[index], Pointer.Down, px, py) }
+        else { test_expect(pointer(&bar.buttons[index], Pointer.Up, px, py), "scaled caption click"); break }
+    }
+    test_expect(window_contracts(&d, id, key, title, utf), "independent window observer")
     test_expect(x.select_events(&d, 0, ev.EXPOSURE) == 3, "checked BadWindow")
     return test_finish()
+}
+
+extern "libX11.so.6" fn XGetInputFocus(d: *void, window: *u64, revert: *i32) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libX11.so.6" fn XMoveResizeWindow(d: *void, id: u64, x: i32, y: i32, w: u32, h: u32) -> i32
+extern "libX11.so.6" fn XConvertSelection(d: *void, selection: u64, target: u64, property: u64, requestor: u64, time: u64) -> i32
+extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, edge: u64, bg: u64) -> u64
+extern "libX11.so.6" fn XNextEvent(d: *void, e: *ObserverEvent) -> i32
+// Xlib.h LP64 layout, independent of the 32-byte XCB payload.
+union ObserverEvent { storage: [24]u64, notice: Notice, message: ClientMessage }
+struct Notice { header: [4]u64, requestor: u64, selection: u64, target: u64, property: u64, time: u64 }
+struct ClientMessage { header: [4]u64, window: u64, atom: u64, format: i32, data: [5]u64 }
+
+fn receive(d: *const x.Display, kind: u8, e: *ev.Event) -> bool {
+    loop {
+        if ev.next(d, true, e) != 1 || e.kind == 0 { return false }
+        if e.kind == kind { return true }
+    }
+    return false
+}
+fn window_contracts(d: *const x.Display, id: u32, key: u32, title: u32, utf: u32) -> bool {
+    let observer = XOpenDisplay(null)
+    if observer == null { return false }
+    defer XCloseDisplay(observer)
+    let first = x.window(d, id, 1, 2, 30, 40, 0, ev.STRUCTURE, true)
+    let second = x.window(d, id, 5, 6, 30, 40, 0, 0, false)
+    if first == 0 || second == 0 || !x.map_window(d, first) { return false }
+    defer x.destroy(d, first)
+    defer x.destroy(d, second)
+    var a: win.Attributes
+    test_expect(win.attributes(d, first, &a) == 0 && a.map_state == 2 && a.override_redirect &&
+        a.class_id == 1 && a.your_events == ev.STRUCTURE && a.visual == d.screen.visual, "attributes")
+    var tree: win.Tree
+    var children: [2]u32
+    test_expect(win.query_tree(d, id, children[..1], &tree) == -2 && tree.count == 2 && children[0] == 0,
+        "no partial tree")
+    test_expect(win.stack(d, first, second, 0) == 0 && win.query_tree(d, id, children[..], &tree) == 0 &&
+        tree.root == d.screen.root && tree.parent == d.screen.root && children[0] == second && children[1] == first, "stack order")
+    var g: win.Geometry
+    test_expect(win.configure(d, first, win.POSITION | win.SIZE | win.BORDER,
+        win.Changes { x: -7, y: 9, width: 43, height: 45, border: 2 }) == 0 &&
+        win.geometry(d, first, &g) == 0 && g.x == -7 && g.y == 9 && g.width == 43 && g.height == 45 &&
+        g.border == 2 && g.depth == d.screen.depth, "signed geometry")
+    var focus: win.Focus
+    var actual: u64
+    var revert: i32
+    if win.set_input_focus(d, first, 1, 0) != 0 { return false }
+    XGetInputFocus(observer, &actual, &revert)
+    test_expect(win.input_focus(d, &focus) == 0 && focus.window == first && focus.revert == 1 &&
+        actual == first as u64 && revert == 1, "independent focus")
+    var keys: [256]u32
+    var stride: u8
+    let code = XKeysymToKeycode(observer, 0x20)
+    var range: win.KeyRange
+    test_expect(win.key_range(d, &range) == 0 && range.first <= code &&
+        code as i64 < range.first as i64 + range.count as i64 &&
+        win.keyboard_mapping(d, code, 1, keys[..0], &stride) == -2 && stride > 0, "key range and short map")
+    test_expect(code != 0 && win.keyboard_mapping(d, code, 1, keys[..], &stride) == 0 &&
+        stride > 0 && keys[0] == 0x20, "space keycode")
+    test_expect(win.attributes(d, 0, &a) == 3 && win.query_tree(d, 0, children[..], &tree) == 3 &&
+        win.geometry(d, 0, &g) == 9 && win.configure(d, 0, win.STACK, win.Changes {}) == 3, "reply and request errors")
+    test_expect(win.unmap(d, first) == 0 && win.attributes(d, first, &a) == 0 && a.map_state == 0, "unmap")
+    if x.select_events(d, id, ev.REDIRECT) != 0 { return false }
+    let child = XCreateSimpleWindow(observer, id as u64, 1, 1, 10, 10, 0, 0, 0)
+    XMoveResizeWindow(observer, child, -14, 32, 102, 48)
+    XSync(observer, 0)
+    var e: ev.Event
+    var changes: win.Changes
+    if !receive(d, 23, &e) { return false }
+    test_expect(ev.configure_request(&e, &changes) && e.parent == id && e.window == child as u32 &&
+        e.mask == 15 && changes.x == -14 && changes.y == 32 && changes.width == 102 && changes.height == 48,
+        "redirected configure")
+    XConvertSelection(observer, key as u64, utf as u64, title as u64, child, 0)
+    XSync(observer, 0)
+    var q: ev.Selection
+    if !receive(d, 30, &e) || !ev.selection(&e, &q) { return false }
+    test_expect(q.owner == id && q.requestor == child as u32 && q.selection == key &&
+        q.target == utf && q.property == title, "selection request")
+    if ev.notify_selection(d, &q, 0) != 0 { return false }
+    var reply: ObserverEvent
+    XNextEvent(observer, &reply)
+    test_expect(reply.storage[0] as u32 == 31 && reply.notice.requestor == child &&
+        reply.notice.selection == key as u64 && reply.notice.target == utf as u64 &&
+        reply.notice.property == 0 && reply.notice.time == q.time as u64, "declined conversion")
+    var m = ev.Message { window: id, atom: title }
+    m.data[0] = 0xdeadbeef; m.data[4] = 42
+    if ev.send_message(d, child as u32, 0, &m) != 0 { return false }
+    XNextEvent(observer, &reply)
+    test_expect(reply.storage[0] as u32 == 33 && reply.message.window == id as u64 &&
+        reply.message.atom == title as u64 && reply.message.format == 32 &&
+        reply.message.data[0] as u32 == 0xdeadbeef && reply.message.data[4] == 42, "format-32 event")
+    return true
 }

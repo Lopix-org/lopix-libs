@@ -1,0 +1,140 @@
+// xcb/xproto.h. Replies never escape these calls. Query outputs are valid
+// on success only. -2 means a short destination or an invalid local argument.
+import lopix.x11.core
+import std.mem
+
+struct Tree { root: u32, parent: u32, count: i64 }
+struct Geometry { root: u32, x: i16, y: i16, width: u16, height: u16, border: u16, depth: u8 }
+struct Attributes {
+    visual: u32, class_id: u16, map_state: u8, override_redirect: bool,
+    all_events: u32, your_events: u32,
+}
+struct Focus { window: u32, revert: u8 }
+union Reply { words: [11]u32, shorts: [22]u16, bytes: [44]u8 }
+
+extern "libxcb.so.1" fn xcb_query_tree(c: *void, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_query_tree_reply(c: *void, seq: u32, err: **u8) -> *Reply
+extern "libxcb.so.1" fn xcb_get_geometry(c: *void, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_get_geometry_reply(c: *void, seq: u32, err: **u8) -> *Reply
+extern "libxcb.so.1" fn xcb_get_window_attributes(c: *void, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_get_window_attributes_reply(c: *void, seq: u32, err: **u8) -> *Reply
+extern "libxcb.so.1" fn xcb_get_input_focus(c: *void) -> u32
+extern "libxcb.so.1" fn xcb_get_input_focus_reply(c: *void, seq: u32, err: **u8) -> *Reply
+extern "libxcb.so.1" fn xcb_set_input_focus_checked(c: *void, revert: u8, id: u32, time: u32) -> u32
+extern "libxcb.so.1" fn xcb_get_keyboard_mapping(c: *void, first: u8, count: u8) -> u32
+extern "libxcb.so.1" fn xcb_get_keyboard_mapping_reply(c: *void, seq: u32, err: **u8) -> *Reply
+
+fn failure(d: *const Display, err: *u8) -> i32 {
+    if err == null { return -1 }
+    let code = err[1] as i32
+    d.release(err as *void)
+    return code
+}
+
+// Bottom to top. On -2, count reports required capacity. Retry the whole
+// query because the tree can change between requests.
+fn query_tree(d: *const Display, id: u32, children: []u32, out: *Tree) -> i32 {
+    var err: *u8
+    let r = xcb_query_tree_reply(d.conn, xcb_query_tree(d.conn, id), &err)
+    if r == null { return failure(d, err) }
+    defer d.release(r as *void)
+    let n = r.shorts[8] as i64
+    if n > r.words[1] as i64 { return -1 }
+    *out = Tree { root: r.words[2], parent: r.words[3], count: n }
+    if n > children.len { return -2 }
+    if n > 0 { mem_copy_bytes(children.ptr as *u8, (r as *u8)+32, n*4) }
+    return 0
+}
+
+fn geometry(d: *const Display, id: u32, out: *Geometry) -> i32 {
+    var err: *u8
+    let r = xcb_get_geometry_reply(d.conn, xcb_get_geometry(d.conn, id), &err)
+    if r == null { return failure(d, err) }
+    defer d.release(r as *void)
+    *out = Geometry { root: r.words[2], depth: r.bytes[1], x: r.shorts[6] as i16,
+        y: r.shorts[7] as i16, width: r.shorts[8], height: r.shorts[9], border: r.shorts[10] }
+    return 0
+}
+
+fn attributes(d: *const Display, id: u32, out: *Attributes) -> i32 {
+    var err: *u8
+    let r = xcb_get_window_attributes_reply(d.conn, xcb_get_window_attributes(d.conn, id), &err)
+    if r == null { return failure(d, err) }
+    defer d.release(r as *void)
+    if r.words[1] < 3 { return -1 }
+    *out = Attributes { visual: r.words[2], class_id: r.shorts[6], map_state: r.bytes[26],
+        override_redirect: r.bytes[27] != 0, all_events: r.words[8], your_events: r.words[9] }
+    return 0
+}
+
+fn input_focus(d: *const Display, out: *Focus) -> i32 {
+    var err: *u8
+    let r = xcb_get_input_focus_reply(d.conn, xcb_get_input_focus(d.conn), &err)
+    if r == null { return failure(d, err) }
+    defer d.release(r as *void)
+    *out = Focus { window: r.words[2], revert: r.bytes[1] }
+    return 0
+}
+fn set_input_focus(d: *const Display, id: u32, revert: u8, time: u32) -> i32 {
+    return check(d, xcb_set_input_focus_checked(d.conn, revert, id, time))
+}
+
+// Core keymap in keycode-major order. Cache it and reload on MappingNotify.
+// A zero keysym is NoSymbol. No XKB group or modifier policy here.
+fn keyboard_mapping(d: *const Display, first: u8, count: u8, symbols: []u32, stride: *u8) -> i32 {
+    if count == 0 || first as i64 + count as i64 > 256 { return -2 }
+    var err: *u8
+    let r = xcb_get_keyboard_mapping_reply(d.conn, xcb_get_keyboard_mapping(d.conn, first, count), &err)
+    if r == null { return failure(d, err) }
+    defer d.release(r as *void)
+    let n = count as i64 * r.bytes[1] as i64
+    if n == 0 || n != r.words[1] as i64 { return -1 }
+    *stride = r.bytes[1]
+    if n > symbols.len { return -2 }
+    mem_copy_bytes(symbols.ptr as *u8, (r as *u8)+32, n*4)
+    return 0
+}
+
+const POSITION = 3u16
+const SIZE = 12u16
+const BORDER = 16u16
+const SIBLING = 32u16
+const STACK = 64u16
+struct Changes {
+    x: i16, y: i16, width: u16, height: u16, border: u16, sibling: u32, mode: u8,
+}
+fn configure(d: *const Display, id: u32, mask: u16, changes: Changes) -> i32 {
+    if mask > 127 { return -2 }
+    let fields: [7]u32 = [changes.x as i32 as u32, changes.y as i32 as u32,
+        changes.width as u32, changes.height as u32, changes.border as u32, changes.sibling, changes.mode as u32]
+    var packed: [7]u32
+    var n: i64
+    for i in 0..7 {
+        if (mask & (1u16 << i)) != 0 { packed[n] = fields[i]; n += 1 }
+    }
+    return check(d, xcb_configure_window_checked(d.conn, id, mask, &packed))
+}
+fn stack(d: *const Display, id: u32, sibling: u32, mode: u8) -> i32 {
+    var mask = STACK
+    if sibling != 0 { mask |= SIBLING }
+    return configure(d, id, mask, Changes { sibling: sibling, mode: mode })
+}
+fn unmap(d: *const Display, id: u32) -> i32 {
+    return check(d, xcb_unmap_window_checked(d.conn, id))
+}
+
+extern "libxcb.so.1" fn xcb_grab_button_checked(c: *void, owner: u8, id: u32, mask: u16,
+    pointer_mode: u8, keyboard_mode: u8, confine: u32, cursor: u32, button: u8, mods: u16) -> u32
+extern "libxcb.so.1" fn xcb_ungrab_button_checked(c: *void, button: u8, id: u32, mods: u16) -> u32
+extern "libxcb.so.1" fn xcb_allow_events_checked(c: *void, mode: u8, time: u32) -> u32
+extern "libxcb.so.1" fn xcb_kill_client_checked(c: *void, resource: u32) -> u32
+
+extern "libxcb.so.1" fn xcb_get_setup(c: *void) -> *const u8
+struct KeyRange { first: u8, count: u8 }
+fn key_range(d: *const Display, out: *KeyRange) -> i32 {
+    // xcb_setup_t is borrowed for the connection lifetime.
+    let setup = xcb_get_setup(d.conn)
+    if setup == null || setup[34] < 8 || setup[35] < setup[34] { return -1 }
+    *out = KeyRange { first: setup[34], count: setup[35]-setup[34]+1 }
+    return 0
+}

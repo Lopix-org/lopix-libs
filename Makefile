@@ -7,27 +7,32 @@ AUDIT := --mem-warnings-as-errors --mem-strict-static -Wmem-unchecked-alloc
 FLAGS ?= -O2 --memory=$(MEMORY)
 COMPILE = $(FICSHC) -I src -I examples -I $(FICSH_ROOT) $(FLAGS) $(AUDIT)
 SOURCES := $(wildcard src/lopix/*/*.fsc) examples/scene.fsc
-PROGRAMS := examples/gallery tests/contracts/values tests/widgets/states tests/contracts/live
-unexport DISPLAY
-unexport XAUTHORITY
+PROGRAMS := examples/gallery tests/contracts/values tests/widgets/states tests/contracts/live tests/private
+unexport DISPLAY XAUTHORITY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
+ISOLATE = bwrap --die-with-parent --unshare-all --clearenv --ro-bind /usr /usr --ro-bind /etc /etc \
+	--ro-bind /lib /lib --ro-bind /lib64 /lib64 --dev /dev --proc /proc --tmpfs /tmp \
+	--dir /tmp/home --setenv HOME /tmp/home --setenv XDG_CONFIG_HOME /tmp/home \
+	--setenv XDG_CACHE_HOME /tmp/home --setenv LOPIX_ISOLATED 1 --ro-bind $(abspath $(BUILD)) /suite
 
-.PHONY: all check test gallery smoke strict clean
+.PHONY: all check test gallery smoke strict full clean $(addprefix check-,$(PROGRAMS))
 all: $(BUILD)/examples/gallery
-check:
-	@set -e; for src in $(PROGRAMS); do echo "Checking $$src"; $(COMPILE) --check $$src.fsc; done
+check: $(addprefix check-,$(PROGRAMS))
+$(addprefix check-,$(PROGRAMS)): check-%: %.fsc
+	$(COMPILE) --check $<
 $(BUILD)/%: %.fsc $(SOURCES) Makefile VERSION
-	@mkdir -p $(@D)
-	$(COMPILE) $< -o $@.tmp.$$$$ && mv $@.tmp.$$$$ $@
+	mkdir -p $(@D)
+	$(COMPILE) $< -o $@.tmp
+	mv $@.tmp $@
 gallery: all
-	cd $(BUILD) && ./examples/gallery
+	$(ISOLATE) --bind $(abspath $(BUILD)) /output --chdir /output /suite/examples/gallery
 test: check gallery $(BUILD)/tests/contracts/values $(BUILD)/tests/widgets/states
-	@set -eu; dir=$$(mktemp -d "$(BUILD)/config.XXXXXXXX"); trap 'rm -rf "$$dir"' EXIT; \
-	(cd "$$dir" && LOPIX_CONFIG_FIXTURE=1 ../tests/contracts/values); test "$$(stat -c %a "$$dir/config")" = 600; \
-	test "$$(ls -A "$$dir")" = config
-	$(BUILD)/tests/widgets/states
-smoke: $(BUILD)/tests/contracts/live
-	sh tests/private.sh "$(SERVER)" "$<"
+	$(ISOLATE) --chdir /tmp/home --setenv LOPIX_CONFIG_FIXTURE 1 /suite/tests/contracts/values
+	$(ISOLATE) /suite/tests/widgets/states
+smoke: $(BUILD)/tests/contracts/live $(BUILD)/tests/private
+	$(ISOLATE) --chdir /tmp/home --ro-bind "$(abspath $(SERVER))" /server /suite/tests/private
 strict:
 	$(MAKE) -B MEMORY=strict FLAGS="-O2 --memory=strict" test smoke
+full:
+	$(MAKE) -B MEMORY=full FLAGS="-O2 --memory=full --no-proof-elision -g1" test smoke
 clean:
 	rm -rf build

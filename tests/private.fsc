@@ -1,0 +1,62 @@
+// Bubblewrap owns the temporary filesystem and PID/network namespaces.
+// No inherited display or authorization. Only the client receives both.
+import std.process
+import std.os
+import std.fs
+import std.env
+import std.io
+
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+
+fn wait_for(p: *Process, ticks: i64) -> bool {
+    var status: ProcStatus
+    for i in 0..ticks {
+        let result = proc_try_wait(p, &status)
+        if result != 0 { return result == 1 && status.exited && status.exit_code == 0 }
+        os_sleep_ms(25)
+    }
+    io_println("Private child timed out")
+    proc_kill(p)
+    for i in 0..40 {
+        if proc_try_wait(p, null) != 0 { break }
+        os_sleep_ms(25)
+    }
+    return false
+}
+
+fn run(server: *Process) -> bool {
+    var auth: FsStat
+    var socket: FsStat
+    for i in 0..200 {
+        if proc_try_wait(server, null) != 0 { io_println("Server exited before readiness"); return false }
+        if fs_lstat("/tmp/home/auth", &auth) == 0 && auth.kind == FS_KIND_FILE && auth.size > 0 &&
+            fs_lstat("/tmp/.X11-unix/X77", &socket) == 0 && (socket.mode & 0xf000) == 0xc000 {
+            let vars = [ProcEnvPair { key: "DISPLAY", val: ":77" },
+                        ProcEnvPair { key: "XAUTHORITY", val: "/tmp/home/auth" },
+                        ProcEnvPair { key: "LOPIX_PRIVATE_FIXTURE", val: "1" }]
+            let options = ProcOpts { env_overrides: vars[..] }
+            let args = ["/suite/tests/contracts/live"]
+            let client = proc_spawn(args[..], &options)
+            if client == null { return false }
+            defer proc_close(client)
+            return wait_for(client, 600)
+        }
+        os_sleep_ms(25)
+    }
+    io_println("Private display readiness timed out")
+    return false
+}
+
+fn main() -> i64 {
+    if env_has("DISPLAY") || env_has("XAUTHORITY") || !env_has("LOPIX_ISOLATED") { return 1 }
+    let args = ["/server", ":77", "--headless", "--software", "--width", "1024",
+                "--height", "768", "--no-reset", "--auth-out", "/tmp/home/auth"]
+    let server = proc_spawn(args[..], null)
+    if server == null { io_println("Cannot start private server"); return 2 }
+    defer proc_close(server)
+    let passed = run(server)
+    if proc_try_wait(server, null) != 0 { return 3 }
+    kill(proc_pid(server) as i32, 15)
+    if !wait_for(server, 80) || !passed { return 4 }
+    return 0
+}

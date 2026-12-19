@@ -1,9 +1,12 @@
+import std.fs
 import std.testing
 import std.env
 import lopix.config.values as v
 import lopix.config.file
 import lopix.theme.index
 import lopix.x11.events
+
+extern "libc.so.6" fn chdir(path: *const u8) -> i32
 
 fn persisted() -> bool {
     if !atomic_write("config", "old"[..]) || !atomic_write("config", "scale=150"[..]) { return false }
@@ -18,10 +21,12 @@ fn persisted() -> bool {
 }
 
 fn main() -> i64 {
-    if !env_has("LOPIX_CONFIG_FIXTURE") { return 2 }
+    if !env_has("LOPIX_CONFIG_FIXTURE") || !env_has("LOPIX_ISOLATED") ||
+        fs_mkdir("/tmp/home/fixture", 448) != 0 || chdir("/tmp/home/fixture") != 0 { return 2 }
     test_expect(persisted(), "replace and parse")
     test_expect(!atomic_write("missing/file", "bad"[..]), "missing parent")
     test_expect(!atomic_write(".", "bad"[..]), "rename failure")
+    test_expect(private_file(), "only a private regular config remains")
     var n = 11
     test_expect(!v.decimal("9223372036854775808"[..], 0, 400, &n) && n == 11, "overflow")
     test_expect(!v.decimal("12a"[..], 0, 400, &n) && n == 11, "trailing garbage")
@@ -39,5 +44,58 @@ fn main() -> i64 {
     r.bytes[0] = 132; r.bytes[1] = 1; r.words[3] = 45; r.shorts[12] = 65535
     let ev = decode(&r)
     test_expect(ev.synthetic && ev.kind == 4 && ev.window == 45 && ev.x == -1, "signed pointer")
+    wire_records()
     return test_finish()
+}
+
+fn private_file() -> bool {
+    var st: FsStat
+    if fs_lstat("config", &st) != 0 || st.kind != FS_KIND_FILE || (st.mode & 0xfff) != 384 { return false }
+    let dir = fs_dir_open(".")
+    if dir == null { return false }
+    defer fs_dir_close(dir)
+    var item: FsDirEntry
+    return fs_dir_next(dir, &item) && v.equal(item.name[..item.name_len], "config"[..]) && !fs_dir_next(dir, &item)
+}
+
+// Deliberately distinct neighbors catch off-by-one offsets in short records.
+fn wire_records() {
+    var r: Record
+    r.words[1] = 101; r.words[2] = 102; r.words[3] = 103; r.words[4] = 104
+    r.words[5] = 105; r.words[6] = 106; r.words[7] = 107
+    r.bytes[0] = 16; r.shorts[7] = 65534; r.shorts[9] = 77; r.bytes[22] = 1
+    var e = decode(&r)
+    test_expect(e.parent == 101 && e.window == 102 && e.x == 103 && e.y == -2 &&
+        e.width == 104 && e.height == 77 && e.border == 105 && e.override_redirect, "create offsets")
+    r.bytes[0] = 21; r.words[3] = 103; r.bytes[20] = 1
+    e = decode(&r)
+    test_expect(e.new_parent == 103 && e.parent == 101 && e.x == 104 && e.y == 77 && e.override_redirect, "reparent")
+    r.bytes[0] = 22; r.bytes[26] = 1
+    e = decode(&r)
+    test_expect(e.sibling == 103 && e.x == 104 && e.y == 77 && e.border == 106 && e.override_redirect, "configure notify")
+    r.bytes[0] = 25
+    e = decode(&r)
+    test_expect(e.window == 101 && e.width == 102 && e.height == 0, "resize request")
+    r.bytes[0] = 28; r.bytes[16] = 1
+    e = decode(&r)
+    test_expect(e.window == 101 && e.atom == 102 && e.time == 103 && e.state == 1, "property deletion")
+    r.bytes[0] = 159; r.words[4] = 104; r.words[5] = 105
+    e = decode(&r)
+    var q: Selection
+    test_expect(selection(&e, &q) && e.synthetic && q.time == 101 && q.requestor == 102 &&
+        q.selection == 103 && q.target == 104 && q.property == 105, "selection notify")
+    r.bytes[0] = 33; r.bytes[1] = 32
+    e = decode(&r)
+    var m: Message
+    test_expect(message32(&e, &m) && m.atom == 102 && m.window == 101 && m.data[0] == 103 &&
+        m.data[4] == 107 && !selection(&e, &q), "message payload")
+    r.bytes[1] = 8; e = decode(&r)
+    test_expect(!message32(&e, &m), "wrong format")
+    r.bytes[0] = 34; r.bytes[4] = 1; r.bytes[5] = 20; r.bytes[6] = 9
+    e = decode(&r)
+    var keys: Mapping
+    var damage: Exposure
+    test_expect(mapping(&e, &keys) && keys.request == 1 && keys.first == 20 && keys.count == 9, "mapping notify")
+    r.bytes[0] = 12; r.shorts[4] = 40000; r.shorts[8] = 9; e = decode(&r)
+    test_expect(exposure(&e, &damage) && damage.x == 40000 && damage.count == 9, "unsigned exposure")
 }
