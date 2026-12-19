@@ -1,0 +1,175 @@
+// One owner per event stream. Borrow the Display and never poll its queue.
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.windows
+
+extern "libxkbcommon-x11.so.0" fn xkb_x11_setup_xkb_extension(c: *void, major: u16, minor: u16,
+    flags: u32, actual_major: *u16, actual_minor: *u16, base: *u8, error: *u8) -> i32
+extern "libxkbcommon-x11.so.0" fn xkb_x11_get_core_keyboard_device_id(c: *void) -> i32
+extern "libxkbcommon-x11.so.0" fn xkb_x11_keymap_new_from_device(ctx: *void, c: *void, id: i32, flags: u32) -> *void
+extern "libxkbcommon-x11.so.0" fn xkb_x11_state_new_from_device(map: *void, c: *void, id: i32) -> *void
+extern "libxcb-xkb.so.1" fn xcb_xkb_select_events_checked(c: *void, device: u16, affect: u16,
+    clear: u16, all: u16, affect_map: u16, map: u16, details: *const u8) -> u32
+
+extern "libxkbcommon.so.0" fn xkb_context_new(flags: u32) -> *void
+extern "libxkbcommon.so.0" fn xkb_context_unref(ctx: *void)
+extern "libxkbcommon.so.0" fn xkb_keymap_unref(map: *void)
+extern "libxkbcommon.so.0" fn xkb_state_unref(state: *void)
+extern "libxkbcommon.so.0" fn xkb_state_serialize_layout(state: *void, components: u32) -> u32
+extern "libxkbcommon.so.0" fn xkb_state_update_mask(state: *void, depressed: u32, latched: u32,
+    locked: u32, base_group: u32, latched_group: u32, locked_group: u32) -> u32
+extern "libxkbcommon.so.0" fn xkb_state_key_get_one_sym(state: *void, code: u32) -> u32
+extern "libxkbcommon.so.0" fn xkb_state_key_get_utf8(state: *void, code: u32, buf: *u8, size: u64) -> i32
+extern "libxkbcommon.so.0" fn xkb_keysym_to_utf8(sym: u32, buf: *u8, size: u64) -> i32
+extern "libxkbcommon.so.0" fn xkb_keysym_to_upper(sym: u32) -> u32
+extern "libxkbcommon.so.0" fn xkb_keysym_to_lower(sym: u32) -> u32
+extern "libxkbcommon.so.0" fn xkb_compose_table_new_from_locale(ctx: *void, locale: *const u8, flags: u32) -> *void
+extern "libxkbcommon.so.0" fn xkb_compose_table_unref(table: *void)
+extern "libxkbcommon.so.0" fn xkb_compose_state_new(table: *void, flags: u32) -> *void
+extern "libxkbcommon.so.0" fn xkb_compose_state_unref(state: *void)
+extern "libxkbcommon.so.0" fn xkb_compose_state_reset(state: *void)
+extern "libxkbcommon.so.0" fn xkb_compose_state_feed(state: *void, sym: u32) -> i32
+extern "libxkbcommon.so.0" fn xkb_compose_state_get_status(state: *void) -> i32
+extern "libxkbcommon.so.0" fn xkb_compose_state_get_utf8(state: *void, buf: *u8, size: u64) -> i32
+
+struct Keyboard {
+    display: *const Display, context: *void, state: *void, compose: *void,
+    base: u8, device: i32,
+}
+const PLAIN = 0i32
+const COMPOSING = 1i32
+const COMPOSED = 2i32
+const CANCELLED = 3i32
+struct Key {
+    sym: u32, group: u8, mods: u8, status: i32, text: [128]u8, len: i64,
+}
+
+fn reset(k: *Keyboard) {
+    if k.compose != null { xkb_compose_state_reset(k.compose) }
+}
+
+fn close(k: *Keyboard) {
+    if k.state != null { xkb_state_unref(k.state) }
+    if k.compose != null { xkb_compose_state_unref(k.compose) }
+    if k.context != null { xkb_context_unref(k.context) }
+    *k = Keyboard {}
+}
+
+fn server_state(k: *Keyboard) -> *void {
+    if k.base == 0 { return null }
+    let d = k.display
+    k.device = xkb_x11_get_core_keyboard_device_id(d.conn)
+    if k.device < 0 { return null }
+    // NewKeyboardNotify, MapNotify (all map parts), StateNotify.
+    if check(d, xcb_xkb_select_events_checked(d.conn, k.device as u16, 7, 0, 7, 255, 255, null)) != 0 {
+        return null
+    }
+    let map = xkb_x11_keymap_new_from_device(k.context, d.conn, k.device, 0)
+    if map == null { return null }
+    defer xkb_keymap_unref(map)
+    return xkb_x11_state_new_from_device(map, d.conn, k.device)
+}
+
+fn refresh(k: *Keyboard) {
+    reset(k)
+    if k.state != null { xkb_state_unref(k.state) }
+    k.state = server_state(k)
+}
+
+fn open_core(d: *const Display, locale: *const u8, k: *Keyboard) -> bool {
+    if d.conn == null || k.context != null { return false }
+    k.context = xkb_context_new(0)
+    if k.context == null { return false }
+    k.display = d
+    var table: *void
+    if locale != null { table = xkb_compose_table_new_from_locale(k.context, locale, 0) }
+    if table == null { table = xkb_compose_table_new_from_locale(k.context, "en_US.UTF-8", 0) }
+    if table != null {
+        k.compose = xkb_compose_state_new(table, 0)
+        xkb_compose_table_unref(table)
+    }
+    if k.compose == null { close(k); return false }
+    return true
+}
+
+fn open(d: *const Display, locale: *const u8, k: *Keyboard) -> bool {
+    if !open_core(d, locale, k) { return false }
+    if xkb_x11_setup_xkb_extension(d.conn, 1, 0, 0, null, null, &k.base, null) == 0 { k.base = 0 }
+    refresh(k)
+    return true
+}
+
+fn group(k: *const Keyboard) -> i32 {
+    if k.state == null { return -1 }
+    return xkb_state_serialize_layout(k.state, 128) as i32
+}
+
+// Forward notifications in dispatch order, including those outside text focus.
+fn observe(k: *Keyboard, e: *const Event) {
+    if e.kind == 10 { reset(k) }
+    if e.kind == 34 && e.raw.bytes[4] <= 1 { refresh(k) }
+    if k.base == 0 || e.kind != k.base { return }
+    if e.detail == 0 || e.detail == 1 { refresh(k) }
+    if e.detail == 2 && k.state != null && e.raw.bytes[8] as i32 == k.device {
+        xkb_state_update_mask(k.state, e.raw.bytes[10] as u32, e.raw.bytes[11] as u32,
+            e.raw.bytes[12] as u32, e.raw.shorts[7] as i16 as u32,
+            e.raw.shorts[8] as i16 as u32, e.raw.bytes[18] as u32)
+    }
+}
+
+// A partial XKB server may send neither MapNotify nor MappingNotify.
+// Query a single live row on the fallback path.
+fn core_key(k: *Keyboard, code: u8, key: *Key) -> bool {
+    var row: [255]u32
+    var stride: u8
+    if keyboard_mapping(k.display, code, 1, row[..], &stride) != 0 { return false }
+    var index = key.group as i64 * 2
+    if index == 0 && (key.mods & 128) != 0 { index = 2 }
+    if index >= stride as i64 || row[index] == 0 { index = 0 }
+    var low = row[index]
+    var high: u32
+    if index+1 < stride as i64 { high = row[index+1] }
+    if high == 0 {
+        high = xkb_keysym_to_upper(low)
+        low = xkb_keysym_to_lower(low)
+    }
+    var shift = (key.mods & 1) != 0
+    if (key.mods & 2) != 0 && high != low && high == xkb_keysym_to_upper(low) { shift = !shift }
+    key.sym = low
+    if shift { key.sym = high }
+    return true
+}
+
+// Resolve both press and release. Only calls to press advance Compose.
+fn resolve(k: *Keyboard, e: *const Event, out: *Key) -> bool {
+    *out = Key {}
+    if k.context == null || (e.kind != 2 && e.kind != 3) { return false }
+    out.mods = (e.state & 255) as u8
+    out.group = ((e.state >> 13) & 3) as u8
+    if k.state == null { return core_key(k, e.detail, out) }
+    // XkbGroupForCoreState and the effective modifiers at event time.
+    xkb_state_update_mask(k.state, out.mods as u32, 0, 0, 0, 0, out.group as u32)
+    out.sym = xkb_state_key_get_one_sym(k.state, e.detail as u32)
+    return true
+}
+
+fn press(k: *Keyboard, e: *const Event, out: *Key) -> bool {
+    if e.kind != 2 || !resolve(k, e, out) { return false }
+    xkb_compose_state_feed(k.compose, out.sym)
+    out.status = xkb_compose_state_get_status(k.compose)
+    var n: i32
+    if out.status == COMPOSING { return true }
+    if out.status == CANCELLED { reset(k); return true }
+    if out.status == COMPOSED {
+        n = xkb_compose_state_get_utf8(k.compose, &out.text, 128)
+        reset(k)
+    } else if k.state != null {
+        n = xkb_state_key_get_utf8(k.state, e.detail as u32, &out.text, 128)
+    } else {
+        n = xkb_keysym_to_utf8(out.sym, &out.text, 128)
+        if n > 0 { n -= 1 }
+    }
+    if n < 0 || n >= 128 as i32 { out.text[0] = 0; return false }
+    out.len = n as i64
+    return true
+}

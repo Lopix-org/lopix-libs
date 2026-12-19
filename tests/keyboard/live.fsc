@@ -1,0 +1,127 @@
+import lopix.x11.keyboard as kb
+import lopix.x11.core as x
+import lopix.x11.windows as win
+import lopix.x11.events as ev
+import std.io
+import std.env
+import std.os
+import std.mem
+import std.process
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XkbLockGroup(d: *void, device: u32, group: u32) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libxcb.so.1" fn xcb_change_keyboard_mapping_checked(c: *void, count: u8, code: u8,
+    stride: u8, symbols: *const u32) -> u32
+
+fn change(d: *x.Display, code: u8, low: u32, high: u32) -> bool {
+    let row: [2]u32 = [low, high]
+    let err = x.check(d, xcb_change_keyboard_mapping_checked(d.conn, 1, code, 2, &row))
+    io_print("ChangeKeyboardMapping result "); io_print_i64(err as i64); io_println("")
+    return err == 0
+}
+
+fn tap(k: *kb.Keyboard, driver: *void, code: u8, expected: *const u8, status: i32, group: u8) -> bool {
+    return stroke(k, driver, code, expected, status, group, false)
+}
+
+fn stroke(k: *kb.Keyboard, driver: *void, code: u8, expected: *const u8, status: i32, group: u8, shift: bool) -> bool {
+    if shift && XTestFakeKeyEvent(driver, 50, 1, 0) == 0 { return false }
+    if XTestFakeKeyEvent(driver, code as u32, 1, 0) == 0 ||
+       XTestFakeKeyEvent(driver, code as u32, 0, 0) == 0 { return false }
+    if shift && XTestFakeKeyEvent(driver, 50, 0, 0) == 0 { return false }
+    XSync(driver, 0)
+    var e: ev.Event
+    for i in 0..300 {
+        let result = ev.next(k.display, false, &e)
+        if result < 0 { return false }
+        if result == 0 { os_sleep_ms(2); continue }
+        kb.observe(k, &e)
+        if e.kind == 0 { io_println("protocol error"); return false }
+        if e.kind == 34 || e.kind == k.base {
+            io_print("notification "); io_print_i64(e.kind as i64)
+            io_print(" subtype "); io_print_i64(e.detail as i64); io_println("")
+        }
+        if e.kind != 2 { continue }
+        if shift && e.detail == 50 { continue }
+        var key: kb.Key
+        if k.state != null && kb.group(k) != group as i32 { io_println("stale XKB group"); return false }
+        if e.synthetic || e.detail != code || !kb.press(k, &e, &key) { return false }
+        io_print("XTEST "); io_print_i64(code as i64); io_print(" group "); io_print_i64(key.group as i64)
+        io_print(" sym "); io_print_hex(key.sym as u64); io_print(" text "); io_println(&key.text)
+        if shift && (key.mods & 1) == 0 { return false }
+        return key.status == status && key.group == group && str_equal(&key.text, expected) &&
+            key.len == str_len(expected)
+    }
+    io_println("missing press")
+    return false
+}
+
+fn run() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") { return 1 }
+    var d: x.Display
+    if !x.connect(null, &d) { return 2 }
+    defer x.disconnect(&d)
+    let w = x.window(&d, d.screen.root, 0, 0, 200, 100, 0, ev.KEYBOARD, false)
+    if w == 0 || !x.map_window(&d, w) || win.set_input_focus(&d, w, 1, 0) != 0 { return 3 }
+    let driver = XOpenDisplay(null)
+    if driver == null { return 4 }
+    defer XCloseDisplay(driver)
+    let marker = ev.Message { window: w, atom: 31 }
+    if ev.send_message(&d, w, 0, &marker) != 0 { return 12 }
+    var k: kb.Keyboard
+    if !kb.open(&d, "en_US.UTF-8", &k) { return 5 }
+    defer kb.close(&k)
+    var queued: ev.Event
+    if ev.next(&d, false, &queued) != 1 || queued.kind != 33 || queued.atom != 31 { return 13 }
+    io_print("base "); io_print_i64(k.base as i64); io_print(" device "); io_print_i64(k.device as i64)
+    if k.state == null { io_println(" core") } else { io_println(" XKB") }
+    if !tap(&k, driver, 26, "e", 0, 0) { return 6 }
+    if k.state == null { return 14 }
+    if !layouts(&k, driver) { return 9 }
+    if !stroke(&k, driver, 26, "E", 0, 0, true) { return 10 }
+    kb.close(&k)
+    if !kb.open_core(&d, null, &k) { return 11 }
+    io_println("forced core fallback")
+    if !change(&d, 48, 0xfe51, 0xfe57) || !tap(&k, driver, 48, "", kb.COMPOSING, 0) ||
+       !tap(&k, driver, 26, "é", kb.COMPOSED, 0) { return 7 }
+    if !change(&d, 48, 0xfe50, 0xfe53) || !tap(&k, driver, 48, "", kb.COMPOSING, 0) ||
+       !tap(&k, driver, 26, "è", kb.COMPOSED, 0) { return 8 }
+    return 0
+}
+
+fn layouts(k: *kb.Keyboard, driver: *void) -> bool {
+    let args = ["/usr/bin/setxkbmap", "-layout", "us,fr", "-variant", "intl,", "-option", "compose:menu"]
+    var result: ProcStatus
+    if proc_run(args[..], null, &result) != 0 || !result.exited || result.exit_code != 0 {
+        io_println("setxkbmap failed"); return false
+    }
+    if !tap(k, driver, 48, "", kb.COMPOSING, 0) || !tap(k, driver, 26, "é", kb.COMPOSED, 0) { return false }
+    if !tap(k, driver, 135, "", kb.COMPOSING, 0) ||
+       !tap(k, driver, 32, "", kb.COMPOSING, 0) || !tap(k, driver, 26, "œ", kb.COMPOSED, 0) { return false }
+    if XkbLockGroup(driver, 256, 1) == 0 { return false }
+    XSync(driver, 0)
+    if !tap(k, driver, 11, "é", 0, 1) { return false }
+    if XkbLockGroup(driver, 256, 0) == 0 { return false }
+    XSync(driver, 0)
+    return tap(k, driver, 11, "2", 0, 0)
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") { return 1 }
+    if !env_has("LOPIX_XVFB") { return run() }
+    let args = ["/usr/bin/Xvfb", ":78", "-nolisten", "tcp", "-ac"]
+    let server = proc_spawn(args[..], null)
+    if server == null { return 1 }
+    defer { proc_kill(server); proc_wait(server, null) }
+    env_set("DISPLAY", ":78")
+    env_set("LOPIX_PRIVATE_FIXTURE", "1")
+    for i in 0..100 {
+        var d: x.Display
+        if x.connect(null, &d) { x.disconnect(&d); return run() }
+        os_sleep_ms(20)
+    }
+    return 1
+}

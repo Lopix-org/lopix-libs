@@ -36,3 +36,5 @@ full:
 	$(MAKE) -B MEMORY=full FLAGS="-O2 --memory=full --no-proof-elision -g1" test smoke
 clean:
 	rm -rf build
+
+include keyboard.mk
