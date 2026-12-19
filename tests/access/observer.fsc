@@ -1,0 +1,183 @@
+// Independent AT-SPI client. No Lopix imports, application handles or private RPC.
+import std.io
+import std.os
+import std.mem
+import std.env
+
+struct Event { kind: *const u8, source: *void, detail: i32, second: i32 }
+struct Rect { x: i32, y: i32, width: i32, height: i32 }
+extern "libatspi.so.0" fn atspi_init() -> i32
+extern "libatspi.so.0" fn atspi_exit() -> i32
+extern "libatspi.so.0" fn atspi_get_desktop(i: i32) -> *void
+extern "libatspi.so.0" fn atspi_accessible_get_child_count(o: *void, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_accessible_get_child_at_index(o: *void, i: i32, e: *void) -> *void
+extern "libatspi.so.0" fn atspi_accessible_get_name(o: *void, e: *void) -> *u8
+extern "libatspi.so.0" fn atspi_accessible_get_role(o: *void, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_accessible_get_state_set(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_state_set_contains(o: *void, state: i32) -> i32
+extern "libatspi.so.0" fn atspi_accessible_get_action_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_action_get_n_actions(o: *void, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_action_do_action(o: *void, index: i32, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_accessible_get_value_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_value_get_current_value(o: *void, e: *void) -> f64
+extern "libatspi.so.0" fn atspi_value_set_current_value(o: *void, value: f64, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_accessible_get_selection_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_selection_select_child(o: *void, index: i32, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_selection_get_selected_child(o: *void, index: i32, e: *void) -> *void
+extern "libatspi.so.0" fn atspi_accessible_get_component_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_component_get_extents(o: *void, coords: i32, e: *void) -> *Rect
+extern "libatspi.so.0" fn atspi_component_grab_focus(o: *void, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_event_listener_new(cb: fn(*Event, *void), data: *void, destroy: *void) -> *void
+extern "libatspi.so.0" fn atspi_event_listener_register(o: *void, name: *const u8, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_event_listener_deregister(o: *void, name: *const u8, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_event_get_type() -> u64
+extern "libgobject-2.0.so.0" fn g_boxed_free(kind: u64, p: *void)
+extern "libgobject-2.0.so.0" fn g_object_unref(o: *void)
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+extern "libglib-2.0.so.0" fn g_main_context_iteration(c: *void, block: i32) -> i32
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libX11.so.6" fn XFlush(d: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+
+const FOCUS = "object:state-changed:focused"
+const VALUE = "object:property-change:accessible-value"
+struct Seen { slider: *void, focused: bool, changed: bool }
+fn notified(event: *Event, data: *void) {
+    defer g_boxed_free(atspi_event_get_type(), event)
+    let seen = data as *Seen
+    if event.source != seen.slider { return }
+    if str_equal(event.kind, FOCUS) && event.detail == 1 { seen.focused = true }
+    if str_equal(event.kind, VALUE) { seen.changed = true }
+}
+fn tick() {
+    while g_main_context_iteration(null, 0) != 0 {}
+    os_sleep_ms(5)
+}
+fn named(o: *void, expected: *const u8) -> bool {
+    let name = atspi_accessible_get_name(o, null)
+    if name == null { return false }
+    defer g_free(name)
+    return str_equal(name, expected)
+}
+fn state(o: *void, flag: i32) -> bool {
+    let set = atspi_accessible_get_state_set(o)
+    if set == null { return false }
+    defer g_object_unref(set)
+    return atspi_state_set_contains(set, flag) != 0
+}
+fn selected(o: *void, expected: *const u8) -> bool {
+    let item = atspi_selection_get_selected_child(o, 0, null)
+    if item == null { return false }
+    defer g_object_unref(item)
+    return named(item, expected) && state(item, 23)
+}
+fn bounds(o: *void, x: i32) -> bool {
+    let component = atspi_accessible_get_component_iface(o)
+    if component == null { return false }
+    defer g_object_unref(component)
+    let r = atspi_component_get_extents(component, 0, null)
+    if r == null { return false }
+    defer g_free(r)
+    return r.x == x && r.y == 70 && r.width == 300 && r.height == 40
+}
+fn press(d: *void, sym: u64) -> bool {
+    let code = XKeysymToKeycode(d, sym) as u32
+    return code != 0 && XTestFakeKeyEvent(d, code, 1, 0) != 0 && XTestFakeKeyEvent(d, code, 0, 0) != 0 && XFlush(d) != 0
+}
+fn count(o: *void, expected: i32) -> bool {
+    for i in 0..300 {
+        tick()
+        if atspi_accessible_get_child_count(o, null) == expected { return true }
+    }
+    return false
+}
+fn observe(app: *void, seen: *Seen) -> i64 {
+    if !named(app, "Lopix gallery") || atspi_accessible_get_role(app, null) != 75 || !count(app, 5) { return 10 }
+    let start = atspi_accessible_get_child_at_index(app, 0, null)
+    if start == null { return 11 }
+    defer g_object_unref(start)
+    let slider = atspi_accessible_get_child_at_index(app, 1, null)
+    if slider == null { return 12 }
+    defer g_object_unref(slider)
+    seen.slider = slider
+    let mode = atspi_accessible_get_child_at_index(app, 2, null)
+    if mode == null { return 13 }
+    defer g_object_unref(mode)
+    let locked = atspi_accessible_get_child_at_index(app, 3, null)
+    if locked == null { return 14 }
+    defer g_object_unref(locked)
+    let task = atspi_accessible_get_child_at_index(app, 4, null)
+    if task == null { return 15 }
+    defer g_object_unref(task)
+    if !named(start, "Start") || !state(start, 12) || !state(start, 8) || atspi_accessible_get_role(start, null) != 62 { return 16 }
+    if !named(slider, "Volume") || atspi_accessible_get_role(slider, null) != 51 || !bounds(slider, 20) { return 17 }
+    if !named(task, "Old task") || state(locked, 8) || state(locked, 24) { return 18 }
+    let denied = atspi_accessible_get_action_iface(locked)
+    if denied == null { return 19 }
+    defer g_object_unref(denied)
+    if atspi_action_do_action(denied, 0, null) != 0 { return 20 }
+    let d = XOpenDisplay(null)
+    if d == null { return 21 }
+    defer XCloseDisplay(d)
+    if !press(d, 0xff09) { return 22 }
+    for i in 0..200 { tick(); if seen.focused { break } }
+    if !seen.focused || !state(slider, 12) || state(start, 12) { return 23 }
+    let value = atspi_accessible_get_value_iface(slider)
+    if value == null { return 24 }
+    defer g_object_unref(value)
+    if atspi_value_get_current_value(value, null) != 40.0 || !press(d, 0xff53) { return 25 }
+    for i in 0..200 { tick(); if seen.changed { break } }
+    if !seen.changed || atspi_value_get_current_value(value, null) != 45.0 { return 26 }
+    if atspi_value_set_current_value(value, 65.0, null) == 0 || atspi_value_get_current_value(value, null) != 65.0 { return 27 }
+    let choice = atspi_accessible_get_selection_iface(mode)
+    if choice == null { return 28 }
+    defer g_object_unref(choice)
+    if !selected(choice, "Graphite") || atspi_selection_select_child(choice, 1, null) == 0 { return 29 }
+    tick()
+    if !selected(choice, "Silver") { return 30 }
+    let action = atspi_accessible_get_action_iface(start)
+    if action == null { return 31 }
+    defer g_object_unref(action)
+    let stale = atspi_accessible_get_action_iface(task)
+    if stale == null { return 32 }
+    defer g_object_unref(stale)
+    if atspi_action_get_n_actions(action, null) != 1 || atspi_action_do_action(action, 0, null) == 0 || !count(app, 4) { return 33 }
+    if !state(start, 4) || !bounds(slider, 40) { return 34 }
+    if atspi_action_do_action(action, 0, null) == 0 || !count(app, 5) { return 35 }
+    let next = atspi_accessible_get_child_at_index(app, 4, null)
+    if next == null { return 36 }
+    defer g_object_unref(next)
+    if next == task || !named(next, "New task") || atspi_action_do_action(stale, 0, null) != 0 { return 37 }
+    let component = atspi_accessible_get_component_iface(next)
+    if component == null { return 38 }
+    defer g_object_unref(component)
+    if atspi_component_grab_focus(component, null) == 0 { return 39 }
+    tick()
+    if !state(next, 12) || !press(d, 0xff0d) { return 40 }
+    for i in 0..200 { tick(); if state(next, 23) { return 0 } }
+    return 41
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("AT_SPI_BUS_ADDRESS") || atspi_init() != 0 { return 1 }
+    defer atspi_exit()
+    let desktop = atspi_get_desktop(0)
+    if desktop == null { return 2 }
+    defer g_object_unref(desktop)
+    var seen: Seen
+    let listener = atspi_event_listener_new(notified, &seen, null)
+    if listener == null { return 3 }
+    defer g_object_unref(listener)
+    if atspi_event_listener_register(listener, FOCUS, null) == 0 { return 4 }
+    defer atspi_event_listener_deregister(listener, FOCUS, null)
+    if atspi_event_listener_register(listener, VALUE, null) == 0 { return 5 }
+    defer atspi_event_listener_deregister(listener, VALUE, null)
+    if !count(desktop, 0) { return 6 }
+    io_print("R")
+    if !count(desktop, 1) { return 7 }
+    let app = atspi_accessible_get_child_at_index(desktop, 0, null)
+    if app == null { return 8 }
+    defer g_object_unref(app)
+    return observe(app, &seen)
+}

@@ -1,0 +1,136 @@
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.ui.control
+import lopix.ui.settings
+import lopix.ui.paint
+import lopix.ui.setting_paint
+import lopix.x11.core as x
+import lopix.x11.windows as win
+import lopix.x11.events as ev
+import std.env
+import std.os
+
+struct PollFd { fd: i32, events: i16, returned: i16 }
+extern "libc.so.6" fn poll(fds: *PollFd, count: u64, timeout: i32) -> i32
+
+fn wait_input(b: *at.Bridge, d: *x.Display) -> bool {
+    var watch: at.Interest
+    if !at.interest(b, &watch) { return false }
+    var timeout = -1i32
+    if watch.deadline_us != 0xffffffffffffffffu64 {
+        let left = watch.deadline_us as i64 - os_clock_ns()/1000
+        if left <= 0 { return true }
+        timeout = ((left+999)/1000) as i32
+    }
+    var fds = [PollFd { fd: watch.fd, events: watch.events },
+               PollFd { fd: x.xcb_get_file_descriptor(d.conn), events: 1 }]
+    return poll(&fds, 2, timeout) >= 0
+}
+
+struct Panel {
+    d: x.Display, c: Canvas, t: Theme, bridge: at.Bridge,
+    start: Control, volume: Setting, mode: Setting, locked: Control, task: Control,
+    activations: i64, stale: bool,
+}
+fn repaint(p: *Panel) -> bool {
+    clear(&p.c, p.t.base)
+    button(&p.c, &p.t, &p.start)
+    label(&p.c, Box { x: 332, y: 50, w: 68, h: 40 }, p.volume.item.name, p.t.font, p.t.text_size, 500, p.t.ink)
+    label(&p.c, Box { x: 300, y: 100, w: 96, h: 40 }, p.mode.item.name, p.t.font, p.t.text_size, 500, p.t.ink)
+    draw_setting(&p.c, &p.t, &p.volume)
+    draw_setting(&p.c, &p.t, &p.mode)
+    button(&p.c, &p.t, &p.locked)
+    if p.activations != 1 { button(&p.c, &p.t, &p.task) }
+    return present(&p.d, &p.c)
+}
+fn refresh(p: *Panel) -> bool {
+    let b = &p.bridge
+    return repaint(p) && at.publish(b, &p.start) && at.publish_setting(b, &p.volume) &&
+        at.publish_setting(b, &p.mode) && at.publish(b, &p.locked) &&
+        (p.activations == 1 || at.publish(b, &p.task))
+}
+fn focus(p: *Panel, id: i64) {
+    blur(&p.start); setting_blur(&p.volume); setting_blur(&p.mode); blur(&p.task)
+    p.start.focused = id == 1
+    p.volume.item.focused = id == 2
+    p.mode.item.focused = id == 3
+    p.task.focused = id == 5
+}
+fn dispatch(context: *void, id: i64, request: i64, value: i64) -> bool {
+    let p = context as *Panel
+    if request == at.Request.Focus { focus(p, id) }
+    else if id == 1 && request == at.Request.Activate {
+        p.activations += 1
+        p.start.selected = !p.start.selected
+        if p.activations == 1 {
+            if p.task.focused { focus(p, 1) }
+            if !at.remove(&p.bridge, 5) { return false }
+            p.volume.item.bounds.x = 30
+        } else { p.task.name = "New task" }
+    } else if id == 5 && request == at.Request.Activate {
+        p.task.selected = !p.task.selected
+    } else if id == 2 && request == at.Request.SetValue { setting_value(&p.volume, value) }
+    else if id == 3 && request == at.Request.Select { setting_value(&p.mode, value) }
+    else { p.stale = true; return false }
+    return refresh(p)
+}
+fn key(p: *Panel, event: *ev.Event) -> bool {
+    var symbols: [32]u32
+    var stride: u8
+    if win.keyboard_mapping(&p.d, event.detail, 1, symbols[..], &stride) != 0 { return false }
+    let sym = symbols[0]
+    let down = event.kind == 2
+    if sym == 0xff09 && down {
+        if p.start.focused { focus(p, 2) }
+        else if p.volume.item.focused { focus(p, 3) }
+        else if p.mode.item.focused && p.activations != 1 { focus(p, 5) }
+        else { focus(p, 1) }
+    } else if keyboard(&p.start, sym, down) { return dispatch(p, 1, at.Request.Activate, 0) }
+    else if keyboard(&p.task, sym, down) { return dispatch(p, 5, at.Request.Activate, 0) }
+    else if p.volume.item.focused { setting_key(&p.volume, Shortcut { sym: sym }, down) }
+    else if p.mode.item.focused { setting_key(&p.mode, Shortcut { sym: sym }, down) }
+    return refresh(p)
+}
+fn main() -> i64 {
+    var address: [256]u8
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") || env_get("AT_SPI_BUS_ADDRESS", address[..]) <= 0 { return 1 }
+    var p: Panel
+    let d = &p.d
+    if !x.connect(null, d) { return 2 }
+    defer x.disconnect(d)
+    let id = x.window(d, d.screen.root, 10, 20, 400, 220, d.screen.black, ev.EXPOSURE | ev.KEYBOARD, false)
+    if id == 0 { return 3 }
+    defer x.destroy(d, id)
+    if !x.map_window(d, id) || win.set_input_focus(d, id, 1, 0) != 0 || !target(d, id, 400, 220, 1.0, &p.c) { return 4 }
+    defer finish(&p.c)
+    if !resolve(Appearance { scale: 100 }, &p.t) { return 5 }
+    p.start = Control { id: 1, role: Role.Toggle, name: "Start", focused: true, bounds: Box { w: 120, h: 40 } }
+    p.volume = range_setting(Control { id: 2, role: Role.Slider, name: "Volume",
+        bounds: Box { x: 10, y: 50, w: 300, h: 40 } }, 0, 100, 5, 40)
+    let labels = ["Graphite", "Silver"]
+    p.mode = option_setting(Control { id: 3, role: Role.Choice, name: "Theme",
+        bounds: Box { x: 10, y: 100, w: 280, h: 40 } }, labels[..], 0)
+    p.locked = Control { id: 4, name: "Unavailable", disabled: true, bounds: Box { y: 160, w: 160, h: 40 } }
+    p.task = Control { id: 5, role: Role.Task, name: "Old task", bounds: Box { x: 170, y: 160, w: 160, h: 40 } }
+    var nodes: [7]at.Node
+    let b = &p.bridge
+    if !at.open(b, &address, "Lopix gallery", nodes[..], dispatch, &p) { return 6 }
+    defer at.close(b)
+    if !at.geometry(b, 10, 20, p.t.scale) { return 12 }
+    if !refresh(&p) { return 7 }
+    loop {
+        var event: ev.Event
+        let rc = ev.next(d, false, &event)
+        if rc < 0 || (rc > 0 && event.kind == 0) { return 8 }
+        if rc > 0 && event.kind == 12 && !repaint(&p) { return 9 }
+        if rc > 0 && (event.kind == 2 || event.kind == 3) && !key(&p, &event) { return 10 }
+        let result = at.pump(b)
+        if result < 0 { break }
+        if rc == 0 && result == 0 && !wait_input(b, d) { return 13 }
+    }
+    if !p.task.selected || !p.task.focused || p.stale || p.activations != 2 || p.volume.value != 65 || p.mode.value != 1 || !repaint(&p) { return 11 }
+    return 0
+}

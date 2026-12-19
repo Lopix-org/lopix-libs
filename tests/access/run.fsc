@@ -1,0 +1,68 @@
+// tests/private bounds the whole tree. Never use a session's accessibility service.
+import std.process
+import std.os
+import std.env
+import std.io
+import lopix.service.bus
+import lopix.access.wire
+
+extern "libsystemd.so.0" fn sd_bus_get_name_creds(bus: *void, name: *const u8, mask: u64, out: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_creds_unref(c: *void) -> *void
+
+fn registry_ready(address: *const u8) -> bool {
+    var bus: *void
+    if sd_bus_new(&bus) < 0 { return false }
+    defer sd_bus_close_unref(bus)
+    if sd_bus_set_address(bus, address) < 0 || sd_bus_set_bus_client(bus, 1) < 0 || sd_bus_start(bus) < 0 { return false }
+    for i in 0..200 {
+        var owner: *void
+        if sd_bus_get_name_creds(bus, "org.a11y.atspi.Registry", 0, &owner) >= 0 {
+            sd_bus_creds_unref(owner)
+            return true
+        }
+        os_sleep_ms(5)
+    }
+    io_println("Private registry unavailable")
+    return false
+}
+
+fn passed(p: *Process, label: *const u8) -> bool {
+    var status: ProcStatus
+    if proc_wait(p, &status) == 0 && status.exited && status.exit_code == 0 { return true }
+    io_print(label); io_print_i64(status.exit_code); io_println("")
+    return false
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("LOPIX_ISOLATED") || env_has("AT_SPI_BUS_ADDRESS") { return 1 }
+    let address = "unix:path=/tmp/home/accessible"
+    if env_set("AT_SPI_BUS_ADDRESS", address) != 0 { return 2 }
+    let args = ["/usr/bin/dbus-daemon", "--session", "--nofork", "--address=unix:path=/tmp/home/accessible", "--print-address=1"]
+    let pipe = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    let bus = proc_spawn(args[..], &pipe)
+    if bus == null { return 3 }
+    defer proc_close(bus)
+    var mark: u8
+    if proc_read_stdout(bus, &mark, 1) != 1 { return 4 }
+    let reg = ["/usr/lib/at-spi2-registryd"]
+    let daemon = proc_spawn(reg[..], null)
+    if daemon == null { return 5 }
+    defer proc_close(daemon)
+    if !registry_ready(address) { return 10 }
+    let reader = ["/suite/tests/access/observer"]
+    let observer = proc_spawn(reader[..], &pipe)
+    if observer == null { return 6 }
+    if proc_read_stdout(observer, &mark, 1) != 1 || mark != 'R' {
+        passed(observer, "Observer startup failed ")
+        return 7
+    }
+    let app = ["/suite/tests/access/panel"]
+    let panel = proc_spawn(app[..], null)
+    if panel == null { proc_close(observer); return 8 }
+    let ok = passed(observer, "Observer failed ")
+    if proc_try_wait(panel, null) != 0 { passed(panel, "Panel exited before bus loss "); return 11 }
+    proc_kill(daemon)
+    proc_kill(bus)
+    if !passed(panel, "Panel failed ") || !ok { return 9 }
+    io_println("Private libatspi passed: late embed, keyboard focus, action, value events, selection, disabled, bounds, stale reference, bus loss")
+    return 0
+}

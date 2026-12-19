@@ -1,0 +1,449 @@
+// AT-SPI application. Single-threaded, pumped alongside the native event queue.
+import lopix.access.wire
+import lopix.service.bus
+import lopix.ui.control
+import lopix.ui.settings
+import lopix.draw.canvas
+import std.mem
+
+const ROOT = "/org/a11y/atspi/accessible/root"
+const REGISTRY = "org.a11y.atspi.Registry"
+const ACCESS = "org.a11y.atspi.Accessible"
+const APP = "org.a11y.atspi.Application"
+const ACTION = "org.a11y.atspi.Action"
+const COMPONENT = "org.a11y.atspi.Component"
+const VALUE = "org.a11y.atspi.Value"
+const SELECTION = "org.a11y.atspi.Selection"
+const CACHE = "org.a11y.atspi.Cache"
+const CACHE_PATH = "/org/a11y/atspi/cache"
+const PROPS = "org.freedesktop.DBus.Properties"
+const EVENT = "org.a11y.atspi.Event.Object"
+
+enum Request { Activate, Focus, SetValue, Select }
+type Dispatch = fn(*void, i64, i64, i64) -> bool
+struct Node {
+    info: SettingInfo, parent: *Node, index: i64, count: i64,
+    storage: [64]u8, path: *const u8,
+}
+struct Bridge {
+    root_bus: *const u8, root_path: *const u8,
+    bus: *void, unique: *const u8, registration: *void, ready: bool, failed: bool,
+    root: Node, nodes: []Node, serial: i64, app_id: i32,
+    context: *void, dispatch: Dispatch, screen_x: i64, screen_y: i64, scale: f64,
+}
+fn close(b: *Bridge) {
+    sd_bus_message_unref(b.registration)
+    sd_bus_close_unref(b.bus)
+    *b = Bridge {}
+}
+fn open(b: *Bridge, address: *const u8, name: *const u8, slots: []Node, handler: Dispatch, context: *void) -> bool {
+    if address == null || name == null || b.bus != null || handler == null { return false }
+    *b = Bridge { nodes: slots, dispatch: handler, context: context, scale: 1.0 }
+    b.root.path = ROOT
+    b.root.info.state.name = name
+    for &slot in slots { slot.path = null }
+    if sd_bus_new(&b.bus) < 0 || sd_bus_set_address(b.bus, address) < 0 ||
+        sd_bus_set_bus_client(b.bus, 1) < 0 || sd_bus_start(b.bus) < 0 {
+        close(b)
+        return false
+    }
+    return true
+}
+fn embedded(m: *void, data: *void, error: *void) -> i32 {
+    let b = data as *Bridge
+    if sd_bus_message_has_signature(m, "(so)") <= 0 || sd_bus_message_enter_container(m, 'r', "so") <= 0 ||
+       sd_bus_message_read_basic(m, 's', &b.root_bus) <= 0 || sd_bus_message_read_basic(m, 'o', &b.root_path) <= 0 {
+        b.failed = true
+    } else {
+        b.registration = sd_bus_message_ref(m)
+        b.ready = true
+    }
+    return 1
+}
+fn embed(b: *Bridge) -> bool {
+    var m: *void
+    if sd_bus_get_unique_name(b.bus, &b.unique) < 0 ||
+       sd_bus_message_new_method_call(b.bus, &m, REGISTRY, ROOT, "org.a11y.atspi.Socket", "Embed") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    return reference(m, b.unique, ROOT) && sd_bus_call_async(b.bus, null, m, embedded, b, 2000000) >= 0
+}
+// Read after fully draining pump. Deadline is absolute CLOCK_MONOTONIC in
+// microseconds, UINT64_MAX when no timer is pending.
+struct Interest { fd: i32, events: i16, deadline_us: u64 }
+fn interest(b: *Bridge, out: *Interest) -> bool {
+    if b.bus == null || b.failed { return false }
+    let fd = sd_bus_get_fd(b.bus)
+    let mask = sd_bus_get_events(b.bus)
+    if fd < 0 || mask < 0 || sd_bus_get_timeout(b.bus, &out.deadline_us) < 0 { return false }
+    out.fd = fd; out.events = mask as i16
+    return true
+}
+fn pump(b: *Bridge) -> i32 {
+    if b.bus == null || b.failed { return -1 }
+    var m: *void
+    let rc = sd_bus_process(b.bus, &m)
+    defer sd_bus_message_unref(m)
+    if rc < 0 || b.failed || (b.unique == null && sd_bus_is_ready(b.bus) > 0 && !embed(b)) ||
+        (m != null && sd_bus_message_is_method_call(m, null, null) > 0 && !serve(b, m)) {
+        b.failed = true
+        b.ready = false
+        return -1
+    }
+    return rc
+}
+
+fn group(n: *Node) -> bool {
+    let r = n.info.state.role
+    return n.parent != null && n.parent.parent == null && (r == Role.List || r == Role.Choice)
+}
+fn range(n: *Node) -> bool { return n.info.state.role == Role.Slider || n.info.state.role == Role.Numeric }
+fn action(n: *Node) -> bool { return n.parent != null && !group(n) && !range(n) && n.info.state.role != Role.Title }
+fn role(n: *Node) -> u32 {
+    if n.parent == null { return 75 }
+    if n.parent.parent != null { return 32 }
+    if group(n) { return 98 }
+    let r = n.info.state.role
+    if r == Role.Toggle || r == Role.Task { return 62 }
+    if r == Role.Title { return 104 }
+    if r == Role.Slider { return 51 }
+    if r == Role.Numeric { return 52 }
+    return 43
+}
+fn role_name(n: *Node) -> *const u8 {
+    match role(n) {
+        75 => { return "application" }
+        32 => { return "list item" }
+        98 => { return "list box" }
+        62 => { return "toggle button" }
+        104 => { return "title bar" }
+        51 => { return "slider" }
+        52 => { return "spin button" }
+        _ => { return "button" }
+    }
+}
+fn states(m: *void, n: *Node) -> bool {
+    let s = n.info.state
+    var bits = (1u32 << 25) | (1u32 << 30)
+    if s.enabled || n.parent == null { bits |= (1u32 << 8) | (1u32 << 24) }
+    if s.actionable { bits |= 1u32 << 11 }
+    if s.focused { bits |= 1u32 << 12 }
+    if s.pressed { bits |= 1u32 << 20 }
+    if s.selected || role(n) == 32 || role(n) == 62 { bits |= 1u32 << 22 }
+    if s.selected { bits |= 1u32 << 23 }
+    if s.selected && role(n) == 62 { bits |= 1u32 << 4 }
+    return container(m, 'a', "u") && word(m, bits) && word(m, 0) && end(m)
+}
+fn interfaces(m: *void, n: *Node) -> bool {
+    return container(m, 'a', "s") && string(m, ACCESS) &&
+        (n.parent != null || string(m, APP)) && (n.parent == null || string(m, COMPONENT)) &&
+        (!action(n) || string(m, ACTION)) && (!range(n) || string(m, VALUE)) &&
+        (!group(n) || string(m, SELECTION)) && end(m)
+}
+fn parent_ref(b: *Bridge, m: *void, n: *Node) -> bool {
+    if n.parent != null { return reference(m, b.unique, n.parent.path) }
+    if b.ready { return reference(m, b.root_bus, b.root_path) }
+    return reference(m, "", "/org/a11y/atspi/null")
+}
+fn description(n: *Node) -> *const u8 {
+    if n.info.text != null { return n.info.text }
+    return ""
+}
+const ITEM = "(so)(so)(so)iiassusau"
+fn cache_item(b: *Bridge, m: *void, n: *Node) -> bool {
+    return container(m, 'r', ITEM) && reference(m, b.unique, n.path) && reference(m, b.unique, ROOT) &&
+        parent_ref(b, m, n) && integer(m, n.index) && integer(m, n.count) && interfaces(m, n) &&
+        string(m, n.info.state.name) && word(m, role(n)) && string(m, description(n)) && states(m, n) && end(m)
+}
+fn cache_change(b: *Bridge, n: *Node, add: bool) -> bool {
+    if !b.ready { return true }
+    var m: *void
+    var member = "RemoveAccessible"
+    if add { member = "AddAccessible" }
+    if sd_bus_message_new_signal(b.bus, &m, CACHE_PATH, CACHE, member) < 0 { return false }
+    defer sd_bus_message_unref(m)
+    if add {
+        if !cache_item(b, m, n) { return false }
+    } else if !reference(m, b.unique, n.path) { return false }
+    return sd_bus_send(b.bus, m, null) >= 0
+}
+
+fn child(b: *Bridge, parent: *Node, index: i64) -> *Node {
+    for &n in b.nodes {
+        if n.path != null && n.parent == parent && n.index == index { return n }
+    }
+    return null
+}
+fn lookup(b: *Bridge, id: i64) -> *Node {
+    for &n in b.nodes {
+        if n.path != null && n.parent == &b.root && n.info.state.id == id { return n }
+    }
+    return null
+}
+// Physical window origin, logical-to-device scale. Call again on layout changes.
+fn geometry(b: *Bridge, x: i64, y: i64, scale: f64) -> bool {
+    if !(scale >= 0.75 && scale <= 4.0) { return false }
+    if b.screen_x == x && b.screen_y == y && b.scale == scale { return true }
+    b.screen_x = x; b.screen_y = y; b.scale = scale
+    for &n in b.nodes {
+        if n.path != null && !emit(b, n, "BoundsChanged", "", 0, null) { return false }
+    }
+    return true
+}
+fn rect(b: *Bridge, n: *Node, coords: u32) -> Box {
+    let a = n.info.state.bounds
+    var r = Box { x: (a.x as f64*b.scale) as i64, y: (a.y as f64*b.scale) as i64,
+        w: (a.w as f64*b.scale) as i64, h: (a.h as f64*b.scale) as i64 }
+    if coords == 0 { r.x += b.screen_x; r.y += b.screen_y }
+    if coords == 2 && n.parent.parent != null {
+        r.x -= (n.parent.info.state.bounds.x as f64*b.scale) as i64
+        r.y -= (n.parent.info.state.bounds.y as f64*b.scale) as i64
+    }
+    return r
+}
+fn rectangle(m: *void, r: Box) -> bool {
+    return container(m, 'r', "iiii") && integer(m, r.x) && integer(m, r.y) && integer(m, r.w) && integer(m, r.h) && end(m)
+}
+fn emit(b: *Bridge, n: *Node, member: *const u8, detail: *const u8, first: i64, target: *Node) -> bool {
+    if !b.ready { return true }
+    var m: *void
+    if sd_bus_message_new_signal(b.bus, &m, n.path, EVENT, member) < 0 { return false }
+    defer sd_bus_message_unref(m)
+    if !string(m, detail) || !integer(m, first) || !integer(m, 0) { return false }
+    if target != null {
+        if !container(m, 'v', "(so)") || !reference(m, b.unique, target.path) { return false }
+    } else if str_equal(detail, "accessible-value") {
+        if !container(m, 'v', "d") || !number(m, n.info.value as f64) { return false }
+    } else if str_equal(detail, "accessible-description") {
+        if !container(m, 'v', "s") || !string(m, description(n)) { return false }
+    } else if str_equal(detail, "accessible-name") {
+        if !container(m, 'v', "s") || !string(m, n.info.state.name) { return false }
+    } else if str_equal(member, "BoundsChanged") {
+        if !container(m, 'v', "(iiii)") || !rectangle(m, rect(b, n, 0)) { return false }
+    } else if !container(m, 'v', "i") || !integer(m, 0) { return false }
+    return end(m) && container(m, 'a', "{sv}") && end(m) && sd_bus_send(b.bus, m, null) >= 0
+}
+fn changed(b: *Bridge, n: *Node, key: *const u8, old: bool, now: bool) -> bool {
+    if old == now { return true }
+    var value: i64
+    if now { value = 1 }
+    return emit(b, n, "StateChanged", key, value, null)
+}
+// Names and description text are borrowed through the next successful update.
+fn update(b: *Bridge, n: *Node, info: SettingInfo) -> bool {
+    let previous = n.info
+    let old_text = description(n)
+    let old = previous.state
+    let s = info.state
+    if s.name == null || old.role != s.role { return false }
+    n.info = info
+    let a = old.bounds
+    let r = s.bounds
+    return changed(b, n, "focused", old.focused, s.focused) &&
+        changed(b, n, "enabled", old.enabled, s.enabled) && changed(b, n, "sensitive", old.enabled, s.enabled) &&
+        changed(b, n, "focusable", old.actionable, s.actionable) && changed(b, n, "pressed", old.pressed, s.pressed) &&
+        changed(b, n, "selected", old.selected, s.selected) &&
+        (role(n) != 62 || changed(b, n, "checked", old.selected, s.selected)) &&
+        (str_equal(old.name, s.name) || emit(b, n, "PropertyChange", "accessible-name", 0, null)) &&
+        (str_equal(old_text, description(n)) || emit(b, n, "PropertyChange", "accessible-description", 0, null)) &&
+        ((a.x == r.x && a.y == r.y && a.w == r.w && a.h == r.h) || emit(b, n, "BoundsChanged", "", 0, null)) &&
+        (!range(n) || previous.value == info.value || emit(b, n, "PropertyChange", "accessible-value", 0, null)) &&
+        (!group(n) || previous.value == info.value || emit(b, n, "SelectionChanged", "", 0, null))
+}
+fn insert(b: *Bridge, parent: *Node, info: SettingInfo) -> *Node {
+    if info.state.name == null { return null }
+    for &n in b.nodes {
+        if n.path != null { continue }
+        *n = Node { info: info, parent: parent, index: parent.count }
+        b.serial += 1
+        let prefix = "/org/a11y/atspi/accessible/n"
+        let length = str_len(prefix)
+        mem_copy_bytes(&n.storage, prefix, length)
+        for i in 0..16 { n.storage[length+i] = "0123456789abcdef"[(b.serial >> (60-4*i)) & 15] }
+        n.path = &n.storage
+        parent.count += 1
+        if !cache_change(b, n, true) || !emit(b, parent, "ChildrenChanged", "add", n.index, n) { return null }
+        return n
+    }
+    return null
+}
+fn erase(b: *Bridge, n: *Node) -> bool {
+    let ok = emit(b, n.parent, "ChildrenChanged", "remove", n.index, n) && cache_change(b, n, false)
+    n.parent.count -= 1
+    for &other in b.nodes {
+        if other.path != null && other.parent == n.parent && other.index > n.index { other.index -= 1 }
+    }
+    n.path = null
+    return ok
+}
+fn remove(b: *Bridge, id: i64) -> bool {
+    let n = lookup(b, id)
+    if n == null { return false }
+    while n.count > 0 {
+        if !erase(b, child(b, n, n.count-1)) { return false }
+    }
+    return erase(b, n)
+}
+fn publish(b: *Bridge, c: *const Control) -> bool {
+    if c.role != Role.Button && c.role != Role.Task && c.role != Role.Toggle && c.role != Role.Title { return false }
+    let info = SettingInfo { state: semantics(c) }
+    let n = lookup(b, c.id)
+    if n == null { return insert(b, &b.root, info) != null }
+    return update(b, n, info)
+}
+fn publish_setting(b: *Bridge, s: *const Setting) -> bool {
+    if s.item.role < Role.Slider || s.item.role > Role.Numeric { return false }
+    var n = lookup(b, s.item.id)
+    let info = setting_info(s)
+    var count: i64
+    if s.item.role == Role.List || s.item.role == Role.Choice { count = setting_count(s) }
+    var available: i64
+    for &slot in b.nodes { if slot.path == null { available += 1 } }
+    if n == null {
+        if available < count+1 { return false }
+        n = insert(b, &b.root, info)
+        if n == null { return false }
+    } else if count > n.count+available || !update(b, n, info) { return false }
+    while n.count > count {
+        if !erase(b, child(b, n, n.count-1)) { return false }
+    }
+    for i in 0..count {
+        let part = SettingInfo { state: setting_part_info(s, i) }
+        if i >= n.count {
+            if insert(b, n, part) == null { return false }
+        } else if !update(b, child(b, n, i), part) { return false }
+    }
+    return true
+}
+
+fn invoke(b: *Bridge, n: *Node, request: i64, value: i64) -> bool {
+    if !n.info.state.actionable { return false }
+    if n.parent.parent != null && request == Request.Activate {
+        return b.dispatch(b.context, n.info.state.id, Request.Select, n.index)
+    }
+    return b.dispatch(b.context, n.info.state.id, request, value)
+}
+fn property(b: *Bridge, n: *Node, m: *void, iface: *const u8, key: *const u8) -> bool {
+    if str_equal(iface, ACCESS) {
+        if str_equal(key, "Parent") { return container(m, 'v', "(so)") && parent_ref(b, m, n) }
+        if str_equal(key, "ChildCount") { return container(m, 'v', "i") && integer(m, n.count) }
+        if str_equal(key, "Name") { return container(m, 'v', "s") && string(m, n.info.state.name) }
+        if str_equal(key, "AccessibleId") { return container(m, 'v', "s") && string(m, n.path) }
+        if str_equal(key, "Description") { return container(m, 'v', "s") && string(m, description(n)) }
+    } else if str_equal(iface, APP) && n.parent == null {
+        if str_equal(key, "Id") { return container(m, 'v', "i") && integer(m, b.app_id as i64) }
+        if str_equal(key, "ToolkitName") { return container(m, 'v', "s") && string(m, "lopix.ui") }
+        if str_equal(key, "Version") || str_equal(key, "ToolkitVersion") { return container(m, 'v', "s") && string(m, "0.1.4-dev") }
+        if str_equal(key, "AtspiVersion") { return container(m, 'v', "s") && string(m, "2.1") }
+        if str_equal(key, "InterfaceVersion") { return container(m, 'v', "u") && word(m, 1) }
+    } else if str_equal(iface, VALUE) && range(n) {
+        if str_equal(key, "Text") { return container(m, 'v', "s") && string(m, description(n)) }
+        if !container(m, 'v', "d") { return false }
+        if str_equal(key, "CurrentValue") { return number(m, n.info.value as f64) }
+        if str_equal(key, "MinimumValue") { return number(m, n.info.low as f64) }
+        if str_equal(key, "MaximumValue") { return number(m, n.info.high as f64) }
+        if str_equal(key, "MinimumIncrement") { return number(m, n.info.step as f64) }
+    } else if str_equal(iface, ACTION) && action(n) && str_equal(key, "NActions") {
+        return container(m, 'v', "i") && integer(m, 1)
+    } else if str_equal(iface, SELECTION) && group(n) && str_equal(key, "NSelectedChildren") {
+        var count: i64
+        if n.count > 0 { count = 1 }
+        return container(m, 'v', "i") && integer(m, count)
+    }
+    return false
+}
+fn properties(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
+    var iface: *const u8
+    var key: *const u8
+    if sd_bus_message_read_basic(q, 's', &iface) <= 0 || sd_bus_message_read_basic(q, 's', &key) <= 0 { return false }
+    if sd_bus_message_is_method_call(q, PROPS, "Get") > 0 {
+        return property(b, n, m, iface, key) && end(m)
+    }
+    if sd_bus_message_is_method_call(q, PROPS, "Set") <= 0 || sd_bus_message_has_signature(q, "ssv") <= 0 { return false }
+    if str_equal(iface, APP) && n.parent == null && str_equal(key, "Id") {
+        return sd_bus_message_enter_container(q, 'v', "i") > 0 && sd_bus_message_read_basic(q, 'i', &b.app_id) > 0
+    }
+    var v: f64
+    return str_equal(iface, VALUE) && range(n) && str_equal(key, "CurrentValue") &&
+        sd_bus_message_enter_container(q, 'v', "d") > 0 && sd_bus_message_read_basic(q, 'd', &v) > 0 &&
+        v >= n.info.low as f64 && v <= n.info.high as f64 && v == (v as i64) as f64 && invoke(b, n, Request.SetValue, v as i64)
+}
+fn object_ref(b: *Bridge, m: *void, n: *Node) -> bool {
+    if n == null { return reference(m, "", "/org/a11y/atspi/null") }
+    return reference(m, b.unique, n.path)
+}
+fn respond(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
+    let method = sd_bus_message_get_member(q)
+    var index: i32
+    if sd_bus_message_is_method_call(q, PROPS, null) > 0 { return properties(b, n, q, m) }
+    if sd_bus_message_is_method_call(q, ACCESS, null) > 0 {
+        if str_equal(method, "GetInterfaces") { return interfaces(m, n) }
+        if str_equal(method, "GetRole") { return word(m, role(n)) }
+        if str_equal(method, "GetRoleName") || str_equal(method, "GetLocalizedRoleName") { return string(m, role_name(n)) }
+        if str_equal(method, "GetState") { return states(m, n) }
+        if str_equal(method, "GetApplication") { return reference(m, b.unique, ROOT) }
+        if str_equal(method, "GetIndexInParent") { return integer(m, n.index) }
+        if str_equal(method, "GetAttributes") { return container(m, 'a', "{ss}") && end(m) }
+        if str_equal(method, "GetRelationSet") { return container(m, 'a', "(ua(so))") && end(m) }
+        if str_equal(method, "GetChildAtIndex") && sd_bus_message_read_basic(q, 'i', &index) > 0 {
+            return object_ref(b, m, child(b, n, index as i64))
+        }
+        if str_equal(method, "GetChildren") {
+            if !container(m, 'a', "(so)") { return false }
+            for i in 0..n.count { if !object_ref(b, m, child(b, n, i)) { return false } }
+            return end(m)
+        }
+    }
+    if action(n) && sd_bus_message_is_method_call(q, ACTION, null) > 0 {
+        var label = "click"
+        if n.parent.parent != null { label = "select" }
+        if str_equal(method, "GetActions") {
+            return container(m, 'a', "(sss)") && container(m, 'r', "sss") && string(m, label) &&
+                string(m, "") && string(m, "") && end(m) && end(m)
+        }
+        if sd_bus_message_has_signature(q, "i") <= 0 || sd_bus_message_read_basic(q, 'i', &index) <= 0 { return false }
+        if str_equal(method, "DoAction") { return boolean(m, index == 0 && invoke(b, n, Request.Activate, 0)) }
+        if index != 0 { return false }
+        if str_equal(method, "GetName") || str_equal(method, "GetLocalizedName") { return string(m, label) }
+        if str_equal(method, "GetDescription") || str_equal(method, "GetKeyBinding") { return string(m, "") }
+    }
+    if group(n) && sd_bus_message_is_method_call(q, SELECTION, null) > 0 {
+        if sd_bus_message_has_signature(q, "i") <= 0 || sd_bus_message_read_basic(q, 'i', &index) <= 0 { return false }
+        if str_equal(method, "GetSelectedChild") && index == 0 { return object_ref(b, m, child(b, n, n.info.value)) }
+        let valid = index >= 0 && index as i64 < n.count
+        if str_equal(method, "IsChildSelected") { return boolean(m, valid && n.info.value == index as i64) }
+        if str_equal(method, "SelectChild") { return boolean(m, valid && invoke(b, n, Request.Select, index as i64)) }
+    }
+    if n.parent != null && sd_bus_message_is_method_call(q, COMPONENT, null) > 0 {
+        if str_equal(method, "GrabFocus") { return boolean(m, sd_bus_message_has_signature(q, "") > 0 && invoke(b, n, Request.Focus, 0)) }
+        var coords: u32
+        if !str_equal(method, "GetSize") && (sd_bus_message_read_basic(q, 'u', &coords) <= 0 || coords > 2) { return false }
+        let r = rect(b, n, coords)
+        if str_equal(method, "GetExtents") { return rectangle(m, r) }
+        if str_equal(method, "GetSize") { return integer(m, r.w) && integer(m, r.h) }
+        if str_equal(method, "GetPosition") { return integer(m, r.x) && integer(m, r.y) }
+    }
+    return false
+}
+fn serve(b: *Bridge, q: *void) -> bool {
+    let path = sd_bus_message_get_path(q)
+    var m: *void
+    if sd_bus_message_new_method_return(q, &m) < 0 { return false }
+    defer sd_bus_message_unref(m)
+    if str_equal(path, CACHE_PATH) && sd_bus_message_is_method_call(q, CACHE, "GetItems") > 0 {
+        if !container(m, 'a', "((so)(so)(so)iiassusau)") || !cache_item(b, m, &b.root) { return false }
+        for &slot in b.nodes {
+            if slot.path != null && !cache_item(b, m, slot) { return false }
+        }
+        return end(m) && sd_bus_send(b.bus, m, null) >= 0
+    }
+    var node: *Node
+    if str_equal(path, ROOT) { node = &b.root }
+    else {
+        for &slot in b.nodes {
+            if slot.path != null && str_equal(path, slot.path) { node = slot; break }
+        }
+    }
+    if node == null { return reject(q, "org.freedesktop.DBus.Error.UnknownObject") }
+    if !respond(b, node, q, m) { return reject(q, "org.freedesktop.DBus.Error.UnknownMethod") }
+    return sd_bus_send(b.bus, m, null) >= 0
+}
