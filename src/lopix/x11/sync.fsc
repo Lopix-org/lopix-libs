@@ -1,0 +1,91 @@
+// SYNC 3.x, xcb/sync.h. All resources belong to one live connection.
+import lopix.x11.core
+import lopix.x11.windows
+import lopix.x11.events
+
+struct SyncInfo { major: u8, minor: u8, alarm_event: u8 }
+struct AlarmNotice { alarm: u32, counter_value: i64, alarm_value: i64, time: u32, state: u8 }
+const ACTIVE = 0u8
+const INACTIVE = 1u8
+const DESTROYED = 2u8
+
+extern "libxcb-sync.so.1" fn xcb_sync_initialize(c: *void, major: u8, minor: u8) -> u32
+extern "libxcb-sync.so.1" fn xcb_sync_initialize_reply(c: *void, seq: u32, err: **u8) -> *Reply
+extern "libxcb-sync.so.1" fn xcb_sync_query_counter(c: *void, id: u32) -> u32
+extern "libxcb-sync.so.1" fn xcb_sync_query_counter_reply(c: *void, seq: u32, err: **u8) -> *Reply
+extern "libxcb-sync.so.1" fn xcb_sync_set_counter_checked(c: *void, id: u32, packed: u64) -> u32
+extern "libxcb-sync.so.1" fn xcb_sync_create_alarm_checked(c: *void, id: u32, mask: u32, values: *const u32) -> u32
+extern "libxcb-sync.so.1" fn xcb_sync_change_alarm_checked(c: *void, id: u32, mask: u32, values: *const u32) -> u32
+extern "libxcb-sync.so.1" fn xcb_sync_destroy_alarm_checked(c: *void, id: u32) -> u32
+
+fn initialize(d: *const Display, out: *SyncInfo) -> bool {
+    *out = SyncInfo {}
+    let c = d.conn
+    let ext = xcb_query_extension_reply(c, xcb_query_extension(c, 4, "SYNC"), null)
+    if ext == null { return false }
+    defer d.release(ext as *void)
+    let base = ext.bytes[10]
+    if ext.bytes[8] != 1 || base < 64 || base > 126 { return false }
+    let v = xcb_sync_initialize_reply(c, xcb_sync_initialize(c, 3, 1), null)
+    if v == null { return false }
+    defer d.release(v as *void)
+    if v.bytes[8] != 3 { return false }
+    *out = SyncInfo { major: v.bytes[8], minor: v.bytes[9], alarm_event: base+1 }
+    return true
+}
+
+fn value(high: i32, low: u32) -> i64 {
+    return ((high as i64) << 32) | (low as i64)
+}
+fn high_word(n: i64) -> i32 { return (n >> 32) as i32 }
+fn low_word(n: i64) -> u32 { return n as u32 }
+
+fn query_counter(d: *const Display, counter: u32, out: *i64) -> i32 {
+    if counter == 0 { return -2 }
+    var err: *u8
+    let r = xcb_sync_query_counter_reply(d.conn, xcb_sync_query_counter(d.conn, counter), &err)
+    if r == null { return failure(d, err) }
+    defer d.release(r as *void)
+    *out = value(r.words[2] as i32, r.words[3])
+    return 0
+}
+
+fn set_counter(d: *const Display, counter: u32, n: i64) -> i32 {
+    if counter == 0 { return -2 }
+    // SysV x86-64 passes { int32 hi, uint32 lo } in one register, hi first in memory.
+    let packed = ((low_word(n) as u64) << 32) | (high_word(n) as u32 as u64)
+    return check(d, xcb_sync_set_counter_checked(d.conn, counter, packed))
+}
+
+// Absolute PositiveComparison with zero delta fires once, including when
+// already satisfied. None would create an inactive alarm, so reject it.
+fn create_alarm(d: *const Display, counter: u32, target: i64, out: *u32) -> i32 {
+    if counter == 0 { return -2 }
+    let id = xcb_generate_id(d.conn)
+    if id == 0 || id == 0xffffffffu32 { return -1 }
+    let attrs: [8]u32 = [counter, 0, high_word(target) as u32, low_word(target), 2, 0, 0, 1]
+    let status = check(d, xcb_sync_create_alarm_checked(d.conn, id, 63, &attrs))
+    if status == 0 { *out = id }
+    return status
+}
+
+// Respecify the counter so a concurrently destroyed resource is checked.
+fn rearm(d: *const Display, alarm: u32, counter: u32, target: i64) -> i32 {
+    if alarm == 0 || counter == 0 { return -2 }
+    let attrs: [3]u32 = [counter, high_word(target) as u32, low_word(target)]
+    return check(d, xcb_sync_change_alarm_checked(d.conn, alarm, 5, &attrs))
+}
+
+fn destroy_alarm(d: *const Display, alarm: u32) -> i32 {
+    if alarm == 0 { return -2 }
+    return check(d, xcb_sync_destroy_alarm_checked(d.conn, alarm))
+}
+
+fn alarm_notice(info: *const SyncInfo, e: *const Event, out: *AlarmNotice) -> bool {
+    if info.alarm_event == 0 || e.synthetic || e.kind != info.alarm_event { return false }
+    let r = &e.raw
+    if r.words[1] == 0 || r.bytes[28] > DESTROYED { return false }
+    *out = AlarmNotice { alarm: r.words[1], counter_value: value(r.words[2] as i32, r.words[3]),
+        alarm_value: value(r.words[4] as i32, r.words[5]), time: r.words[6], state: r.bytes[28] }
+    return true
+}

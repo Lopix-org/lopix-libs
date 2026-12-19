@@ -38,3 +38,11 @@ clean:
 	rm -rf build
 
 include keyboard.mk
+
+.PHONY: sync sync-xvfb
+sync: $(BUILD)/tests/sync/live $(BUILD)/tests/private $(BUILD)/tests/contracts/live
+	$(ISOLATE) --chdir /tmp/home --ro-bind "$(abspath $(SERVER))" /server \
+		--ro-bind "$(abspath $(BUILD))/tests/sync/live" /suite/tests/contracts/live /suite/tests/private
+sync-xvfb: $(BUILD)/tests/sync/live
+	$(ISOLATE) --chdir /tmp/home --setenv PATH /usr/bin --symlink usr/bin /bin --dir /var/lib/xkb \
+		--setenv LOPIX_XVFB 1 /suite/tests/sync/live
