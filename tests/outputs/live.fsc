@@ -42,7 +42,100 @@ fn observed(c: *void, root: u64, s: *const rr.State, w: i64, h: i64, primary: u3
         t.width as i64 == w && t.height as i64 == h && t.rotation == 1 && t.rotations == 1
 }
 
-fn fixtures(s: *const rr.State, small: u32) {
+fn repeated_modes() {
+    var table: [16]u32
+    table[0] = 13
+    table[1] = (600u32 << 16) | 800u32
+    table[8] = 14
+    table[9] = table[1]
+    var o: rr.Output
+    test_expect(rr.add_mode(&o,13,table[..]) && rr.add_mode(&o,13,table[..]) &&
+        rr.add_mode(&o,14,table[..]) && rr.add_mode(&o,13,table[..]) &&
+        o.count == 2 && o.modes[0].id == 13 && o.modes[1].id == 14 &&
+        o.modes[1].width == 800 && o.modes[1].height == 600,"deduplicate by XID in advertised order")
+    test_expect(!rr.add_mode(&o,0,table[..]) && !rr.add_mode(&o,15,table[..]) &&
+        o.count == 2,"reject zero and unknown modes after duplicates")
+    o.count = 128
+    table[8] = 15
+    test_expect(rr.add_mode(&o,13,table[..]) && !rr.add_mode(&o,15,table[..]),
+        "mode limit counts distinct XIDs")
+}
+
+fn removed_primary(pair: *const rr.State, small: u32, wide: u32) {
+    var before = *pair
+    let a = before.outputs[0].id
+    let b = before.outputs[1].id
+    before.primary = a
+    var preview = before
+    preview.primary = b
+    var live = preview
+    live.count = 1
+    var goal: rr.State
+    var expected = live
+    expected.primary = a
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && rr.same(&goal,&expected),
+        "restore A when inactive B stays primary")
+    live.primary = rr.active_primary(&live)
+    test_expect(live.primary == 0 && rr.valid_snapshot(&live) &&
+        rr.recovery(&before,&preview,&live,&goal) && rr.same(&goal,&expected),
+        "inactive primary yields editable snapshot and cleared B restores A")
+    preview.outputs[0].mode = small
+    live.outputs[0].mode = small
+    live.width = 800
+    live.height = 600
+    expected.width = 1024
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && rr.same(&goal,&expected),
+        "restore mode and primary after server clears B")
+    live.primary = b
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && rr.same(&goal,&expected),
+        "restore mode and primary with dangling B")
+    live.primary = 90
+    expected.primary = 90
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && rr.same(&goal,&expected),
+        "leave unrelated inactive primary alone")
+    live.primary = b
+    let slot = rr.mode_index(&live.outputs[0],small)
+    live.outputs[0].modes[slot].width = 720
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && goal.primary == a &&
+        goal.outputs[0].mode == small && goal.width == 800,"preserve reused mode XID with new dimensions")
+    live.outputs[0].modes[slot].width = 800
+    before.primary = 0
+    expected.primary = 0
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && rr.same(&goal,&expected),
+        "clear vanished preview primary with no predecessor")
+    before.primary = b
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && rr.same(&goal,&expected),
+        "mode-only preview loses its original primary")
+    before.primary = a
+    live.outputs[0].crtc += 1
+    expected = live
+    expected.primary = 0
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && rr.same(&goal,&expected),
+        "replacement A inherits neither mode nor primary")
+    live = preview
+    live.outputs[1].name[0] = 90
+    expected = live
+    expected.outputs[0] = before.outputs[0]
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && rr.same(&goal,&expected),
+        "replacement B keeps its primary while A rolls back")
+    live.outputs[1].id = 90
+    live.primary = 90
+    expected = live
+    expected.outputs[0] = before.outputs[0]
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && rr.same(&goal,&expected),
+        "external primary C survives removal of B")
+    live.outputs[0].mode = wide
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && rr.same(&goal,&live),
+        "external mode and primary both survive")
+    live = preview
+    live.primary = 0
+    expected = live
+    expected.outputs[0] = before.outputs[0]
+    test_expect(rr.recovery(&before,&preview,&live,&goal) && rr.same(&goal,&expected),
+        "respect explicit clear while B remains active")
+}
+
+fn fixtures(s: *const rr.State, small: u32, wide: u32) {
     var before = *s
     before.config += 1
     test_expect(rr.same(&before,s),"timestamps ignored")
@@ -64,6 +157,7 @@ fn fixtures(s: *const rr.State, small: u32) {
     before.outputs[1].x = 1024
     before.outputs[1].name[0] = 88
     before.primary = 80
+    removed_primary(&before,small,wide)
     var preview = before
     preview.outputs[0].mode = small
     preview.primary = o.id
@@ -132,7 +226,8 @@ fn main() -> i64 {
     let small = resolution(o,800,600)
     let wide = resolution(o,1024,576)
     if small == 0 || wide == 0 || o.rotations != 1 { return 5 }
-    fixtures(&s,small)
+    repeated_modes()
+    fixtures(&s,small,wide)
     test_expect(partial(&d,small) && observed(c,root,&s,1024,768,0),"rollback after checked primary failure")
     var a: rr.State
     var b: rr.State

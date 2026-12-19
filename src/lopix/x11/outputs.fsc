@@ -96,6 +96,23 @@ fn valid_name(bytes: []const u8) -> bool {
     return true
 }
 
+fn add_mode(o: *Output, key: u32, table: []const u32) -> bool {
+    if key == 0 { return false }
+    if mode_index(o,key) >= 0 { return true }
+    if o.count >= 128 { return false }
+    for k in 0..(table.len/8) {
+        if table[k*8] != key { continue }
+        let wh = table[k*8+1]
+        let w = (wh & 65535) as i64
+        let h = (wh >> 16) as i64
+        if w == 0 || h == 0 { return false }
+        o.modes[o.count] = Mode { id: key, width: w, height: h }
+        o.count += 1
+        return true
+    }
+    return false
+}
+
 fn connector(d: *const Display, s: *State, id: u32, table: []const u32) -> bool {
     let c = d.conn
     let r = xcb_randr_get_output_info_reply(c,xcb_randr_get_output_info(c,id,s.config),null)
@@ -108,7 +125,7 @@ fn connector(d: *const Display, s: *State, id: u32, table: []const u32) -> bool 
     let count = r.shorts[14] as i64
     let end = offset+count+(r.shorts[16] as i64)
     let n = r.shorts[17] as i64
-    if n < 1 || n > 127 || count < 1 || count > 128 || 1+end+(n+3)/4 != r.words[1] as i64 { return false }
+    if n < 1 || n > 127 || count < 1 || 1+end+(n+3)/4 != r.words[1] as i64 { return false }
     let data = (r as *u32)+9
     let name = (data+end) as *u8
     if !valid_name(name[0..n]) { return false }
@@ -117,20 +134,7 @@ fn connector(d: *const Display, s: *State, id: u32, table: []const u32) -> bool 
     o.crtc = r.words[3]
     mem_copy_bytes(o.name[..].ptr,name,n)
     for i in 0..count {
-        let key = data[offset+i]
-        if key == 0 || mode_index(o,key) >= 0 { return false }
-        for k in 0..(table.len/8) {
-            if table[k*8] == key {
-                let wh = table[k*8+1]
-                let w = (wh & 65535) as i64
-                let h = (wh >> 16) as i64
-                if w == 0 || h == 0 { return false }
-                o.modes[o.count] = Mode { id: key, width: w, height: h }
-                o.count += 1
-                break
-            }
-        }
-        if o.count != i+1 { return false }
+        if !add_mode(o,data[offset+i],table) { return false }
     }
     let t = xcb_randr_get_crtc_info_reply(c,xcb_randr_get_crtc_info(c,o.crtc,s.config),null)
     if t == null { return false }
@@ -152,7 +156,12 @@ fn connector(d: *const Display, s: *State, id: u32, table: []const u32) -> bool 
     return true
 }
 
-fn read(d: *const Display, out: *State) -> bool {
+fn active_primary(s: *const State) -> u32 {
+    if index_of(s,s.primary) < 0 { return 0 }
+    return s.primary
+}
+
+fn read_state(d: *const Display, out: *State, keep_inactive: bool) -> bool {
     let c = d.conn
     let root = d.screen.root
     let ext = xcb_query_extension_reply(c,xcb_query_extension(c,5,"RANDR"),null)
@@ -186,9 +195,13 @@ fn read(d: *const Display, out: *State) -> bool {
     for i in 0..no {
         if !connector(d,&s,ids[i],modes[0..8*nm]) { return false }
     }
-    if s.primary != 0 && index_of(&s,s.primary) < 0 { return false }
+    if !keep_inactive { s.primary = active_primary(&s) }
     *out = s
     return true
+}
+
+fn read(d: *const Display, out: *State) -> bool {
+    return read_state(d,out,false)
 }
 
 fn larger(a: i64, b: i64) -> i64 {
@@ -246,6 +259,8 @@ fn resize(d: *const Display, w: i64, h: i64) -> bool {
 fn apply(d: *const Display, current: *const State, goal: *const State, result: *State, staged: *State) -> bool {
     *staged = *current
     if !fits(goal) { return false }
+    // Recovery may need the raw XID through expansion and final readback.
+    let keep_inactive = current.primary != active_primary(current)
     let w = larger(current.width,goal.width)
     let h = larger(current.height,goal.height)
     var config = current.config
@@ -254,7 +269,7 @@ fn apply(d: *const Display, current: *const State, goal: *const State, result: *
         staged.width = w
         staged.height = h
         var grown: State
-        if !read(d,&grown) || grown.width != w || grown.height != h { return false }
+        if !read_state(d,&grown,keep_inactive) || grown.width != w || grown.height != h { return false }
         grown.width = current.width
         grown.height = current.height
         if !same(current,&grown) { return false }
@@ -282,7 +297,7 @@ fn apply(d: *const Display, current: *const State, goal: *const State, result: *
     if current.primary != goal.primary &&
         check(d,xcb_randr_set_output_primary_checked(d.conn,d.screen.root,goal.primary)) != 0 { return false }
     staged.primary = goal.primary
-    return read(d,result) && same(goal,result)
+    return read_state(d,result,keep_inactive) && same(goal,result)
 }
 
 fn valid_snapshot(s: *const State) -> bool {
@@ -318,6 +333,15 @@ fn recovery(before: *const State, preview: *const State, live: *const State, goa
             changed_elsewhere = true
             continue
         }
+        let p = &preview.outputs[j]
+        let shown = &p.modes[mode_index(p,p.mode)]
+        let slot = mode_index(o,o.mode)
+        if slot < 0 { return false }
+        let current = &o.modes[slot]
+        if shown.width != current.width || shown.height != current.height {
+            changed_elsewhere = true
+            continue
+        }
         let old = &before.outputs[k]
         if old.mode == o.mode && old.rotation == o.rotation { continue }
         if edited || old.x != o.x || old.y != o.y || !supported(o,old.mode,old.rotation) { return false }
@@ -328,7 +352,13 @@ fn recovery(before: *const State, preview: *const State, live: *const State, goa
         o.rotation = old.rotation
         edited = true
     }
-    if live.primary == preview.primary && before.primary != preview.primary &&
+    // A removed primary can remain designated or be cleared by the server.
+    // A reused XID is still present, so neither case applies to it.
+    let gone = preview.primary != 0 && index_of(live,preview.primary) < 0
+    if gone && (live.primary == preview.primary || live.primary == 0) {
+        goal.primary = 0
+        if survives(before,live,before.primary) { goal.primary = before.primary }
+    } else if live.primary == preview.primary && before.primary != preview.primary &&
         survives(preview,live,preview.primary) && survives(before,live,before.primary) {
         goal.primary = before.primary
     }
@@ -346,7 +376,7 @@ fn recovery(before: *const State, preview: *const State, live: *const State, goa
 fn revert(d: *const Display, before: *const State, preview: *const State) -> bool {
     var live: State
     var goal: State
-    if !read(d,&live) || !recovery(before,preview,&live,&goal) { return false }
+    if !read_state(d,&live,true) || !recovery(before,preview,&live,&goal) { return false }
     if same(&live,&goal) { return true }
     var result: State
     var staged: State
@@ -354,7 +384,7 @@ fn revert(d: *const Display, before: *const State, preview: *const State) -> boo
     // Undo a preparatory expansion if the CRTC rejected the old mode.
     // Once it switched, a smaller root may no longer be safe.
     if (staged.width != live.width || staged.height != live.height) &&
-        read(d,&result) && same(&staged,&result) {
+        read_state(d,&result,true) && same(&staged,&result) {
         result.width = live.width
         result.height = live.height
         if same(&live,&result) { resize(d,live.width,live.height) }
