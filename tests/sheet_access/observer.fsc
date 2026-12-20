@@ -7,6 +7,7 @@ import std.io
 import std.env
 import std.process
 import std.fs
+import std.mem
 
 extern "libX11.so.6" fn XKeysymToKeycode(d: *void,sym: u64) -> u8
 
@@ -45,6 +46,70 @@ fn tap(d: *void,sym: u64) {
 }
 fn said(mark: i64,phrase: *const u8) -> bool {
     return !env_has("SHEET_READER") || val.spoken(mark,phrase)
+}
+// Inspect every speech record since this input, including a duplicate sent
+// after the first match. The file stays untouched. Focus may include the label.
+fn occurrences(mark: i64,phrase: *const u8) -> i64 {
+    var data: *u8
+    var size: i64
+    if val.g_file_get_contents("/tmp/debug",&data,&size,null) == 0 { return -1 }
+    defer g_free(data)
+    let prefix = " - SPEECH OUTPUT: '"
+    var cursor = mark
+    var hits = 0
+    while cursor < size {
+        let record = val.strstr(data+cursor,prefix)
+        if record == null { break }
+        let start = record+str_len(prefix)
+        let end = val.strchr(start,39)
+        if end == null { return -1 }
+        var pos = start
+        while pos < end {
+            let match_at = val.strstr(pos,phrase)
+            if match_at == null || match_at >= end { break }
+            hits += 1
+            pos = match_at+str_len(phrase)
+        }
+        cursor = end-data+1
+    }
+    io_eprint(phrase)
+    io_eprint(" speech occurrences = ")
+    print_count(hits)
+    io_eprintln("")
+    return hits
+}
+fn print_count(hits: i64) {
+    var digits: [21]u8
+    var pos = 20
+    var n = hits
+    loop {
+        pos -= 1
+        digits[pos] = (48+n%10) as u8
+        n /= 10
+        if n == 0 { break }
+    }
+    io_eprint(&digits[pos])
+}
+fn report(events: *val.Events) {
+    io_eprint("libatspi focus/value/description = ")
+    print_count(events.focus)
+    io_eprint("/")
+    print_count(events.values)
+    io_eprint("/")
+    print_count(events.descriptions)
+    io_eprintln("")
+}
+fn once(mark: i64,phrase: *const u8) -> bool {
+    return !env_has("SHEET_READER") || (val.spoken(mark,phrase) && occurrences(mark,phrase) == 1)
+}
+fn quantity(mark: i64,events: *val.Events,value: *void,text: *const u8,number: f64,changes: i64,descriptions: i64) -> bool {
+    report(events)
+    var phrase = text
+    if changes == 0 { phrase = "Text size spin button 18 pixels" }
+    return said(mark,phrase) && (!env_has("SHEET_READER") || occurrences(mark,text) == 1) &&
+        events.focus == 1 && events.values == changes && events.descriptions == descriptions &&
+        state(events.spin,12) && ax.described(events.spin,"") && !state(events.spin,36) &&
+        val.atspi_value_get_current_value(value,null) == number && val.equals(val.atspi_value_get_text(value,null),text)
 }
 fn inspect(f: *void,d: *void,events: *val.Events) -> i64 {
     let tree = find(f,65,"Pages")
@@ -88,7 +153,16 @@ fn inspect(f: *void,d: *void,events: *val.Events) -> i64 {
     if !said(turn,"Coral selected radio button") { return 74 }
     turn = val.checkpoint()
     if !state(coral,4) || !state(coral,12) || state(amber,4) || !focus(combo) { return 44 }
-    if !said(turn,"Color scheme combo box") || !said(turn,"Follow desktop (Graphite)") { return 75 }
+    if !said(turn,"Color scheme combo box") || !once(turn,"Follow desktop (Graphite)") { return 75 }
+    *events = val.Events { spin:combo }
+    for i,text in ["Silver","Follow desktop (Graphite)"] {
+        turn = val.checkpoint()
+        tap(d,0xffc2)
+        report(events)
+        if !once(turn,text) || !state(combo,12) || !ax.described(combo,text) || events.focus != 0 ||
+           events.values != i+1 || events.descriptions != i+1 { return 92+i }
+    }
+    *events = val.Events {}
     turn = val.checkpoint()
     if !focus(check) || !state(check,4) || !said(turn,"Highlight current line check box checked") { return 45 }
     turn = val.checkpoint()
@@ -105,21 +179,28 @@ fn inspect(f: *void,d: *void,events: *val.Events) -> i64 {
     events.spin = spin
     let before = val.checkpoint()
     if !focus(spin) { return 49 }
-    if !said(before,"Text size spin button 18 pixels") { return 50 }
+    if !quantity(before,events,value,"18 pixels",18.0,0,0) { return 50 }
     let mark = val.checkpoint()
     tap(d,0xff52)
-    if !said(mark,"19 pixels") { return 51 }
-    if val.atspi_value_get_current_value(value,null) != 19.0 || events.focus != 1 || events.values != 1 ||
-        !state(spin,12) || !val.set_exact(value,21.0) || !val.set_exact(width,232.0) { return 52 }
+    if !quantity(mark,events,value,"19 pixels",19.0,1,0) { return 51 }
+    turn = val.checkpoint()
+    if !val.set_exact(value,21.0) { return 52 }
     pause()
+    if !quantity(turn,events,value,"21 pixels",21.0,2,0) || !val.set_exact(width,232.0) { return 78 }
+    pause()
+    if !ax.described(pane,"") || !val.equals(val.atspi_value_get_text(width,null),"232 pixels") { return 79 }
     let plus = find(spin,43,"Increase size")
     if plus == null { return 53 }
     defer g_object_unref(plus)
-    if !ax.activate(plus,true) || val.atspi_value_get_current_value(value,null) != 22.0 { return 54 }
+    turn = val.checkpoint()
+    if !ax.activate(plus,true) { return 54 }
     pause()
+    if !quantity(turn,events,value,"22 pixels",22.0,3,0) { return 80 }
     turn = val.checkpoint()
     tap(d,0xffc5)
-    if !said(turn,"Enter 10–36 px") { return 77 }
+    report(events)
+    if !once(turn,"Enter 10–36 px") || events.descriptions != 1 || events.values != 3 || events.focus != 1 ||
+        !val.equals(val.atspi_value_get_text(value,null),"22 pixels") { return 77 }
     if !ax.described(spin,"Enter 10–36 px") || !state(spin,36) || !val.rejected(value,20.0) ||
         !ax.described(apply,"Check text size") || state(apply,8) || !ax.activate(apply,false) { return 55 }
     if !focus(search) { return 56 }
@@ -141,8 +222,16 @@ fn inspect(f: *void,d: *void,events: *val.Events) -> i64 {
     if fresh == null { return 63 }
     defer g_object_unref(fresh)
     if fresh == next || atspi_action_do_action(stale,0,null) != 0 || !focus(fresh) { return 64 }
+    turn = val.checkpoint()
+    if !focus(group) || !once(turn,"expanded") { return 89 }
+    turn = val.checkpoint()
     if !ax.activate(group,true) || !count(group,0) || state(group,10) || !state(group,5) { return 85 }
+    pause()
+    if !once(turn,"collapsed") { return 90 }
+    turn = val.checkpoint()
     if !ax.activate(group,true) || !count(group,3) || !state(group,10) { return 86 }
+    pause()
+    if !once(turn,"expanded") { return 91 }
     tap(d,0xffc6)
     if !bounds(f,0,0,935,635) || !ax.described(combo,"Follow desktop (Silver)") ||
         val.atspi_value_get_current_value(value,null) != 18.0 || state(apply,8) { return 65 }
