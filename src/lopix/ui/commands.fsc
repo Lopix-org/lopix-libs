@@ -308,31 +308,42 @@ const COMMAND_CTRL = 4u32
 const COMMAND_ALT = 8u32
 
 fn dispatch_command(p: *const CommandView, s: *InputState, event: InputEvent, mods: u32) -> InputIntent {
-    let nodes = p.nodes[..p.count]
+    return dispatch_surface_command(p,s,p.nodes[..p.count],event,mods)
+}
+
+// The surface owns traversal and capture. Only command-local indices address cells.
+fn dispatch_surface_command(p: *const CommandView, s: *InputState, nodes: []const InputNode,
+                            event: InputEvent, mods: u32) -> InputIntent {
+    let commands = p.nodes[..p.count]
+    let captured = valid_key(s.capture)
     reconcile_input(s,nodes)
-    if valid_key(s.capture) || (event.kind != InputKind.KeyDown && event.kind != InputKind.KeyUp) {
+    let used = InputIntent { handled:true }
+    // A retired capture consumes its last transition without replaying it.
+    if captured && !valid_key(s.capture) && event.kind != InputKind.Blur { return used }
+    if captured || (event.kind != InputKind.KeyDown && event.kind != InputKind.KeyUp) {
         return dispatch_input(s,nodes,event)
     }
-    let used = InputIntent { handled:true }
     let tab = event.sym == 0xff09 || event.sym == 0xfe20
     let cycle = tab && (mods & ~COMMAND_SHIFT) == COMMAND_CTRL
     let arrow = mods == 0 && (event.sym == 0xff51 || event.sym == 0xff53)
-    var start = input_target(s,nodes,s.focus)
+    var start = input_target(s,commands,s.focus)
     if cycle || (arrow && start >= 0 && p.cells[start].item.part == CommandPart.Tab) {
         var reverse = event.sym == 0xff51
         if cycle {
             reverse = (mods & COMMAND_SHIFT) != 0 || event.sym == 0xfe20 || event.backwards
             start = -1
-            for i, n in nodes {
-                if n.selected && n.scope == s.scope { start = i }
+            for i, n in commands {
+                if n.selected && n.scope == s.scope && p.cells[i].item.part == CommandPart.Tab &&
+                    input_index(nodes,n.key) >= 0 { start = i }
             }
         } else if p.view.rtl { reverse = !reverse }
         if start < 0 && reverse { start = 0 }
         for step in 0..p.count {
             if reverse { start = (start+p.count-1)%p.count }
             else { start = (start+1)%p.count }
-            let n = nodes[start]
-            if p.cells[start].item.part != CommandPart.Tab || input_target(s,nodes,n.key) < 0 { continue }
+            let n = commands[start]
+            if p.cells[start].item.part != CommandPart.Tab || input_target(s,commands,n.key) < 0 ||
+                input_target(s,nodes,n.key) < 0 { continue }
             if event.kind == InputKind.KeyUp || event.repeat { return used }
             focus_input(s,nodes,n.key)
             return dispatch_input(s,nodes,InputEvent { kind:InputKind.Invoke, target:n.key })
@@ -346,9 +357,10 @@ fn dispatch_command(p: *const CommandView, s: *InputState, event: InputEvent, mo
         if result.handled { return result }
     }
     if event.kind == InputKind.KeyDown && event.sym != 0 {
-        for i, n in nodes {
+        for i, n in commands {
             let a = p.cells[i].item
-            if a.sym == event.sym && a.modifiers == mods && input_target(s,nodes,n.key) >= 0 {
+            if a.sym == event.sym && a.modifiers == mods && input_target(s,commands,n.key) >= 0 &&
+                input_target(s,nodes,n.key) >= 0 {
                 if event.repeat { return used }
                 return dispatch_input(s,nodes,InputEvent { kind:InputKind.Invoke, target:n.key })
             }

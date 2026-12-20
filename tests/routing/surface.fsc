@@ -1,0 +1,145 @@
+import std.testing
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.layout
+import lopix.ui.state
+import lopix.ui.commands
+import lopix.ui.collection
+
+fn key(id: i64) -> ControlKey {
+    return ControlKey { surface:1, page:1, object:id, generation:1, name:1 }
+}
+
+fn exercise(c: *const Canvas, t: *const Theme, scope: i64) {
+    let area = Box { w:800, h:500 }
+    let v = Viewport { clip:area, percent:100 }
+    let commands = [
+        Command { key:key(1), part:CommandPart.Navigation, name:"Back" },
+        Command { key:key(2), part:CommandPart.Tab, name:"Start", selected:true },
+        Command { key:key(3), part:CommandPart.Tab, name:"Panels" },
+        Command { key:key(4), part:CommandPart.Tab, name:"Titles" },
+        Command { key:key(5), part:CommandPart.Trailing, name:"Apply", sym:0xff0d, modifiers:COMMAND_CTRL }
+    ]
+    var p: CommandView
+    if !arrange_commands(c,t,v,area,false,scope,commands[..],&p) {
+        test_expect(false,"arrange commands")
+        return
+    }
+    var nodes: [10]InputNode
+    nodes[0] = p.nodes[0]
+    let items = [CollectionItem { key:key(6), name:"Pages", group:true },
+                 CollectionItem { key:key(7), name:"Styles", depth:1 }]
+    var rows: [2]CollectionRow
+    var order: [2]i64
+    var tree: Collection
+    let built = arrange_collection(c,t,v,Box { y:100,w:200,h:300 },false,scope,items[..],
+        rows[..],nodes[1..3],order[..],null,&tree)
+    test_expect(built,"tree accepts root and child scopes")
+    nodes[3] = InputNode { key:key(8), scope:scope, enter:true }
+    for i in 1..4 { nodes[i+3] = p.nodes[i] }
+    nodes[7] = InputNode { key:key(9), scope:scope, space:true, selected:true }
+    nodes[8] = p.nodes[4]
+    nodes[9] = InputNode { key:key(10), scope:99, enter:true }
+    var s: InputState
+    if scope != 0 { test_expect(push_scope(&s,nodes[..],scope),"enter child") }
+    let enter = InputEvent { kind:InputKind.KeyDown, sym:0xff0d }
+    let body = key(8)
+    dispatch_input(&s,nodes[..],InputEvent { kind:InputKind.Down, target:body })
+    let blocked = dispatch_surface_command(&p,&s,nodes[..],enter,COMMAND_CTRL)
+    test_expect(blocked.handled && blocked.kind == IntentKind.None,"no accelerator during drag")
+    test_expect(same_key(s.capture,body) && same_key(s.focus,body),"preserve body capture and focus")
+    let outside = InputEvent { kind:InputKind.Up, target:key(5) }
+    dispatch_surface_command(&p,&s,nodes[..],InputEvent { kind:InputKind.Move, target:key(5) },0)
+    test_expect(dispatch_surface_command(&p,&s,nodes[..],outside,0).kind == IntentKind.None &&
+        !valid_key(s.capture),"release over footer cancels body drag")
+    let apply = dispatch_surface_command(&p,&s,nodes[..],enter,COMMAND_CTRL)
+    test_expect(current_input(&s,nodes[..],apply) && same_key(apply.target,key(5)) &&
+        same_key(s.focus,body),"Apply keeps body focus")
+    let repeat = InputEvent { kind:InputKind.KeyDown, sym:0xff0d, repeat:true }
+    let release = InputEvent { kind:InputKind.KeyUp, sym:0xff0d }
+    test_expect(dispatch_surface_command(&p,&s,nodes[..],repeat,COMMAND_CTRL).kind == IntentKind.None &&
+        dispatch_surface_command(&p,&s,nodes[..],release,0).kind == IntentKind.None &&
+        !valid_key(s.capture),"no repeat or release after Apply")
+    dispatch_surface_command(&p,&s,nodes[..],enter,0)
+    test_expect(same_key(s.capture,body) &&
+        dispatch_surface_command(&p,&s,nodes[..],release,0).target.object == 8 &&
+        dispatch_surface_command(&p,&s,nodes[..],release,0).kind == IntentKind.None,"body Enter once")
+
+    let tab = InputEvent { kind:InputKind.KeyDown, sym:0xff09 }
+    let right = InputEvent { kind:InputKind.KeyDown, sym:0xff53 }
+    let stops = [2,9,5,1,6,8]
+    for id in stops {
+        let step = dispatch_surface_command(&p,&s,nodes[..],tab,0)
+        test_expect(step.handled && step.kind == IntentKind.None && same_key(s.focus,key(id)),"surface Tab")
+    }
+    for id in stops rev {
+        test_expect(same_key(s.focus,key(id)),"reverse order")
+        dispatch_surface_command(&p,&s,nodes[..],tab,COMMAND_SHIFT)
+    }
+    test_expect(!dispatch_surface_command(&p,&s,nodes[..],right,0).handled &&
+        same_key(s.focus,body),"body arrow unclaimed")
+    focus_input(&s,nodes[..],key(9))
+    test_expect(!dispatch_surface_command(&p,&s,nodes[..],right,0).handled &&
+        same_key(s.focus,key(9)),"body beyond command count")
+    test_expect(dispatch_surface_command(&p,&s,nodes[..],tab,COMMAND_CTRL).target.object == 3 &&
+        same_key(s.focus,key(3)),"cycle from selection ignores selected body")
+    test_expect(dispatch_surface_command(&p,&s,nodes[..],right,0).target.object == 4 &&
+        same_key(s.focus,key(4)),"arrow uses focused command index")
+    nodes[6].disabled = true
+    test_expect(dispatch_surface_command(&p,&s,nodes[..],tab,COMMAND_CTRL|COMMAND_SHIFT).target.object == 3,
+        "reverse cycle skips disabled surface peer")
+    nodes[6] = p.nodes[3]
+    if !built { return }
+    focus_input(&s,nodes[..],key(6))
+    test_expect(collection_move(&tree,&s,right.sym,false) && same_key(s.focus,key(7)) &&
+        same_key(s.hover,key(5)),"tree owns Right and preserves footer hover")
+    test_expect(dispatch_surface_command(&p,&s,nodes[..],enter,COMMAND_CTRL).target.object == 5 &&
+        same_key(s.focus,key(7)),"Apply preserves tree focus")
+    dispatch_surface_command(&p,&s,nodes[..],enter,0)
+    let leaf = dispatch_surface_command(&p,&s,nodes[..],release,0)
+    test_expect(current_input(&s,nodes[..],leaf) && collection_action(&tree,&s,leaf).target.object == 7,
+        "tree Enter activates leaf")
+    test_expect(push_scope(&s,nodes[..],99) && focus_input(&s,nodes[..],key(10)),"open modal")
+    test_expect(dispatch_surface_command(&p,&s,nodes[..],enter,COMMAND_CTRL).kind == IntentKind.None &&
+        dispatch_surface_command(&p,&s,nodes[..],tab,COMMAND_CTRL).kind == IntentKind.None &&
+        same_key(s.focus,key(10)),"modal excludes owner commands")
+    test_expect(pop_scope(&s,nodes[..],99) && same_key(s.focus,key(7)),"restore tree focus")
+    dispatch_surface_command(&p,&s,nodes[..],InputEvent { kind:InputKind.Down, target:key(7) },0)
+    test_expect(dispatch_surface_command(&p,&s,nodes[..],tab,COMMAND_CTRL).kind == IntentKind.None &&
+        same_key(s.capture,key(7)),"tree drag blocks peer cycling")
+    test_expect(dispatch_surface_command(&p,&s,nodes[..],outside,0).kind == IntentKind.None &&
+        !valid_key(s.capture),"tree drag cannot invoke footer")
+
+    let press = InputEvent { kind:InputKind.Down, target:key(5) }
+    for i in 0..6 {
+        dispatch_surface_command(&p,&s,nodes[..],press,0)
+        test_expect(same_key(s.capture,key(5)),"arm footer")
+        match i {
+            0 => { nodes[8].hidden = true }
+            1 => { nodes[8].disabled = true }
+            2 => { nodes[8].scope = 99 }
+            3 => { nodes[8].key.generation += 1 }
+            4 => { nodes[8] = InputNode {} }
+            5 => { nodes[9] = nodes[8]; nodes[9].hidden = true }
+        }
+        test_expect(!current_input(&s,nodes[..],apply),"reject queued stale Apply")
+        test_expect(dispatch_surface_command(&p,&s,nodes[..],outside,0).kind == IntentKind.None &&
+            !valid_key(s.capture) && !valid_key(s.focus),"retire invalid press")
+        test_expect(dispatch_surface_command(&p,&s,nodes[..],enter,COMMAND_CTRL).kind == IntentKind.None,
+            "reject invalid shortcut")
+        nodes[8] = p.nodes[4]
+        nodes[9] = InputNode { key:key(10), scope:99, enter:true }
+    }
+    test_expect(!arrange_collection(c,t,v,area,false,-1,items[..],rows[..],nodes[1..3],
+        order[..],null,&tree),"negative scope rejected")
+}
+
+fn main() -> i64 {
+    var c: Canvas
+    var t: Theme
+    if !resolve(Appearance { scale:100 },&t) || !image(800,500,t.scale,&c) { return 1 }
+    defer finish(&c)
+    exercise(&c,&t,0)
+    exercise(&c,&t,42)
+    return test_finish()
+}
