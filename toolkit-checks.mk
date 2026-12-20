@@ -54,3 +54,18 @@ toolkit-matrix:
 # Unsynchronized teardown is diagnostic only. Retain manager stderr.
 toolkit-rapid:
 	$(MAKE) -j1 -f combo-trace.mk gallery-matrix
+
+# Standalone references allow partial coverage. Release requires all backends.
+.PHONY: toolkit-release toolkit-inputs
+toolkit-release: toolkit-inputs toolkit-checks toolkit-matrix
+	$(MAKE) -j1 -f sheet-demo.mk demo-check sheet-demo demo-launch demo-access demo-reader gallery-matrix GALLERY_CLIENT=tests/sheet_demo/live
+	$(MAKE) -j1 -f sheet-reflow.mk sheet-reflow GALLERY_CLIENT=tests/sheet_reflow/live
+	$(MAKE) -j1 -f live-scale.mk live-scale
+	$(MAKE) -j1 -f source-package.mk source-package
+	$(MAKE) -j1 -f sheet-references.mk sheet-references
+
+toolkit-inputs:
+	test -x "$(or $(strip $(SERVER)),$(error missing SERVER))"
+	test -x "$(or $(strip $(COMPOSITE)),$(error missing COMPOSITE))"
+	test -x "$(or $(strip $(XCOMPMGR)),$(error missing XCOMPMGR))"
+	test -x "$(or $(strip $(ORCA_ROOT)),$(error missing ORCA_ROOT))/usr/bin/orca"
