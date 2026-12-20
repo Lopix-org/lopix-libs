@@ -1,0 +1,290 @@
+import std.env
+import std.mem
+import std.testing
+import lopix.x11.selection as clip
+import lopix.x11.core
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+
+// Independent LP64 Xlib client. Format 32 uses longs on this side.
+struct Request { header: [4]u64, owner: u64, win: u64, name: u64, target: u64, key: u64, time: u64 }
+struct Notice { header: [4]u64, win: u64, name: u64, target: u64, key: u64, time: u64 }
+union XEvent { words: [24]u64, request: Request, notice: Notice }
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, fg: u64, bg: u64) -> u64
+extern "libX11.so.6" fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XInternAtom(d: *void, name: *const u8, only: i32) -> u64
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XCheckTypedEvent(d: *void, kind: i32, e: *XEvent) -> i32
+extern "libX11.so.6" fn XSetSelectionOwner(d: *void, name: u64, win: u64, time: u64) -> i32
+extern "libX11.so.6" fn XConvertSelection(d: *void, name: u64, target: u64, key: u64, w: u64, time: u64) -> i32
+extern "libX11.so.6" fn XSendEvent(d: *void, w: u64, propagate: i32, mask: i64, e: *XEvent) -> i32
+extern "libX11.so.6" fn XChangeProperty(d: *void, w: u64, key: u64, kind: u64, format: i32, mode: i32, src: *const void, count: i32) -> i32
+extern "libX11.so.6" fn XDeleteProperty(d: *void, w: u64, key: u64) -> i32
+extern "libX11.so.6" fn XGetWindowProperty(d: *void, w: u64, key: u64, offset: i64, len: i64, remove: i32,
+    want: u64, kind: *u64, format: *i32, count: *u64, remaining: *u64, data: **u8) -> i32
+extern "libX11.so.6" fn XFree(p: *void) -> i32
+
+var x: clip.Exchange
+var peer: *void
+var win: u64
+var cb: u64
+var utf: u64
+var targets: u64
+var incr: u64
+var key: u64
+var stamp: u32
+var large: [17001]u8
+var excessive: [65537]u8
+
+fn pump() {
+    XSync(peer, 0)
+    var id: u32
+    test_expect(prop.owner(x.display, 1, &id), "server barrier")
+    var e: ev.Event
+    for i in 0..128 {
+        if ev.next(x.display, false, &e) == 0 { return }
+        test_expect(e.kind != 0, "no X error")
+        clip.dispatch(&x, &e, 100)
+    }
+    test_expect(false, "event budget")
+}
+
+fn request(name: u64, target: u64, dest: u64, expected: u64) -> bool {
+    XConvertSelection(peer, name, target, dest, win, 0)
+    pump()
+    XSync(peer, 0)
+    var e: XEvent
+    return XCheckTypedEvent(peer, 31, &e) != 0 && e.notice.win == win && e.notice.name == name &&
+        e.notice.target == target && e.notice.key == expected
+}
+
+fn read(key_id: u64, expected: u64, format: i32, data: *const void, n: i64) -> bool {
+    var kind: u64
+    var width: i32
+    var count: u64
+    var left: u64
+    var p: *u8
+    if XGetWindowProperty(peer, win, key_id, 0, 16384, 1, 0, &kind, &width, &count, &left, &p) != 0 { return false }
+    defer { if p != null { XFree(p as *void) } }
+    var bytes = n
+    if format == 32 { bytes *= 8 }
+    return kind == expected && width == format && left == 0 && count == n as u64 &&
+        (bytes == 0 || mem_cmp_bytes(p, data as *const u8, bytes) == 0)
+}
+
+fn outbound() {
+    let a = "東京 · مرحبا"[..]
+    let b = "Ελλάδα 🌿"[..]
+    test_expect(clip.copy_text(&x, 1, stamp, a) && clip.copy_text(&x, x.clipboard.atom, stamp, b), "own both")
+    let ts = XInternAtom(peer, "TIMESTAMP", 0)
+    let multi = XInternAtom(peer, "MULTIPLE", 0)
+    let pair = XInternAtom(peer, "ATOM_PAIR", 0)
+    let list = [targets, ts, multi, utf]
+    test_expect(request(cb, targets, key, key) && read(key, 4, 32, &list, 4), "Xlib TARGETS")
+    test_expect(request(1, utf, 0, utf) && read(utf, utf, 8, a.ptr, a.len), "PRIMARY legacy property")
+    test_expect(request(cb, utf, key, key) && read(key, utf, 8, b.ptr, b.len), "CLIPBOARD independent")
+    let image = XInternAtom(peer, "image/png", 0)
+    test_expect(request(cb, image, key, 0), "refuse image")
+    var pairs = [ts, ts, image, image]
+    XChangeProperty(peer, win, key, pair, 32, 0, &pairs, 4)
+    pairs[3] = 0
+    let time = [stamp as u64]
+    test_expect(request(cb, multi, key, key) && read(key, pair, 32, &pairs, 4) && read(ts, 19, 32, &time, 1), "MULTIPLE partial refusal")
+    test_expect(clip.copy_text(&x, 1, stamp, large[..]), "replace selection")
+    test_expect(request(1, utf, key, key) && request(1, utf, utf, 0) && x.send.offset == 0, "INCR waits and rejects second stream")
+    let hint = [17001u64]
+    test_expect(read(key, incr, 32, &hint, 1), "lower bound")
+    XSetSelectionOwner(peer, 1, win, 0)
+    pump()
+    test_expect(x.primary.offer.id == 0 && x.clipboard.offer.id != 0, "only PRIMARY lost")
+    for i in 0..17001 by 8192 {
+        var count = 17001-i
+        if count > 8192 { count = 8192 }
+        test_expect(read(key, utf, 8, &large[i], count), "snapshot persists through loss")
+        pump()
+    }
+    test_expect(read(key, utf, 8, null, 0) && x.send.id == 0, "INCR terminator")
+    test_expect(request(cb, utf, key, key) && read(key, utf, 8, b.ptr, b.len), "CLIPBOARD survives loss")
+}
+
+fn take(name: u64, target: u64) -> Request {
+    XSync(peer, 0)
+    var e: XEvent
+    test_expect(XCheckTypedEvent(peer, 30, &e) != 0 && e.request.name == name &&
+        e.request.owner == win && e.request.target == target && e.request.time == stamp as u64, "Xlib receives conversion")
+    return e.request
+}
+
+fn reply(q: Request, kind: u64, format: i32, data: *const void, n: i32) {
+    var e: XEvent
+    e.notice = Notice { win:q.win, name:q.name, target:q.target, time:q.time }
+    e.words[0] = 31
+    if kind != 0 {
+        XChangeProperty(peer, q.win, q.key, kind, format, 0, data, n)
+        e.notice.key = q.key
+    }
+    XSendEvent(peer, q.win, 0, 0, &e)
+    XSync(peer, 0)
+}
+
+fn begin(name: u64) -> Request {
+    let c = clip.channel(&x, name as u32)
+    clip.discard(&x, c.atom, c.receive.serial)
+    test_expect(clip.paste(&x, c.atom, stamp, 100) != 0, "reserve request")
+    return take(name, targets)
+}
+
+fn negotiate(name: u64) -> Request {
+    let q = begin(name)
+    let list = [targets, utf]
+    reply(q, 4, 32, &list, 2)
+    pump()
+    return take(name, utf)
+}
+
+fn inbound() {
+    XSetSelectionOwner(peer, cb, win, 0)
+    pump()
+    let p = &x.primary.receive
+    let c = &x.clipboard.receive
+    let a = negotiate(1)
+    let b = negotiate(cb)
+    test_expect(a.win != b.win && p.serial != c.serial && clip.paste(&x, 1, stamp, 100) == 0, "distinct concurrent slots")
+    let text = "नमस्ते 👋"[..]
+    reply(b, utf, 8, text.ptr, text.len as i32)
+    let hint = [17001u64]
+    XSelectInput(peer, a.win, 4194304)
+    reply(a, incr, 32, &hint, 1)
+    pump()
+    var value: []const u8
+    test_expect(clip.result(&x, cb as u32, p.serial, &value) == clip.Paste.Idle && value.len == 0, "wrong request identity")
+    test_expect(clip.result(&x, cb as u32, c.serial, &value) == clip.Paste.Ready &&
+        value.len == text.len && mem_cmp_bytes(value.ptr, text.ptr, text.len) == 0, "Xlib to CLIPBOARD")
+    XSetSelectionOwner(peer, cb, 0, 0)
+    XSync(peer, 0)
+    test_expect(clip.result(&x, cb as u32, c.serial, &value) == clip.Paste.Changed && value.len == 0, "owner lost before application")
+    for i in 0..4 {
+        var event: XEvent
+        var deleted = false
+        XSync(peer, 0)
+        while XCheckTypedEvent(peer, 28, &event) != 0 {
+            if event.words[4] == a.win && event.words[5] == a.key && event.words[7] as u32 == 1 { deleted = true }
+        }
+        test_expect(deleted && p.status == clip.Paste.Pending, "receiver acknowledges before next chunk")
+        test_expect(clip.result(&x, 1, p.serial, &value) == clip.Paste.Pending && value.len == 0, "partial text stays private")
+        var count = 0
+        if i < 3 { count = 5667 }
+        XChangeProperty(peer, a.win, a.key, utf, 8, 0, (&large[0])+i*5667, count as i32)
+        pump()
+    }
+    test_expect(p.status == clip.Paste.Ready && p.size == 17001 && mem_cmp_bytes(&p.bytes, &large, 17001) == 0, "Xlib INCR to PRIMARY")
+}
+
+fn failures() {
+    let p = &x.primary.receive
+    let old = negotiate(1)
+    let id = p.serial
+    reply(old, utf, 8, "stale", 5)
+    test_expect(clip.cancel(&x, 1, id) && p.status == clip.Paste.Cancelled, "cancel queued response")
+    let q = begin(1)
+    pump()
+    test_expect(p.status == clip.Paste.Pending && !clip.cancel(&x, 1, id) && old.win != q.win, "late notice and stale cancel ignored")
+    reply(q, 0, 0, null, 0)
+    pump()
+    test_expect(p.status == clip.Paste.Refused, "refused")
+    begin(1)
+    clip.expire(&x, 5100)
+    test_expect(p.status == clip.Paste.Expired && clip.deadline(&x) == 0, "deadline")
+    let only = [targets]
+    reply(begin(1), 4, 32, &only, 1)
+    pump()
+    test_expect(p.status == clip.Paste.Unsupported, "no text target")
+    reply(negotiate(1), utf, 8, "\xc0\x80", 2)
+    pump()
+    test_expect(p.status == clip.Paste.Invalid && p.size == 0, "invalid UTF-8")
+    reply(negotiate(1), utf, 32, &only, 1)
+    pump()
+    test_expect(p.status == clip.Paste.Invalid, "wrong format")
+    let huge = [65537u64]
+    reply(negotiate(1), incr, 32, &huge, 1)
+    pump()
+    test_expect(p.status == clip.Paste.TooLarge, "INCR over cap")
+    reply(negotiate(1), utf, 8, &excessive, 65537)
+    pump()
+    test_expect(p.status == clip.Paste.TooLarge && p.size == 0, "direct over cap")
+    let short = negotiate(1)
+    let lower = [10u64]
+    reply(short, incr, 32, &lower, 1)
+    pump()
+    XChangeProperty(peer, short.win, short.key, utf, 8, 0, "", 0)
+    pump()
+    test_expect(p.status == clip.Paste.Invalid, "premature terminator")
+    let lost = negotiate(1)
+    reply(lost, utf, 8, "late", 4)
+    XSetSelectionOwner(peer, 1, 0, 0)
+    pump()
+    test_expect(p.status == clip.Paste.Changed, "owner disappeared with queued data")
+    clip.discard(&x, 1, p.serial)
+    test_expect(clip.paste(&x, 1, stamp, 100) != 0 && p.status == clip.Paste.Absent, "absent")
+}
+
+fn local_transfer() {
+    XSync(peer, 1)
+    XChangeProperty(peer, win, key, utf, 8, 0, "t", 1)
+    XSync(peer, 0)
+    var e: XEvent
+    test_expect(XCheckTypedEvent(peer, 28, &e) != 0, "fresh server time")
+    stamp = e.words[6] as u32
+    XDeleteProperty(peer, win, key)
+    let c = &x.clipboard.receive
+    clip.discard(&x, x.clipboard.atom, c.serial)
+    test_expect(clip.copy_text(&x, x.clipboard.atom, stamp, large[..]), "new local owner")
+    test_expect(!clip.copy_text(&x, x.clipboard.atom, stamp, excessive[..]) &&
+        !clip.copy_text(&x, x.clipboard.atom, stamp, "a\0b"[..]), "reject before replacing")
+    test_expect(request(cb, utf, key, key) && clip.deadline(&x) == 5100, "stalled receiver")
+    clip.expire(&x, 5100)
+    test_expect(x.send.id == 0 && clip.deadline(&x) == 0, "release stalled send")
+    XDeleteProperty(peer, win, key)
+    test_expect(clip.paste(&x, x.clipboard.atom, stamp, 5200) != 0, "self paste")
+    pump()
+    test_expect(c.status == clip.Paste.Ready && c.size == 17001 &&
+        mem_cmp_bytes(&c.bytes, &large, 17001) == 0, "self INCR without nested loop")
+    clip.discard(&x, x.clipboard.atom, c.serial)
+    test_expect(clip.copy_text(&x, x.clipboard.atom, stamp, ""[..]) &&
+        request(cb, utf, key, key) && read(key, utf, 8, null, 0), "empty text")
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("LOPIX_ISOLATED") || !env_has("XAUTHORITY") { return 1 }
+    var d: Display
+    if !connect(null, &d) { return 2 }
+    defer disconnect(&d)
+    if !clip.open_exchange(&x, &d) { return 3 }
+    defer clip.close_exchange(&x)
+    peer = XOpenDisplay(null)
+    if peer == null { return 4 }
+    defer XCloseDisplay(peer)
+    win = XCreateSimpleWindow(peer, XDefaultRootWindow(peer), 0, 0, 1, 1, 0, 0, 0)
+    cb = XInternAtom(peer, "CLIPBOARD", 0)
+    targets = XInternAtom(peer, "TARGETS", 0)
+    utf = XInternAtom(peer, "UTF8_STRING", 0)
+    incr = XInternAtom(peer, "INCR", 0)
+    key = XInternAtom(peer, "_TEST_SELECTION", 0)
+    XSelectInput(peer, win, 4194304)
+    XChangeProperty(peer, win, key, utf, 8, 0, "x", 1)
+    XSync(peer, 0)
+    var e: XEvent
+    if XCheckTypedEvent(peer, 28, &e) == 0 { return 5 }
+    stamp = e.words[6] as u32
+    XDeleteProperty(peer, win, key)
+    mem_set_bytes(&large, 97, 17001)
+    mem_copy_bytes(&large[5666], "🌿", 4)
+    outbound()
+    inbound()
+    failures()
+    local_transfer()
+    return test_finish()
+}
