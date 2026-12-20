@@ -1,0 +1,392 @@
+import std.env
+import std.testing
+import std.mem
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.theme.roles
+import lopix.ui.state
+import lopix.ui.layout
+import lopix.ui.scroll
+import lopix.ui.collection
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.windows as win
+
+fn key(id: i64) -> ControlKey {
+    return ControlKey { surface: 1, page: 2, object: id, generation: 3, name: 4 }
+}
+
+fn leaf(id: i64, name: *const u8, icon: i64) -> CollectionItem {
+    return CollectionItem { key: key(id), name: name, icon: icon, depth: 1 }
+}
+fn group(id: i64, name: *const u8) -> CollectionItem {
+    return CollectionItem { key: key(id), name: name, group: true }
+}
+
+struct ArenaRows { rows: [32]CollectionRow, nodes: [33]InputNode, order: [32]i64 }
+fn build(c: *const Canvas, t: *const Theme, v: Viewport, b: Box, compact: bool,
+         items: []const CollectionItem, store: *ArenaRows, old: *const Collection, a: *Collection) -> bool {
+    return arrange_collection(c, t, v, b, compact, 1, items, store.rows[..], store.nodes[..], store.order[..], old, a)
+}
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+
+fn pixels(c: *const Canvas, t: *const Theme, a: *const Collection, s: *const InputState) -> bool {
+    if !flush(c) { return false }
+    let data = cairo_image_surface_get_data(c.surface)
+    let stride = cairo_image_surface_get_stride(c.surface) as i64 / 4
+    let b = describe_collection(a,s,key(2)).bounds
+    // Sample the empty trailing gutter through both half-open row edges.
+    var x0 = b.x+b.w-2
+    if a.view.rtl { x0 = b.x+1 }
+    for y in (b.y-1)..(b.y+b.h+1) {
+        let selected = collection_hit(a,x0,y).object == 2
+        if ((data[y*stride+x0] & 0xffffff) == t.selection) != selected { return false }
+    }
+    return true
+}
+
+fn matrix(scale: i64, rtl: bool) -> bool {
+    var t: Theme
+    if !resolve(Appearance { light: rtl, scale: scale, large_text: rtl, high_contrast: rtl }, &t) { return false }
+    var c: Canvas
+    if !image(800, 600, t.scale, &c) { return false }
+    defer finish(&c)
+    let area = Box { x: 3, y: 5, w: 184, h: 110 }
+    let v = Viewport { clip: Box { x: 5, y: 9, w: 170, h: 99 }, percent: scale, rtl: rtl }
+    var items = [group(1,"Personalization"), leaf(2,"Appearance",icons.Icon.Palette),
+        leaf(3,"Unavailable",icons.Icon.Warning), leaf(4,"Styles",icons.Icon.Sliders),
+        group(5,"Workspace"), leaf(6,"Panels",icons.Icon.Panel), leaf(7,"ملفات",icons.Icon.Files)]
+    items[2].reason = "Offline"
+    items[3].checked = true
+    var store: ArenaRows
+    var a: Collection
+    var s = InputState { scope: 1 }
+    if !build(&c, &t, v, area, rtl, items[..], &store, null, &a) { return false }
+    store.nodes[7] = InputNode { key: key(99), scope: 1 }
+    let all = store.nodes[..8]
+    test_expect(traverse_input(&s, all, false) && s.focus.object == 1 &&
+        traverse_input(&s, all, false) && s.focus.object == 99 &&
+        traverse_input(&s, all, true) && s.focus.object == 1, "one Tab stop within surrounding controls")
+    let close = 0xff51u32
+    let open = 0xff53u32
+    var left = close
+    var right = open
+    if rtl { left = open; right = close }
+    test_expect(collection_select(&a, key(2)) && collection_move(&a, &s, left, false) &&
+        !describe_collection(&a, &s, key(1)).expanded && a.count == 4 &&
+        !describe_collection(&a, &s, key(2)).state.visible && !collection_reveal(&a, key(2)),
+        "collapse hides descendants")
+    test_expect(collection_move(&a, &s, right, false) && a.count == 7 &&
+        collection_move(&a, &s, right, false) && s.focus.object == 2 &&
+        collection_move(&a, &s, 0xff54, true) && s.focus.object == 4 &&
+        a.anchor.object == 2 && a.selected.object == 2, "expand, first child and shift across disabled")
+    let sem = describe_collection(&a, &s, key(4))
+    test_expect(sem.state.checked && sem.state.focused && !sem.state.selected &&
+        sem.parent.object == 1 && sem.role == CollectionRole.TreeItem && sem.showing, "semantic independence")
+    test_expect(collection_move(&a, &s, left, false) && s.focus.object == 1 &&
+        collection_move(&a, &s, 0xff56, false) && s.focus.object > 1 &&
+        collection_move(&a, &s, 0xff55, false) && s.focus.object == 1, "parent, page down and up")
+    test_expect(collection_move(&a, &s, 0xff57, false) && s.focus.object == 7 &&
+        a.scroll.offset == a.scroll.limit && collection_move(&a, &s, 0xff50, false) &&
+        s.focus.object == 1 && a.scroll.offset == 0, "end and home reveal")
+    test_expect(collection_type(&a, &s, "s"[..], true) && collection_type(&a, &s, "STY"[..], false) &&
+        s.focus.object == 4 && collection_type(&a, &s, "مل"[..], true) && s.focus.object == 7 &&
+        !collection_type(&a, &s, "unav"[..], true), "committed prefix, wrap and unavailable")
+    collection_window(&a, 7)
+    clear(&c, t.face)
+    paint_collection(&c, &t, &a, &s)
+    test_expect(pixels(&c,&t,&a,&s), "snapped selection pixels agree with hits")
+    let edge = snapped(v.clip, scale)
+    for y in edge.y..(edge.y+edge.h) {
+        let hit = collection_hit(&a, edge.x+edge.w/2, y)
+        let desc = describe_collection(&a, &s, hit)
+        if !valid_key(hit) || y < desc.bounds.y || y >= desc.bounds.y+desc.bounds.h { return false }
+    }
+    test_expect(!valid_key(collection_hit(&a, edge.x+edge.w/2, edge.y-1)) &&
+        !valid_key(collection_hit(&a, edge.x+edge.w/2, edge.y+edge.h)) &&
+        describe_collection(&a, &s, key(1)).clipped, "half-open fractional clip")
+    let disabled = describe_collection(&a, &s, key(3))
+    test_expect(!disabled.state.enabled && str_equal(disabled.reason,"Offline") &&
+        !current_input(&s, a.nodes, invoke_input(&s, key(3))), "disabled reason and validation")
+    let thumb = a.scroll.thumb
+    collection_window(&a, scroll_drag(a.scroll, thumb.x, thumb.y, 10000, false))
+    test_expect(a.scroll.offset == a.scroll.limit && !scroll_by(a.scroll, 1).consumed, "thumb and wheel boundary")
+    var other: ArenaRows
+    var b: Collection
+    test_expect(collection_toggle(&a,&s,key(1)) &&
+        build(&c,&t,v,area,false,items[..],&other,&a,&b) && b.count == 4 &&
+        b.rows[0].item.collapsed && b.selected.object == 2, "retain group state and hidden selection")
+    items[1].group = true
+    items[2].depth = 2
+    items[3].depth = 2
+    test_expect(build(&c,&t,v,area,false,items[..],&other,null,&b) &&
+        collection_focus(&b,&s,3,false) && collection_toggle(&b,&s,key(2)) &&
+        s.focus.object == 2 && b.count == 5 && b.nodes[3].hidden, "nested disclosure returns focus to parent")
+    let action = dispatch_input(&s,b.nodes,InputEvent { kind: InputKind.Invoke, target: key(2) })
+    test_expect(collection_action(&b,&s,action).handled && b.count == 7, "shared invoke expands group")
+    dispatch_input(&s,b.nodes,InputEvent { kind: InputKind.Down, target: key(2) })
+    dispatch_input(&s,b.nodes,InputEvent { kind: InputKind.Blur })
+    test_expect(dispatch_input(&s,b.nodes,InputEvent { kind: InputKind.Up, target: key(2) }).kind ==
+        IntentKind.None && !valid_key(s.capture), "blur cancels pointer acquisition")
+    items[1].key = key(1)
+    test_expect(!build(&c, &t, v, area, false, items[..], &other, null, &b), "reject duplicate identity")
+    test_expect(build(&c, &t, v, area, false, items[..0], &other, &a, &b) &&
+        b.count == 0 && !valid_key(b.entry) && !valid_key(b.selected) &&
+        !valid_key(collection_hit(&b, 40, 40)), "empty refresh")
+    let single = [CollectionItem { key: key(9), name: "Single", icon: icons.Icon.Files }]
+    test_expect(build(&c,&t,v,area,false,single[..],&other,null,&b) && !b.scroll.enabled &&
+        collection_focus(&b,&s,0,false) && collection_move(&b,&s,0xff54,false) &&
+        same_key(s.focus,key(9)), "single item clamps traversal")
+    return flush(&c)
+}
+
+const MANY = 1024
+struct FlatStore {
+    items: [MANY]CollectionItem, rows: [MANY]CollectionRow,
+    nodes: [MANY]InputNode, order: [MANY]i64,
+}
+fn flat(d: *const x.Display, observer: *void, id: u32,
+        c: *const Canvas, t: *const Theme, v: Viewport, area: Box) -> bool {
+    var first: FlatStore
+    var next: FlatStore
+    for i in 0..MANY {
+        first.items[i] = CollectionItem { key: key(i+1), name: "Document", icon: icons.Icon.Files }
+        next.items[MANY-1-i] = first.items[i]
+    }
+    var a: Collection
+    var b: Collection
+    if !arrange_collection(c,t,v,area,false,1,first.items[..],first.rows[..],first.nodes[..],
+        first.order[..],null,&a) { return false }
+    var s = InputState { scope: 1 }
+    collection_focus(&a, &s, 405, false)
+    collection_select(&a, key(405))
+    collection_window(&a, a.rows[400].top+7)
+    let intent = invoke_input(&s, key(406))
+    next.items[MANY-1-400].key.generation += 1
+    if !arrange_collection(c,t,v,area,true,1,next.items[..],next.rows[..],next.nodes[..],
+        next.order[..],&a,&b) { return false }
+    reconcile_input(&s, b.nodes)
+    test_expect(b.end-b.first < 32 && b.first > 0 && b.end < MANY &&
+        b.rows[MANY-1-401].top-b.scroll.offset == a.rows[401].top-a.scroll.offset,
+        "bounded overscan and first visible surviving generation after reorder and font pitch change")
+    test_expect(b.entry.object == 406 && b.selected.object == 405 && s.focus.object == 406 &&
+        collection_action(&b,&s,intent).target.object == 406 &&
+        !current_input(&s,b.nodes,invoke_input(&s,key(401))), "revalidate stable keys after sorting")
+    test_expect(collection_reveal(&b,key(1)) && describe_collection(&b,&s,key(1)).showing &&
+        describe_collection(&b,&s,key(1)).role == CollectionRole.ListItem, "flat offscreen reveal")
+    if !collection_focus(&b,&s,MANY-3,false) || !collection_select(&b,key(4)) ||
+        !capture(d,observer,id,c,t,&b,&s,"/output/flat.png") { return false }
+    var empty: Collection
+    var storage: ArenaRows
+    if !build(c,t,v,area,false,first.items[..0],&storage,&b,&empty) { return false }
+    reconcile_input(&s,empty.nodes)
+    return !valid_key(s.focus) && capture(d,observer,id,c,t,&empty,&s,"/output/empty.png")
+}
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+
+fn press_key(d: *const x.Display, observer: *void, a: *Collection, s: *InputState, sym: u32) -> bool {
+    let code = XKeysymToKeycode(observer, sym as u64)
+    if code == 0 || XTestFakeKeyEvent(observer, code as u32, 1, 0) == 0 ||
+        XTestFakeKeyEvent(observer, code as u32, 0, 0) == 0 { return false }
+    XSync(observer, 0)
+    var e: ev.Event
+    var down = false
+    while ev.next(d, false, &e) == 1 {
+        if e.detail != code { continue }
+        if e.kind == 2 {
+            down = true
+            if !collection_move(a,s,sym,false) {
+                dispatch_input(s,a.nodes,InputEvent { kind: InputKind.KeyDown, sym: sym })
+            }
+        }
+        if e.kind == 3 && down {
+            let action = dispatch_input(s,a.nodes,InputEvent { kind: InputKind.KeyUp, sym: sym })
+            if sym == 0xff0d { return collection_action(a,s,action).target.object == 3 }
+            return action.kind == IntentKind.None
+        }
+    }
+    return false
+}
+
+fn pointer_event(d: *const x.Display, observer: *void, a: *Collection, s: *InputState,
+                 kind: i64, y: i64, result: *InputIntent) -> bool {
+    var expected = 6
+    if kind == InputKind.Move {
+        if XTestFakeMotionEvent(observer,0,72,y as i32,0) == 0 { return false }
+    } else {
+        var down = 0i32
+        expected = 5
+        if kind == InputKind.Down { down = 1; expected = 4 }
+        if XTestFakeButtonEvent(observer,1,down,0) == 0 { return false }
+    }
+    XSync(observer,0)
+    var e: ev.Event
+    while ev.next(d,false,&e) == 1 {
+        if e.kind as i64 != expected { continue }
+        let k = collection_hit(a,e.x as i64,e.y as i64)
+        result[0] = dispatch_input(s,a.nodes,InputEvent { kind: kind, target: k })
+        collection_follow(a,s,false)
+        return true
+    }
+    return false
+}
+
+fn capture(d: *const x.Display, observer: *void, id: u32, c: *const Canvas, t: *const Theme,
+           a: *const Collection, s: *const InputState, path: *const u8) -> bool {
+    clear(c,t.face)
+    paint_collection(c,t,a,s)
+    var g: win.Geometry
+    if !present(d,c) || win.geometry(d,id,&g) != 0 || cairo_surface_write_to_png(c.surface,path) != 0 { return false }
+    let im = XGetImage(observer,id as u64,0,0,g.width as u32,g.height as u32,0xffffffff,2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    if a.count == 0 { return XGetPixel(im,14,14) == t.face as u64 }
+    if a.scroll.enabled {
+        let thumb = a.scroll.thumb
+        test_expect(XGetPixel(im,thumb.x as i32,thumb.y as i32) == t.field_edge as u64, "visible scrollbar")
+    }
+    for j in a.first..a.end {
+        let row = a.rows[a.order[j]]
+        let sem = describe_collection(a,s,row.item.key)
+        if !sem.showing || sem.clipped { continue }
+        let b = sem.bounds
+        let col = (b.x+b.w/2) as i32
+        var expected = t.face
+        if sem.state.hovered { expected = t.hover }
+        if sem.state.selected { expected = t.selection }
+        if sem.state.pressed { expected = t.deep }
+        if sem.state.focused { expected = indicator_ink(expected,t.focus) }
+        test_expect(XGetPixel(im,col,b.y as i32) == expected as u64, "Xlib row edge agrees with state")
+        var ink = 0
+        for y in (b.y+5)..(b.y+b.h-5) {
+            for x0 in (b.x+10)..(b.x+b.w-10) {
+                if XGetPixel(im,x0 as i32,y as i32) != XGetPixel(im,col,(b.y+4) as i32) { ink += 1 }
+            }
+        }
+        if ink < 20 { return false }
+        if row.item.icon == 9999 {
+            var fallback = 0
+            for y in (b.y+4)..(b.y+b.h-4) {
+                for x0 in (b.x+8)..(b.x+30) {
+                    if XGetPixel(im,x0 as i32,y as i32) != t.face as u64 { fallback += 1 }
+                }
+            }
+            test_expect(fallback > 10, "missing symbol paints independent of label")
+        }
+    }
+    return true
+}
+
+fn scene(d: *const x.Display, observer: *void, id: u32, percent: i64, light: bool,
+         compact: bool, rtl: bool, path: *const u8) -> bool {
+    var t: Theme
+    if !resolve(Appearance { light: light, scale: percent, large_text: rtl, high_contrast: rtl }, &t) { return false }
+    var area = Box { w: 224, h: 460 }
+    if rtl { area = Box { w: 184, h: 220 } }
+    let v = Viewport { clip: area, percent: percent, rtl: rtl }
+    let size = snapped(area,percent)
+    if win.configure(d,id,12,win.Changes { width: size.w as u16, height: size.h as u16 }) != 0 { return false }
+    var c: Canvas
+    if !target(d,id,size.w as i32,size.h as i32,t.scale,&c) { return false }
+    defer finish(&c)
+    var items = [group(1,"Personalization"),leaf(2,"Appearance",icons.Icon.Palette),
+        leaf(3,"Component styles",icons.Icon.Sliders),group(4,"Workspace"),
+        leaf(5,"Taskbar",icons.Icon.Panel),leaf(6,"Virtual desktops",icons.Icon.Workspaces),
+        leaf(7,"Shortcuts",icons.Icon.Keyboard),group(8,"Hardware"),
+        leaf(9,"Displays",icons.Icon.Display),leaf(10,"Interface size",icons.Icon.TypeSize),
+        group(11,"System"),leaf(12,"Default applications",icons.Icon.Applications),
+        leaf(13,"Accessibility",icons.Icon.Accessibility),leaf(14,"Files",9999)]
+    items[4].reason = "Panel unavailable"
+    items[5].checked = true
+    if rtl {
+        items[0].name = "التخصيص"
+        items[1].name = "المظهر"
+        items[2].name = "أنماط المكونات — Lopix 42"
+        items[3].name = "مساحة العمل"
+        items[4].name = "شريط المهام"
+        items[4].reason = "غير متاح"
+        items[5].name = "Benachrichtigungen für angeschlossene Bildschirme"
+    }
+    var a: Collection
+    var storage: ArenaRows
+    var s = InputState { scope: 1 }
+    if !build(&c,&t,v,area,compact,items[..],&storage,null,&a) { return false }
+    collection_select(&a,key(2))
+    if !light && percent == 100 && !capture(d,observer,id,&c,&t,&a,&s,"/output/rest.png") { return false }
+    if win.set_input_focus(d,id,1,0) != 0 || !collection_focus(&a,&s,1,false) ||
+        !press_key(d,observer,&a,&s,0xff54) || s.focus.object != 3 ||
+        !press_key(d,observer,&a,&s,0xff0d) || a.selected.object != 2 ||
+        !capture(d,observer,id,&c,&t,&a,&s,path) { return false }
+    if light || percent != 100 { return true }
+    var result: InputIntent
+    let y = collection_place(&a,1).device.y+10
+    if !pointer_event(d,observer,&a,&s,InputKind.Move,y,&result) ||
+        !pointer_event(d,observer,&a,&s,InputKind.Down,y,&result) ||
+        s.capture.object != 2 || !capture(d,observer,id,&c,&t,&a,&s,"/output/pressed.png") ||
+        !pointer_event(d,observer,&a,&s,InputKind.Move,y+38,&result) ||
+        describe_collection(&a,&s,key(2)).state.pressed ||
+        !capture(d,observer,id,&c,&t,&a,&s,"/output/outside.png") ||
+        !pointer_event(d,observer,&a,&s,InputKind.Move,y,&result) ||
+        !describe_collection(&a,&s,key(2)).state.pressed ||
+        !pointer_event(d,observer,&a,&s,InputKind.Up,y,&result) ||
+        collection_action(&a,&s,result).target.object != 2 { return false }
+    let queued = result
+    if !pointer_event(d,observer,&a,&s,InputKind.Down,y,&result) || s.capture.object != 2 { return false }
+    var replacement: Collection
+    var other: ArenaRows
+    for j in 1..13 { items[j] = items[j+1] }
+    if !build(&c,&t,v,area,compact,items[..13],&other,&a,&replacement) { return false }
+    reconcile_input(&s,replacement.nodes)
+    test_expect(!valid_key(s.capture) && !valid_key(replacement.selected) &&
+        collection_hit(&replacement,72,y).object == 3 &&
+        collection_action(&replacement,&s,queued).kind == IntentKind.None, "I01 current model retires capture and queued action")
+    if !capture(d,observer,id,&c,&t,&replacement,&s,"/output/removed.png") ||
+        !pointer_event(d,observer,&replacement,&s,InputKind.Up,y,&result) ||
+        result.kind != IntentKind.None || valid_key(s.capture) { return false }
+    let blocked = collection_place(&replacement,3).device.y+8
+    if !pointer_event(d,observer,&replacement,&s,InputKind.Move,blocked,&result) ||
+        !pointer_event(d,observer,&replacement,&s,InputKind.Down,blocked,&result) || valid_key(s.capture) ||
+        !pointer_event(d,observer,&replacement,&s,InputKind.Up,blocked,&result) ||
+        result.kind != IntentKind.None { return false }
+    return flat(d,observer,id,&c,&t,v,area)
+}
+
+fn live() -> bool {
+    var d: x.Display
+    if !x.connect(null,&d) { return false }
+    defer x.disconnect(&d)
+    let observer = XOpenDisplay(null)
+    if observer == null { return false }
+    defer XCloseDisplay(observer)
+    let id = x.window(&d,d.screen.root,0,0,224,460,d.screen.black,ev.POINTER | ev.KEYBOARD,false)
+    if id == 0 { return false }
+    defer x.destroy(&d,id)
+    if !x.map_window(&d,id) { return false }
+    return scene(&d,observer,id,100,false,false,false,"/output/graphite.png") &&
+        scene(&d,observer,id,100,true,true,false,"/output/silver.png") &&
+        scene(&d,observer,id,125,false,true,false,"/output/graphite125.png") &&
+        scene(&d,observer,id,125,true,false,false,"/output/silver125.png") &&
+        scene(&d,observer,id,150,true,true,true,"/output/rtl.png")
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
+    let scales = [75,100,125,150,200,400]
+    for scale in scales { test_expect(matrix(scale,false) && matrix(scale,true), "clip, scale and direction") }
+    test_expect(live(), "mapped XCB collection, XTEST and Xlib")
+    return test_finish()
+}

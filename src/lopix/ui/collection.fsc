@@ -1,0 +1,429 @@
+// A borrowed, preorder model. Keep row storage and strings alive for this
+// publication. A replacement publication uses separate storage until refresh.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.icons as icons
+import lopix.theme.index
+import lopix.theme.roles
+import lopix.theme.metrics
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.scroll
+import lopix.ui.state
+
+enum CollectionRole { ListItem, TreeItem, Group }
+struct CollectionItem {
+    key: ControlKey, name: *const u8, icon: i64, depth: i64,
+    group: bool, collapsed: bool, checked: bool, reason: *const u8,
+}
+struct CollectionRow {
+    item: CollectionItem, parent: i64, ordinal: i64, top: i64, height: i64,
+}
+struct Collection {
+    rows: []CollectionRow, nodes: []InputNode, order: []i64, count: i64,
+    scope: i64, tree: bool, entry: ControlKey, selected: ControlKey, anchor: ControlKey,
+    view: Viewport, area: Box, body: Box, metrics: NativeMetrics, scroll: ScrollView,
+    first: i64, end: i64,
+}
+struct CollectionSemantic {
+    key: ControlKey, parent: ControlKey, role: i64, name: *const u8, reason: *const u8,
+    state: InputSemantics, expanded: bool, showing: bool, clipped: bool, bounds: Box,
+}
+
+fn collection_window(a: *Collection, preferred: i64) {
+    var height = 0
+    if a.count > 0 {
+        let last = a.rows[a.order[a.count-1]]
+        height = last.top+last.height
+    }
+    a.body = a.area
+    var track = a.area
+    track.w = min_i64(a.area.w, a.metrics.inline_gap*2)
+    if !a.view.rtl { track.x += a.area.w-track.w }
+    a.scroll = arrange_scroll(a.view, track, height, preferred, a.metrics.min_target, false)
+    if a.scroll.enabled {
+        a.body.w -= track.w
+        if a.view.rtl { a.body.x += track.w }
+    }
+    // Binary search first intersection, then retain one overscan row each side.
+    var lo = 0
+    var hi = a.count
+    while lo < hi {
+        let mid = (lo+hi)/2
+        let r = a.rows[a.order[mid]]
+        if r.top+r.height <= a.scroll.offset { lo = mid+1 } else { hi = mid }
+    }
+    a.first = max_i64(0, lo-1)
+    while lo < a.count && a.rows[a.order[lo]].top < a.scroll.offset+a.area.h { lo += 1 }
+    a.end = min_i64(a.count, lo+1)
+}
+
+fn collection_entry(a: *Collection, key: ControlKey) {
+    let old = input_index(a.nodes, a.entry)
+    if old >= 0 { a.nodes[old].skip_tab = true }
+    var i = input_index(a.nodes, key)
+    while i >= 0 && (a.nodes[i].hidden || a.nodes[i].disabled) { i = a.rows[i].parent }
+    if i < 0 {
+        for j in 0..a.count {
+            let n = a.order[j]
+            if !a.nodes[n].disabled { i = n; break }
+        }
+    }
+    a.entry = ControlKey {}
+    if i >= 0 { a.entry = a.nodes[i].key; a.nodes[i].skip_tab = false }
+}
+
+fn collection_project(a: *Collection) {
+    a.count = 0
+    var top = 0
+    for i, &r in a.rows {
+        let p = r.parent
+        let hidden = p >= 0 && (a.nodes[p].hidden || a.rows[p].item.collapsed)
+        a.nodes[i] = InputNode { key: r.item.key, scope: a.scope, hidden: hidden,
+            disabled: r.item.reason != null, enter: true, skip_tab: true,
+            checked: r.item.checked, selected: same_key(a.selected, r.item.key) }
+        r.ordinal = -1
+        if hidden { continue }
+        r.ordinal = a.count
+        r.top = top
+        top += r.height
+        a.order[a.count] = i
+        a.count += 1
+    }
+    collection_entry(a, a.entry)
+    if input_index(a.nodes, a.selected) < 0 { a.selected = ControlKey {} }
+    let n = input_index(a.nodes, a.anchor)
+    if n < 0 || a.nodes[n].hidden || a.nodes[n].disabled { a.anchor = ControlKey {} }
+}
+
+fn collection_refresh(a: *Collection, old: *const Collection) {
+    var preferred = old.scroll.preferred
+    for j in old.first..old.end {
+        let r = old.rows[old.order[j]]
+        if r.top+r.height <= old.scroll.offset || r.top >= old.scroll.offset+old.scroll.page { continue }
+        let i = input_index(a.nodes, r.item.key)
+        if i < 0 || a.nodes[i].hidden { continue }
+        // Only project to ScrollItem after matching every key field.
+        let before = [ScrollItem { key: r.item.key.object, top: r.top, height: r.height }]
+        let after = [ScrollItem { key: a.nodes[i].key.object, top: a.rows[i].top, height: a.rows[i].height }]
+        preferred = scroll_anchor(old.scroll, before[..], after[..])
+        break
+    }
+    collection_window(a, preferred)
+}
+
+// Measure once on publication, never during motion or scrolling. The host
+// supplies a subslice of its traversal arena for nodes and reconciles the
+// complete arena after publication, including intermediate removals.
+fn arrange_collection(c: *const Canvas, t: *const Theme, v: Viewport, area: Box,
+    compact: bool, scope: i64, items: []const CollectionItem, rows: []CollectionRow,
+    nodes: []InputNode, order: []i64, old: *const Collection, out: *Collection) -> bool {
+    let n = items.len
+    let metrics = native_metrics(t, 0, compact)
+    if n > INPUT_LIMIT || rows.len < n || nodes.len < n || order.len < n ||
+        !valid_view(v) || !layout_box(area) || area.h == 0 || area.w < metrics.min_target ||
+        area.w > 2097151 || scope <= 0 { return false }
+    var a = Collection { view: v, area: area, rows: rows[..n], nodes: nodes[..n],
+        order: order[..n], scope: scope, metrics: metrics }
+    var parents: [16]i64
+    var total = 0
+    for i, item in items {
+        if !valid_key(item.key) || item.name == null || item.name[0] == 0 ||
+            (item.reason != null && item.reason[0] == 0) || item.depth < 0 || item.depth >= 16 ||
+            (!item.group && item.collapsed) || input_index(nodes[..i], item.key) >= 0 { return false }
+        var parent = -1
+        if item.depth > 0 {
+            if i == 0 || item.depth > items[i-1].depth+1 { return false }
+            parent = parents[item.depth-1]
+            if !items[parent].group { return false }
+        }
+        parents[item.depth] = i
+        if item.group { a.tree = true }
+        let opt = TextOptions { rtl: v.rtl }
+        let bold = measure_text(c, item.name, text_style(t, TypeRole.Emphasis), opt)
+        let regular = measure_text(c, item.name, text_style(t, TypeRole.Body), opt)
+        let line = max_i64(ascent_of(bold)+descent_of(bold), ascent_of(regular)+descent_of(regular))
+        var h = native_metrics(t, line, compact).list_pitch
+        if item.group { h += metrics.inline_gap }
+        if item.reason != null {
+            let note = measure_text(c, item.reason, text_style(t, TypeRole.Auxiliary), opt)
+            h += ascent_of(note)+descent_of(note)
+        }
+        total += h
+        rows[i] = CollectionRow { item: item, parent: parent, height: h }
+        if old != null && item.group {
+            let previous = input_index(old.nodes, item.key)
+            if previous >= 0 && old.rows[previous].item.group {
+                rows[i].item.collapsed = old.rows[previous].item.collapsed
+            }
+        }
+        nodes[i] = InputNode { key: item.key }
+    }
+    if !extent_ok(total) || area.y-total < -LAYOUT_LIMIT || area.y+total > LAYOUT_LIMIT { return false }
+    if old != null {
+        a.entry = old.entry
+        a.selected = old.selected
+        a.anchor = old.anchor
+    }
+    collection_project(&a)
+    if old != null { collection_refresh(&a, old) } else { collection_window(&a, 0) }
+    out[0] = a
+    return true
+}
+
+fn collection_place(a: *const Collection, i: i64) -> Placement {
+    if i < 0 || i >= a.rows.len || a.nodes[i].hidden { return Placement {} }
+    let r = a.rows[i]
+    var b = a.body
+    b.y += r.top-a.scroll.offset
+    b.h = r.height
+    var p = place_box(a.view, b)
+    p.device = intersect_device(p.device, snapped(a.body, a.view.percent))
+    return p
+}
+
+fn collection_hit(a: *const Collection, x: i64, y: i64) -> ControlKey {
+    for j in a.first..a.end {
+        let i = a.order[j]
+        if contains(collection_place(a, i).device, x, y) { return a.nodes[i].key }
+    }
+    return ControlKey {}
+}
+
+fn describe_collection(a: *const Collection, s: *const InputState, key: ControlKey) -> CollectionSemantic {
+    let i = input_index(a.nodes, key)
+    if i < 0 { return CollectionSemantic {} }
+    let row = a.rows[i]
+    let p = collection_place(a, i)
+    let full = snapped(p.logical, a.view.percent)
+    var result = CollectionSemantic { key: key, name: row.item.name, reason: row.item.reason,
+        state: describe_input(s, a.nodes, key), bounds: p.device, showing: p.device.h > 0,
+        clipped: p.device.w < full.w || p.device.h < full.h }
+    if row.parent >= 0 { result.parent = a.nodes[row.parent].key }
+    if a.tree { result.role = CollectionRole.TreeItem }
+    if row.item.group { result.role = CollectionRole.Group; result.expanded = !row.item.collapsed }
+    return result
+}
+
+fn collection_select(a: *Collection, key: ControlKey) -> bool {
+    let i = input_index(a.nodes, key)
+    if i < 0 && valid_key(key) { return false }
+    let old = input_index(a.nodes, a.selected)
+    if old >= 0 { a.nodes[old].selected = false }
+    a.selected = ControlKey {}
+    if i >= 0 { a.selected = key; a.nodes[i].selected = true }
+    return true
+}
+
+fn collection_reveal(a: *Collection, key: ControlKey) -> bool {
+    let i = input_index(a.nodes, key)
+    if i < 0 || a.nodes[i].hidden { return false }
+    let r = a.rows[i]
+    collection_window(a, scroll_reveal(a.scroll, r.top, r.height).preferred)
+    return true
+}
+
+// Call after dispatch_input transfers focus by Tab, pointer or scope return.
+fn collection_follow(a: *Collection, s: *const InputState, reveal: bool) {
+    if input_target(s, a.nodes, s.focus) < 0 { return }
+    collection_entry(a, s.focus)
+    if reveal { collection_reveal(a, s.focus) }
+}
+
+fn collection_focus(a: *Collection, s: *InputState, i: i64, extend: bool) -> bool {
+    if i < 0 || i >= a.nodes.len || a.nodes[i].hidden || a.nodes[i].disabled ||
+        s.scope != a.scope || valid_key(s.capture) { return false }
+    let previous = s.focus
+    if !focus_input(s, a.nodes, a.nodes[i].key) { return false }
+    if !extend { a.anchor = ControlKey {} }
+    else if !valid_key(a.anchor) {
+        a.anchor = previous
+        if input_target(s, a.nodes, previous) < 0 { a.anchor = s.focus }
+    }
+    collection_follow(a, s, true)
+    return true
+}
+
+fn collection_toggle(a: *Collection, s: *InputState, key: ControlKey) -> bool {
+    let i = input_target(s, a.nodes, key)
+    if i < 0 || !a.rows[i].item.group || valid_key(s.capture) { return false }
+    let focused = input_target(s, a.nodes, s.focus)
+    a.rows[i].item.collapsed = !a.rows[i].item.collapsed
+    collection_project(a)
+    collection_window(a, a.scroll.offset)
+    if focused >= 0 && a.nodes[focused].hidden { collection_focus(a, s, i, false) }
+    if same_key(s.focus, key) { collection_reveal(a, key) }
+    s.hover = ControlKey {}
+    return true
+}
+
+// The same reduction for pointer release, Enter and accessible invocation.
+// Selection changes only when the owner subsequently accepts navigation.
+fn collection_action(a: *Collection, s: *InputState, action: InputIntent) -> InputIntent {
+    if !current_input(s, a.nodes, action) || valid_key(s.capture) { return InputIntent {} }
+    if collection_toggle(a, s, action.target) { return InputIntent { handled: true } }
+    return action
+}
+
+// Handle only collection-specific KeyDowns. Tab, Enter, Escape, release,
+// pointer and accessibility events continue through ui.state.dispatch_input.
+fn collection_move(a: *Collection, s: *InputState, sym: u32, extend: bool) -> bool {
+    let i = input_target(s, a.nodes, s.focus)
+    if i < 0 || valid_key(s.capture) { return false }
+    let row = a.rows[i]
+    let j = row.ordinal
+    var at = j
+    var step = 1
+    match sym {
+        0xff50 => { at = 0 }
+        0xff57 => { at = a.count-1; step = -1 }
+        0xff52 => { at -= 1; step = -1 }
+        0xff54 => { at += 1 }
+        0xff55, 0xff56 => {
+            if sym == 0xff55 { step = -1 }
+            let target = row.top+step*a.scroll.page
+            while at+step >= 0 && at+step < a.count {
+                at += step
+                if (a.rows[a.order[at]].top-target)*step >= 0 { break }
+            }
+            while at != j && a.nodes[a.order[at]].disabled { at -= step }
+            if at == j { at += step }
+        }
+        0xff51, 0xff53 => {
+            if !a.tree { return false }
+            let expand = (sym == 0xff53) != a.view.rtl
+            if row.item.group && expand == row.item.collapsed {
+                return collection_toggle(a, s, row.item.key)
+            }
+            if !expand {
+                if row.parent >= 0 { collection_focus(a, s, row.parent, extend) }
+                return true
+            }
+            at += 1
+            while at < a.count && a.rows[a.order[at]].item.depth > row.item.depth {
+                if collection_focus(a, s, a.order[at], extend) { break }
+                at += 1
+            }
+            return true
+        }
+        _ => { return false }
+    }
+    while at >= 0 && at < a.count {
+        if collection_focus(a, s, a.order[at], extend) { break }
+        at += step
+    }
+    return true
+}
+
+fn collection_lower(ch: u8) -> u8 {
+    if ch >= 65 && ch <= 90 { return ch+32 }
+    return ch
+}
+
+// The input owner supplies the accumulated committed prefix. Start after
+// focus for a new query, include focus when extending an existing prefix.
+fn collection_type(a: *Collection, s: *InputState, prefix: []const u8, fresh: bool) -> bool {
+    let i = input_target(s, a.nodes, s.focus)
+    if i < 0 || valid_key(s.capture) || prefix.len == 0 || prefix.len > 256 { return false }
+    var start = a.rows[i].ordinal
+    if fresh { start += 1 }
+    for j in 0..a.count {
+        let n = a.order[(start+j)%a.count]
+        if a.nodes[n].disabled { continue }
+        let name = a.rows[n].item.name
+        var yes = true
+        for k, ch in prefix {
+            if name[k] == 0 || collection_lower(name[k]) != collection_lower(ch) { yes = false; break }
+        }
+        if yes { return collection_focus(a, s, n, false) }
+    }
+    return false
+}
+
+fn collection_symbol(c: *const Canvas, v: Viewport, b: Box, offset: i64, size: i64, id: i64, ink: u32) {
+    let p = leading_part(v, b, offset, b.y+(b.h-size)/2, size, size).logical
+    icons.paint_icon(c, id, icons.measure_icon(p.x, p.y, size, v.percent), ink, v.rtl)
+}
+
+fn collection_label(c: *const Canvas, b: Box, rtl: bool, name: *const u8, style: TextStyle, ink: u32) {
+    if b.w <= 0 { return }
+    let opt = TextOptions { width: b.w, rtl: rtl }
+    let r = measure_text(c, name, style, opt)
+    let baseline = b.y+(b.h+ascent_of(r)-descent_of(r))/2
+    paint_text(c, b, b.x, baseline, name, style, opt, ink)
+}
+
+fn paint_collection_row(c: *const Canvas, t: *const Theme, a: *const Collection,
+                        s: *const InputState, i: i64) {
+    let p = collection_place(a, i)
+    if p.device.h == 0 { return }
+    let item = a.rows[i].item
+    // Uniqueness was checked on publication. Painting visits only the window.
+    let state = describe_input(s, a.nodes[i..i+1], item.key)
+    let m = a.metrics
+    let v = a.view
+    let b = p.logical
+    device_clip(c, p.device, v.percent)
+    defer restore(c)
+    var bg = t.face
+    var ink = t.ink
+    var symbol = item.icon
+    var role = TypeRole.Body
+    if item.group {
+        ink = t.sub
+        role = TypeRole.Emphasis
+        symbol = icons.Icon.Dropdown
+        if item.collapsed { symbol = icons.Icon.Disclosure }
+    }
+    if state.hovered { bg = t.hover }
+    if state.selected { bg = t.selection; ink = t.on_selection; role = TypeRole.Emphasis }
+    if state.pressed { bg = t.deep }
+    if !state.enabled { ink = t.disabled_ink }
+    if state.selected || state.hovered || state.pressed { clear(c, bg) }
+    let full = snapped(b, v.percent)
+    if state.focused {
+        let w = max_i64(1, snap_edge(m.focus, v.percent))
+        let ring = indicator_ink(bg, t.focus)
+        device_fill(c, Box { x: full.x, y: full.y, w: full.w, h: w }, v.percent, ring)
+        device_fill(c, Box { x: full.x, y: full.y+full.h-w, w: full.w, h: w }, v.percent, ring)
+        device_fill(c, Box { x: full.x, y: full.y, w: w, h: full.h }, v.percent, ring)
+        device_fill(c, Box { x: full.x+full.w-w, y: full.y, w: w, h: full.h }, v.percent, ring)
+    }
+    if state.selected {
+        var gap = 0
+        if state.focused { gap = m.focus+m.divider }
+        let marker = leading_part(v, b, gap, b.y+gap, m.mark_gap, b.h-2*gap)
+        device_fill(c, marker.device, v.percent, indicator_ink(bg, t.action))
+    }
+    let offset = m.inline_gap+item.depth*m.inline_gap
+    var end = m.inline_gap
+    if state.checked {
+        end += m.mark
+        collection_symbol(c, v, b, b.w-end, m.mark, icons.Icon.Check, indicator_ink(bg, t.ink))
+        end += m.mark_gap
+    }
+    var icon_ink = t.sub
+    if state.selected { icon_ink = t.action }
+    if !state.enabled { icon_ink = t.disabled_ink }
+    collection_symbol(c, v, b, offset, m.category_icon, symbol, indicator_ink(bg, icon_ink))
+    let start = offset+m.category_icon+m.inline_gap
+    if b.w <= start+end { return }
+    var text = leading_part(v, b, start, b.y, b.w-start-end, b.h).logical
+    if item.reason != null {
+        let style = text_style(t, TypeRole.Auxiliary)
+        let note = measure_text(c, item.reason, style, TextOptions { rtl: v.rtl })
+        let h = ascent_of(note)+descent_of(note)
+        text.h -= h
+        var detail = text
+        detail.y += text.h-3
+        detail.h = h
+        collection_label(c, detail, v.rtl, item.reason, style, readable_ink(bg, t.sub))
+    }
+    collection_label(c, text, v.rtl, item.name, text_style(t, role), readable_ink(bg, ink))
+}
+
+fn paint_collection(c: *const Canvas, t: *const Theme, a: *const Collection, s: *const InputState) {
+    for j in a.first..a.end { paint_collection_row(c, t, a, s, a.order[j]) }
+    if a.scroll.enabled { paint_scroll(c, t, a.scroll, false) }
+}
