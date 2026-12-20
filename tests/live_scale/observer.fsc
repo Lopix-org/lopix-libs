@@ -1,0 +1,217 @@
+// This process only uses Xlib and libatspi. The panel supplies the device
+// box used for each hit test, never a screen origin or accessible object.
+import keyed_access.reader
+import read_bounds as native
+import read_sheet as sheet
+import live_scale.sync
+import std.env
+import std.io
+import std.mem
+import std.fs
+import std.os
+
+extern "libX11.so.6" fn XGrabPointer(d: *void,w: u64,owner: i32,mask: u32,pm: i32,km: i32,confine: u64,cursor: u64,time: u64) -> i32
+extern "libX11.so.6" fn XGrabKeyboard(d: *void,w: u64,owner: i32,pm: i32,km: i32,time: u64) -> i32
+extern "libX11.so.6" fn XUngrabPointer(d: *void,time: u64) -> i32
+extern "libX11.so.6" fn XUngrabKeyboard(d: *void,time: u64) -> i32
+
+const EXPANDED = "object:state-changed:expanded"
+const SELECTED = "object:state-changed:selected"
+struct Watch { obj: *void, moved: i64, focus: i64, blur: i64, open: i64, close: i64, selected: i64 }
+var seen: Watch
+var retired: *void
+var pages: *void
+var expansions: i64
+var collapses: i64
+fn observe(e: *Event,data: *void) {
+    defer g_boxed_free(atspi_event_get_type(),e)
+    if pages != null && e.source == pages && str_equal(e.kind,EXPANDED) {
+        if e.detail == 1 { expansions += 1 } else { collapses += 1 }
+    }
+    if e.source != seen.obj { return }
+    if str_equal(e.kind,native.BOUNDS) { seen.moved += 1 }
+    if str_equal(e.kind,SELECTED) { seen.selected += 1 }
+    if str_equal(e.kind,FOCUS) {
+        if e.detail == 1 { seen.focus += 1 } else { seen.blur += 1 }
+    }
+    if str_equal(e.kind,EXPANDED) {
+        if e.detail == 1 { seen.open += 1 } else { seen.close += 1 }
+    }
+}
+fn grabs(d: *void,held: bool) -> bool {
+    let root = native.XDefaultRootWindow(d)
+    let p = XGrabPointer(d,root,0,12,1,1,0,0,0)
+    let k = XGrabKeyboard(d,root,0,1,1,0)
+    if p == 0 { XUngrabPointer(d,0) }
+    if k == 0 { XUngrabKeyboard(d,0) }
+    native.XSync(d,0)
+    if held { return p == 1 && k == 1 }
+    return p == 0 && k == 0
+}
+fn continuous(o: *void,body: Rect,edge: *i32) -> bool {
+    var b: Rect
+    if !native.read_box(o,0,&b) { return false }
+    if b.height == 0 { return !state(o,25) }
+    if !state(o,25) || b.x != body.x || b.width != body.width || b.y != *edge || b.height < 0 { return false }
+    *edge += b.height
+    return true
+}
+fn list_item(frame: *void) -> *void {
+    let tree = sheet.find(frame,65,"Pages")
+    if tree == null { return null }
+    defer g_object_unref(tree)
+    var body: Rect
+    if !native.read_box(tree,0,&body) || !count(tree,15) { return null }
+    var edge = body.y
+    for i in 0..15 {
+        let parent = atspi_accessible_get_child_at_index(tree,i as i32,null)
+        if parent == null { return null }
+        defer g_object_unref(parent)
+        if !continuous(parent,body,&edge) { return null }
+        for j in 0..3 {
+            let child = atspi_accessible_get_child_at_index(parent,j as i32,null)
+            if child == null { return null }
+            defer g_object_unref(child)
+            if !continuous(child,body,&edge) { return null }
+        }
+    }
+    if edge != body.y+body.height { return null }
+    let group = sheet.find(tree,91,"Archive")
+    if group == null { return null }
+    defer g_object_unref(group)
+    return sheet.find(group,91,"Index")
+}
+fn matches(o: *void,f: Rect,s: Step) -> bool {
+    return s.w > 0 && s.h > 0 && bounds(o,f.x+s.x as i32,f.y+s.y as i32,s.w as i32,s.h as i32) && state(o,25)
+}
+fn popup(d: *void,c: *void,f: Rect,s: Step) -> bool {
+    let list = sheet.find(c,98,"Color scheme")
+    if list == null { return false }
+    defer g_object_unref(list)
+    var a: Rect
+    var b: Rect
+    if !native.native(d,s.popup as u64,&b) || !native.read_box(c,0,&a) ||
+        !bounds(list,b.x,b.y,b.width,b.height) || !native.relative(list,2,b,a) ||
+        b.x < f.x || b.x+b.width > f.x+f.width || b.y < f.y || b.y+b.height > f.y+f.height ||
+        (b.y != a.y+a.height && b.y+b.height != a.y) || b.width < a.width ||
+        (b.x != a.x && b.x+b.width != f.x+f.width) { return false }
+    var edge = b.y
+    for i in 0..3 {
+        let item = atspi_accessible_get_child_at_index(list,i as i32,null)
+        if item == null { return false }
+        defer g_object_unref(item)
+        var r: Rect
+        if !under(item,list,i as i32) || !native.read_box(item,0,&r) || !native.relative(item,2,r,b) ||
+            r.x <= b.x || r.x+r.width >= b.x+b.width || r.height <= 0 || r.y < edge ||
+            (i > 0 && r.y != edge) || r.y+r.height >= b.y+b.height || state(item,12) != (i == 0) { return false }
+        edge = r.y+r.height
+        if i == 2 {
+            if !matches(item,f,s) || !named(item,"Silver") { return false }
+            if retired != null {
+                if atspi_action_do_action(retired,0,null) != 0 { return false }
+                g_object_unref(retired)
+            }
+            retired = atspi_accessible_get_action_iface(item)
+            if retired == null { return false }
+        }
+    }
+    return true
+}
+// Combo names may include the chosen value. Identify the control by
+// role under the frame and keep its object across reflow.
+fn combo(frame: *void) -> *void {
+    for i in 0..atspi_accessible_get_child_count(frame,null) as i64 {
+        let o = atspi_accessible_get_child_at_index(frame,i as i32,null)
+        if o == null { continue }
+        if atspi_accessible_get_role(o,null) == 11 { return o }
+        g_object_unref(o)
+    }
+    return null
+}
+fn inspect(d: *void,frame: *void,s: Step,previous: Phase) -> i64 {
+    var f: Rect
+    var id: u64
+    var revert: i32
+    native.XGetInputFocus(d,&id,&revert)
+    if id != s.window as u64 || !native.native(d,id,&f) || !bounds(frame,f.x,f.y,f.width,f.height) { return 10 }
+    let tree = s.phase == Phase.Tree || s.phase == Phase.Pages
+    var o: *void
+    if tree { o = list_item(frame) } else { o = combo(frame) }
+    if o == null { return 11 }
+    defer { if seen.obj != null { g_object_unref(seen.obj) }; seen = Watch { obj:o } }
+    if s.phase != Phase.Open && !matches(o,f,s) { return 12 }
+    // The synchronous component request fences earlier signals from this
+    // application. Dispatch the queued notifications before counting them.
+    while g_main_context_iteration(null,0) != 0 {}
+    let phases = ["Tree","Pages","Anchor","Open","Closed","Signed"]
+    io_print(phases[s.phase as i64])
+    io_print(" bounds/focus/blur/expand/collapse/select")
+    for n in [seen.moved,seen.focus,seen.blur,seen.open,seen.close,seen.selected] { io_print(" "); io_print_i64(n) }
+    io_println("")
+    if tree {
+        if !state(o,12) || !state(o,23) { return 13 }
+        if s.phase == Phase.Tree && previous == Phase.Tree && (seen.obj != o || seen.moved != 1 ||
+            seen.focus != 0 || seen.blur != 0 || seen.selected != 0) { return 14 }
+    }
+    if s.phase == Phase.Pages {
+        if pages == null { pages = sheet.find(frame,129,"Pages") }
+        if pages == null || !state(pages,10) { return 23 }
+        if previous == Phase.Pages && (expansions != 1 || collapses != 1 || seen.obj == o) { return 24 }
+        expansions = 0
+        collapses = 0
+    }
+    if s.phase == Phase.Anchor && !state(o,12) { return 22 }
+    if s.phase == Phase.Open {
+        if seen.obj != o || seen.open != 1 || seen.close != 0 || seen.blur != 1 || seen.focus != 0 || seen.moved != 0 || state(o,12) || !state(o,10) || !grabs(d,true) { return 15 }
+        if !popup(d,o,f,s) { return 16 }
+    }
+    if s.phase == Phase.Closed {
+        if seen.obj != o || seen.moved != 1 || seen.close != 1 || seen.open != 0 || seen.focus != 1 ||
+            seen.blur != 0 || !state(o,12) || state(o,10) || !count(o,0) { return 17 }
+        if retired == null || atspi_action_do_action(retired,0,null) != 0 || !grabs(d,false) { return 18 }
+    }
+    if s.phase == Phase.Signed && (f.x != -37 || f.y != -180 || f.y+s.y as i32 >= 0 ||
+        (previous == Phase.Signed && (seen.obj != o || seen.moved != 1))) { return 19 }
+    return 0
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("AT_SPI_BUS_ADDRESS") || atspi_init() != 0 { return 1 }
+    defer atspi_exit()
+    defer { if pages != null { g_object_unref(pages) } }
+    defer { if seen.obj != null { g_object_unref(seen.obj) }; if retired != null { g_object_unref(retired) } }
+    let d = native.XOpenDisplay(null)
+    if d == null { return 2 }
+    defer native.XCloseDisplay(d)
+    let desktop = atspi_get_desktop(0)
+    if desktop == null { return 3 }
+    defer g_object_unref(desktop)
+    let listener = atspi_event_listener_new(observe,null,null)
+    if listener == null { return 4 }
+    defer g_object_unref(listener)
+    let names = [FOCUS,EXPANDED,SELECTED,native.BOUNDS]
+    for name in names { if atspi_event_listener_register(listener,name,null) == 0 { return 5 } }
+    defer { for name in names { atspi_event_listener_deregister(listener,name,null) } }
+    io_print("R")
+    if native.dup2(2,1) < 0 || !count(desktop,1) { return 6 }
+    let app = atspi_accessible_get_child_at_index(desktop,0,null)
+    if app == null { return 7 }
+    defer g_object_unref(app)
+    let frame = atspi_accessible_get_child_at_index(app,0,null)
+    if frame == null { return 8 }
+    defer g_object_unref(frame)
+    var previous = Phase.Done
+    while true {
+        let end = os_clock_ns()+5000000000
+        while !fs_exists(READY) { tick(); if os_clock_ns() > end { return 9 } }
+        var s: Step
+        if !read_step(&s) { return 20 }
+        if s.phase != Phase.Done {
+            let rc = inspect(d,frame,s,previous)
+            if rc != 0 { return rc }
+        }
+        if fs_unlink(READY) != 0 { return 21 }
+        if s.phase == Phase.Done { break }
+        previous = s.phase
+    }
+    return 0
+}

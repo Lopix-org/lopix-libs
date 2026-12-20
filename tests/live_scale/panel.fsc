@@ -1,0 +1,263 @@
+import lopix.ui.control
+import wide as app
+import driver as xt
+import live_scale.sync
+import sheet.model
+import gallery_runner.frame as frame
+import lopix.ui.state
+import lopix.ui.collection
+import lopix.ui.layout
+import lopix.draw.canvas
+import lopix.x11.windows as win
+import lopix.x11.core as x
+import lopix.x11.selection as sel
+import lopix.x11.keyboard as kb
+import std.testing
+import std.io
+import std.env
+import std.os
+import std.fs
+import std.math
+
+extern "libX11.so.6" fn XMoveWindow(d: *void,w: u64,x: i32,y: i32) -> i32
+
+fn check(phase: Phase,b: Box) -> bool {
+    let s = Step { phase:phase,window:app.id,popup:app.child_id,x:b.x,y:b.y,w:b.w,h:b.h }
+    if !send_step(&s) { return false }
+    let end = os_clock_ns()+4000000000
+    while fs_exists(READY) {
+        if !app.online || !app.turn(false) || os_clock_ns() > end { return false }
+        os_sleep_ms(1)
+    }
+    return true
+}
+fn configure(scale: i64,silver: bool,large: bool) -> bool {
+    app.appearance.scale = scale
+    app.appearance.large_text = large
+    app.appearance.high_contrast = large
+    app.appearance.light = silver
+    app.book.light = silver
+    app.book.compact = silver
+    if !app.resize(app.client.w,app.client.h) { return false }
+    xt.pump()
+    return app.viewport.percent == scale && app.mapped && app.active && app.online
+}
+fn row(i: i64) -> Box { return collection_place(&app.f.pages.tree,i).device }
+fn anchor() -> Box { return app.f.combo.box.device }
+fn option(i: i64) -> Box {
+    var b = collection_place(&app.list.list,i).device
+    b.x += app.area.x-app.client.x
+    b.y += app.area.y-app.client.y
+    return b
+}
+fn inspect_rows(im: *frame.ImageHeader,a: *const Collection,dx: i64,dy: i64) -> bool {
+    let body = snapped(a.body,a.view.percent)
+    var edge = body.y
+    var complete = 0
+    for j in 0..a.count {
+        let p = collection_place(a,a.order[j])
+        let b = p.device
+        if b.h == 0 { continue }
+        if b.y != edge || b.x != body.x || b.w != body.w || b.x+dx < 0 || b.y+dy < 0 ||
+            b.x+dx+b.w > im.w as i64 || b.y+dy+b.h > im.h as i64 { return false }
+        edge += b.h
+        let full = snapped(p.logical,a.view.percent)
+        if b.h != full.h {
+            if b.y != body.y && edge != body.y+body.h { return false }
+            continue
+        }
+        // Sample the label band beyond the disclosure/icon, excluding
+        // focus outlines. Ink must have air above and below on full rows.
+        let margin = snap_edge(3,a.view.percent)
+        let start = snap_edge(46,a.view.percent)
+        var first = b.h
+        var last = -1
+        for y in margin..(b.h-margin) {
+            let bg = xt.rgb(im,dx+b.x+b.w-margin-1,dy+b.y+y)
+            for col in start..(b.w-margin) {
+                if xt.rgb(im,dx+b.x+col,dy+b.y+y) != bg {
+                    first = min_i64(first,y)
+                    last = y
+                    break
+                }
+            }
+        }
+        if last-first < 4 || first == margin || last == b.h-margin-1 {
+            io_print("label band "); io_print_i64(j); io_print(" "); io_print_i64(first)
+            io_print(".."); io_print_i64(last); io_print("/"); io_print_i64(b.h); io_println("")
+            return false
+        }
+        complete += 1
+    }
+    let tail = a.rows[a.order[a.count-1]]
+    return complete >= 2 && edge == min_i64(body.y+body.h,snap_edge(a.body.y+tail.top+tail.height-a.scroll.offset,a.view.percent))
+}
+fn capture(path: *const u8,tree: bool) -> u64 {
+    io_println(path)
+    let ids = [app.id,app.child_id]
+    var n = 1
+    if app.child_id != 0 { n = 2 }
+    let im = frame.wait_opaque(&app.display,xt.d,ids[..n],path)
+    if im == null { return 0 }
+    defer frame.XDestroyImage(im)
+    if tree { test_expect(inspect_rows(im,&app.f.pages.tree,0,0),"tree rows and glyphs") }
+    if n == 2 {
+        test_expect(inspect_rows(im,&app.list.list,app.area.x,app.area.y),"popup rows and glyphs")
+    }
+    let img = xt.cairo_image_surface_create_for_data(im.data,1,im.w,im.h,im.stride)
+    if img == null { return 0 }
+    defer cairo_surface_destroy(img)
+    if cairo_surface_write_to_png(img,path) != 0 { return 0 }
+    var hash = 14695981039346656037u64
+    for y in 0..im.h as i64 {
+        for col in 0..im.w as i64 { hash = (hash ^ xt.rgb(im,col,y) as u64)*1099511628211u64 }
+    }
+    return hash
+}
+
+fn last_page() -> bool {
+    let a = &app.f.pages.tree
+    if a.count != 60 || !same_key(app.input.focus,app.catalog[59].key) ||
+        !same_key(a.selected,app.input.focus) || a.scroll.offset <= 0 || a.scroll.offset != a.scroll.limit { return false }
+    var phase = Phase.Tree
+    if app.f.split.collapsed { phase = Phase.Pages }
+    return check(phase,row(59))
+}
+fn navigate() {
+    xt.ctrl('f')
+    xt.tap(0xff54)
+    xt.tap(0xff57)
+}
+fn reflow_tree(small: bool,scale: i64,large: bool) -> bool {
+    let prior = app.f.pages.tree.scroll.offset
+    let preferred = app.f.pages.tree.scroll.preferred
+    if !configure(scale,small,large) { return false }
+    if small {
+        if app.layer != app.Layer.Base || app.input.focus.name != SheetPart.Scheme { return false }
+        xt.ctrl('f')
+        let a = &app.f.pages.tree
+        io_print("Pages prior/preferred/saved/actual/limit/selected")
+        for n in [prior,preferred,app.tree_offset,a.scroll.offset,a.scroll.limit,a.selected.object] { io_print(" "); io_print_i64(n) }
+        io_println("")
+        test_expect(app.layer == app.Layer.Pages && a.scroll.preferred == preferred && a.scroll.offset == min_i64(preferred,a.scroll.limit) &&
+            same_key(a.selected,app.catalog[59].key),"Pages retains scroll before traversal")
+        xt.tap(0xff54)
+    }
+    return last_page()
+}
+fn tree_cycle(small: bool,scale: i64,paths: []const *const u8) -> bool {
+    if small { xt.resize(620,480) } else { xt.resize(1100,600) }
+    if !configure(100,small,false) { return false }
+    xt.point(Box { x:560,y:2,w:1,h:1 })
+    navigate()
+    if app.current != 59 { xt.tap(0xff0d); navigate() }
+    if !last_page() { return false }
+    let old = row(59)
+    let before = capture(paths[0],true)
+    if !reflow_tree(small,scale,false) { return false }
+    let scaled = capture(paths[3],true)
+    if !reflow_tree(small,scale,true) { return false }
+    let fresh = row(59)
+    let during = capture(paths[1],true)
+    test_expect(scaled != 0 && scaled != before && scaled != during && app.theme.text_size >= 18,"independent scale and text change")
+    let target = Box { x:40,y:old.y-1,w:1,h:1 }
+    xt.point(target)
+    test_expect(same_key(app.input.hover,app.catalog[59].key),"enlarged row accepts upper edge")
+    xt.point(Box { x:560,y:2,w:1,h:1 })
+    if !reflow_tree(small,100,false) { return false }
+    let after = capture(paths[2],true)
+    test_expect(before != 0 && during != 0 && before != during && before == after,"tree RGB round trip")
+    test_expect(fresh.h > old.h && row(59).y == old.y,"row growth and return")
+    // The enlarged last row's upper edge is now in its predecessor.
+    test_expect(target.y >= fresh.y && target.y >= row(58).y,"old-only edge")
+    xt.click(target)
+    test_expect(app.current == 58,"old row misses, new predecessor invoked")
+    if app.layer == app.Layer.Pages { xt.tap(0xff1b) }
+    return true
+}
+fn opened(path: *const u8,hit: Box) -> u64 {
+    xt.click(hit)
+    if app.layer != app.Layer.Combo || app.child_id == 0 { return 0 }
+    xt.point(Box { x:560,y:2,w:1,h:1 })
+    if !check(Phase.Open,option(2)) { return 0 }
+    return capture(path,false)
+}
+fn reflow(scale: i64,small: bool,large: bool,path: *const u8) -> bool {
+    // A genuine in-flight option press. Releasing over the new anchor
+    // must finish draining without opening or selecting anything.
+    xt.point(option(2))
+    xt.button(1,1)
+    if !valid_key(app.input.capture) || !configure(scale,small,large) { return false }
+    test_expect(app.stack.draining && app.child_id == 0 && app.stack.count == 0,"held press drains after dismissal")
+    xt.point(anchor())
+    xt.button(1,0)
+    if app.layer != app.Layer.Base || app.child_id != 0 || app.stack.draining || valid_key(app.input.capture) ||
+        app.input.focus.name != SheetPart.Scheme || app.book.dirty || app.book.scheme != 0 ||
+        !check(Phase.Closed,anchor()) { return false }
+    return capture(path,false) != 0
+}
+fn combo_cycle(small: bool,scale: i64,paths: []const *const u8) -> bool {
+    if app.input.focus.name != SheetPart.Scheme || !check(Phase.Anchor,anchor()) { return false }
+    let old = anchor()
+    let before = opened(paths[0],old)
+    if before == 0 || !reflow(scale,small,false,paths[5]) { return false }
+    let scaled = opened(paths[6],anchor())
+    if scaled == 0 || !reflow(scale,small,true,paths[1]) { return false }
+    let fresh = anchor()
+    var miss = Box { x:fresh.x+fresh.w-2,y:fresh.y+fresh.h-2,w:1,h:1 }
+    if contains(old,miss.x,miss.y) { miss.x = fresh.x+2 }
+    test_expect(!contains(old,miss.x,miss.y),"disjoint former combo hit")
+    let during = opened(paths[2],miss)
+    if during == 0 || !reflow(100,small,false,paths[3]) { return false }
+    let after = opened(paths[4],anchor())
+    test_expect(after == before && during != before && scaled != during && scaled != before,"popup RGB round trip")
+    xt.tap(0xff1b)
+    xt.click(miss)
+    test_expect(app.layer == app.Layer.Base && app.book.scheme == 0,"former anchor misses")
+    xt.click(anchor())
+    if app.layer != app.Layer.Combo { return false }
+    xt.click(option(2))
+    test_expect(app.layer == app.Layer.Base && app.book.scheme == 2,"fresh popup hit")
+    xt.click(xt.command(SheetPart.Reset))
+    return !app.book.dirty && app.book.scheme == 0
+}
+fn exercise() -> bool {
+    for i in 12..60 {
+        app.catalog[i] = app.catalog[i%4]
+        app.catalog[i].key.object = i+1
+        app.saved[i] = app.saved[1]
+    }
+    app.catalog[56].name = "Archive"
+    app.catalog[58].name = "Journal"
+    app.catalog[59].name = "Index"
+    let tree = ["/output/tree.png","/output/tree125.png","/output/tree-return.png","/output/tree-scale.png"]
+    let pages = ["/output/pages.png","/output/pages150.png","/output/pages-return.png","/output/pages-scale.png"]
+    let combo = ["/output/combo.png","/output/closed125.png","/output/combo125.png","/output/closed.png","/output/combo-return.png",
+        "/output/closed-scale.png","/output/combo-scale.png"]
+    let compact = ["/output/silver.png","/output/shut150.png","/output/silver150.png","/output/shut.png","/output/silver-return.png",
+        "/output/shut-scale.png","/output/silver-scale.png"]
+    if !tree_cycle(false,125,tree[..]) || !combo_cycle(false,125,combo[..]) ||
+        !tree_cycle(true,150,pages[..]) || !combo_cycle(true,150,compact[..]) { return false }
+    XMoveWindow(xt.d,app.id as u64,-37,-180)
+    xt.pump()
+    if !check(Phase.Signed,anchor()) || !configure(150,true,true) || !check(Phase.Signed,anchor()) { return false }
+    return check(Phase.Done,Box {})
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") || !x.connect(null,&app.display) { return 1 }
+    defer x.disconnect(&app.display)
+    if !sel.open_exchange(&app.exchange,&app.display) { return 2 }
+    defer sel.close_exchange(&app.exchange)
+    if !kb.open(&app.display,"en_US.UTF-8",&app.keymap) { return 3 }
+    defer kb.close(&app.keymap)
+    defer app.stop()
+    if !app.start() || !app.online || win.set_input_focus(&app.display,app.id,1,0) != 0 { return 4 }
+    xt.d = xt.XOpenDisplay(null)
+    if xt.d == null { return 5 }
+    defer xt.XCloseDisplay(xt.d)
+    xt.pump()
+    if !exercise() { io_eprintln("Mapped interaction failed"); return 7 }
+    while app.online { if !app.turn(true) || app.done { return 6 } }
+    return test_finish()
+}
