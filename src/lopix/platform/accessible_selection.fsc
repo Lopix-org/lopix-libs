@@ -1,0 +1,71 @@
+// One job per bridge. Borrow the display exchange, never retain the target.
+// The private Transfer reserves only our own incoming serial on that exchange.
+import lopix.access.text as tx
+import lopix.platform.field_selection as field
+import lopix.x11.selection as clip
+import lopix.x11.core
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+import lopix.ui.edit
+import lopix.ui.state
+import lopix.ui.fields
+import std.mem
+import std.os
+
+struct Job {
+    clock: u32, time: u32, saved: field.Snapshot, incoming: field.Transfer,
+}
+fn cancel(x: *clip.Exchange, job: *Job) {
+    if job.clock != 0 { destroy(x.display,job.clock) }
+    field.cancel(x,&job.incoming)
+    *job = Job {}
+}
+// Feed alongside clip.dispatch, even when no native input is pending.
+fn event(x: *clip.Exchange, job: *Job, e: *const ev.Event) {
+    if job.clock != 0 && e.kind == 28 && !e.synthetic && e.window == job.clock &&
+        e.atom == x.key && e.state == 0 && job.time == 0 { job.time = e.time }
+}
+fn reconcile(x: *clip.Exchange, job: *Job, t: field.Target) {
+    if job.clock != 0 && (valid_key(t.input.capture) || !field.unchanged(t,&job.saved)) { cancel(x,job) }
+}
+fn begin(x: *clip.Exchange, job: *Job, t: field.Target, r: *const tx.ClipboardRequest) -> tx.ClipboardResult {
+    let d = x.display
+    if d == null || job.clock != 0 || !field.focused(t) || valid_key(t.input.capture) ||
+        !same_key(t.frame.spec.key,r.key) { return tx.ClipboardResult.Failed }
+    var saved = field.snapshot(t)
+    saved.line = r.edit.expected
+    if !field.same_selection(t,&saved) { return tx.ClipboardResult.Failed }
+    let id = window(d,d.screen.root,0,0,1,1,0,ev.PROPERTY,true)
+    if id == 0 { return tx.ClipboardResult.Failed }
+    if !prop.put8(d,id,x.key,x.utf8,"t"[..]) { destroy(d,id); return tx.ClipboardResult.Failed }
+    job.clock = id
+    job.saved = saved
+    return tx.ClipboardResult.Pending
+}
+fn poll(x: *clip.Exchange, job: *Job, t: field.Target, r: *const tx.ClipboardRequest, out: *EditText) -> tx.ClipboardResult {
+    reconcile(x,job,t)
+    if job.clock == 0 { return tx.ClipboardResult.Failed }
+    if job.time == 0 { return tx.ClipboardResult.Pending }
+    let name = x.clipboard.atom
+    if r.action != tx.ClipboardAction.Paste {
+        let line = &job.saved.line
+        if !clip.copy_text(x,name,job.time,line.text.bytes[r.edit.start..r.edit.end_byte]) {
+            return tx.ClipboardResult.Failed
+        }
+        return tx.ClipboardResult.Ready
+    }
+    let tr = &job.incoming
+    if tr.serial == 0 {
+        let started = field.start(x,tr,t,name,r.edit.start,job.time,os_clock_ns()/1000000)
+        if started.action != FieldAction.Paste { return tx.ClipboardResult.Failed }
+    }
+    var bytes: []const u8
+    let status = clip.result(x,name,tr.serial,&bytes)
+    if status == clip.Paste.Pending { return tx.ClipboardResult.Pending }
+    if status != clip.Paste.Ready || bytes.len <= 0 || bytes.len > EDIT_LIMIT-job.saved.line.text.len {
+        return tx.ClipboardResult.Failed
+    }
+    mem_copy_bytes(&out.bytes,bytes.ptr,bytes.len)
+    out.len = bytes.len
+    return tx.ClipboardResult.Ready
+}

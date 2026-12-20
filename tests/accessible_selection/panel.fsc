@@ -1,0 +1,126 @@
+import lopix.access.bridge as at
+import lopix.access.text as tx
+import lopix.platform.accessible_selection as ax
+import lopix.platform.field_selection as field
+import lopix.ui.edit
+import lopix.ui.fields
+import lopix.ui.state
+import lopix.draw.canvas
+import lopix.x11.core
+import lopix.x11.events as ev
+import lopix.x11.selection as clip
+import std.env
+import std.os
+import std.mem
+
+var x: clip.Exchange
+var job: ax.Job
+var b: at.Bridge
+var input: InputState
+var nodes: [3]InputNode
+var frame: FieldFrame
+var editor: FieldState
+var step: i64
+var accepted: i64
+var interrupted: i64
+var epoch: i64 = 1
+const SAMPLE = "Aé界🙂é"
+
+fn target() -> field.Target {
+    frame.spec.key = nodes[0].key
+    return field.Target { frame: &frame, state: &editor, input: &input, nodes: nodes[..], generation: epoch }
+}
+fn refresh() -> bool {
+    ax.reconcile(&x,&job,target())
+    for i, node in nodes {
+        var p = at.Publication { key: node.key, role: at.NativeRole.Entry, name: "Search settings",
+            device: Box { x: 20, y: 30+i*35, w: 200, h: 30 }, state: describe_input(&input,nodes[..],node.key) }
+        if i == 2 {
+            p.role = at.NativeRole.Command
+            p.name = "Next"
+            if !at.publish_key(&b,p) { return false }
+        } else {
+            if i == 1 { p.name = "Unavailable"; p.reason = "Offline" }
+            if !at.publish_entry(&b,p,&editor.edit,mutate) { return false }
+        }
+    }
+    return true
+}
+fn mutate(ctx: *void, key: ControlKey, r: *const tx.TextRequest) -> bool {
+    if input_target(&input,nodes[..],key) != 0 || !field.focused(target()) || !tx.apply_text(&editor.edit,r) { return false }
+    editor.weak = false
+    editor.anchor_weak = false
+    accepted += 1
+    return refresh() && refresh()
+}
+fn transfer(ctx: *void, phase: tx.ClipboardPhase, r: *const tx.ClipboardRequest, out: *EditText) -> tx.ClipboardResult {
+    if phase == tx.ClipboardPhase.Cancel { ax.cancel(&x,&job); return tx.ClipboardResult.Failed }
+    if input_target(&input,nodes[..],r.key) != 0 { return tx.ClipboardResult.Failed }
+    if phase == tx.ClipboardPhase.Begin { return ax.begin(&x,&job,target(),r) }
+    // Deliberately request a future time to exercise server refusal.
+    if step == 2 && job.time != 0 { job.time += 60000 }
+    return ax.poll(&x,&job,target(),r,out)
+}
+fn dispatch(ctx: *void, key: ControlKey, request: at.Request) -> bool {
+    if input_target(&input,nodes[..],key) != 2 || request != at.Request.Activate { return false }
+    step += 1
+    match step {
+        1 => { if !edit_stage(&editor.edit,"候補"[..],0,6) { return false } }
+        2 => { if !edit_cancel(&editor.edit) { return false } }
+        4,6,7,9 => { if !edit_undo(&editor.edit) { return false } }
+        5,8 => { if !edit_redo(&editor.edit) { return false } }
+        11,12,13,14 => { nodes[0].disabled = false; input.focus = nodes[0].key }
+    }
+    return refresh()
+}
+// Interpose model transitions after real delayed data but before consumption.
+fn interrupt_delivery() -> bool {
+    interrupted += 1
+    if step == 10 {
+        if !edit_hit(&editor.edit,0,false) { return false }
+    } else if step == 11 { input.focus = nodes[2].key }
+    else if step == 12 { nodes[0].disabled = true }
+    else if step == 13 { epoch += 1 }
+    else {
+        if !at.remove_key(&b,nodes[0].key) { return false }
+        nodes[0].key.generation += 1
+        input.focus = nodes[0].key
+    }
+    return refresh()
+}
+fn main() -> i64 {
+    var address: [256]u8
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") ||
+        env_get("AT_SPI_BUS_ADDRESS",address[..]) <= 0 { return 1 }
+    var d: Display
+    if !connect(null,&d) { return 2 }
+    defer disconnect(&d)
+    if !clip.open_exchange(&x,&d) { return 3 }
+    defer clip.close_exchange(&x)
+    for i, &node in nodes { node.key = ControlKey { surface: 1, page: 1, object: 1, generation: 1, name: i+1 } }
+    nodes[1].disabled = true
+    input.focus = nodes[0].key
+    var slots: [3]at.Node
+    if !edit_paste(&editor.edit,SAMPLE[..]) || !edit_hit(&editor.edit,1,true) ||
+        !at.open_keyed(&b,&address,"Input",slots[..],dispatch,null) { return 4 }
+    defer at.close(&b)
+    if !at.frame(&b,"Fields",400,240,true,true) || !refresh() || !at.enable_clipboard(&b,transfer) { return 5 }
+    loop {
+        var e: ev.Event
+        for i in 0..32 {
+            let rc = ev.next(&d,false,&e)
+            if rc < 0 { return 6 }
+            if rc == 0 { break }
+            ax.event(&x,&job,&e)
+            clip.dispatch(&x,&e,os_clock_ns()/1000000)
+            if step >= 10 && x.clipboard.receive.status == clip.Paste.Ready && !interrupt_delivery() { return 7 }
+        }
+        clip.expire(&x,os_clock_ns()/1000000)
+        let rc = at.pump(&b)
+        if rc < 0 { break }
+        if rc == 0 { os_sleep_ms(1) }
+    }
+    if accepted != 2 || step != 14 || interrupted != 5 || job.clock != 0 ||
+        editor.edit.future != 1 || !str_equal(&editor.edit.line.text.bytes,SAMPLE) { return 8 }
+    return 0
+}

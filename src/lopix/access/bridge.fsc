@@ -8,6 +8,7 @@ import lopix.ui.state
 import lopix.ui.settings
 import lopix.draw.canvas
 import std.mem
+import std.os
 
 const ROOT = "/org/a11y/atspi/accessible/root"
 const FRAME = "/org/a11y/atspi/accessible/frame"
@@ -56,6 +57,7 @@ struct Node {
     storage: [64]u8, path: *const u8,
 }
 struct Bridge {
+    clipboard: tx.ClipboardDispatch, pending: PendingClipboard,
     root_bus: *const u8, root_path: *const u8,
     bus: *void, unique: *const u8, registration: *void, ready: bool, failed: bool,
     root: Node, nodes: []Node, serial: i64, app_id: i32,
@@ -64,6 +66,7 @@ struct Bridge {
     context: *void, dispatch: Dispatch, screen_x: i64, screen_y: i64, scale: f64,
 }
 fn close(b: *Bridge) {
+    cancel_clipboard(b)
     for &n in b.nodes { release_entry(n) }
     sd_bus_message_unref(b.registration)
     sd_bus_close_unref(b.bus)
@@ -114,6 +117,7 @@ fn interest(b: *Bridge, out: *Interest) -> bool {
     let fd = sd_bus_get_fd(b.bus)
     let mask = sd_bus_get_events(b.bus)
     if fd < 0 || mask < 0 || sd_bus_get_timeout(b.bus, &out.deadline_us) < 0 { return false }
+    if b.pending.call != null && b.pending.due as u64 < out.deadline_us { out.deadline_us = b.pending.due as u64 }
     out.fd = fd; out.events = mask as i16
     return true
 }
@@ -123,7 +127,9 @@ fn pump(b: *Bridge) -> i32 {
     let rc = sd_bus_process(b.bus, &m)
     defer sd_bus_message_unref(m)
     if rc < 0 || b.failed || (b.unique == null && sd_bus_is_ready(b.bus) > 0 && !embed(b)) ||
-        (m != null && sd_bus_message_is_method_call(m, null, null) > 0 && !serve(b, m)) {
+        (m != null && sd_bus_message_is_method_call(m, null, null) > 0 && !serve(b, m)) ||
+        (b.pending.call != null && !poll_clipboard(b)) {
+        cancel_clipboard(b)
         b.failed = true
         b.ready = false
         return -1
@@ -375,6 +381,7 @@ fn frame(b: *Bridge, name: *const u8, width: i64, height: i64, active: bool, sho
     let was_active = b.active
     let was_showing = b.showing
     b.active = active; b.showing = showing
+    if b.pending.call != null && (!active || !showing) { b.pending.stale = true }
     if !update(b, n, info) || !changed(b, n, "showing", was_showing, showing) ||
        !changed(b, n, "active", was_active, active) { return false }
     if was_active != active {
@@ -424,6 +431,7 @@ fn erase(b: *Bridge, n: *Node) -> bool {
     for &other in b.nodes {
         if other.path != null && other.parent == n.parent && other.index > n.index { other.index -= 1 }
     }
+    if b.pending.call != null && same_key(n.native.key,b.pending.request.key) { b.pending.stale = true }
     n.path = null
     release_entry(n)
     return ok
@@ -640,9 +648,11 @@ fn serve(b: *Bridge, q: *void) -> bool {
         if !properties(b,node,q,m) { return reject(q,"org.freedesktop.DBus.Error.InvalidArgs") }
         return sd_bus_send(b.bus,m,null) >= 0
     }
-    // CopyText has no boolean result on the wire. Never acknowledge a no-op.
-    if node.entry != null && sd_bus_message_is_method_call(q,tx.EDITABLE,"CopyText") > 0 {
-        return reject(q,"org.freedesktop.DBus.Error.NotSupported")
+    if node.entry != null && sd_bus_message_is_method_call(q,tx.EDITABLE,null) > 0 {
+        let method = sd_bus_message_get_member(q)
+        if str_equal(method,"CopyText") { return begin_clipboard(b,node,q,tx.ClipboardAction.Copy) }
+        if str_equal(method,"CutText") { return begin_clipboard(b,node,q,tx.ClipboardAction.Cut) }
+        if str_equal(method,"PasteText") { return begin_clipboard(b,node,q,tx.ClipboardAction.Paste) }
     }
     if !respond(b, node, q, m) { return reject(q, "org.freedesktop.DBus.Error.UnknownMethod") }
     return sd_bus_send(b.bus, m, null) >= 0
@@ -860,7 +870,74 @@ fn publish_entry(b: *Bridge, p: Publication, model: *const EditModel, dispatch: 
     if n == null || n.native.name != owned.name { heap_free(next as *u8); return false }
     let old = n.entry
     n.entry = next
+    if b.pending.call != null && same_key(p.key,b.pending.request.key) && !clipboard_live(b,n) { b.pending.stale = true }
     if old == null { return ok }
     defer heap_free(old as *u8)
     return ok && changed(b,n,"editable",editable,n.info.state.actionable) && entry_events(b,n,old,next)
+}
+
+// Install once on an open keyed bridge, before or after publishing entries.
+struct PendingClipboard { call: *void, due: i64, stale: bool, request: tx.ClipboardRequest }
+fn enable_clipboard(b: *Bridge, handler: tx.ClipboardDispatch) -> bool {
+    if b.keyed == null || handler == null || b.clipboard != null { return false }
+    b.clipboard = handler
+    return true
+}
+fn clipboard_available(b: *Bridge, n: *Node) -> bool {
+    return n != null && n.entry != null && !n.entry.composing && n.info.state.actionable &&
+        n.info.state.focused && (b.window.path == null || (b.active && b.showing))
+}
+fn clipboard_live(b: *Bridge, n: *Node) -> bool {
+    if b.pending.stale || !clipboard_available(b,n) { return false }
+    let line = &n.entry.line
+    let old = &b.pending.request.edit.expected
+    return line.anchor == old.anchor && line.caret == old.caret && line.text.len == old.text.len &&
+        mem_cmp_bytes(&line.text.bytes,&old.text.bytes,line.text.len) == 0
+}
+fn clipboard_reply(b: *Bridge, q: *void, action: tx.ClipboardAction, success: bool) -> bool {
+    let copy = action == tx.ClipboardAction.Copy
+    if copy && !success { return reject(q,"org.freedesktop.DBus.Error.Failed") }
+    var m: *void
+    if sd_bus_message_new_method_return(q,&m) < 0 { return false }
+    defer sd_bus_message_unref(m)
+    return (copy || boolean(m,success)) && sd_bus_send(b.bus,m,null) >= 0
+}
+fn begin_clipboard(b: *Bridge, n: *Node, q: *void, action: tx.ClipboardAction) -> bool {
+    if tx.sd_bus_message_get_expect_reply(q) <= 0 { return true }
+    if b.clipboard == null && action == tx.ClipboardAction.Copy {
+        return reject(q,"org.freedesktop.DBus.Error.NotSupported")
+    }
+    var r = tx.ClipboardRequest { key: n.native.key, action: action }
+    if b.clipboard == null || b.pending.call != null || !clipboard_available(b,n) ||
+       !tx.clipboard_range(n.entry,q,&r) || b.clipboard(b.context,tx.ClipboardPhase.Begin,&r,null) != tx.ClipboardResult.Pending {
+        return clipboard_reply(b,q,action,false)
+    }
+    b.pending = PendingClipboard { call: sd_bus_message_ref(q), due: os_clock_ns()/1000+1000000, request: r }
+    return true
+}
+fn cancel_clipboard(b: *Bridge) {
+    if b.pending.call == null { return }
+    b.clipboard(b.context,tx.ClipboardPhase.Cancel,&b.pending.request,null)
+    sd_bus_message_unref(b.pending.call)
+    b.pending = PendingClipboard {}
+}
+fn poll_clipboard(b: *Bridge) -> bool {
+    let p = &b.pending
+    let r = &p.request
+    let n = access_find_key(b,r.key)
+    var success = false
+    if os_clock_ns()/1000 < p.due && clipboard_live(b,n) {
+        var data: EditText
+        let result = b.clipboard(b.context,tx.ClipboardPhase.Poll,r,&data)
+        if result == tx.ClipboardResult.Pending { return true }
+        if result == tx.ClipboardResult.Ready {
+            if r.action == tx.ClipboardAction.Copy { success = true }
+            else if r.action == tx.ClipboardAction.Cut || (data.len > 0 && data.len <= EDIT_LIMIT-r.edit.expected.text.len) {
+                if r.action == tx.ClipboardAction.Paste { r.edit.insert = data }
+                success = n.entry.dispatch(b.context,r.key,&r.edit)
+            }
+        }
+    }
+    defer cancel_clipboard(b)
+    return clipboard_reply(b,p.call,r.action,success)
 }

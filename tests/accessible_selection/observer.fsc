@@ -1,0 +1,179 @@
+// Independent client. Numeric expectations from the public atspi headers.
+import keyed_access.reader
+import std.mem
+import std.env
+import std.io
+import std.process
+import std.os
+
+struct Range { start: i32, last: i32, content: *u8 }
+struct EventData { header: Event, value: [3]u64 }
+extern "libgobject-2.0.so.0" fn g_value_get_string(v: *const u64) -> *const u8
+extern "libatspi.so.0" fn atspi_accessible_get_text_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_accessible_get_editable_text_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_text_get_caret_offset(t: *void,e: *void) -> i32
+extern "libatspi.so.0" fn atspi_text_get_text(t: *void,a: i32,b: i32,e: *void) -> *u8
+extern "libatspi.so.0" fn atspi_text_get_n_selections(t: *void,e: *void) -> i32
+extern "libatspi.so.0" fn atspi_text_get_selection(t: *void,i: i32,e: *void) -> *Range
+extern "libatspi.so.0" fn atspi_editable_text_cut_text(t: *void,a: i32,b: i32,e: *void) -> i32
+extern "libatspi.so.0" fn atspi_editable_text_copy_text(t: *void,a: i32,b: i32,e: **void) -> i32
+extern "libglib-2.0.so.0" fn g_error_free(e: *void)
+extern "libatspi.so.0" fn atspi_editable_text_paste_text(t: *void,i: i32,e: **void) -> i32
+
+const CHANGE = "object:text-changed"
+const CARET = "object:text-caret-moved"
+const SELECT = "object:text-selection-changed"
+struct Events { entry: *void, focus: i64, caret: i64, position: i32, selections: i64,
+    changes: i64, offset: i32, length: i32, insert: bool, errors: i64, values: i64, payload: bool }
+fn observe(ev: *Event,data: *void) {
+    defer g_boxed_free(atspi_event_get_type(),ev)
+    let s = data as *Events
+    if ev.source != s.entry { return }
+    if str_equal(ev.kind,FOCUS) { s.focus += 1 }
+    if str_equal(ev.kind,CARET) { s.caret += 1; s.position = ev.detail }
+    if str_equal(ev.kind,SELECT) { s.selections += 1 }
+    if str_equal(ev.kind,DESCRIPTION) { s.errors += 1 }
+    if str_equal(ev.kind,VALUE) { s.values += 1 }
+    if str_equal(ev.kind,"object:text-changed:insert") || str_equal(ev.kind,"object:text-changed:delete") {
+        s.changes += 1; s.offset = ev.detail; s.length = ev.second
+        s.insert = str_equal(ev.kind,"object:text-changed:insert")
+        let record = ev as *EventData
+        let text = g_value_get_string(&record.value)
+        s.payload = text != null && str_equal(text,"你好")
+    }
+}
+fn reads(t: *void,a: i32,b: i32,want: *const u8) -> bool {
+    let s = atspi_text_get_text(t,a,b,null)
+    if s == null { return false }
+    defer g_free(s)
+    return str_equal(s,want)
+}
+fn inspect(f: *void,s: *Events) -> i64 {
+    if !count(f,3) { return 10 }
+    let o = atspi_accessible_get_child_at_index(f,0,null)
+    if o == null { return 11 }
+    defer g_object_unref(o)
+    s.entry = o
+    if !under(o,f,0) || !named(o,"Search settings") || atspi_accessible_get_role(o,null) != 79 ||
+       !state(o,7) || !state(o,26) || !state(o,38) || !state(o,11) { return 12 }
+    let t = atspi_accessible_get_text_iface(o)
+    if t == null { return 13 }
+    defer g_object_unref(t)
+    let w = atspi_accessible_get_editable_text_iface(o)
+    if w == null { return 14 }
+    defer g_object_unref(w)
+    let disabled = atspi_accessible_get_child_at_index(f,1,null)
+    if disabled == null { return 15 }
+    defer g_object_unref(disabled)
+    let d = atspi_accessible_get_editable_text_iface(disabled)
+    if d == null { return 16 }
+    defer g_object_unref(d)
+    let button = atspi_accessible_get_child_at_index(f,2,null)
+    if button == null { return 18 }
+    defer g_object_unref(button)
+    let next = atspi_accessible_get_action_iface(button)
+    if next == null { return 19 }
+    defer g_object_unref(next)
+    let cmd = ["/suite/tests/access/peer"]
+    let opts = ProcOpts { stdin_mode: PROC_STDIO_PIPE, stdout_mode: PROC_STDIO_PIPE }
+    let peer = proc_spawn(cmd[..],&opts)
+    if peer == null { return 20 }
+    defer proc_close(peer)
+    if !ready(peer) || !original(t) || atspi_editable_text_cut_text(d,1,2,null) != 0 ||
+       atspi_editable_text_paste_text(d,0,null) != 0 || copied(d,1,2) { return 21 }
+    if copied(w,4,5) || copied(w,2,2) || atspi_editable_text_cut_text(w,3,1,null) != 0 ||
+       atspi_editable_text_paste_text(w,5,null) != 0 || atspi_editable_text_paste_text(w,-1,null) != 0 { return 22 }
+    if !advance(next) || copied(w,1,2) || atspi_editable_text_cut_text(w,1,2,null) != 0 ||
+        atspi_editable_text_paste_text(w,1,null) != 0 || !advance(next) { return 23 }
+    if copied(w,2,4) || atspi_editable_text_cut_text(w,1,3,null) != 0 || !original(t) ||
+       !check_peer(peer) || !advance(next) { return 24 }
+    if !copied(w,2,4) || !check_peer(peer) || !original(t) { return 25 }
+    tick()
+    if s.changes != 0 || s.caret != 0 || s.selections != 0 { return 26 }
+    if atspi_editable_text_cut_text(w,1,3,null) == 0 || !check_peer(peer) || !reads(t,0,-1,"A🙂é") { return 27 }
+    tick()
+    if s.changes != 1 || s.offset != 1 || s.length != 2 || s.insert || s.selections != 1 || s.caret != 0 { return 28 }
+    if !advance(next) || !original(t) || !advance(next) || !reads(t,0,-1,"A🙂é") ||
+        !advance(next) || !original(t) { return 29 }
+    if atspi_editable_text_paste_text(w,2,null) == 0 || !reads(t,0,-1,"Aé你好界🙂é") { return 30 }
+    tick()
+    if s.changes != 5 || s.offset != 2 || s.length != 2 || !s.insert || !s.payload ||
+        s.caret != 1 || s.position != 4 || s.selections != 5 { return 31 }
+    if !advance(next) || !original(t) { return 32 }
+    for i in 0..4 {
+        if !refused(w) || !original(t) { return 33+i }
+    }
+    tick()
+    if s.changes != 6 || s.caret != 2 || s.selections != 6 || !advance(next) ||
+        !reads(t,0,-1,"Aé你好界🙂é") || !advance(next) || !original(t) { return 37 }
+    for i in 0..5 {
+        if !advance(next) || !refused(w) { return 38+i }
+    }
+    tick()
+    let replacement = atspi_accessible_get_child_at_index(f,2,null)
+    if replacement == null { return 41 }
+    defer g_object_unref(replacement)
+    if replacement == o || !reads(replacement,0,-1,"Aé界🙂é") || s.changes != 8 ||
+        s.selections != 9 || s.caret != 5 || s.values != 0 || atspi_editable_text_cut_text(w,1,2,null) != 0 { return 42 }
+    if !check_peer(peer) { return 43 }
+    io_eprintln("AT-SPI and Xlib clipboard passed, 8 changes, 9 selection and 5 caret events")
+    return 0
+}
+fn refused(w: *void) -> bool {
+    var error: *void
+    let ok = atspi_editable_text_paste_text(w,2,&error)
+    if error != null { g_error_free(error); return false }
+    return ok == 0
+}
+fn copied(w: *void,a: i32,b: i32) -> bool {
+    var error: *void
+    let ok = atspi_editable_text_copy_text(w,a,b,&error)
+    if error != null { g_error_free(error); return false }
+    return ok != 0
+}
+fn ready(peer: *Process) -> bool {
+    var mark: u8
+    return proc_read_stdout(peer,&mark,1) == 1 && mark == 'R'
+}
+fn check_peer(peer: *Process) -> bool { return proc_write_stdin(peer,"?",1) == 1 && ready(peer) }
+fn advance(next: *void) -> bool { return atspi_action_do_action(next,0,null) != 0 }
+fn original(t: *void) -> bool {
+    let sel = atspi_text_get_selection(t,0,null)
+    if sel == null { return false }
+    defer g_free(sel)
+    return sel.start == 1 && sel.last == 6 && atspi_text_get_caret_offset(t,null) == 1 &&
+        reads(t,0,-1,"Aé界🙂é")
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("AT_SPI_BUS_ADDRESS") || atspi_init() != 0 { return 1 }
+    defer atspi_exit()
+    let desktop = atspi_get_desktop(0)
+    if desktop == null { return 2 }
+    defer g_object_unref(desktop)
+    var s: Events
+    let listener = atspi_event_listener_new(observe,&s,null)
+    if listener == null { return 3 }
+    defer g_object_unref(listener)
+    let names = [CHANGE,CARET,SELECT,FOCUS,DESCRIPTION,VALUE]
+    for name in names { if atspi_event_listener_register(listener,name,null) == 0 { return 4 } }
+    defer { for name in names { atspi_event_listener_deregister(listener,name,null) } }
+    io_print("R")
+    var app: *void
+    for attempt in 0..300 {
+        tick()
+        for i in 0..atspi_accessible_get_child_count(desktop,null) as i64 {
+            let item = atspi_accessible_get_child_at_index(desktop,i as i32,null)
+            if item == null { continue }
+            if named(item,"Input") { app = item; break }
+            g_object_unref(item)
+        }
+        if app != null { break }
+    }
+    if app == null { return 7 }
+    defer g_object_unref(app)
+    let frame = atspi_accessible_get_child_at_index(app,0,null)
+    if frame == null { return 8 }
+    defer g_object_unref(frame)
+    if !under(frame,app,0) || atspi_accessible_get_role(frame,null) != 23 { return 9 }
+    return inspect(frame,&s)
+}

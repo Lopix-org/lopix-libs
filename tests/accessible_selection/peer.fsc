@@ -1,0 +1,143 @@
+import std.env
+import keyed_access.reader
+import std.mem
+// Independent LP64 Xlib client. Format 32 uses longs on this side.
+struct Request { header: [4]u64, owner: u64, win: u64, name: u64, target: u64, key: u64, time: u64 }
+struct Notice { header: [4]u64, win: u64, name: u64, target: u64, key: u64, time: u64 }
+union XEvent { words: [24]u64, request: Request, notice: Notice }
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, fg: u64, bg: u64) -> u64
+extern "libX11.so.6" fn XInternAtom(d: *void, name: *const u8, only: i32) -> u64
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XCheckTypedEvent(d: *void, kind: i32, e: *XEvent) -> i32
+extern "libX11.so.6" fn XSetSelectionOwner(d: *void, name: u64, win: u64, time: u64) -> i32
+extern "libX11.so.6" fn XConvertSelection(d: *void, name: u64, target: u64, key: u64, w: u64, time: u64) -> i32
+extern "libX11.so.6" fn XSendEvent(d: *void, w: u64, propagate: i32, mask: i64, e: *XEvent) -> i32
+extern "libX11.so.6" fn XChangeProperty(d: *void, w: u64, key: u64, kind: u64, format: i32, mode: i32, src: *const void, count: i32) -> i32
+extern "libX11.so.6" fn XGetWindowProperty(d: *void, w: u64, key: u64, offset: i64, len: i64, remove: i32,
+    want: u64, kind: *u64, format: *i32, count: *u64, remaining: *u64, data: **u8) -> i32
+extern "libX11.so.6" fn XFree(p: *void) -> i32
+var peer: *void
+var win: u64
+var cb: u64
+var utf: u64
+var targets: u64
+var key: u64
+fn read(key_id: u64, expected: u64, format: i32, data: *const void, n: i64) -> bool {
+    var kind: u64
+    var width: i32
+    var count: u64
+    var left: u64
+    var p: *u8
+    if XGetWindowProperty(peer, win, key_id, 0, 16384, 1, 0, &kind, &width, &count, &left, &p) != 0 { return false }
+    defer { if p != null { XFree(p as *void) } }
+    var bytes = n
+    if format == 32 { bytes *= 8 }
+    return kind == expected && width == format && left == 0 && count == n as u64 &&
+        (bytes == 0 || mem_cmp_bytes(p, data as *const u8, bytes) == 0)
+}
+
+fn reply(q: Request, kind: u64, format: i32, data: *const void, n: i32) {
+    var e: XEvent
+    e.notice = Notice { win:q.win, name:q.name, target:q.target, time:q.time }
+    e.words[0] = 31
+    if kind != 0 {
+        XChangeProperty(peer, q.win, q.key, kind, format, 0, data, n)
+        e.notice.key = q.key
+    }
+    XSendEvent(peer, q.win, 0, 0, &e)
+    XSync(peer, 0)
+}
+
+import std.os
+import std.io
+extern "libX11.so.6" fn XGetSelectionOwner(d: *void, name: u64) -> u64
+fn wait_event(kind: i32, e: *XEvent) -> bool {
+    for i in 0..2000 {
+        XSync(peer,0)
+        if XCheckTypedEvent(peer,kind,e) != 0 { return true }
+        os_sleep_ms(1)
+    }
+    return false
+}
+fn check_offer(want: *const u8) -> bool {
+    var e: XEvent
+    XConvertSelection(peer,cb,utf,key,win,0)
+    return wait_event(31,&e) && e.notice.win == win && e.notice.name == cb && e.notice.target == utf &&
+        e.notice.key == key && read(key,utf,8,want,str_len(want)) && XGetSelectionOwner(peer,1) == win
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") { return 1 }
+    peer = XOpenDisplay(null)
+    if peer == null { return 2 }
+    defer XCloseDisplay(peer)
+    win = XCreateSimpleWindow(peer,XDefaultRootWindow(peer),0,0,1,1,0,0,0)
+    cb = XInternAtom(peer,"CLIPBOARD",0)
+    utf = XInternAtom(peer,"UTF8_STRING",0)
+    targets = XInternAtom(peer,"TARGETS",0)
+    key = XInternAtom(peer,"_TEST_SELECTION",0)
+    XSetSelectionOwner(peer,1,win,0)
+    XSetSelectionOwner(peer,cb,win,0)
+    if XGetSelectionOwner(peer,1) != win || XGetSelectionOwner(peer,cb) != win { return 3 }
+    var mark: u8
+    io_print("R")
+    if os_read(0,&mark,1) != 1 || XGetSelectionOwner(peer,cb) != win { return 4 }
+    io_print("R")
+    if os_read(0,&mark,1) != 1 || !check_offer("界🙂") { return 5 }
+    io_print("R")
+    if os_read(0,&mark,1) != 1 || !check_offer("é界") { return 6 }
+    XSetSelectionOwner(peer,cb,win,0)
+    if XGetSelectionOwner(peer,cb) != win { return 7 }
+    io_print("R")
+    var large: [1024]u8
+    mem_set_bytes(&large,'x',1024)
+    for i in 0..10 {
+        var e: XEvent
+        if !wait_event(30,&e) || e.request.name != cb || e.request.owner != win ||
+            e.request.target != targets || e.request.time == 0 { return 8 }
+        if i == 4 {
+            if !concurrent() { return 11 }
+            continue
+        } // No answer, bounded by the bridge deadline.
+        let time = e.request.time
+        reply(e.request,4,32,&utf,1)
+        if !wait_event(30,&e) || e.request.target != utf || e.request.time != time { return 9 }
+        os_sleep_ms(30)
+        match i {
+            1 => { reply(e.request,0,0,null,0) }
+            2 => { reply(e.request,utf,8,"bad\n",4) }
+            3 => { reply(e.request,utf,8,&large,1024) }
+            _ => { reply(e.request,utf,8,"你好",6) }
+        }
+    }
+    if os_read(0,&mark,1) != 1 || XGetSelectionOwner(peer,1) != win { return 10 }
+    io_print("R")
+    return 0
+}
+
+// Second AT-SPI connection while the first is waiting on our X selection.
+extern "libatspi.so.0" fn atspi_accessible_get_editable_text_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_editable_text_cut_text(t: *void,a: i32,b: i32,e: *void) -> i32
+fn concurrent() -> bool {
+    if atspi_init() != 0 { return false }
+    defer atspi_exit()
+    let desktop = atspi_get_desktop(0)
+    if desktop == null { return false }
+    defer g_object_unref(desktop)
+    let app = atspi_accessible_get_child_at_index(desktop,0,null)
+    if app == null { return false }
+    defer g_object_unref(app)
+    let frame = atspi_accessible_get_child_at_index(app,0,null)
+    if frame == null { return false }
+    defer g_object_unref(frame)
+    let entry = atspi_accessible_get_child_at_index(frame,0,null)
+    if entry == null { return false }
+    defer g_object_unref(entry)
+    let w = atspi_accessible_get_editable_text_iface(entry)
+    if w == null { return false }
+    defer g_object_unref(w)
+    return named(entry,"Search settings") && atspi_editable_text_cut_text(w,1,3,null) == 0 &&
+        XGetSelectionOwner(peer,cb) == win
+}
