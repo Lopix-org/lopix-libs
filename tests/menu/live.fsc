@@ -44,6 +44,7 @@ struct Fixture {
     g: ActiveGrabs, p: PopupStack, s: InputState, nodes: [160]InputNode, count: i64,
     views: [2]MenuView, bar: CommandView, theme: Theme, measure: PopupMeasure,
     percent: i64, compact: bool, commands: i64, last: ControlKey, serial: i64,
+    grouped: bool,
 }
 
 fn publish(f: *Fixture) {
@@ -81,7 +82,7 @@ fn setup(f: *Fixture, light: bool, contrast: bool, compact: bool, rtl: bool, per
     f.measure = PopupMeasure { monitor:2,topology:7,work:Box { w:640,h:420 },rtl:rtl }
     if rtl { f.measure.work = Box { x:120,w:264,h:240 } }
     var c: Canvas
-    if !resolve(Appearance { scale:percent,light:light,high_contrast:contrast },&f.theme) ||
+    if !resolve(Appearance { scale:percent,light:light,high_contrast:contrast,large_text:f.grouped },&f.theme) ||
         !target(&f.d,f.owner,640,420,f.theme.scale,&c) { return false }
     defer finish(&c)
     let items = [Command { key:key(1),part:CommandPart.Title,name:"Component styles" },
@@ -118,6 +119,18 @@ fn open_view(f: *Fixture, anchor: ControlKey, b: Box, keyboard: bool, more: bool
         items[5].name = "عرض الأيقونات"
         items[6].name = "تغيير الاسم"
         items[6].reason = "للقراءة فقط"
+    }
+    if f.grouped {
+        items[2] = items[3]
+        items[3] = items[6]
+        items[3].icon = icons.Icon.Reset
+        items[1].reason = "Already first"
+        items[2].reason = "Already last"
+        if f.measure.rtl {
+            items[1].reason = "في البداية"
+            items[2].reason = "في النهاية"
+        }
+        count = 5
     }
     if more { count = menu_overflow(&f.bar,items[..]) }
     var m = f.measure
@@ -232,6 +245,42 @@ fn row(f: *Fixture, i: i64) -> Box {
     return b
 }
 
+// Read the root, independent of the painter. At 125% the compact gutter
+// ends at 22 logical units and text starts at 28. Count separate strokes.
+fn grouped_pixels(f: *Fixture, im: *void, i: i64) -> bool {
+    let b = row(f,i)
+    var x = b.x+31
+    if f.measure.rtl { x = b.x+b.w-32 }
+    var runs: i64
+    var active = false
+    for y in 5..b.h-5 {
+        let on = XGetPixel(im,x as i32,(b.y+y) as i32) == f.theme.ink as u64
+        if on && !active { runs += 1 }
+        active = on
+    }
+    if i == 0 || i == 4 { return runs == 0 }
+    var glyph: i64
+    var name: i64
+    var reason: i64
+    for y in 0..b.h {
+        for dx in 0..b.w {
+            var px = b.x+dx
+            if f.measure.rtl { px = b.x+b.w-1-dx }
+            let color = XGetPixel(im,px as i32,(b.y+y) as i32)
+            if y < b.h/2 && color == f.theme.ink as u64 {
+                if dx >= 35 && dx < b.w-32 { name += 1 }
+                if dx < 29 || (i == 1 && dx >= b.w-29) { glyph += 1 }
+            }
+            if y >= b.h/2 && color == f.theme.sub as u64 {
+                if dx < 41 { return false }
+                reason += 1
+            }
+        }
+    }
+    return runs == 4 && glyph > 0 && name > 0 && reason > 0 &&
+        contrast(f.theme.face,f.theme.sub) >= 4.5 && contrast(f.theme.face,f.theme.ink) >= 4.5
+}
+
 fn capture(f: *Fixture, path: *const u8) -> bool {
     if f.p.count == 0 { return false }
     var owner: Canvas
@@ -278,6 +327,16 @@ fn capture(f: *Fixture, path: *const u8) -> bool {
     let top = &f.views[f.p.count-1]
     for i in 0..top.count {
         let info = describe_menu(top,&f.s,top.nodes[i].key,ControlKey {})
+        if f.grouped && !top.scroll.enabled {
+            test_expect(!info.clipped && grouped_pixels(f,im,i),"four mirrored dashes, glyph, name and inset reason")
+        }
+        if f.grouped && top.scroll.enabled && i == 2 {
+            let b = row(f,i)
+            if !info.clipped || b.h <= 0 { return false }
+            for dx in 0..b.w {
+                if XGetPixel(im,(b.x+dx) as i32,(b.y+b.h) as i32) != f.theme.face as u64 { return false }
+            }
+        }
         if info.clipped || info.item.role == MenuRole.Separator { continue }
         let b = row(f,i)
         var bg = f.theme.face
@@ -362,6 +421,39 @@ fn exercise(f: *Fixture) -> bool {
         capture(f,"/output/rtl-125.png") && tap(f,0xff57) && v.scroll.offset > 0 &&
         same_key(f.s.focus,v.nodes[5].key) && capture(f,"/output/reveal.png") &&
         tap(f,0xff1b),"translated narrow RTL reveal")
+    f.grouped = true
+    for light in [false,true] {
+        for rtl in [false,true] {
+            if !setup(f,light,true,true,rtl,125) { return false }
+            f.measure.work = Box { x:40,w:290,h:410 }
+            var path = "/output/graphite-group.png"
+            if light { path = "/output/silver-group.png" }
+            if rtl {
+                path = "/output/graphite-group-rtl.png"
+                if light { path = "/output/silver-group-rtl.png" }
+            }
+            if !tap(f,0xff67) || f.p.count != 1 || !capture(f,path) { return false }
+            for i in 1..4 {
+                let info = describe_menu(v,&f.s,v.nodes[i].key,ControlKey {})
+                test_expect(!info.state.enabled && info.action == MenuAction.None && info.item.reason != null &&
+                    info.state.checked == (i == 2),"unavailable descriptions retain checked state")
+                test_expect(route(f,InputEvent { kind:InputKind.Invoke,target:info.key },0,0,0,0) &&
+                    f.commands == 4 && f.p.count == 1,"unavailable proxy cannot invoke")
+            }
+            test_expect(tap(f,0xff54) && same_key(f.s.focus,v.nodes[4].key),"skip consecutive disabled rows")
+            var reason = row(f,1)
+            // XTEST needs a distinct destination to deliver another motion.
+            if rtl { reason.x += 12 }
+            reason.y += reason.h/2
+            reason.h /= 2
+            test_expect(point(f,reason) && button(f,true,1) && button(f,false,1) &&
+                !valid_key(f.s.capture) && f.commands == 4 && f.p.count == 1 &&
+                tap(f,0xff1b) && same_key(f.s.focus,key(4)),"reason cannot expand, Escape restores owner")
+        }
+    }
+    f.measure.work.h = 202
+    test_expect(tap(f,0xff67) && v.scroll.enabled && capture(f,"/output/group-clip.png") &&
+        tap(f,0xff1b),"clipped checked row leaves popup padding clear")
     return f.p.count == 0 && !f.g.pointer && !f.g.keyboard
 }
 
