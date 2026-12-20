@@ -1,0 +1,438 @@
+import lopix.ui.menu
+import lopix.ui.commands
+import lopix.ui.scroll
+import lopix.draw.icons as icons
+import std.mem
+import std.env
+import std.testing
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.theme.roles
+import lopix.theme.metrics
+import lopix.ui.layout
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.windows as win
+import lopix.ui.state
+import lopix.ui.popup
+import lopix.x11.grabs
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+
+extern "libX11.so.6" fn XGetInputFocus(d: *void, w: *u64, revert: *i32) -> i32
+extern "libX11.so.6" fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XCheckWindowEvent(d: *void, w: u64, mask: i64, event: *u64) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8, format: i32, w: i32, h: i32, stride: i32) -> *void
+struct ImageHeader {
+    w: i32, h: i32, offset: i32, format: i32, data: *u8, order: i32, unit: i32,
+    bit_order: i32, pad: i32, depth: i32, stride: i32, bits: i32,
+}
+
+fn key(i: i64) -> ControlKey {
+    return ControlKey { surface:1,page:1,object:i,generation:1,name:1 }
+}
+
+struct Fixture {
+    d: x.Display, o: *void, owner: u32, outside: u32, windows: [32]u32,
+    g: ActiveGrabs, p: PopupStack, s: InputState, nodes: [160]InputNode, count: i64,
+    views: [2]MenuView, bar: CommandView, theme: Theme, measure: PopupMeasure,
+    percent: i64, compact: bool, commands: i64, last: ControlKey, serial: i64,
+}
+
+fn publish(f: *Fixture) {
+    f.count = f.bar.count
+    for i in 0..f.count { f.nodes[i] = f.bar.nodes[i] }
+    for j in 0..f.p.count {
+        let v = &f.views[j]
+        for i in 0..v.node_count { f.nodes[f.count] = v.nodes[i]; f.count += 1 }
+    }
+}
+fn apply(f: *Fixture, change: PopupChange) -> bool {
+    for i in 0..change.count {
+        let id = f.windows[change.closed[i]]
+        var a: win.Attributes
+        if win.unmap(&f.d,id) != 0 || win.attributes(&f.d,id,&a) != 0 || a.map_state != 0 ||
+            !x.destroy(&f.d,id) { return false }
+    }
+    if change.release_keyboard && !release_keyboard(&f.d,&f.g) { return false }
+    return !change.release || release_grabs(&f.d,&f.g)
+}
+fn outside_events(f: *Fixture) -> i64 {
+    XSync(f.o,0)
+    var event: [24]u64
+    var count: i64
+    while XCheckWindowEvent(f.o,f.outside as u64,12,&event) != 0 { count += 1 }
+    return count
+}
+
+fn setup(f: *Fixture, light: bool, contrast: bool, compact: bool, rtl: bool, percent: i64) -> bool {
+    f.percent = percent
+    f.compact = compact
+    f.measure = PopupMeasure { monitor:2,topology:7,work:Box { w:640,h:420 },rtl:rtl }
+    if rtl { f.measure.work = Box { x:120,w:264,h:240 } }
+    var c: Canvas
+    if !resolve(Appearance { scale:percent,light:light,high_contrast:contrast },&f.theme) ||
+        !target(&f.d,f.owner,640,420,f.theme.scale,&c) { return false }
+    defer finish(&c)
+    let items = [Command { key:key(1),part:CommandPart.Title,name:"Component styles" },
+        Command { key:key(2),part:CommandPart.Context,name:"Restore defaults",icon:icons.Icon.Reset,shortcut:"Ctrl+R" },
+        Command { key:key(3),part:CommandPart.Context,name:"Help",icon:icons.Icon.Help,shortcut:"F1" },
+        Command { key:key(4),part:CommandPart.More,name:"More",icon:icons.Icon.Menu }]
+    let area = Box { w:252,h:300 }
+    if !arrange_commands(&c,&f.theme,Viewport { clip:area,percent:percent,rtl:rtl },area,compact,0,items[..],&f.bar) ||
+        f.bar.nodes[3].hidden { return false }
+    publish(f)
+    if !focus_input(&f.s,f.nodes[..f.count],key(4)) { return false }
+    clear(&c,f.theme.base)
+    paint_commands(&c,&f.theme,&f.bar,&f.s)
+    return present(&f.d,&c)
+}
+
+fn open_view(f: *Fixture, anchor: ControlKey, b: Box, keyboard: bool, more: bool) -> bool {
+    let n = f.p.count
+    let v = &f.views[n]
+    var items: [COMMAND_LIMIT]MenuItem
+    var count = 7
+    items[0] = MenuItem { target:key(10),name:"Open",icon:icons.Icon.Files,shortcut:"Ctrl+O",mnemonic:"O",sym:111 }
+    items[1] = MenuItem { target:key(11),name:"Move to",role:MenuRole.Submenu,mnemonic:"M",sym:109 }
+    items[2] = MenuItem { target:key(12),role:MenuRole.Separator }
+    items[3] = MenuItem { target:key(13),name:"Show hidden files",role:MenuRole.Check,checked:true,shortcut:"Ctrl+H" }
+    items[4] = MenuItem { target:key(14),name:"List view",role:MenuRole.Radio,checked:true }
+    items[5] = MenuItem { target:key(15),name:"Icon view",role:MenuRole.Radio }
+    items[6] = MenuItem { target:key(16),name:"Rename",reason:"Read-only location",shortcut:"F2" }
+    if f.measure.rtl {
+        items[0].name = "فتح المستند في نافذة جديدة"
+        items[1].name = "نقل إلى"
+        items[3].name = "إظهار الملفات المخفية"
+        items[4].name = "عرض القائمة"
+        items[5].name = "عرض الأيقونات"
+        items[6].name = "تغيير الاسم"
+        items[6].reason = "للقراءة فقط"
+    }
+    if more { count = menu_overflow(&f.bar,items[..]) }
+    var m = f.measure
+    m.anchor = b
+    if n > 0 {
+        m.edge = PopupEdge.Trailing
+        items[0] = MenuItem { target:key(21),name:"Documents",icon:icons.Icon.Files }
+        items[1] = MenuItem { target:key(22),name:"Desktop",icon:icons.Icon.Display }
+        count = 2
+    }
+    var c: Canvas
+    if !image(32,32,f.theme.scale,&c) { return false }
+    defer finish(&c)
+    f.serial += 1
+    let token = f.serial
+    if !arrange_menu(&c,&f.theme,f.percent,f.compact,PopupRequest { token:token,anchor:anchor,measure:m },
+        items[..count],keyboard,v) { return false }
+    publish(f)
+    for i in 0..v.node_count { f.nodes[f.count] = v.nodes[i]; f.count += 1 }
+    let change = open_popup(&f.p,&f.s,f.nodes[..f.count],9,v.request)
+    if !change.opened || change.acquire != (n == 0) { return false }
+    let area = v.bounds
+    let id = x.window(&f.d,f.d.screen.root,area.x as i16,area.y as i16,area.w as u16,area.h as u16,
+        f.d.screen.white,ev.KEYBOARD|ev.POINTER,true)
+    f.windows[token] = id
+    var a: win.Attributes
+    if id == 0 || !x.map_window(&f.d,id) || win.attributes(&f.d,id,&a) != 0 || a.map_state != 2 { return false }
+    if change.acquire {
+        let ok = acquire_grabs(&f.d,&f.g,f.owner,0)
+        let result = popup_acquired(&f.p,&f.s,f.nodes[..f.count],token,ok)
+        if !apply(f,result) || !ok { return false }
+    }
+    return true
+}
+
+fn reduce(f: *Fixture, r: MenuResult) -> bool {
+    if !apply(f,r.change) { return false }
+    publish(f)
+    if r.action == MenuAction.None { return true }
+    if !current_menu(&f.views[f.p.count-1],&f.s,f.nodes[..f.count],r) { return false }
+    if r.target.object <= 3 && !current_overflow(&f.bar,r.target) { return false }
+    if r.action == MenuAction.Expand {
+        return open_view(f,r.intent.target,r.anchor,f.views[0].keyboard,false)
+    }
+    f.commands += 1
+    f.last = r.target
+    let close = close_popup(&f.p,&f.s,f.nodes[..f.count],f.p.family)
+    publish(f)
+    return apply(f,close)
+}
+
+fn route(f: *Fixture, event: InputEvent, mods: u32, x: i64, y: i64, button: u8) -> bool {
+    let nodes = f.nodes[..f.count]
+    if f.p.count != 0 || f.p.draining {
+        let update = reconcile_popups(&f.p,&f.s,nodes,9,2,7)
+        if update.count != 0 || !apply(f,update) { return false }
+        return reduce(f,dispatch_menu(&f.p,&f.s,nodes,f.views[..f.p.count],event,mods,x,y,button,100))
+    }
+    let b = f.bar.cells[3].box.device
+    let anchor = menu_context(event,mods,button,x,y,b)
+    if anchor.h > 0 { return open_view(f,key(4),anchor,event.kind == InputKind.KeyDown,false) }
+    var e = event
+    e.target = command_hit(&f.bar,x,y)
+    let intent = dispatch_command(&f.bar,&f.s,e,mods)
+    if current_input(&f.s,nodes,intent) {
+        return same_key(intent.target,key(4)) && open_view(f,intent.target,b,e.kind == InputKind.KeyUp,true)
+    }
+    return true
+}
+
+// One injected transition per turn. Fence both sockets before polling.
+fn send(f: *Fixture, kind: i64, sym: u32, button: u8, x: i64, y: i64) -> bool {
+    var detail = button
+    var pressed = 0i32
+    if kind == 2 || kind == 4 { pressed = 1 }
+    if kind <= 3 {
+        detail = XKeysymToKeycode(f.o,sym as u64)
+        if detail == 0 || XTestFakeKeyEvent(f.o,detail as u32,pressed,0) == 0 { return false }
+    } else if kind == 6 {
+        if XTestFakeMotionEvent(f.o,0,x as i32,y as i32,0) == 0 { return false }
+    } else if XTestFakeButtonEvent(f.o,button as u32,pressed,0) == 0 { return false }
+    XSync(f.o,0)
+    var focus: win.Focus
+    if win.input_focus(&f.d,&focus) != 0 { return false }
+    var found = false
+    var e: ev.Event
+    while ev.next(&f.d,false,&e) == 1 {
+        if e.kind == 0 { return false }
+        if e.kind < 2 || e.kind > 6 { continue }
+        if e.kind as i64 != kind || e.window != f.owner || e.synthetic || found { return false }
+        if kind != 6 && e.detail != detail { return false }
+        if kind == 6 && (e.root_x as i64 != x || e.root_y as i64 != y) { return false }
+        let kinds = [InputKind.KeyDown,InputKind.KeyUp,InputKind.Down,InputKind.Up,InputKind.Move]
+        found = true
+        if !route(f,InputEvent { kind:kinds[kind-2],sym:sym },e.state as u32 & 13,
+            e.root_x as i64,e.root_y as i64,button) { return false }
+    }
+    return found
+}
+
+fn tap(f: *Fixture, sym: u32) -> bool { return send(f,2,sym,0,0,0) && send(f,3,sym,0,0,0) }
+fn point(f: *Fixture, b: Box) -> bool { return send(f,6,0,0,b.x+b.w/2,b.y+b.h/2) }
+fn button(f: *Fixture, down: bool, id: u8) -> bool {
+    if down { return send(f,4,0,id,0,0) }
+    return send(f,5,0,id,0,0)
+}
+fn row(f: *Fixture, i: i64) -> Box {
+    let v = &f.views[f.p.count-1]
+    var b = menu_box(v,i).device
+    b.x += v.bounds.x; b.y += v.bounds.y
+    return b
+}
+
+fn capture(f: *Fixture, path: *const u8) -> bool {
+    if f.p.count == 0 { return false }
+    var owner: Canvas
+    if !target(&f.d,f.owner,640,420,f.theme.scale,&owner) { return false }
+    defer finish(&owner)
+    clear(&owner,f.theme.base)
+    paint_commands(&owner,&f.theme,&f.bar,&f.s)
+    if !present(&f.d,&owner) { return false }
+    for i in 0..f.p.count {
+        let v = &f.views[i]
+        let b = v.bounds
+        var c: Canvas
+        if !target(&f.d,f.windows[v.request.token],b.w as i32,b.h as i32,f.theme.scale,&c) { return false }
+        defer finish(&c)
+        var child: ControlKey
+        if i+1 < f.p.count { child = f.views[i+1].request.anchor }
+        paint_menu(&c,&f.theme,v,&f.s,child)
+        var geo: win.Geometry
+        if !present(&f.d,&c) || win.geometry(&f.d,f.windows[v.request.token],&geo) != 0 ||
+            geo.x as i64 != b.x || geo.y as i64 != b.y ||
+            geo.width as i64 != b.w || geo.height as i64 != b.h { return false }
+    }
+    let im = XGetImage(f.o,f.d.screen.root as u64,0,0,640,420,0xffffffff,2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    let header = im as *ImageHeader
+    if header.bits != 32 || header.order != 0 || header.depth != 24 { return false }
+    let surface = cairo_image_surface_create_for_data(header.data,1,640,420,header.stride)
+    defer cairo_surface_destroy(surface)
+    if cairo_surface_write_to_png(surface,path) != 0 { return false }
+    for i in 0..f.p.count {
+        let b = f.views[i].bounds
+        if XGetPixel(im,b.x as i32,b.y as i32) != f.theme.field_edge as u64 { return false }
+        var ink: i64
+        for y in 0..b.h {
+            for x in 0..b.w {
+                if XGetPixel(im,(b.x+x) as i32,(b.y+y) as i32) == f.theme.ink as u64 { ink += 1 }
+            }
+        }
+        if ink < 10 { return false }
+    }
+    let top = &f.views[f.p.count-1]
+    for i in 0..top.count {
+        let info = describe_menu(top,&f.s,top.nodes[i].key,ControlKey {})
+        if info.clipped || info.item.role == MenuRole.Separator { continue }
+        let b = row(f,i)
+        var bg = f.theme.face
+        if info.state.hovered { bg = f.theme.hover }
+        if info.state.pressed { bg = f.theme.deep }
+        if XGetPixel(im,(b.x+6) as i32,(b.y+b.h/2) as i32) != bg as u64 { return false }
+        if info.keyboard_focus {
+            let ring = XGetPixel(im,(b.x+1) as i32,(b.y+b.h/2) as i32)
+            if ring != indicator_ink(bg,f.theme.focus) as u64 || contrast(bg,ring as u32) < 3.0 { return false }
+        }
+    }
+    return true
+}
+
+fn exercise(f: *Fixture) -> bool {
+    let v = &f.views[0]
+    let b = f.bar.cells[3].box.device
+    test_expect(tap(f,0xff67) && f.p.count == 1 && v.request.measure.anchor.x == b.x &&
+        capture(f,"/output/graphite.png"),"Menu key anchors at focused target")
+    if f.p.count != 1 { return false }
+    let disabled = describe_menu(v,&f.s,v.nodes[6].key,ControlKey {})
+    test_expect(!disabled.state.enabled && disabled.action == MenuAction.None &&
+        str_equal(disabled.item.reason,"Read-only location") && disabled.bounds.h > 0 &&
+        describe_menu(v,&f.s,v.nodes[3].key,ControlKey {}).state.checked,"disabled reason and checked state")
+    test_expect(tap(f,0xff54) && tap(f,0xff53) && f.p.count == 2 &&
+        capture(f,"/output/nested.png"),"Down Right opens child")
+    test_expect(tap(f,0xff51) && f.p.count == 1 && same_key(f.s.focus,v.nodes[1].key) &&
+        tap(f,0xff53) && tap(f,0xff1b) && f.p.count == 1,"Left and Escape return one level")
+    test_expect(tap(f,0xff53) && tap(f,0xff54) && tap(f,0xff0d) && f.commands == 1 &&
+        same_key(f.last,key(22)) && same_key(f.s.focus,key(4)) && f.p.count == 0,"nested Enter once")
+    if f.p.count != 0 { return false }
+    test_expect(send(f,2,0xffe1,0,0,0) && tap(f,0xffc7) && send(f,3,0xffe1,0,0,0) &&
+        f.p.count == 1 && v.request.measure.anchor.x == b.x,"Shift F10")
+    if f.p.count != 1 { return false }
+    test_expect(point(f,row(f,6)) && button(f,true,1) && button(f,false,1) &&
+        !valid_key(f.s.capture) && f.commands == 1,"disabled click")
+    test_expect(point(f,row(f,3)) && capture(f,"/output/hover.png") && button(f,true,1) &&
+        capture(f,"/output/press.png") && point(f,row(f,4)) && button(f,false,1) &&
+        f.commands == 1,"hover separate from focus and drag off cancellation")
+    test_expect(point(f,row(f,1)) && v.deadline == 350 &&
+        menu_due(v,&f.s,f.nodes[..f.count],349).action == MenuAction.None &&
+        reduce(f,menu_due(v,&f.s,f.nodes[..f.count],350)) && f.p.count == 2,"hover deadline")
+    if f.p.count != 2 { return false }
+    test_expect(point(f,row(f,0)) && button(f,true,1) && button(f,false,1) &&
+        f.commands == 2 && same_key(f.last,key(21)),"child pointer release")
+    test_expect(point(f,b) && button(f,true,1) && button(f,false,1) && f.p.count == 1 &&
+        v.count == 2 && capture(f,"/output/more.png") && tap(f,0xff0d) &&
+        same_key(f.last,key(2)) && f.commands == 3,"More invokes original overflow key once")
+    test_expect(point(f,Box { x:80,y:100 }) && button(f,true,3) && button(f,false,3) &&
+        v.request.measure.anchor.x == 80 && v.request.measure.anchor.y == 100,"pointer context")
+    if f.p.count != 1 { return false }
+    test_expect(point(f,row(f,0)) && button(f,true,1) && valid_key(f.s.capture),"armed target")
+    let retired = v.nodes[0].key
+    v.nodes[0].key.generation += 1
+    v.rows[0].item.target.generation += 1
+    publish(f)
+    reconcile_input(&f.s,f.nodes[..f.count])
+    test_expect(button(f,false,1) && !valid_key(f.s.capture) && f.commands == 3,"replacement cancels release")
+    test_expect(route(f,InputEvent { kind:InputKind.Up },0,90,110,1) &&
+        route(f,InputEvent { kind:InputKind.Invoke,target:retired },0,0,0,0) &&
+        f.commands == 3,"duplicate release and stale semantic handle")
+    XSelectInput(f.o,f.outside as u64,12)
+    test_expect(point(f,Box { x:900,y:650 }) && button(f,true,1) && f.p.draining &&
+        button(f,false,1) && !f.p.draining && !f.g.pointer && outside_events(f) == 0,"outside drain")
+    XTestFakeButtonEvent(f.o,1,1,0)
+    XTestFakeButtonEvent(f.o,1,0,0)
+    test_expect(outside_events(f) == 2,"next pair delivered")
+    var id: u64
+    var revert: i32
+    XGetInputFocus(f.o,&id,&revert)
+    test_expect(id == f.owner as u64 && same_key(f.s.focus,key(4)),"owner focus preserved")
+    test_expect(setup(f,true,false,false,false,100) && tap(f,0xff67) && capture(f,"/output/silver.png") &&
+        tap(f,111) && same_key(f.last,key(10)) && f.commands == 4,"Silver mnemonic")
+    test_expect(setup(f,false,true,true,false,125) && tap(f,0xff67) &&
+        capture(f,"/output/contrast-compact-125.png") && tap(f,0xff1b),"compact high contrast")
+    test_expect(setup(f,false,false,false,true,100),"RTL setup")
+    f.measure.work = Box { w:640,h:420 }
+    test_expect(point(f,Box { x:600,y:90 }) && button(f,true,3) && button(f,false,3) &&
+        tap(f,0xff54) && tap(f,0xff51) && f.p.count == 2 && f.views[1].bounds.x < v.bounds.x &&
+        tap(f,0xff53) && f.p.count == 1 && tap(f,0xff1b),"RTL Left opens and Right returns")
+    test_expect(setup(f,true,false,false,true,125) && tap(f,0xff67) && v.scroll.enabled &&
+        capture(f,"/output/rtl-125.png") && tap(f,0xff57) && v.scroll.offset > 0 &&
+        same_key(f.s.focus,v.nodes[5].key) && capture(f,"/output/reveal.png") &&
+        tap(f,0xff1b),"translated narrow RTL reveal")
+    return f.p.count == 0 && !f.g.pointer && !f.g.keyboard
+}
+
+fn live() -> bool {
+    var f: Fixture
+    if !x.connect(null,&f.d) { return false }
+    defer x.disconnect(&f.d)
+    f.o = XOpenDisplay(null)
+    if f.o == null { return false }
+    defer XCloseDisplay(f.o)
+    f.owner = x.window(&f.d,f.d.screen.root,0,0,640,420,0,ev.KEYBOARD|ev.POINTER,false)
+    f.outside = x.window(&f.d,f.d.screen.root,800,600,160,120,0,0,false)
+    if f.owner == 0 || f.outside == 0 || !x.map_window(&f.d,f.owner) ||
+        !x.map_window(&f.d,f.outside) || win.set_input_focus(&f.d,f.owner,1,0) != 0 { return false }
+    defer release_grabs(&f.d,&f.g)
+    f.p = PopupStack { owner:1,generation:9 }
+    f.serial = 2
+    return setup(&f,false,false,false,false,100) && exercise(&f)
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
+    matrix()
+    test_expect(live(),"private native menus")
+    return test_finish()
+}
+
+fn matrix() {
+    var items: [COMMAND_LIMIT]MenuItem
+    for i in 0..COMMAND_LIMIT {
+        items[i] = MenuItem { target:key(i+10),name:"Workspace",shortcut:"Ctrl+1" }
+    }
+    for percent in [75,100,125,150,200,400] {
+        var c: Canvas
+        var t: Theme
+        if !resolve(Appearance { scale:percent,large_text:percent == 150 },&t) ||
+            !image(64,64,t.scale,&c) { test_expect(false,"measurement surface"); return }
+        defer finish(&c)
+        for rtl in [false,true] {
+            var v: MenuView
+            let req = PopupRequest { token:3,anchor:key(1),measure:PopupMeasure { monitor:1,topology:1,
+                work:Box { w:1200,h:800 },anchor:Box { x:20,y:20,w:40,h:30 },rtl:rtl } }
+            test_expect(!arrange_menu(&c,&t,percent,false,req,items[..0],true,&v),"empty menu")
+            test_expect(arrange_menu(&c,&t,percent,true,req,items[..],true,&v) &&
+                v.scroll.enabled && v.view.rtl == rtl,"maximum and scroll")
+            var s = InputState { scope:3,focus:v.request.initial }
+            let old = dispatch_input(&s,v.nodes[..v.count],InputEvent { kind:InputKind.Invoke,target:s.focus })
+            let result = menu_result(&v,&s,v.nodes[..v.count],old)
+            test_expect(current_menu(&v,&s,v.nodes[..v.count],result),"current scoped invoke")
+            var end: i64
+            for i in 0..v.count {
+                let info = describe_menu(&v,&s,v.nodes[i].key,ControlKey {})
+                let b = info.bounds
+                if b.h == 0 { test_expect(info.clipped,"offscreen"); continue }
+                test_expect((i == 0 || b.y == end) && same_key(menu_hit(&v,b.x,b.y+b.h-1),info.key) &&
+                    !same_key(menu_hit(&v,b.x,b.y+b.h),info.key),"shared snapped edges")
+                end = b.y+b.h
+            }
+            let thumb = v.scroll.thumb
+            menu_pointer(&v,&s,v.nodes[..v.count],InputEvent { kind:InputKind.Down },thumb.x,thumb.y,1,0)
+            menu_pointer(&v,&s,v.nodes[..v.count],InputEvent { kind:InputKind.Move },thumb.x,thumb.y+v.scroll.travel,0,0)
+            menu_pointer(&v,&s,v.nodes[..v.count],InputEvent { kind:InputKind.Up },thumb.x,thumb.y,1,0)
+            test_expect(v.scroll.offset == v.scroll.limit && !v.drag.enabled,"thumb reaches end")
+            menu_pointer(&v,&s,v.nodes[..v.count],InputEvent { kind:InputKind.Down },0,0,4,0)
+            test_expect(v.scroll.offset < v.scroll.limit && menu_reveal(&v,v.nodes[0].key) &&
+                v.scroll.offset == 0,"wheel and semantic reveal")
+            v.nodes[0].key.generation += 1
+            test_expect(!current_menu(&v,&s,v.nodes[..v.count],result),"retired intent")
+            items[0].reason = "Offline"
+            test_expect(arrange_menu(&c,&t,percent,true,req,items[..1],true,&v) &&
+                v.node_count == 2 && v.nodes[0].disabled && !v.nodes[1].disabled,"all disabled focus stop")
+            items[0].reason = null
+        }
+    }
+}

@@ -1,0 +1,478 @@
+// Immutable model strings are borrowed through the last paint/publication.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.commands
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.popup
+import lopix.ui.scroll
+import lopix.ui.state
+
+enum MenuRole { Command, Check, Radio, Submenu, Separator }
+enum MenuAction { None, Invoke, Expand }
+struct MenuItem {
+    target: ControlKey, role: i64, name: *const u8, reason: *const u8,
+    mnemonic: *const u8, sym: u32, shortcut: *const u8, icon: i64, checked: bool,
+}
+struct MenuRow { item: MenuItem, top: i64, height: i64 }
+struct MenuView {
+    request: PopupRequest, bounds: Box, view: Viewport, metrics: NativeMetrics,
+    count: i64, rows: [COMMAND_LIMIT]MenuRow, nodes: [COMMAND_LIMIT+1]InputNode,
+    node_count: i64, ascent: i64, line: i64, mnemonic: i64, shortcut: i64, arrow: i64,
+    scroll: ScrollView, drag: ScrollView, dx: i64, dy: i64,
+    keyboard: bool, pending: ControlKey, deadline: i64,
+}
+struct MenuInfo {
+    key: ControlKey, item: MenuItem, bounds: Box, state: InputSemantics,
+    action: i64, expanded: bool, clipped: bool, keyboard_focus: bool,
+}
+struct MenuResult { change: PopupChange, intent: InputIntent, action: i64, target: ControlKey, anchor: Box }
+
+fn menu_context(event: InputEvent, mods: u32, button: u8, x: i64, y: i64, focused: Box) -> Box {
+    if event.kind == InputKind.Down && button == 3 { return Box { x:x,y:y,w:1,h:1 } }
+    if event.kind == InputKind.KeyDown && !event.repeat &&
+        ((event.sym == 0xff67 && mods == 0) || (event.sym == 0xffc7 && mods == COMMAND_SHIFT)) {
+        return focused
+    }
+    return Box {}
+}
+
+fn menu_overflow(bar: *const CommandView, out: []MenuItem) -> i64 {
+    var n: i64
+    for i in 0..bar.count {
+        if !bar.cells[i].overflow { continue }
+        if n == out.len { return 0 }
+        let a = bar.cells[i].item
+        if bar.nodes[i].disabled && !menu_text(a.reason) { return 0 }
+        out[n] = MenuItem { target:a.key,name:a.name,reason:a.reason,shortcut:a.shortcut,icon:a.icon }
+        n += 1
+    }
+    return n
+}
+
+fn menu_text(a: *const u8) -> bool { return a != null && a[0] != 0 }
+
+fn menu_width(c: *const Canvas, style: TextStyle, v: *MenuView, name: *const u8) -> i64 {
+    if !menu_text(name) { return 0 }
+    let r = measure_text(c,name,style,TextOptions { rtl:v.view.rtl })
+    v.ascent = max_i64(v.ascent,ascent_of(r))
+    v.line = max_i64(v.line,descent_of(r))
+    return r.logical.w
+}
+
+fn menu_scroll(v: *MenuView, offset: i64) {
+    let s = v.scroll
+    v.scroll = arrange_scroll(Viewport { clip:s.track.logical,percent:v.view.percent },
+        s.track.logical,s.limit+s.page,offset,v.metrics.min_target,false)
+    v.deadline = 0
+}
+
+fn menu_reveal(v: *MenuView, key: ControlKey) -> bool {
+    let i = input_index(v.nodes[..v.count],key)
+    if i < 0 { return false }
+    let row = v.rows[i]
+    menu_scroll(v,scroll_reveal(v.scroll,row.top,row.height).preferred)
+    return true
+}
+
+fn arrange_menu(c: *const Canvas, t: *const Theme, percent: i64, compact: bool,
+                request: PopupRequest, items: []const MenuItem, keyboard: bool, out: *MenuView) -> bool {
+    *out = MenuView {}
+    if items.len < 1 || items.len > COMMAND_LIMIT || request.token <= 0 ||
+        request.policy != PopupPolicy.Cascade || !valid_key(request.anchor) ||
+        percent < 75 || percent > 400 { return false }
+    var v = MenuView { request:request,count:items.len,node_count:items.len,keyboard:keyboard,
+        view:Viewport { percent:percent,rtl:request.measure.rtl } }
+    let style = text_style(t,TypeRole.Body)
+    var label_width: i64
+    var branch = false
+    var named = false
+    v.request.initial = ControlKey {}
+    for i, a in items {
+        if !valid_key(a.target) || a.role < 0 || a.role > MenuRole.Separator { return false }
+        var key = a.target
+        key.surface = request.token
+        if input_index(v.nodes[..i],key) >= 0 { return false }
+        let separator = a.role == MenuRole.Separator
+        let disabled = separator || menu_text(a.reason)
+        if !separator {
+            if !menu_text(a.name) || (a.sym != 0) != menu_text(a.mnemonic) { return false }
+            named = true
+            label_width = max_i64(label_width,menu_width(c,style,&v,a.name))
+            label_width = max_i64(label_width,menu_width(c,style,&v,a.reason))
+            v.mnemonic = max_i64(v.mnemonic,menu_width(c,style,&v,a.mnemonic))
+            v.shortcut = max_i64(v.shortcut,menu_width(c,style,&v,a.shortcut))
+            if a.role == MenuRole.Submenu { branch = true }
+        }
+        v.rows[i].item = a
+        v.nodes[i] = InputNode { key:key,scope:request.token,disabled:disabled,enter:true,space:true,
+            checked:a.checked && (a.role == MenuRole.Check || a.role == MenuRole.Radio) }
+        if !disabled && !valid_key(v.request.initial) { v.request.initial = key }
+    }
+    if !named { return false }
+    // A passive focus stop keeps an entirely unavailable menu dismissible.
+    if !valid_key(v.request.initial) {
+        var stop = v.nodes[0].key
+        stop.name = 9223372036854775807
+        if input_index(v.nodes[..v.count],stop) >= 0 { return false }
+        v.nodes[v.count] = InputNode { key:stop,scope:request.token,skip_tab:true }
+        v.node_count += 1
+        v.request.initial = stop
+    }
+    v.line += v.ascent
+    let m = native_metrics(t,v.line,compact)
+    v.metrics = m
+    let pad = m.mark_gap
+    let gap = m.inline_gap
+    if branch { v.arrow = m.toolbar_icon+gap }
+    if v.mnemonic > 0 { v.mnemonic += gap }
+    if v.shortcut > 0 { v.shortcut += m.label_gap }
+    let fixed = 2*pad+3*gap+m.mark+v.arrow
+    var height: i64
+    for i in 0..v.count {
+        let row = &v.rows[i]
+        row.top = height
+        row.height = m.list_pitch
+        if menu_text(row.item.reason) { row.height += v.line }
+        if row.item.role == MenuRole.Separator { row.height = 2*pad+1 }
+        height += row.height
+    }
+    let measure = &v.request.measure
+    measure.height = snap_edge(height+2*pad,percent)
+    let natural = fixed+max_i64(m.min_target,label_width)+v.mnemonic+v.shortcut
+    measure.width = snap_edge(natural,percent)
+    let bar = m.inline_gap+pad
+    if place_popup(*measure).scroll_y { measure.width = snap_edge(natural+bar,percent) }
+    let placement = place_popup(*measure)
+    if !placement.ok { return false }
+    v.bounds = placement.bounds
+    // Largest integral logical edge which snaps inside the assigned pixels.
+    let w = (v.bounds.w*100+49)/percent
+    let h = (v.bounds.h*100+49)/percent
+    var area = Box { x:pad,y:pad,w:w-2*pad,h:h-2*pad }
+    var track = Box { x:w-pad-bar,y:pad,w:bar,h:area.h }
+    if area.h < m.list_pitch { return false }
+    if height > area.h {
+        area.w -= bar
+        if v.view.rtl { track.x = pad; area.x += bar }
+    }
+    let room = area.w+2*pad-fixed
+    if room < m.min_target { return false }
+    if room < v.mnemonic+v.shortcut+min_i64(label_width,4*m.min_target) { v.shortcut = 0 }
+    if room < v.mnemonic+m.min_target { v.mnemonic = 0 }
+    v.view.clip = area
+    v.scroll = arrange_scroll(Viewport { clip:track,percent:percent },track,height,0,m.min_target,false)
+    if !v.scroll.ok { return false }
+    if keyboard { menu_reveal(&v,v.request.initial) }
+    *out = v
+    return true
+}
+
+fn menu_box(v: *const MenuView, i: i64) -> Placement {
+    let r = v.rows[i]
+    var b = v.view.clip
+    b.y += r.top-v.scroll.offset
+    b.h = r.height
+    return place_box(v.view,b)
+}
+
+fn menu_hit(v: *const MenuView, x: i64, y: i64) -> ControlKey {
+    for i in 0..v.count {
+        if contains(menu_box(v,i).device,x,y) { return v.nodes[i].key }
+    }
+    return ControlKey {}
+}
+
+fn describe_menu(v: *const MenuView, s: *const InputState, key: ControlKey, child: ControlKey) -> MenuInfo {
+    let nodes = v.nodes[..v.count]
+    let i = input_index(nodes,key)
+    if i < 0 { return MenuInfo {} }
+    let b = menu_box(v,i)
+    let a = v.rows[i].item
+    let state = describe_input(s,nodes,key)
+    var action = MenuAction.None
+    if state.actionable {
+        action = MenuAction.Invoke
+        if a.role == MenuRole.Submenu { action = MenuAction.Expand }
+    }
+    return MenuInfo { key:key,item:a,bounds:b.device,state:state,action:action,
+        expanded:a.role == MenuRole.Submenu && same_key(child,key),keyboard_focus:v.keyboard && state.focused,
+        clipped:b.device.h != snapped(b.logical,v.view.percent).h }
+}
+
+// Validate a delayed intent against the newly published view and complete arena.
+fn current_menu(v: *const MenuView, s: *const InputState, nodes: []const InputNode, r: MenuResult) -> bool {
+    if r.action == MenuAction.None || v.request.token != s.scope || !current_input(s,nodes,r.intent) {
+        return false
+    }
+    let i = input_target(s,v.nodes[..v.count],r.intent.target)
+    if i < 0 { return false }
+    let item = v.rows[i].item
+    return same_key(item.target,r.target) && (r.action == MenuAction.Expand) == (item.role == MenuRole.Submenu)
+}
+
+fn current_overflow(bar: *const CommandView, target: ControlKey) -> bool {
+    let i = input_index(bar.nodes[..bar.count],target)
+    return i >= 0 && bar.cells[i].overflow && !bar.nodes[i].disabled
+}
+
+fn menu_result(v: *MenuView, s: *InputState, nodes: []const InputNode, intent: InputIntent) -> MenuResult {
+    let used = MenuResult { change:PopupChange { consumed:true } }
+    if v.request.token != s.scope || !current_input(s,nodes,intent) { return used }
+    let i = input_target(s,v.nodes[..v.count],intent.target)
+    if i < 0 { return used }
+    let a = v.rows[i].item
+    var action = MenuAction.Invoke
+    if a.role == MenuRole.Submenu {
+        action = MenuAction.Expand
+        focus_input(s,nodes,intent.target)
+        menu_reveal(v,intent.target)
+    }
+    var b = menu_box(v,i).device
+    // Attach to the outside edge, including the parent's frame and scroll track.
+    b.x = v.bounds.x
+    b.w = v.bounds.w
+    b.y += v.bounds.y
+    return MenuResult { change:used.change,intent:intent,action:action,target:a.target,anchor:b }
+}
+
+fn menu_due(v: *MenuView, s: *InputState, nodes: []const InputNode, now: i64) -> MenuResult {
+    if v.deadline == 0 || now < v.deadline { return MenuResult {} }
+    v.deadline = 0
+    let i = input_target(s,v.nodes[..v.count],v.pending)
+    if !same_key(s.hover,v.pending) || s.scope != v.request.token || i < 0 ||
+        v.rows[i].item.role != MenuRole.Submenu { return MenuResult {} }
+    v.keyboard = false
+    return menu_result(v,s,nodes,dispatch_input(s,nodes,InputEvent { kind:InputKind.Invoke,target:v.pending }))
+}
+
+fn menu_step(v: *MenuView, s: *InputState, nodes: []const InputNode, sym: u32) {
+    var i = input_index(v.nodes[..v.count],s.focus)
+    let back = sym == 0xff52 || sym == 0xff57 || sym == 0xff55
+    if sym == 0xff50 || sym == 0xff57 { i = -1 }
+    let page = sym == 0xff55 || sym == 0xff56
+    var distance = v.metrics.list_pitch
+    if page { distance = v.scroll.page }
+    if i < 0 && back { i = 0 }
+    var next = -1
+    for step in 0..v.count {
+        if back { i = (i+v.count-1)%v.count } else { i = (i+1)%v.count }
+        if page && step > 0 && ((back && i == v.count-1) || (!back && i == 0)) { break }
+        distance -= v.rows[i].height
+        if !v.nodes[i].disabled && input_target(s,nodes,v.nodes[i].key) >= 0 {
+            next = i
+            if distance <= 0 || !page { break }
+        }
+    }
+    if next >= 0 {
+        focus_input(s,nodes,v.nodes[next].key)
+        menu_reveal(v,s.focus)
+    }
+}
+
+fn menu_pointer(v: *MenuView, s: *InputState, nodes: []const InputNode,
+                event: InputEvent, x: i64, y: i64, button: u8, now: i64) -> MenuResult {
+    let used = MenuResult { change:PopupChange { consumed:true } }
+    let down = event.kind == InputKind.Down
+    let move = event.kind == InputKind.Move
+    if v.drag.enabled {
+        if move { menu_scroll(v,scroll_drag(v.drag,v.dx,v.dy,y,false)) }
+        if event.kind == InputKind.Up && button == 1 { v.drag = ScrollView {} }
+        return used
+    }
+    if down && (button == 4 || button == 5) {
+        if !valid_key(s.capture) {
+            var delta = v.metrics.list_pitch
+            if button == 4 { delta = -delta }
+            menu_scroll(v,scroll_by(v.scroll,delta).preferred)
+            s.hover = ControlKey {}
+        }
+        return used
+    }
+    if !move && button != 1 { return used }
+    if down && v.scroll.enabled && contains(v.scroll.track.device,x,y) && !valid_key(s.capture) {
+        if contains(v.scroll.thumb,x,y) {
+            v.drag = v.scroll; v.dx = x; v.dy = y
+        } else {
+            var command = ScrollCommand.PageDown
+            if y < v.scroll.thumb.y { command = ScrollCommand.PageUp }
+            menu_scroll(v,scroll_key(v.scroll,command,0).preferred)
+        }
+        s.hover = ControlKey {}
+        v.deadline = 0
+        return used
+    }
+    var local = event
+    local.target = menu_hit(v,x,y)
+    if down { v.keyboard = false }
+    let intent = dispatch_input(s,nodes,local)
+    if !move || !same_key(v.pending,s.hover) { v.deadline = 0 }
+    let i = input_target(s,v.nodes[..v.count],s.hover)
+    if move && !valid_key(s.capture) && i >= 0 && v.rows[i].item.role == MenuRole.Submenu &&
+        v.deadline == 0 && now >= 0 && now < 9223372036854775557 {
+        v.pending = s.hover
+        v.deadline = now+250
+    }
+    return menu_result(v,s,nodes,intent)
+}
+
+// Pass the active cascade in parent-first order, excluding any underlying modal.
+// Empty views are valid while draining the final release.
+fn dispatch_menu(p: *PopupStack, s: *InputState, nodes: []const InputNode, views: []MenuView,
+                 event: InputEvent, mods: u32, x: i64, y: i64, button: u8, now: i64) -> MenuResult {
+    if views.len > 0 && event.kind == InputKind.KeyDown && event.sym == 0xff1b {
+        let top = &views[views.len-1]
+        if top.drag.enabled && top.request.token == s.scope {
+            menu_scroll(top,top.drag.preferred)
+            top.drag = ScrollView {}
+            return MenuResult { change:PopupChange { consumed:true } }
+        }
+    }
+    var change = route_popup(p,s,nodes,event,x,y,button)
+    if change.consumed || p.family == 0 { return MenuResult { change:change } }
+    change.consumed = true
+    let used = MenuResult { change:change }
+    if views.len == 0 || views[0].request.token != p.family { return used }
+    let v = &views[views.len-1]
+    if change.route != v.request.token || s.scope != change.route { return used }
+    if event.kind == InputKind.Blur {
+        let close = close_popup(p,s,nodes,p.family)
+        dispatch_input(s,nodes,event)
+        var result = MenuResult { change:close }
+        result.change.consumed = true
+        return result
+    }
+    if event.kind == InputKind.Move || event.kind == InputKind.Down || event.kind == InputKind.Up {
+        // Crossing back onto a sibling retires descendants without replaying a press.
+        if event.kind == InputKind.Move && !valid_key(s.capture) && !v.drag.enabled {
+            for i in 0..views.len rev {
+                let parent = &views[i]
+                let b = parent.bounds
+                if !contains(b,x,y) { continue }
+                if i+1 == views.len { break }
+                let hit = menu_hit(parent,x-b.x,y-b.y)
+                if !valid_key(hit) || same_key(hit,views[i+1].request.anchor) { break }
+                var close = close_popup(p,s,nodes,views[i+1].request.token)
+                close.consumed = true
+                menu_pointer(parent,s,nodes,event,x-b.x,y-b.y,button,now)
+                return MenuResult { change:close }
+            }
+        }
+        return menu_pointer(v,s,nodes,event,x-v.bounds.x,y-v.bounds.y,button,now)
+    }
+    v.deadline = 0
+    if v.drag.enabled { return used }
+    var local = event
+    if event.kind == InputKind.KeyDown && !valid_key(s.capture) {
+        let sym = event.sym
+        v.keyboard = true
+        if mods == 0 && (sym == 0xff51 || sym == 0xff53) {
+            if (sym == 0xff51) != v.view.rtl {
+                if views.len == 1 || event.repeat { return used }
+                var close = close_popup(p,s,nodes,v.request.token)
+                close.consumed = true
+                views[views.len-2].keyboard = true
+                return MenuResult { change:close }
+            }
+            let i = input_target(s,v.nodes[..v.count],s.focus)
+            if i < 0 || v.rows[i].item.role != MenuRole.Submenu || event.repeat { return used }
+            local = InputEvent { kind:InputKind.Invoke,target:s.focus }
+        } else if mods == 0 && (sym == 0xff50 || sym == 0xff52 || sym == 0xff54 ||
+            sym == 0xff55 || sym == 0xff56 || sym == 0xff57) {
+            menu_step(v,s,nodes,sym)
+            return used
+        } else if sym != 0 && (mods == 0 || mods == COMMAND_ALT) {
+            for i in 0..v.count {
+                if v.rows[i].item.sym == sym && !v.nodes[i].disabled {
+                    if event.repeat { return used }
+                    local = InputEvent { kind:InputKind.Invoke,target:v.nodes[i].key }
+                    break
+                }
+            }
+        } else if mods != COMMAND_SHIFT || sym != 0xff09 { return used }
+        if mods == COMMAND_SHIFT { local.backwards = true }
+        if mods == COMMAND_ALT && local.kind != InputKind.Invoke { return used }
+    }
+    if local.kind == InputKind.Invoke && input_target(s,v.nodes[..v.count],local.target) < 0 { return used }
+    let intent = dispatch_input(s,nodes,local)
+    if event.kind == InputKind.KeyDown { menu_reveal(v,s.focus) }
+    return menu_result(v,s,nodes,intent)
+}
+
+fn menu_label(c: *const Canvas, v: *const MenuView, style: TextStyle, row: Box,
+              offset: i64, width: i64, baseline: i64, text: *const u8, align: i64, ink: u32) {
+    if width <= 0 || !menu_text(text) { return }
+    let b = leading_part(v.view,row,offset,row.y,width,row.h).logical
+    paint_text(c,b,b.x,baseline,text,style,TextOptions { width:width,rtl:v.view.rtl,align:align },ink)
+}
+
+fn paint_menu(c: *const Canvas, t: *const Theme, v: *const MenuView, s: *const InputState, child: ControlKey) {
+    let m = v.metrics
+    let gap = m.inline_gap
+    let scale = v.view.percent
+    let style = text_style(t,TypeRole.Body)
+    let outer = Box { w:v.bounds.w,h:v.bounds.h }
+    device_fill(c,outer,scale,t.field_edge)
+    device_fill(c,inset(outer,max_i64(1,snap_edge(m.border,scale))),scale,t.face)
+    for i in 0..v.count {
+        let info = describe_menu(v,s,v.nodes[i].key,child)
+        if info.bounds.h == 0 { continue }
+        device_clip(c,info.bounds,scale)
+        defer restore(c)
+        let b = menu_box(v,i).logical
+        let a = info.item
+        if a.role == MenuRole.Separator {
+            let line = snapped(inset(b,m.mark_gap),scale)
+            device_fill(c,Box { x:line.x,y:line.y,w:line.w,h:1 },scale,t.separator)
+            continue
+        }
+        var bg = t.face
+        var fg = t.ink
+        if info.expanded { bg = t.selection; fg = t.on_selection }
+        if info.state.hovered { bg = t.hover }
+        if info.state.pressed { bg = t.deep }
+        if !info.state.enabled { fg = t.disabled_ink }
+        fg = readable_ink(bg,fg)
+        var sub = readable_ink(bg,t.sub)
+        if !info.state.enabled { sub = fg }
+        var border: i64
+        if info.state.pressed { border = 1; fill(c,b,0,t.field_edge) }
+        if info.keyboard_focus { border = m.focus; fill(c,b,0,indicator_ink(bg,t.focus)) }
+        fill(c,inset(b,border),0,bg)
+        let y = b.y+(m.list_pitch-m.mark)/2
+        let mark = leading_part(v.view,b,gap,y,m.mark,m.mark).logical
+        var icon = a.icon
+        if a.role == MenuRole.Check || a.role == MenuRole.Radio {
+            icon = 0
+            if info.state.checked {
+                icon = icons.Icon.Check
+                if a.role == MenuRole.Radio { icon = icons.Icon.Radio }
+            } else {
+                var radius: i64
+                if a.role == MenuRole.Radio { radius = m.mark/2 }
+                fill(c,inset(mark,1),radius,indicator_ink(bg,t.field_edge))
+                fill(c,inset(mark,2),radius,bg)
+            }
+        }
+        if icon != 0 {
+            icons.paint_icon(c,icon,icons.measure_icon(mark.x,y,m.mark,scale),fg,v.view.rtl)
+        }
+        if a.role == MenuRole.Submenu {
+            let arrow = leading_part(v.view,b,b.w-gap-m.mark,y,m.mark,m.mark).logical
+            icons.paint_icon(c,icons.Icon.Disclosure,icons.measure_icon(arrow.x,y,m.mark,scale),fg,v.view.rtl)
+        }
+        let start = 2*gap+m.mark
+        let end = b.w-gap-v.arrow-v.shortcut
+        let base = b.y+(m.list_pitch-v.line)/2+v.ascent
+        menu_label(c,v,style,b,start,end-start-v.mnemonic,base,a.name,TextAlign.Leading,fg)
+        menu_label(c,v,style,b,start,b.w-gap-start,base+v.line,a.reason,TextAlign.Leading,sub)
+        menu_label(c,v,style,b,end-v.mnemonic+gap,v.mnemonic-gap,base,a.mnemonic,TextAlign.Center,sub)
+        menu_label(c,v,style,b,end+m.label_gap,v.shortcut-m.label_gap,base,a.shortcut,TextAlign.Trailing,sub)
+    }
+    if v.scroll.enabled { paint_scroll(c,t,v.scroll,v.drag.enabled) }
+}
