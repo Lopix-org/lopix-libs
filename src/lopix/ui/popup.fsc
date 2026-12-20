@@ -1,0 +1,234 @@
+// Placement and coordination only. No platform handles or retained model pointers.
+import std.math
+import lopix.draw.canvas
+import lopix.ui.layout
+import lopix.ui.control
+import lopix.ui.scroll
+import lopix.ui.state
+
+enum PopupEdge { Below, Above, Trailing, Leading }
+struct PopupMeasure {
+    monitor: i64, topology: i64, work: Box, anchor: Box,
+    width: i64, height: i64, edge: i64, rtl: bool,
+}
+struct PopupPlacement { ok: bool, bounds: Box, reversed: bool, scroll_x: bool, scroll_y: bool }
+
+// All edges are already snapped to root pixels on the invoking monitor.
+// When neither side fits, reserve the larger side for a scrolling viewport.
+fn place_popup(m: PopupMeasure) -> PopupPlacement {
+    let a = m.anchor
+    let w = m.work
+    if m.monitor <= 0 || m.topology <= 0 || !layout_box(w) || !layout_box(a) ||
+        w.w == 0 || w.h == 0 || m.width <= 0 || m.height <= 0 ||
+        !extent_ok(m.width) || !extent_ok(m.height) ||
+        m.edge < PopupEdge.Below || m.edge > PopupEdge.Leading { return PopupPlacement {} }
+    let side = m.edge >= PopupEdge.Trailing
+    var positive = m.edge == PopupEdge.Below
+    var before = a.y-w.y
+    var after = w.y+w.h-a.y-a.h
+    var need = m.height
+    if side {
+        positive = (m.edge == PopupEdge.Trailing) != m.rtl
+        before = a.x-w.x
+        after = w.x+w.w-a.x-a.w
+        need = m.width
+    }
+    var room = after
+    var other = before
+    if !positive { room = before; other = after }
+    let reverse = room < need && other > room
+    if reverse { positive = !positive; room = other }
+    var b = Box { x:a.x, y:a.y, w:min_i64(m.width,w.w), h:min_i64(m.height,w.h) }
+    if side {
+        if room > 0 { b.w = min_i64(b.w,room) }
+        if positive { b.x += a.w } else { b.x -= b.w }
+    } else {
+        if room > 0 { b.h = min_i64(b.h,room) }
+        if positive { b.y += a.h } else { b.y -= b.h }
+        if m.rtl { b.x += a.w-b.w }
+    }
+    b.x = layout_clamp(b.x,w.x,w.x+w.w-b.w)
+    b.y = layout_clamp(b.y,w.y,w.y+w.h-b.h)
+    return PopupPlacement { ok:true, bounds:b, reversed:reverse,
+        scroll_x:b.w < m.width, scroll_y:b.h < m.height }
+}
+
+// Popup-local device coordinates, including the caller's measured scrollbar.
+fn popup_scroll(m: PopupMeasure, width: i64, preferred: i64, thumb: i64) -> ScrollView {
+    let p = place_popup(m)
+    if !p.ok || width <= 0 || width > p.bounds.w { return ScrollView {} }
+    let clip = Box { w:p.bounds.w,h:p.bounds.h }
+    var track = Box { x:clip.w-width,w:width,h:clip.h }
+    if m.rtl { track.x = 0 }
+    return arrange_scroll(Viewport { clip:clip,percent:100 },track,m.height,preferred,thumb,false)
+}
+
+enum PopupPolicy { Cascade, Modal, Tooltip }
+struct PopupRequest {
+    token: i64, policy: i64, anchor: ControlKey, initial: ControlKey, measure: PopupMeasure,
+}
+struct PopupEntry {
+    request: PopupRequest, placement: PopupPlacement, parent: FocusReturn,
+}
+struct PopupStack {
+    owner: i64, generation: i64, last_token: i64,
+    entries: [SCOPE_LIMIT]PopupEntry, count: i64,
+    family: i64, pending: bool, draining: bool, buttons: [256]bool, suppressed: [256]bool,
+}
+struct PopupChange {
+    opened: bool, acquire: bool, release: bool, release_keyboard: bool,
+    closed: [SCOPE_LIMIT]i64, count: i64, consumed: bool, route: i64,
+}
+
+fn open_popup(p: *PopupStack, s: *InputState, nodes: []const InputNode,
+              generation: i64, r: PopupRequest) -> PopupChange {
+    let placement = place_popup(r.measure)
+    if p.pending || p.draining || p.count >= SCOPE_LIMIT || r.token <= p.last_token ||
+        generation <= 0 || generation != p.generation || p.owner <= 0 || !placement.ok ||
+        r.policy < PopupPolicy.Cascade || r.policy > PopupPolicy.Tooltip ||
+        input_target(s,nodes,r.anchor) < 0 { return PopupChange {} }
+    if p.count == 0 {
+        if r.anchor.surface != p.owner { return PopupChange {} }
+    } else {
+        let top = p.entries[p.count-1].request
+        if top.policy == PopupPolicy.Tooltip || s.scope != top.token ||
+            top.measure.topology != r.measure.topology || top.measure.monitor != r.measure.monitor ||
+            (p.family != 0 && r.policy == PopupPolicy.Modal) { return PopupChange {} }
+    }
+    let parent = FocusReturn { scope:s.scope,key:s.focus }
+    if r.policy != PopupPolicy.Tooltip {
+        let initial = input_index(nodes,r.initial)
+        if initial < 0 || nodes[initial].scope != r.token || nodes[initial].disabled ||
+            nodes[initial].hidden { return PopupChange {} }
+        if !push_scope(s,nodes,r.token) { return PopupChange {} }
+        focus_input(s,nodes,r.initial)
+    }
+    p.entries[p.count] = PopupEntry { request:r,placement:placement,parent:parent }
+    p.count += 1
+    p.last_token = r.token
+    if r.policy == PopupPolicy.Cascade && p.family == 0 {
+        p.family = r.token
+        p.pending = true
+    }
+    return PopupChange { opened:true,acquire:p.pending }
+}
+
+fn popup_buttons(p: *const PopupStack) -> bool {
+    for held in p.buttons { if held { return true } }
+    return false
+}
+
+// Apply returned unmaps in order. A consumed press outlives its popup windows.
+fn close_popup(p: *PopupStack, s: *InputState, nodes: []const InputNode, token: i64) -> PopupChange {
+    var result: PopupChange
+    var keep = p.count
+    for i in 0..p.count {
+        if p.entries[i].request.token == token { keep = i; break }
+    }
+    while p.count > keep {
+        p.count -= 1
+        let r = p.entries[p.count].request
+        result.closed[result.count] = r.token
+        result.count += 1
+        if r.policy != PopupPolicy.Tooltip { pop_scope(s,nodes,r.token) }
+        if p.family == r.token {
+            if !p.pending {
+                p.draining = popup_buttons(p)
+                result.release_keyboard = p.draining
+                result.release = !p.draining
+            }
+            p.pending = false
+            p.family = 0
+        }
+    }
+    return result
+}
+
+// Acquisition is synchronous within the opening turn. Adapter rolls back
+// partial acquisition before reporting failure.
+fn popup_acquired(p: *PopupStack, s: *InputState, nodes: []const InputNode,
+                  token: i64, success: bool) -> PopupChange {
+    if !p.pending || p.family != token { return PopupChange {} }
+    if !success { return close_popup(p,s,nodes,token) }
+    p.pending = false
+    return PopupChange {}
+}
+
+// On owner loss also tear down any outstanding release drain.
+fn reconcile_popups(p: *PopupStack, s: *InputState, nodes: []const InputNode,
+                    generation: i64, monitor: i64, topology: i64) -> PopupChange {
+    reconcile_input(s,nodes)
+    if generation != p.generation || generation <= 0 {
+        var result: PopupChange
+        if p.count > 0 { result = close_popup(p,s,nodes,p.entries[0].request.token) }
+        dispatch_input(s,nodes,InputEvent { kind:InputKind.Blur })
+        if p.draining { result.release = true; result.release_keyboard = false }
+        *p = PopupStack {}
+        return result
+    }
+    for i in 0..p.count {
+        let e = p.entries[i]
+        let r = e.request
+        let index = input_index(nodes,r.anchor)
+        if index < 0 || nodes[index].disabled || nodes[index].hidden ||
+            nodes[index].scope != e.parent.scope || monitor != r.measure.monitor ||
+            topology != r.measure.topology { return close_popup(p,s,nodes,r.token) }
+    }
+    return PopupChange {}
+}
+
+// Call before control dispatch. A nonzero route selects exactly one scope.
+// The caller gives active editors/drags first refusal on Escape.
+fn route_popup(p: *PopupStack, s: *InputState, nodes: []const InputNode,
+               event: InputEvent, x: i64, y: i64, button: u8) -> PopupChange {
+    let down = event.kind == InputKind.Down
+    let up = event.kind == InputKind.Up
+    if p.pending { return PopupChange { consumed:true } }
+    if (p.draining || p.family != 0) && (down || up) { p.buttons[button] = down }
+    let suppressed = up && p.suppressed[button]
+    if down || up { p.suppressed[button] = false }
+    if p.draining && (down || up || event.kind == InputKind.Move) {
+        p.draining = popup_buttons(p)
+        return PopupChange { consumed:true,release:!p.draining }
+    }
+    if suppressed { return PopupChange { consumed:true } }
+    var result: PopupChange
+    if p.count == 0 { return result }
+    let top = p.entries[p.count-1].request
+    if top.policy == PopupPolicy.Tooltip {
+        if event.kind == InputKind.Move {
+            if p.count > 1 { result.route = s.scope }
+            return result
+        }
+        result = close_popup(p,s,nodes,top.token)
+        if p.count == 0 { return result }
+    }
+    let active = p.entries[p.count-1]
+    var close: i64
+    if event.kind == InputKind.KeyDown && event.sym == 0xff1b && !event.repeat &&
+        !valid_key(s.capture) { close = active.request.token }
+    if down && !contains(active.placement.bounds,x,y) {
+        p.suppressed[button] = true
+        if active.request.policy == PopupPolicy.Modal { result.consumed = true; return result }
+        close = p.family
+        for i in 0..p.count rev {
+            if p.entries[i].request.policy == PopupPolicy.Modal { break }
+            if contains(p.entries[i].placement.bounds,x,y) {
+                close = p.entries[i+1].request.token
+                break
+            }
+        }
+    }
+    if close != 0 {
+        var change = close_popup(p,s,nodes,close)
+        if result.count > 0 {
+            for i in 0..change.count rev { change.closed[i+1] = change.closed[i] }
+            change.closed[0] = top.token
+            change.count += 1
+        }
+        change.consumed = true
+        return change
+    }
+    result.route = active.request.token
+    return result
+}

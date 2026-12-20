@@ -1,0 +1,338 @@
+import std.env
+import std.testing
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.layout
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.windows as win
+import lopix.ui.state
+import lopix.ui.popup
+import lopix.x11.grabs
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+
+extern "libX11.so.6" fn XGrabPointer(d: *void, w: u64, owner: i32, mask: u32, pm: i32, km: i32, confine: u64, cursor: u64, time: u64) -> i32
+extern "libX11.so.6" fn XGrabKeyboard(d: *void, w: u64, owner: i32, pm: i32, km: i32, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabPointer(d: *void, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabKeyboard(d: *void, time: u64) -> i32
+extern "libX11.so.6" fn XGetInputFocus(d: *void, w: *u64, revert: *i32) -> i32
+extern "libX11.so.6" fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XCheckWindowEvent(d: *void, w: u64, mask: i64, event: *u64) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8, format: i32, w: i32, h: i32, stride: i32) -> *void
+struct ImageHeader {
+    w: i32, h: i32, offset: i32, format: i32, data: *u8, order: i32, unit: i32,
+    bit_order: i32, pad: i32, depth: i32, stride: i32, bits: i32,
+}
+
+fn key(i: i64) -> ControlKey {
+    return ControlKey { surface:1,page:1,object:i,generation:1,name:1 }
+}
+
+fn placement() {
+    var m = PopupMeasure { monitor:2,topology:7,work:Box { x:-800,y:30,w:800,h:520 },
+        anchor:Box { x:-100,y:450,w:80,h:30 },width:240,height:200 }
+    let a = place_popup(m)
+    test_expect(a.ok && a.reversed && a.bounds.x == -240 && a.bounds.y == 250,"reverse above and clamp")
+    m.rtl = true
+    m.edge = PopupEdge.Trailing
+    let b = place_popup(m)
+    test_expect(!b.reversed && b.bounds.x == -340 && b.bounds.y == 350,"RTL trailing left")
+    m.edge = PopupEdge.Leading
+    test_expect(place_popup(m).reversed,"RTL leading reversal")
+    m.edge = PopupEdge.Below
+    m.height = 960
+    m.width = 900
+    let c = place_popup(m)
+    let scroll = popup_scroll(m,16,999,20)
+    test_expect(c.scroll_x && c.scroll_y && c.bounds.y == 30 && scroll.enabled &&
+        scroll.offset == 540 && scroll.track.device.x == 0,"scroll larger side")
+    m.width = -1
+    test_expect(!place_popup(m).ok,"reject invalid measure")
+}
+
+struct Fixture {
+    d: x.Display, o: *void, owner: u32, outside: u32, windows: [32]u32,
+    g: ActiveGrabs, p: PopupStack, s: InputState, nodes: [4]InputNode,
+    measure: PopupMeasure, commands: i64,
+}
+
+fn apply(f: *Fixture, change: PopupChange) -> bool {
+    for i in 0..change.count {
+        let id = f.windows[change.closed[i]]
+        var a: win.Attributes
+        if win.unmap(&f.d,id) != 0 || win.attributes(&f.d,id,&a) != 0 || a.map_state != 0 ||
+            !x.destroy(&f.d,id) { return false }
+    }
+    if change.release_keyboard && !release_keyboard(&f.d,&f.g) { return false }
+    return !change.release || release_grabs(&f.d,&f.g)
+}
+
+fn show(f: *Fixture, token: i64, policy: i64, fail: bool) -> bool {
+    let n = f.p.count
+    f.nodes[n+1] = InputNode { key:key(n+2),scope:token,enter:true }
+    var m = f.measure
+    if n > 0 {
+        m.anchor = f.p.entries[n-1].placement.bounds
+        m.edge = PopupEdge.Trailing
+    }
+    let change = open_popup(&f.p,&f.s,f.nodes[..],9,PopupRequest { token:token,
+        policy:policy,anchor:key(n+1),initial:key(n+2),measure:m })
+    if !change.opened || change.acquire != (policy == PopupPolicy.Cascade && n == 0) { return false }
+    let b = f.p.entries[n].placement.bounds
+    let id = x.window(&f.d,f.d.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,
+        f.d.screen.white,ev.KEYBOARD|ev.POINTER,true)
+    f.windows[token] = id
+    var a: win.Attributes
+    if id == 0 || !x.map_window(&f.d,id) || win.attributes(&f.d,id,&a) != 0 || a.map_state != 2 { return false }
+    if change.acquire {
+        let ok = acquire_grabs(&f.d,&f.g,f.owner,0)
+        let result = popup_acquired(&f.p,&f.s,f.nodes[..],token,ok)
+        return ok != fail && apply(f,result) && (!fail || (result.count == 1 && !f.g.pointer && !f.g.keyboard))
+    }
+    return !fail
+}
+
+fn observe_focus(f: *Fixture, pointer: i32, keyboard: i32, focus: u32) -> bool {
+    let w = f.outside as u64
+    let a = XGrabPointer(f.o,w,0,12,1,1,0,0,0)
+    let b = XGrabKeyboard(f.o,w,0,1,1,0)
+    if a == 0 { XUngrabPointer(f.o,0) }
+    if b == 0 { XUngrabKeyboard(f.o,0) }
+    var id: u64
+    var revert: i32
+    XGetInputFocus(f.o,&id,&revert)
+    return a == pointer && b == keyboard && id == focus as u64
+}
+
+fn observed(f: *Fixture, pointer: i32, keyboard: i32) -> bool {
+    return observe_focus(f,pointer,keyboard,f.owner)
+}
+
+fn inject(f: *Fixture, sym: u32, pressed: i32) -> bool {
+    var code: u8
+    if sym == 0 {
+        if XTestFakeMotionEvent(f.o,0,900,650,0) == 0 ||
+            XTestFakeButtonEvent(f.o,1,pressed,0) == 0 { return false }
+    } else {
+        code = XKeysymToKeycode(f.o,sym as u64)
+        if code == 0 || XTestFakeKeyEvent(f.o,code as u32,pressed,0) == 0 { return false }
+    }
+    XSync(f.o,0)
+    var e: ev.Event
+    var found = false
+    while ev.next(&f.d,false,&e) == 1 {
+        if e.kind == 0 { return false }
+        if e.kind < 2 || e.kind > 5 { continue }
+        if found || e.window != f.owner || e.synthetic { return false }
+        var event = InputEvent { sym:sym }
+        if sym != 0 {
+            if e.detail != code || e.kind as i32 != 3-pressed { return false }
+            event.kind = InputKind.KeyDown
+            if pressed == 0 { event.kind = InputKind.KeyUp }
+        } else {
+            if e.detail != 1 || e.kind as i32 != 5-pressed || e.root_x != 900 || e.root_y != 650 { return false }
+            event.kind = InputKind.Down
+            if pressed == 0 { event.kind = InputKind.Up }
+        }
+        found = true
+        let change = route_popup(&f.p,&f.s,f.nodes[..],event,e.root_x as i64,e.root_y as i64,e.detail)
+        if !apply(f,change) { return false }
+        if sym == 0 && !change.consumed { return false }
+        if !change.consumed {
+            if change.route != f.s.scope { return false }
+            let intent = dispatch_input(&f.s,f.nodes[..],event)
+            if current_input(&f.s,f.nodes[..],intent) { f.commands += 1 }
+        }
+    }
+    return found
+}
+
+fn outside_events(f: *Fixture) -> i64 {
+    XSync(f.o,0)
+    var event: [24]u64
+    var count: i64
+    while XCheckWindowEvent(f.o,f.outside as u64,12,&event) != 0 { count += 1 }
+    return count
+}
+
+fn exercise(f: *Fixture) -> bool {
+    let w = f.outside as u64
+    XSelectInput(f.o,w,12)
+    if win.set_input_focus(&f.d,f.outside,1,0) != 0 ||
+        XGrabKeyboard(f.o,w,0,1,1,0) != 0 || !show(f,1,PopupPolicy.Cascade,true) ||
+        !same_key(f.s.focus,key(1)) || XGrabPointer(f.o,w,0,12,1,1,0,0,0) != 0 { return false }
+    XUngrabKeyboard(f.o,0)
+    XSync(f.o,0)
+    if !show(f,2,PopupPolicy.Cascade,true) || !same_key(f.s.focus,key(1)) { return false }
+    XUngrabPointer(f.o,0)
+    XSync(f.o,0)
+    test_expect(observe_focus(f,0,0,f.outside),"failed acquisition never steals external focus")
+    if win.set_input_focus(&f.d,f.owner,1,0) != 0 { return false }
+    if !show(f,3,PopupPolicy.Cascade,false) || !show(f,4,PopupPolicy.Cascade,false) { return false }
+    test_expect(observed(f,1,1) && f.s.depth == 2,"one family excludes independent grabs")
+    test_expect(inject(f,0xff0d,1) && inject(f,0xff0d,0) && f.commands == 1,"nested Enter once")
+    test_expect(inject(f,0xff1b,1) && inject(f,0xff1b,0) && f.p.count == 1 &&
+        same_key(f.s.focus,key(2)) && observed(f,1,1),"Escape closes child only")
+    if !show(f,5,PopupPolicy.Cascade,false) { return false }
+    test_expect(inject(f,0,1) && f.p.count == 0 && f.p.draining && observed(f,1,0) &&
+        same_key(f.s.focus,key(1)) && outside_events(f) == 0,"dismiss on press, retain pointer only")
+    test_expect(inject(f,0,0) && !f.p.draining && observed(f,0,0) && outside_events(f) == 0 &&
+        f.commands == 1,"consume release without replay")
+    XTestFakeButtonEvent(f.o,1,1,0)
+    XTestFakeButtonEvent(f.o,1,0,0)
+    test_expect(outside_events(f) == 2,"outside window receives next real pair")
+    if !show(f,6,PopupPolicy.Tooltip,false) { return false }
+    test_expect(observed(f,0,0) && same_key(f.s.focus,key(1)) && inject(f,0xff09,1) &&
+        inject(f,0xff09,0) && f.p.count == 0,"tooltip takes neither focus nor input")
+    if !show(f,7,PopupPolicy.Modal,false) { return false }
+    f.nodes[2] = InputNode { key:key(3),scope:7 }
+    test_expect(inject(f,0xff09,1) && inject(f,0xff09,0) && same_key(f.s.focus,key(3)) &&
+        !focus_input(&f.s,f.nodes[..],key(1)) && inject(f,0xff1b,1) && inject(f,0xff1b,0) &&
+        same_key(f.s.focus,key(1)),"modal traversal and return")
+    for i in 0..4 {
+        let token = 8+i*2
+        if !show(f,token,PopupPolicy.Cascade,false) || !show(f,token+1,PopupPolicy.Cascade,false) { return false }
+        var topology = 7
+        var generation = 9
+        if i == 0 {
+            if !inject(f,0xff0d,1) { return false }
+            f.nodes[0].disabled = true
+        }
+        if i == 1 { f.nodes[0].key = key(40) }
+        if i == 2 { topology += 1 }
+        if i == 3 {
+            generation += 1
+            if win.set_input_focus(&f.d,f.outside,1,0) != 0 || win.unmap(&f.d,f.owner) != 0 { return false }
+        }
+        let result = reconcile_popups(&f.p,&f.s,f.nodes[..],generation,2,topology)
+        var expected = f.owner
+        if i == 3 { expected = f.outside }
+        test_expect(result.count == 2 && result.closed[0] == token+1 && result.closed[1] == token &&
+            apply(f,result) && observe_focus(f,0,0,expected) && f.s.depth == 0 && valid_key(f.s.focus) == (i == 2),
+            "disabled, replaced, topology and owner loss unwind child first")
+        if i == 0 {
+            test_expect(inject(f,0xff0d,0) && f.commands == 1,"anchor loss cancels armed Enter")
+        }
+        f.nodes[0] = InputNode { key:key(1) }
+        if i < 3 { focus_input(&f.s,f.nodes[..],key(1)) }
+    }
+    return true
+}
+
+fn scene(f: *Fixture, token: i64, percent: i64, light: bool, path: *const u8) -> bool {
+    var t: Theme
+    var c: Canvas
+    if !resolve(Appearance { scale:percent,light:light },&t) ||
+        !target(&f.d,f.owner,640,420,t.scale,&c) { return false }
+    defer finish(&c)
+    clear(&c,t.base)
+    let style = text_style(&t,TypeRole.Body)
+    let label = "Invoking control"
+    let text = measure_text(&c,label,style,TextOptions {})
+    let anchor = Box { x:32,y:42000/percent-50,w:text.logical.w+32,h:32 }
+    fill(&c,anchor,2,t.action)
+    paint_text(&c,anchor,anchor.x+16,anchor.y+21,label,style,TextOptions {},t.on_action)
+    if !present(&f.d,&c) { return false }
+    let title = "Subordinate window"
+    let size = measure_text(&c,title,style,TextOptions {})
+    f.measure.anchor = snapped(anchor,percent)
+    f.measure.width = snap_edge(size.logical.w+48,percent)
+    f.measure.height = snap_edge(size.logical.h+48,percent)
+    if !show(f,token,PopupPolicy.Cascade,false) { return false }
+    let p = f.p.entries[0].placement
+    let b = p.bounds
+    var child: Canvas
+    if !p.reversed || b.y+b.h != f.measure.anchor.y ||
+        !target(&f.d,f.windows[token],b.w as i32,b.h as i32,t.scale,&child) { return false }
+    defer finish(&child)
+    clear(&child,t.field_edge)
+    let inner = Box { x:1,y:1,w:size.logical.w+46,h:size.logical.h+46 }
+    fill(&child,inner,0,t.face)
+    paint_text(&child,inner,24,24+size.baseline,title,style,TextOptions {},t.ink)
+    var geo: win.Geometry
+    if !present(&f.d,&child) || win.geometry(&f.d,f.windows[token],&geo) != 0 ||
+        geo.x as i64 != b.x || geo.y as i64 != b.y || geo.width as i64 != b.w || geo.height as i64 != b.h { return false }
+    let im = XGetImage(f.o,f.d.screen.root as u64,0,0,640,420,0xffffffff,2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    let header = im as *ImageHeader
+    if header.bits != 32 || header.order != 0 || header.depth != 24 ||
+        XGetPixel(im,b.x as i32+6,b.y as i32+6) != t.face as u64 ||
+        XGetPixel(im,b.x as i32+6,(b.y+b.h+6) as i32) != t.action as u64 { return false }
+    let surface = cairo_image_surface_create_for_data(header.data,1,640,420,header.stride)
+    defer cairo_surface_destroy(surface)
+    return cairo_surface_write_to_png(surface,path) == 0 &&
+        apply(f,close_popup(&f.p,&f.s,f.nodes[..],token))
+}
+
+fn live() -> bool {
+    var f: Fixture
+    if !x.connect(null,&f.d) { return false }
+    defer x.disconnect(&f.d)
+    f.o = XOpenDisplay(null)
+    if f.o == null { return false }
+    defer XCloseDisplay(f.o)
+    f.owner = x.window(&f.d,f.d.screen.root,0,0,640,420,0,ev.KEYBOARD|ev.POINTER,false)
+    f.outside = x.window(&f.d,f.d.screen.root,800,600,160,120,0,0,false)
+    if f.owner == 0 || f.outside == 0 || !x.map_window(&f.d,f.owner) ||
+        !x.map_window(&f.d,f.outside) || win.set_input_focus(&f.d,f.owner,1,0) != 0 { return false }
+    defer release_grabs(&f.d,&f.g)
+    f.p = PopupStack { owner:1,generation:9 }
+    f.nodes[0] = InputNode { key:key(1) }
+    f.s.focus = key(1)
+    f.measure = PopupMeasure { monitor:2,topology:7,work:Box { w:640,h:420 },
+        anchor:Box { x:40,y:360,w:100,h:32 },width:210,height:100 }
+    if !exercise(&f) || !x.map_window(&f.d,f.owner) || win.set_input_focus(&f.d,f.owner,1,0) != 0 { return false }
+    f.p = PopupStack { owner:1,generation:9 }
+    f.s.focus = key(1)
+    return scene(&f,16,100,false,"/output/graphite-100.png") &&
+        scene(&f,17,125,false,"/output/graphite-125.png") &&
+        scene(&f,18,100,true,"/output/silver-100.png") &&
+        scene(&f,19,125,true,"/output/silver-125.png")
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
+    placement()
+    boundaries()
+    test_expect(live(),"private owner and subordinate windows")
+    return test_finish()
+}
+
+fn boundaries() {
+    var p = PopupStack { owner:1,generation:9 }
+    var s = InputState { focus:key(1) }
+    var nodes: [10]InputNode
+    for i in 0..10 { nodes[i] = InputNode { key:key(i+1),scope:i } }
+    var m = PopupMeasure { monitor:1,topology:2,work:Box { w:1000,h:1000 },
+        anchor:Box { w:40,h:40 },width:80,height:80 }
+    for i in 1..10 {
+        let r = PopupRequest { token:i,anchor:key(i),initial:key(i+1),measure:m }
+        let step = open_popup(&p,&s,nodes[..],9,r)
+        test_expect(step.opened == (i <= SCOPE_LIMIT) && step.acquire == (i == 1),"bounded cascade")
+        if step.acquire { popup_acquired(&p,&s,nodes[..],i,true) }
+        if step.opened { m.anchor = p.entries[i-1].placement.bounds }
+    }
+    let down = InputEvent { kind:InputKind.Down }
+    let up = InputEvent { kind:InputKind.Up }
+    let change = route_popup(&p,&s,nodes[..],down,1,40,1)
+    test_expect(change.consumed && change.count == 7 && !change.release && p.count == 1 &&
+        route_popup(&p,&s,nodes[..],up,1,40,1).consumed,"parent press closes descendants and eats release")
+    test_expect(close_popup(&p,&s,nodes[..],1).release && same_key(s.focus,key(1)) &&
+        !open_popup(&p,&s,nodes[..],9,PopupRequest { token:1,measure:m,anchor:key(1),initial:key(2) }).opened,
+        "retired scope cannot reopen")
+}

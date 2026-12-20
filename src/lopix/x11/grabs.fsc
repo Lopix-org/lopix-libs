@@ -1,0 +1,49 @@
+// Core X11 active grabs, asynchronous delivery to one stable viewable window.
+// One noncopyable lease per connection. No focus changes or replay.
+import lopix.x11.core
+import lopix.x11.windows
+
+extern "libxcb.so.1" fn xcb_grab_pointer(c: *void, owner: u8, id: u32, mask: u16,
+    pointer_mode: u8, keyboard_mode: u8, confine: u32, cursor: u32, time: u32) -> u32
+extern "libxcb.so.1" fn xcb_grab_pointer_reply(c: *void, cookie: u32, err: **u8) -> *u8
+extern "libxcb.so.1" fn xcb_ungrab_pointer_checked(c: *void, time: u32) -> u32
+extern "libxcb.so.1" fn xcb_grab_keyboard(c: *void, owner: u8, id: u32, time: u32,
+    pointer_mode: u8, keyboard_mode: u8) -> u32
+extern "libxcb.so.1" fn xcb_grab_keyboard_reply(c: *void, cookie: u32, err: **u8) -> *u8
+extern "libxcb.so.1" fn xcb_ungrab_keyboard_checked(c: *void, time: u32) -> u32
+
+struct ActiveGrabs { connection: *void, keyboard: bool, pointer: bool }
+
+fn release_keyboard(d: *const Display, g: *ActiveGrabs) -> bool {
+    if !g.keyboard { return true }
+    if g.connection != d.conn || check(d,xcb_ungrab_keyboard_checked(d.conn,0)) != 0 { return false }
+    g.keyboard = false
+    return true
+}
+
+fn release_grabs(d: *const Display, g: *ActiveGrabs) -> bool {
+    let ok = release_keyboard(d,g)
+    if g.pointer {
+        if g.connection != d.conn || check(d,xcb_ungrab_pointer_checked(d.conn,0)) != 0 { return false }
+        g.pointer = false
+    }
+    if ok { *g = ActiveGrabs {} }
+    return ok
+}
+
+fn acquire_grabs(d: *const Display, g: *ActiveGrabs, id: u32, time: u32) -> bool {
+    if g.pointer || g.keyboard || id == 0 { return false }
+    var err: *u8
+    let pointer = xcb_grab_pointer_reply(d.conn,
+        xcb_grab_pointer(d.conn,0,id,0x4c,1,1,0,0,time),&err)
+    if pointer == null { failure(d,err); return false }
+    defer d.release(pointer as *void)
+    if pointer[1] != 0 { return false }
+    *g = ActiveGrabs { connection:d.conn,pointer:true }
+    let keyboard = xcb_grab_keyboard_reply(d.conn,xcb_grab_keyboard(d.conn,0,id,time,1,1),&err)
+    if keyboard == null { failure(d,err); release_grabs(d,g); return false }
+    defer d.release(keyboard as *void)
+    if keyboard[1] != 0 { release_grabs(d,g); return false }
+    g.keyboard = true
+    return true
+}
