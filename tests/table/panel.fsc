@@ -1,0 +1,113 @@
+import lopix.ui.table
+import lopix.ui.collection
+import lopix.ui.state
+import lopix.ui.layout
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.theme.index
+import lopix.access.bridge as at
+import std.env
+import std.os
+
+struct Storage {
+    columns: [2]Column, items: [2]CollectionItem, cells: [2]*const u8,
+    nodes: [4]InputNode, rows: [2]CollectionRow, order: [2]i64, table: Table,
+}
+struct Model {
+    bridge: at.Bridge, input: InputState, c: Canvas, t: Theme,
+    first: Storage, second: Storage, active: *Table,
+}
+fn key(id: i64) -> ControlKey {
+    return ControlKey { surface:1,page:1,object:id,generation:1,name:1 }
+}
+fn build(m: *Model,store: *Storage,sort: SortOrder) -> bool {
+    let area = Box { w:300,h:140 }
+    store.columns[0] = Column { key:key(1),title:"Document",width:200 }
+    store.columns[1] = Column { key:key(2),title:"Folder",width:180 }
+    var rev = 1
+    if m.active != null { rev = m.active.revision+1 }
+    for i in 0..2 {
+        var j = i
+        if sort.descending { j = 1-i }
+        store.items[i] = CollectionItem { key:key(j+3),name:"Annual report",icon:icons.Icon.Files }
+        if j == 1 { store.items[i].name = "Workshop notes" }
+        store.cells[i] = "Finance"
+        if j == 1 { store.cells[i] = "Public" }
+    }
+    if !arrange_table(&m.c,&m.t,Viewport { clip:area,percent:100 },area,false,0,rev,
+        store.columns[..],sort,store.items[..],store.cells[..],store.rows[..],store.nodes[..],
+        store.order[..],m.active,&store.table) { return false }
+    m.active = &store.table
+    reconcile_input(&m.input,m.active.nodes)
+    return true
+}
+fn pan(ctx: *void,k: ControlKey,rev: i64,value: i64) -> bool {
+    let m = ctx as *Model
+    if !same_key(k,key(5)) || rev != m.active.revision || value < 0 || value > m.active.horizontal.limit { return false }
+    table_pan(m.active,value)
+    return refresh(m)
+}
+fn refresh(m: *Model) -> bool {
+    let a = m.active
+    for i in 0..2 {
+        let h = describe_header(a,&m.input,i)
+        var value = "Not sorted"
+        if h.sorted { value = "Ascending" }
+        if h.descending { value = "Descending" }
+        if !at.publish_key(&m.bridge,at.Publication { key:h.key,role:at.NativeRole.ColumnHeader,
+            name:h.title,value:value,device:h.placement.device,state:h.state }) { return false }
+    }
+    let bar = a.horizontal
+    var position = "Start"
+    if bar.offset > 0 { position = "Scrolled" }
+    if !at.publish_key(&m.bridge,at.Publication { key:key(5),name:"Horizontal position",
+        role:at.NativeRole.ScrollBar,device:bar.track.device,value:position,
+        state:InputSemantics { visible:true,enabled:true,actionable:true },
+        adjustment:at.Adjustment { maximum:bar.limit,current:bar.offset,step:1,unit:"pixels",
+            revision:a.revision,dispatch:pan } }) { return false }
+    for i, row in a.list.rows {
+        let r = describe_collection(&a.list,&m.input,row.item.key)
+        if !at.publish_key(&m.bridge,at.Publication { key:r.key,role:at.NativeRole.Item,
+            name:r.name,value:table_cell(a,i,1),state:r.state,device:r.bounds }) { return false }
+    }
+    return true
+}
+fn dispatch(ctx: *void,k: ControlKey,request: at.Request) -> bool {
+    let m = ctx as *Model
+    let a = m.active
+    if request == at.Request.Focus {
+        if !focus_input(&m.input,a.nodes,k) { return false }
+        table_follow(a,&m.input,true)
+        return refresh(m)
+    }
+    if request != at.Request.Activate { return false }
+    let action = dispatch_input(&m.input,a.nodes,InputEvent { kind:InputKind.Invoke,target:k })
+    let intent = table_intent(a,&m.input,a.nodes,action,a.revision)
+    if intent.revision == 0 { return false }
+    if !valid_key(intent.sort.key) { return collection_select(&a.list,k) && refresh(m) }
+    if !same_key(k,key(1)) || a.revision != 1 || !intent.sort.descending { return false }
+    for row in a.list.rows { if !at.remove_key(&m.bridge,row.item.key) { return false } }
+    if !build(m,&m.second,intent.sort) || !refresh(m) { return false }
+    let node = at.access_find_key(&m.bridge,k)
+    return node != null && node.info.state.focused &&
+        at.access_signal(&m.bridge,node,at.EVENT,"Announcement","",1,0,null,"Document descending")
+}
+fn main() -> i64 {
+    var address: [256]u8
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || env_get("AT_SPI_BUS_ADDRESS",address[..]) <= 0 { return 1 }
+    var m: Model
+    if !resolve(Appearance { scale:100 },&m.t) || !image(300,140,1.0,&m.c) { return 2 }
+    defer finish(&m.c)
+    var slots: [5]at.Node
+    if !build(&m,&m.first,SortOrder { key:key(1) }) ||
+        !at.open_keyed(&m.bridge,&address,"Documents",slots[..],dispatch,&m) { return 3 }
+    defer at.close(&m.bridge)
+    if !at.frame(&m.bridge,"Files",300,140,true,true) || !refresh(&m) { return 4 }
+    loop {
+        let rc = at.pump(&m.bridge)
+        if rc < 0 { break }
+        if rc == 0 { os_sleep_ms(1) }
+    }
+    if m.active.revision != 2 || m.active.list.selected.object != 3 || m.active.offset != 80 { return 5 }
+    return 0
+}

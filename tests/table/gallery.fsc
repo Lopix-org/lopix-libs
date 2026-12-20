@@ -1,0 +1,343 @@
+import lopix.ui.table
+import lopix.draw.backing
+import lopix.draw.text
+import lopix.ui.control
+import std.env
+import std.io
+import std.testing
+import std.mem
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.theme.roles
+import lopix.ui.state
+import lopix.ui.layout
+import lopix.ui.scroll
+import lopix.ui.collection
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.windows as win
+
+fn key(id: i64) -> ControlKey {
+    return ControlKey { surface: 1, page: 2, object: id, generation: 3, name: 4 }
+}
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+
+fn fence(d: *const x.Display, observer: *void) -> bool {
+    XSync(observer,0)
+    // Wait for a reply on the receiving connection before polling it.
+    var focus: win.Focus
+    if win.input_focus(d,&focus) == 0 { return true }
+    io_println("XCB receiver fence failed")
+    return false
+}
+
+struct Store {
+    cols: [4]Column, items: [48]CollectionItem, cells: [144]*const u8,
+    rows: [48]CollectionRow, order: [48]i64, nodes: [52]InputNode,
+}
+fn publish(b: *Backing,t: *const Theme,v: Viewport,compact: bool,m: *Store,
+           n: i64,old: *const Table,a: *Table) -> bool {
+    m.cols[0] = Column { key:key(1),title:"Document",width:226 }
+    m.cols[1] = Column { key:key(2),title:"Location",width:159 }
+    m.cols[2] = Column { key:key(3),title:"Modified",ltr:true,minimum:124 }
+    m.cols[3] = Column { key:key(4),title:"Size",ltr:true,align:TextAlign.Trailing,minimum:106 }
+    if v.rtl { m.cols[0].title = "מסמך"; m.cols[1].title = "المجلد"; m.cols[2].title = "تاريخ"; m.cols[3].title = "גודל" }
+    if v.rtl { m.cols[1].reason = "Read only"; m.cols[0].width = 398 }
+    let names = ["Annual report","Annual report","Invoices","Project schedule","Workshop notes",
+        "Typography and layout specifications for print","Meeting minutes","Archive"]
+    let paths = ["Finance","Public","Accounts","Planning","Shared drive","Design","Projects","Backup"]
+    let dates = ["Today","Yesterday","Sunday","12 Dec","9 Dec","6 Dec","4 Dec","1 Dec"]
+    let sizes = ["1.2 MB","840 KB","24 KB","36 KB","92 KB","3.8 MB","16 KB","7.1 MB"]
+    var rev = 1
+    if old != null { rev = old.revision+1 }
+    for i in 0..n {
+        var j = i
+        if old != null { j = n-i-1 }
+        let k = j%8
+        m.items[i] = CollectionItem { key:key(j+10),name:names[k],icon:icons.Icon.Files }
+        if k == 4 { m.items[i].reason = "Drive disconnected" }
+        m.cells[i*3] = paths[k]
+        m.cells[i*3+1] = dates[k]
+        m.cells[i*3+2] = sizes[k]
+        if v.rtl {
+            m.items[i].name = "דוח שנתי"; m.cells[i*3] = "الأرشيف"
+            if k == 2 { m.cells[i*3+1] = "Ctrl+Alt+T" }
+        }
+    }
+    return arrange_table(&b.canvas,t,v,v.clip,compact,0,rev,m.cols[..],
+        SortOrder { key:key(3),descending:true },m.items[..n],m.cells[..n*3],m.rows[..],
+        m.nodes[..],m.order[..],old,a)
+}
+
+fn shot(b: *Backing,o: *void,t: *const Theme,a: *Table,s: *InputState,path: *const u8) -> bool {
+    let size = Box { w:b.width,h:b.height }
+    if !backing_damage(b,size,size) { return false }
+    let c = backing_begin(b)
+    if c == null { return false }
+    clear(c,t.face)
+    paint_table(c,t,a,s)
+    if backing_submit(b) != Submission.Copied || !fence(b.display,o) ||
+        cairo_surface_write_to_png(b.canvas.surface,path) != 0 { return false }
+    let im = XGetImage(o,b.window as u64,0,0,b.width as u32,b.height as u32,0xffffffff,2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    for i in 0..4 {
+        let h = describe_header(a,s,i)
+        let r = h.placement.device
+        if r.w < 80 || r.w != snapped(h.placement.logical,a.list.view.percent).w { continue }
+        var bg = t.base
+        if h.state.hovered { bg = t.hover }
+        if h.state.pressed { bg = t.deep }
+        var ink = 0
+        for y in (r.y+5)..(r.y+r.h-5) {
+            for x0 in (r.x+8)..(r.x+r.w-8) {
+                if XGetPixel(im,x0 as i32,y as i32) != bg as u64 { ink += 1 }
+            }
+        }
+        test_expect(ink > 10 && ink < (r.h-10)*(r.w-16)/2,"Xlib header ink and background")
+        if h.sorted && a.list.view.percent == 100 && !a.list.view.rtl {
+            var top = 0
+            var bottom = 0
+            for y in 4..(r.h-4) {
+                for x0 in (h.grip.x-14)..(h.grip.x-2) {
+                    if XGetPixel(im,x0 as i32,y as i32) == bg as u64 { continue }
+                    if y < r.h/2 { top += 1 } else { bottom += 1 }
+                }
+            }
+            test_expect(top > 0 && bottom > 0 && (bottom > top) == h.descending,"Xlib arrow direction")
+        }
+    }
+    if a.horizontal.enabled {
+        let thumb = a.horizontal.thumb
+        test_expect(XGetPixel(im,thumb.x as i32,thumb.y as i32) == t.field_edge as u64,"Xlib horizontal thumb")
+    }
+    let r = describe_collection(&a.list,s,a.list.selected)
+    if r.showing && r.bounds.h > 16 {
+        let x0 = r.bounds.x+r.bounds.w/2
+        test_expect(XGetPixel(im,x0 as i32,(r.bounds.y+4) as i32) == t.selection as u64,
+            "selected fill independent of keyboard focus")
+    }
+    return true
+}
+
+fn inject(d: *const x.Display,o: *void,kind: i64,x0: i64,y: i64,e: *ev.Event) -> bool {
+    if kind == 6 {
+        if XTestFakeMotionEvent(o,0,x0 as i32,y as i32,0) == 0 { return false }
+    } else {
+        var down = 0i32
+        if kind == 4 || kind == 2 { down = 1 }
+        if kind <= 3 {
+            let code = XKeysymToKeycode(o,x0 as u64)
+            if code == 0 || XTestFakeKeyEvent(o,code as u32,down,0) == 0 { return false }
+        } else if XTestFakeButtonEvent(o,x0 as u32,down,0) == 0 { return false }
+    }
+    if !fence(d,o) { return false }
+    while ev.next(d,false,e) > 0 {
+        if e.kind as i64 == kind { return true }
+    }
+    return false
+}
+fn exercise(b: *Backing,o: *void,t: *const Theme,a: *Table,s: *InputState) -> bool {
+    let d = b.display
+    var e: ev.Event
+    let g = describe_header(a,s,0).grip
+    if !inject(d,o,6,g.x+1,12,&e) || !inject(d,o,4,1,0,&e) { return false }
+    let drag = table_begin_drag(a,s,e.x as i64,e.y as i64)
+    if !inject(d,o,6,g.x+17,12,&e) || !inject(d,o,5,1,0,&e) ||
+        !table_drag(a,drag,e.x as i64,false) || a.columns[0].width != 242 { return false }
+    if !table_drag(a,drag,0,true) || a.columns[0].width != 226 { return false }
+    if !inject(d,o,6,80,12,&e) || !inject(d,o,4,1,0,&e) { return false }
+    dispatch_input(s,a.nodes,InputEvent { kind:InputKind.Down,target:table_hit(a,s,e.x as i64,e.y as i64) })
+    if !shot(b,o,t,a,s,"/output/pressed.png") || !inject(d,o,5,1,0,&e) { return false }
+    let up = dispatch_input(s,a.nodes,InputEvent { kind:InputKind.Up,target:table_hit(a,s,e.x as i64,e.y as i64) })
+    if table_intent(a,s,a.nodes,up,a.revision).sort.key.object != 1 { return false }
+    for sym in [0xff53,0xff0d] {
+        if !inject(d,o,2,sym,0,&e) { return false }
+        if !table_move(a,s,sym as u32,false) {
+            dispatch_input(s,a.nodes,InputEvent { kind:InputKind.KeyDown,sym:sym as u32 })
+        }
+        if !inject(d,o,3,sym,0,&e) { return false }
+        let action = dispatch_input(s,a.nodes,InputEvent { kind:InputKind.KeyUp,sym:sym as u32 })
+        if sym == 0xff0d && table_intent(a,s,a.nodes,action,1).sort.key.object != 2 { return false }
+    }
+    if !inject(d,o,2,0xffe1,0,&e) || !inject(d,o,2,0xff53,0,&e) ||
+        !table_move(a,s,0xff53,(e.state & 1) != 0) || a.columns[1].width != 167 ||
+        !inject(d,o,3,0xff53,0,&e) || !inject(d,o,3,0xffe1,0,&e) { return false }
+    if !inject(d,o,6,80,42,&e) || !inject(d,o,4,1,0,&e) { return false }
+    dispatch_input(s,a.nodes,InputEvent { kind:InputKind.Down,target:table_hit(a,s,e.x as i64,e.y as i64) })
+    if !inject(d,o,5,1,0,&e) { return false }
+    let select = dispatch_input(s,a.nodes,InputEvent { kind:InputKind.Up,target:table_hit(a,s,e.x as i64,e.y as i64) })
+    if !current_input(s,a.nodes,select) || !collection_select(&a.list,select.target) ||
+        !inject(d,o,4,5,0,&e) || e.detail != 5 || !inject(d,o,5,5,0,&e) { return false }
+    collection_window(&a.list,scroll_by(a.list.scroll,190).preferred)
+    return a.list.scroll.offset == 190 && a.list.selected.object == 10
+}
+
+fn scene(d: *const x.Display,o: *void,id: u32,percent: i64,light: bool,compact: bool,
+         rtl: bool,path: *const u8) -> bool {
+    var t: Theme
+    if !resolve(Appearance { light:light,scale:percent,large_text:rtl,high_contrast:rtl },&t) { return false }
+    var area = Box { w:631,h:300 }
+    if rtl { area.w = 340 }
+    else if percent == 150 { area.w = 510 }
+    let v = Viewport { clip:area,percent:percent,rtl:rtl }
+    let size = snapped(area,percent)
+    if win.configure(d,id,12,win.Changes { width:size.w as u16,height:size.h as u16 }) != 0 { return false }
+    var b: Backing
+    if backing_configure(&b,d,id,size.w,size.h,percent) != 0 { return false }
+    defer backing_close(&b)
+    var m: Store
+    var next: Store
+    var a: Table
+    var fresh: Table
+    var s: InputState
+    if !publish(&b,&t,v,compact,&m,48,null,&a) || !collection_select(&a.list,key(11)) ||
+        !collection_focus(&a.list,&s,2,false) { return false }
+    if rtl {
+        focus_input(&s,a.nodes,key(1))
+        table_move(&a,&s,0xff57,false)
+        table_move(&a,&s,0xff53,false)
+        test_expect(s.focus.object == 3 && a.offset > 0,"mirrored traversal reveals overflow")
+    }
+    if !shot(&b,o,&t,&a,&s,path) { return false }
+    if percent == 100 && !light && !exercise(&b,o,&t,&a,&s) { return false }
+    if percent == 100 && !light { test_expect(owner_sort(&b,o,&t,&a,&s),"accepted sort refresh") }
+    if rtl { test_expect(pan_test(&b,o,&t,&a,&s),"XTEST RTL thumb, disabled reveal, wide header") }
+    if percent == 125 && light { test_expect(reflow(&a,&s,&m),"mixed scale refresh, incompatible query") }
+    collection_window(&a.list,a.list.rows[12].top+4)
+    let queued = invoke_input(&s,key(3))
+    dispatch_input(&s,a.nodes,InputEvent { kind:InputKind.Down,target:key(12) })
+    if !publish(&b,&t,v,!compact,&next,47,&a,&fresh) { return false }
+    reconcile_input(&s,fresh.nodes)
+    let release = dispatch_input(&s,fresh.nodes,InputEvent { kind:InputKind.Up,target:key(44) })
+    test_expect(release.kind == IntentKind.None && !valid_key(s.capture) && s.focus.object == 12 &&
+        same_key(a.list.selected,fresh.list.selected) && fresh.list.scroll.offset == fresh.list.rows[34].top+4 &&
+        table_intent(&fresh,&s,fresh.nodes,queued,1).revision == 0,"keyed refresh and stale release")
+    table_reveal_column(&fresh,key(4))
+    let grip = describe_header(&fresh,&s,3).grip
+    let stale = table_begin_drag(&fresh,&s,grip.x,grip.y)
+    let obsolete = invoke_input(&s,key(12))
+    dispatch_input(&s,fresh.nodes,InputEvent { kind:InputKind.Down,target:key(3) })
+    if !publish(&b,&t,v,compact,&m,0,&fresh,&a) { return false }
+    reconcile_input(&s,a.nodes)
+    let up = dispatch_input(&s,a.nodes,InputEvent { kind:InputKind.Up,target:key(2) })
+    test_expect(valid_key(stale.key) && !table_drag(&a,stale,90,false) && up.kind == IntentKind.None &&
+        table_intent(&a,&s,a.nodes,obsolete,2).revision == 0,"retired geometry and obsolete query")
+    return !valid_key(a.list.selected) && a.list.count == 0
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
+    var d: x.Display
+    if !x.connect(null,&d) { return 2 }
+    defer x.disconnect(&d)
+    let o = XOpenDisplay(null)
+    if o == null { return 3 }
+    defer XCloseDisplay(o)
+    let id = x.window(&d,d.screen.root,0,0,631,300,d.screen.black,ev.POINTER | ev.KEYBOARD,false)
+    if id == 0 { return 4 }
+    defer x.destroy(&d,id)
+    if !x.map_window(&d,id) || win.set_input_focus(&d,id,1,0) != 0 { return 5 }
+    test_expect(scene(&d,o,id,100,false,false,false,"/output/graphite.png"),"native input and reorder")
+    test_expect(scene(&d,o,id,100,true,true,false,"/output/silver.png"),"compact")
+    test_expect(scene(&d,o,id,125,false,true,false,"/output/graphite125.png"),"fractional")
+    test_expect(scene(&d,o,id,125,true,false,false,"/output/silver125.png"),"fractional standard")
+    test_expect(scene(&d,o,id,150,false,false,false,"/output/graphite150.png"),"narrow standard")
+    test_expect(scene(&d,o,id,150,true,true,false,"/output/silver150.png"),"narrow compact")
+    test_expect(scene(&d,o,id,150,true,true,true,"/output/rtl.png"),"large contrast")
+    return test_finish()
+}
+
+fn pan_test(b: *Backing,o: *void,t: *const Theme,a: *Table,s: *InputState) -> bool {
+    let thumb = a.horizontal.thumb
+    let x0 = thumb.x+thumb.w/2
+    let y = thumb.y+thumb.h/2
+    var e: ev.Event
+    if !inject(b.display,o,6,x0,y,&e) || !inject(b.display,o,4,1,0,&e) { return false }
+    let drag = table_begin_pan(a,e.x as i64,e.y as i64)
+    if !inject(b.display,o,6,b.width-2,y,&e) || !inject(b.display,o,5,1,0,&e) ||
+        !table_drag_pan(a,drag,e.x as i64,false) || a.offset != 0 { return false }
+    if !table_move(a,s,0xff53,false) || !same_key(s.focus,key(1)) ||
+        !shot(b,o,t,a,s,"/output/rtl-start.png") { return false }
+    if !table_pan_key(a,0xff51) || a.offset == 0 || !table_reveal_column(a,key(2)) ||
+        describe_header(a,s,1).state.actionable || describe_header(a,s,1).placement.device.w == 0 { return false }
+    return table_page(a,a.horizontal.track.device.x,y) && table_drag_pan(a,drag,x0,true)
+}
+
+// A document owner accepts the new sort order and rebuilds the cell matrix.
+fn owner_sort(b: *Backing,o: *void,t: *const Theme,a: *Table,s: *InputState) -> bool {
+    let header = key(3)
+    let action = dispatch_input(s,a.nodes,InputEvent { kind:InputKind.Invoke,target:header })
+    let request = table_intent(a,s,a.nodes,action,a.revision)
+    if !same_key(request.sort.key,header) || request.sort.descending || !a.sorted.descending { return false }
+    var store: Store
+    var sorted: Table
+    for i, col in a.columns { store.cols[i] = col }
+    // Show the first eight results sorted from oldest to newest.
+    for i in 0..8 {
+        let j = 7-i
+        store.items[i] = a.list.rows[j].item
+        for k in 0..3 { store.cells[i*3+k] = table_cell(a,j,k+1) }
+    }
+    if !arrange_table(&b.canvas,t,a.list.view,a.area,false,0,2,store.cols[..],request.sort,
+        store.items[..8],store.cells[..24],store.rows[..],store.nodes[..],store.order[..],a,&sorted) { return false }
+    reconcile_input(s,sorted.nodes)
+    if !same_key(sorted.list.selected,key(10)) || !same_key(s.focus,key(10)) ||
+        !sorted.list.nodes[7].selected || !str_equal(table_cell(&sorted,0,2),"1 Dec") ||
+        describe_header(&sorted,s,2).descending || table_intent(&sorted,s,sorted.nodes,action,1).revision != 0 {
+        return false
+    }
+    collection_window(&sorted.list,0)
+    return shot(b,o,t,&sorted,s,"/output/ascending.png")
+}
+
+fn reflow(old: *Table,s: *InputState,source: *Store) -> bool {
+    var t: Theme
+    var c: Canvas
+    if !resolve(Appearance { scale:150,large_text:true },&t) || !image(600,450,t.scale,&c) { return false }
+    defer finish(&c)
+    let area = Box { w:400,h:300 }
+    let v = Viewport { clip:area,percent:150 }
+    var next: Store
+    var query: Store
+    var a: Table
+    var replacement: Table
+    collection_window(&old.list,old.list.rows[1].top+2)
+    let g = describe_header(old,s,0).grip
+    let drag = table_begin_drag(old,s,g.x,g.y)
+    for i, col in source.cols { next.cols[i] = col }
+    if !arrange_table(&c,&t,v,area,false,0,2,next.cols[..],old.sorted,source.items[..],
+        source.cells[..],next.rows[..],next.nodes[..],next.order[..],old,&a) { return false }
+    reconcile_input(s,a.nodes)
+    if !valid_key(drag.key) || table_drag(&a,drag,50,false) || !same_key(s.focus,key(12)) ||
+        !same_key(a.list.selected,key(11)) || a.list.scroll.offset != a.list.rows[1].top+2 ||
+        same_key(table_hit(&a,s,g.x,g.y),key(2)) { return false }
+    let queued = invoke_input(s,key(12))
+    dispatch_input(s,a.nodes,InputEvent { kind:InputKind.Down,target:key(1) })
+    for i, col in next.cols {
+        query.cols[i] = col
+        query.cols[i].key.generation += 1
+    }
+    for i in 0..8 {
+        query.items[i] = source.items[i]
+        query.items[i].key.generation += 1
+    }
+    if !arrange_table(&c,&t,v,area,false,0,3,query.cols[..],SortOrder {},query.items[..8],
+        source.cells[..24],query.rows[..],query.nodes[..],query.order[..],null,&replacement) { return false }
+    reconcile_input(s,replacement.nodes)
+    let up = dispatch_input(s,replacement.nodes,InputEvent { kind:InputKind.Up,target:query.cols[0].key })
+    return up.kind == IntentKind.None && !valid_key(s.capture) && !valid_key(s.focus) &&
+        !valid_key(replacement.list.selected) && !current_input(s,replacement.nodes,queued) &&
+        !valid_key(replacement.sorted.key) && replacement.list.scroll.offset == 0
+}

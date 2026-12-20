@@ -1,0 +1,153 @@
+// Public libatspi client. No model or bridge imports.
+import keyed_access.reader
+import std.mem
+import std.env
+import std.io
+import std.process
+import std.os
+import std.fs
+extern "libatspi.so.0" fn atspi_accessible_get_value_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_value_get_minimum_value(v: *void,e: *void) -> f64
+extern "libatspi.so.0" fn atspi_value_get_maximum_value(v: *void,e: *void) -> f64
+extern "libatspi.so.0" fn atspi_value_get_current_value(v: *void,e: *void) -> f64
+extern "libatspi.so.0" fn atspi_value_set_current_value(v: *void,n: f64,e: **void) -> i32
+extern "libatspi.so.0" fn atspi_action_get_action_name(a: *void,i: i32,e: *void) -> *u8
+
+struct Events { header: *void, focus: i64, values: i64, descriptions: i64 }
+fn observe(ev: *Event,data: *void) {
+    defer g_boxed_free(atspi_event_get_type(),ev)
+    let s = data as *Events
+    if ev.source != s.header { return }
+    if str_equal(ev.kind,FOCUS) { s.focus += 1 }
+    if str_equal(ev.kind,VALUE) { s.values += 1 }
+    if str_equal(ev.kind,DESCRIPTION) { s.descriptions += 1 }
+}
+fn equals(s: *u8,want: *const u8) -> bool {
+    if s == null { return false }
+    defer g_free(s)
+    return str_equal(s,want)
+}
+extern "libatspi.so.0" fn atspi_accessible_get_description(o: *void,e: *void) -> *u8
+fn inspect(f: *void,s: *Events) -> i64 {
+    if !count(f,5) { return 10 }
+    let header = atspi_accessible_get_child_at_index(f,0,null)
+    let row = atspi_accessible_get_child_at_index(f,3,null)
+    let bar = atspi_accessible_get_child_at_index(f,2,null)
+    if header == null || row == null || bar == null { return 11 }
+    defer { g_object_unref(header); g_object_unref(row); g_object_unref(bar) }
+    s.header = header
+    if atspi_accessible_get_role(header,null) != 10 || !named(header,"Document") ||
+        !equals(atspi_accessible_get_description(header,null),"Ascending") ||
+        !bounds(header,0,0,200,28) || atspi_accessible_get_role(row,null) != 32 ||
+        !named(row,"Annual report") || !equals(atspi_accessible_get_description(row,null),"Finance") ||
+        atspi_accessible_get_role(bar,null) != 48 { return 12 }
+    let a = atspi_accessible_get_action_iface(header)
+    let r = atspi_accessible_get_action_iface(row)
+    let c = atspi_accessible_get_component_iface(header)
+    let v = atspi_accessible_get_value_iface(bar)
+    if a == null || r == null || c == null || v == null { return 13 }
+    defer { g_object_unref(a); g_object_unref(r); g_object_unref(c); g_object_unref(v) }
+    if !equals(atspi_action_get_action_name(a,0,null),"sort") ||
+        !equals(atspi_action_get_action_name(r,0,null),"select") ||
+        atspi_action_do_action(r,0,null) == 0 { return 14 }
+    tick()
+    let before = checkpoint()
+    if atspi_component_grab_focus(c,null) == 0 { return 15 }
+    if env_has("VALUE_READER") && (!spoken(before,"Document column header") || !spoken(before,"Ascending")) { return 16 }
+    tick()
+    let change = checkpoint()
+    if atspi_action_do_action(a,0,null) == 0 { return 17 }
+    if env_has("VALUE_READER") && !spoken(change,"Document descending") { return 18 }
+    for i in 0..10 { tick() }
+    if s.focus != 1 || s.values != 1 || s.descriptions != 1 ||
+        !equals(atspi_accessible_get_description(header,null),"Descending") { return 19 }
+    if atspi_action_do_action(r,0,null) != 0 { return 20 }
+    for i in 0..2 {
+        let fresh = atspi_accessible_get_child_at_index(f,(3+i) as i32,null)
+        if fresh == null { return 21 }
+        defer g_object_unref(fresh)
+        var want = "Public"
+        if i == 1 { want = "Finance" }
+        if i == 0 && !named(fresh,"Workshop notes") { return 24 }
+        if !equals(atspi_accessible_get_description(fresh,null),want) || state(fresh,23) != (i == 1) { return 22 }
+    }
+    if atspi_value_get_minimum_value(v,null) != 0.0 || atspi_value_get_maximum_value(v,null) != 80.0 ||
+        atspi_value_set_current_value(v,80.0,null) == 0 ||
+        atspi_value_get_current_value(v,null) != 80.0 || !bounds(header,0,0,120,28) { return 23 }
+    return 0
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("AT_SPI_BUS_ADDRESS") || atspi_init() != 0 { return 1 }
+    defer atspi_exit()
+    let desktop = atspi_get_desktop(0)
+    if desktop == null { return 2 }
+    defer g_object_unref(desktop)
+    var s: Events
+    let listener = atspi_event_listener_new(observe,&s,null)
+    if listener == null { return 3 }
+    defer g_object_unref(listener)
+    let names = [FOCUS,DESCRIPTION,VALUE]
+    for name in names { if atspi_event_listener_register(listener,name,null) == 0 { return 4 } }
+    defer { for name in names { atspi_event_listener_deregister(listener,name,null) } }
+    var reader: *Process
+    defer { if reader != null { proc_kill(reader); proc_close(reader) } }
+    if env_has("VALUE_READER") {
+        let cmd = ["/reader/usr/bin/orca","--debug-file","/tmp/debug"]
+        let opts = ProcOpts { stdout_mode: PROC_STDIO_NULL }
+        reader = proc_spawn(cmd[..],&opts)
+        if reader == null || !spoken(0,"Screen reader on.") { return 40 }
+    }
+    if !env_has("VALUE_READER") && !count(desktop,0) { return 5 }
+    io_print("R")
+    var app: *void
+    for attempt in 0..300 {
+        tick()
+        for i in 0..atspi_accessible_get_child_count(desktop,null) as i64 {
+            let item = atspi_accessible_get_child_at_index(desktop,i as i32,null)
+            if item == null { continue }
+            if named(item,"Documents") { app = item; break }
+            g_object_unref(item)
+        }
+        if app != null { break }
+    }
+    if app == null { return 7 }
+    defer g_object_unref(app)
+    let frame = atspi_accessible_get_child_at_index(app,0,null)
+    if frame == null { return 8 }
+    defer g_object_unref(frame)
+    if !under(frame,app,0) || atspi_accessible_get_role(frame,null) != 23 { return 9 }
+    return inspect(frame,&s)
+}
+
+extern "libglib-2.0.so.0" fn g_file_get_contents(path: *const u8,data: **u8,length: *i64,error: *void) -> i32
+extern "libc.so.6" fn strstr(s: *u8,pattern: *const u8) -> *u8
+extern "libc.so.6" fn strchr(s: *u8,ch: i32) -> *u8
+fn checkpoint() -> i64 {
+    var s: FsStat
+    if fs_stat("/tmp/debug",&s) != 0 { return 0 }
+    return s.size
+}
+fn spoken(before: i64, expected: *const u8) -> bool {
+    var cursor = before
+    for i in 0..300 {
+        os_sleep_ms(20)
+        if checkpoint() <= cursor { continue }
+        var data: *u8
+        var size: i64
+        if g_file_get_contents("/tmp/debug",&data,&size,null) == 0 { continue }
+        defer g_free(data)
+        while cursor < size {
+            let p = strstr(data+cursor," - SPEECH OUTPUT: '")
+            if p == null { break }
+            let end = strchr(p,10)
+            if end == null { break }
+            cursor = end-data+1
+            end[0] = 0
+            io_eprintln(p)
+            let phrase = p+str_len(" - SPEECH OUTPUT: '")
+            let quote = strchr(phrase,39)
+            if quote != null { quote[0] = 0; if str_equal(phrase,expected) { return true } }
+        }
+    }
+    return false
+}
