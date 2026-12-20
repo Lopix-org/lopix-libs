@@ -1,4 +1,5 @@
 import lopix.draw.canvas
+import lopix.theme.metrics
 
 extern "libpangocairo-1.0.so.0" fn pango_cairo_create_layout(cr: *void) -> *void
 extern "libpangocairo-1.0.so.0" fn pango_cairo_show_layout(cr: *void, layout: *void)
@@ -15,6 +16,100 @@ extern "libpango-1.0.so.0" fn pango_layout_set_single_paragraph_mode(layout: *vo
 extern "libpango-1.0.so.0" fn pango_layout_get_pixel_size(layout: *void, w: *i32, h: *i32)
 extern "libgobject-2.0.so.0" fn g_object_unref(obj: *void)
 
+struct PangoRect { x: i32, y: i32, w: i32, h: i32 }
+extern "libpango-1.0.so.0" fn pango_layout_get_pixel_extents(layout: *void, ink: *PangoRect, logical: *PangoRect)
+extern "libpango-1.0.so.0" fn pango_layout_get_baseline(layout: *void) -> i32
+extern "libpango-1.0.so.0" fn pango_layout_get_line_count(layout: *void) -> i32
+extern "libpango-1.0.so.0" fn pango_layout_is_ellipsized(layout: *void) -> i32
+extern "libpango-1.0.so.0" fn pango_layout_set_wrap(layout: *void, mode: i32)
+extern "libpango-1.0.so.0" fn pango_layout_set_alignment(layout: *void, align: i32)
+extern "libpango-1.0.so.0" fn pango_layout_set_auto_dir(layout: *void, enabled: i32)
+extern "libpango-1.0.so.0" fn pango_layout_get_context(layout: *void) -> *void
+extern "libpango-1.0.so.0" fn pango_context_set_base_dir(ctx: *void, dir: i32)
+extern "libpango-1.0.so.0" fn pango_attr_list_new() -> *void
+extern "libpango-1.0.so.0" fn pango_attr_font_features_new(features: *const u8) -> *void
+extern "libpango-1.0.so.0" fn pango_attr_list_insert(attrs: *void, attr: *void)
+extern "libpango-1.0.so.0" fn pango_layout_set_attributes(layout: *void, attrs: *void)
+extern "libpango-1.0.so.0" fn pango_attr_list_unref(attrs: *void)
+
+enum TextAlign { Leading, Center, Trailing }
+struct TextOptions { width: i64, wrap: bool, rtl: bool, align: i64 }
+struct TextMeasure { logical: Box, ink: Box, baseline: i64, lines: i64, ellipsized: bool }
+
+fn text_box(r: PangoRect) -> Box {
+    return Box { x: r.x as i64, y: r.y as i64, w: r.w as i64, h: r.h as i64 }
+}
+
+fn set_text_font(layout: *void, s: TextStyle) {
+    let font = pango_font_description_new()
+    defer pango_font_description_free(font)
+    pango_font_description_set_family(font, s.family)
+    pango_font_description_set_absolute_size(font, s.size as f64 * 1024.0)
+    pango_font_description_set_weight(font, s.weight)
+    pango_layout_set_font_description(layout, font)
+    if s.tabular {
+        let attrs = pango_attr_list_new()
+        defer pango_attr_list_unref(attrs)
+        pango_attr_list_insert(attrs, pango_attr_font_features_new("tnum=1"))
+        pango_layout_set_attributes(layout, attrs)
+    }
+}
+
+// Width zero requests natural size. Both passes use the canvas transform and
+// the same paragraph direction, independent of the first strong character.
+fn layout_text(c: *const Canvas, name: *const u8, s: TextStyle, o: TextOptions,
+               bounds: *const Box, x: i64, baseline: i64, rgb: u32) -> TextMeasure {
+    if name == null || s.family == null || s.size <= 0 || s.size > 2097151 ||
+        o.width < 0 || o.width > 2097151 || o.align < 0 || o.align > TextAlign.Trailing {
+        return TextMeasure {}
+    }
+    let layout = pango_cairo_create_layout(c.cr)
+    defer g_object_unref(layout)
+    set_text_font(layout, s)
+    pango_layout_set_auto_dir(layout, 0)
+    var align = o.align
+    if o.rtl {
+        pango_context_set_base_dir(pango_layout_get_context(layout), 1)
+        align = 2 - align
+    } else {
+        pango_context_set_base_dir(pango_layout_get_context(layout), 0)
+    }
+    pango_layout_set_alignment(layout, align as i32)
+    if o.width > 0 { pango_layout_set_width(layout, (o.width * 1024) as i32) }
+    if o.wrap { pango_layout_set_wrap(layout, 2) } // WORD_CHAR
+    else {
+        pango_layout_set_single_paragraph_mode(layout, 1)
+        pango_layout_set_ellipsize(layout, 3) // END
+    }
+    pango_layout_set_text(layout, name, -1)
+    var ink: PangoRect
+    var logical: PangoRect
+    pango_layout_get_pixel_extents(layout, &ink, &logical)
+    let first = pango_layout_get_baseline(layout) as i64
+    let result = TextMeasure { logical: text_box(logical), ink: text_box(ink),
+        baseline: (first + 512) / 1024, lines: pango_layout_get_line_count(layout) as i64,
+        ellipsized: pango_layout_is_ellipsized(layout) != 0 }
+    if bounds != null && bounds.w > 0 && bounds.h > 0 {
+        clip(c, *bounds)
+        defer restore(c)
+        color(c, rgb)
+        cairo_move_to(c.cr, x as f64, baseline as f64 - first as f64 / 1024.0)
+        pango_cairo_show_layout(c.cr, layout)
+        cairo_new_path(c.cr)
+    }
+    return result
+}
+
+fn measure_text(c: *const Canvas, name: *const u8, s: TextStyle, o: TextOptions) -> TextMeasure {
+    return layout_text(c, name, s, o, null, 0, 0, 0)
+}
+
+fn paint_text(c: *const Canvas, b: Box, x: i64, baseline: i64, name: *const u8,
+              s: TextStyle, o: TextOptions, rgb: u32) -> TextMeasure {
+    return layout_text(c, name, s, o, &b, x, baseline, rgb)
+}
+
+// Preserve automatic paragraph direction and half-unit centering for legacy callers.
 fn label(c: *const Canvas, b: Box, name: *const u8, family: *const u8,
          size: i64, weight: i32, rgb: u32) {
     if b.w <= 0 || b.w > 2097151 || b.h <= 0 || name == null { return }
@@ -22,12 +117,7 @@ fn label(c: *const Canvas, b: Box, name: *const u8, family: *const u8,
     defer restore(c)
     let layout = pango_cairo_create_layout(c.cr)
     defer g_object_unref(layout)
-    let font = pango_font_description_new()
-    defer pango_font_description_free(font)
-    pango_font_description_set_family(font, family)
-    pango_font_description_set_absolute_size(font, size as f64 * 1024.0)
-    pango_font_description_set_weight(font, weight)
-    pango_layout_set_font_description(layout, font)
+    set_text_font(layout, TextStyle { family: family, size: size, weight: weight })
     pango_layout_set_single_paragraph_mode(layout, 1)
     pango_layout_set_width(layout, (b.w * 1024) as i32)
     pango_layout_set_ellipsize(layout, 3)

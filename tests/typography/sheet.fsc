@@ -1,0 +1,244 @@
+import std.env
+import std.testing
+import std.math
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.theme.layers
+import lopix.theme.metrics
+import lopix.x11.core as x
+
+// Independent raster observer for the display-free tests.
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+
+const LONG = "Benachrichtigungen für alle angeschlossenen Bildschirme"
+const MIXED = "ملفات المشروع — Lopix 42"
+const GLYPHS = "ÅÉgjpq Çğ العربية"
+
+fn metrics_tests() {
+    var t: Theme
+    test_expect(resolve(Appearance { scale: 100 }, &t), "default")
+    let a = native_metrics(&t, 18, false)
+    let b = native_metrics(&t, 18, true)
+    test_expect(a.field_height == 28 && a.form_pitch == 36 && a.list_pitch == 28 &&
+        a.page_inset == 20 && a.inline_gap == 8 && a.label_gap == 12 &&
+        a.caption_height == 36 && a.caption_width == 44 && a.toolbar_height == 44 &&
+        a.strip_height == 48 && a.category_icon == 18 && a.focus == 2, "standard")
+    test_expect(b.field_height == 26 && b.form_pitch == 32 && b.list_pitch == 24 &&
+        b.page_inset == 16 && b.inline_gap == 6 && b.label_gap == 8 &&
+        b.caption_height == 32 && b.caption_width == 40 && b.toolbar_height == 40 &&
+        b.strip_height == 44 && b.category_icon == 16 && b.panel_height == 48, "compact UI")
+    test_expect(text_style(&t, TypeRole.Body).size == 14 && text_style(&t, TypeRole.Auxiliary).size == 13 &&
+        text_style(&t, TypeRole.Module).size == 17 && text_style(&t, TypeRole.Module).weight == 600 &&
+        text_style(&t, TypeRole.Emphasis).weight == 600 && text_style(&t, TypeRole.Numeric).tabular, "type roles")
+    var layered: ResolvedTheme
+    test_expect(resolve_layers(Appearance { scale: 100, high_contrast: true, large_text: true },
+        ThemeLayers { typeface: Typeface.Mono, text_size: 10, density: PanelDensity.Compact,
+            override_radius: true, override_border: true }, &layered), "resolve overrides")
+    let panel = native_metrics(&layered.panel, 18, false)
+    test_expect(panel.panel_height == 36 && panel.task_icon == 22 && panel.field_height == a.field_height &&
+        panel.form_pitch == a.form_pitch && panel.focus == 3 && panel.border == 1 &&
+        panel.field_radius == 0 && panel.popup_radius == 0, "independent panel and contrast")
+    for role in 0..5 { test_expect(text_style(&layered.content, role).size >= 18, "large floor") }
+    test_expect(resolve_layers(Appearance { scale: 100 }, ThemeLayers { text_size: 24,
+        override_border: true, border: 4, override_radius: true, radius: 7 }, &layered), "large override")
+    let m = native_metrics(&layered.content, 31, true)
+    test_expect(m.field_radius == 7 && m.popup_radius == 7 && m.border == 4 &&
+        m.field_height >= 39 && m.form_pitch >= m.field_height + 6 && m.list_pitch >= 37 &&
+        m.toolbar_height > b.toolbar_height && m.strip_height > b.strip_height &&
+        m.caption_height > b.caption_height && text_style(&layered.content, TypeRole.Body).size == 24, "growth")
+}
+
+fn same(a: TextMeasure, b: TextMeasure) -> bool {
+    return a.logical.x == b.logical.x && a.logical.y == b.logical.y &&
+        a.logical.w == b.logical.w && a.logical.h == b.logical.h &&
+        a.ink.x == b.ink.x && a.ink.y == b.ink.y && a.ink.w == b.ink.w && a.ink.h == b.ink.h &&
+        a.baseline == b.baseline && a.lines == b.lines && a.ellipsized == b.ellipsized
+}
+
+fn scale_test(percent: i64, large: bool, compact: bool) -> bool {
+    var t: Theme
+    if !resolve(Appearance { scale: percent, large_text: large, light: compact }, &t) { return false }
+    var c: Canvas
+    let w = 240 * percent / 100
+    let h = 64 * percent / 100
+    if !image(w as i32, h as i32, t.scale, &c) { return false }
+    defer finish(&c)
+    let s = text_style(&t, TypeRole.Body)
+    let natural = measure_text(&c, LONG, s, TextOptions {})
+    let wrapped = measure_text(&c, LONG, s, TextOptions { width: 130, wrap: true })
+    let short = measure_text(&c, LONG, s, TextOptions { width: 130 })
+    test_expect(natural.logical.w > 130 && natural.lines == 1 && !natural.ellipsized &&
+        short.logical.w <= 130 && short.lines == 1 && short.ellipsized, "natural and constrained")
+    test_expect(wrapped.lines >= 3 && wrapped.logical.w <= 130 && !wrapped.ellipsized &&
+        wrapped.logical.h > natural.logical.h * 2, "word and grapheme wrap")
+    test_expect(measure_text(&c, "", s, TextOptions {}).logical.w == 0 &&
+        measure_text(&c, LONG, s, TextOptions { width: 2097152 }).lines == 0, "empty and invalid")
+    let left = measure_text(&c, MIXED, s, TextOptions { width: 300, rtl: true, align: TextAlign.Trailing })
+    let right = measure_text(&c, MIXED, s, TextOptions { width: 300, rtl: true })
+    let middle = measure_text(&c, MIXED, s, TextOptions { width: 300, align: TextAlign.Center })
+    test_expect(left.logical.x == 0 && right.logical.x > 0 && right.logical.x + right.logical.w == 300 &&
+        abs_i64(middle.logical.x * 2 + middle.logical.w - 300) <= 2, "direction and center")
+    let o = TextOptions { width: 208, align: TextAlign.Center }
+    let r = measure_text(&c, GLYPHS, s, o)
+    let m = native_metrics(&t, r.logical.h, compact)
+    test_expect(r.baseline > 0 && r.baseline < r.logical.h && !r.ellipsized &&
+        m.field_height >= r.logical.h + 8 && m.form_pitch >= m.field_height + 6 &&
+        m.list_pitch >= r.logical.h + 6, "line floors and baseline")
+    let baseline = 32 - r.logical.h / 2 + r.baseline
+    let box = Box { x: 16, y: 32 - m.field_height / 2, w: 208, h: m.field_height }
+    clear(&c, t.base)
+    test_expect(same(r, paint_text(&c, box, 16, baseline, GLYPHS, s, o, t.ink)), "same shape")
+    if !flush(&c) { return false }
+    var reference: Canvas
+    if !image(w as i32, h as i32, t.scale, &reference) { return false }
+    defer finish(&reference)
+    clear(&reference, t.base)
+    paint_text(&reference, Box { w: 240, h: 64 }, 16, baseline, GLYPHS, s, o, t.ink)
+    if !flush(&reference) { return false }
+    let data = cairo_image_surface_get_data(c.surface)
+    let other = cairo_image_surface_get_data(reference.surface)
+    let stride = cairo_image_surface_get_stride(c.surface) as i64 / 4
+    var min_x = w
+    var max_x: i64
+    var min_y = h
+    var max_y: i64
+    var above: i64
+    var below: i64
+    for y in 0..h {
+        for col in 0..w {
+            let i = y * stride + col
+            if data[i] != other[i] { return false }
+            if (data[i] & 0xffffff) != t.base {
+                min_x = min_i64(min_x, col); max_x = max_i64(max_x, col + 1)
+                min_y = min_i64(min_y, y); max_y = max_i64(max_y, y + 1)
+                if y * 100 < baseline * percent { above += 1 } else { below += 1 }
+            }
+        }
+    }
+    test_expect(above > 20 && below > 2, "ascenders and descenders survive")
+    // Ink rounds out in logical units. Allow one more device pixel for hinting.
+    let origin = baseline - r.baseline
+    test_expect(min_x * 100 >= (16 + r.ink.x) * percent - 100 &&
+        max_x * 100 <= (16 + r.ink.x + r.ink.w) * percent + 100 &&
+        min_y * 100 >= (origin + r.ink.y) * percent - 100 &&
+        max_y * 100 <= (origin + r.ink.y + r.ink.h) * percent + 100, "pixels within measured ink")
+    return true
+}
+
+fn sample(c: *const Canvas, x0: i64, y: i64, light: bool, compact: bool, large: bool) {
+    var t: Theme
+    test_expect(resolve(Appearance { scale: 100, light: light, large_text: large,
+        high_contrast: light && large }, &t), "sheet theme")
+    let body = text_style(&t, TypeRole.Body)
+    let title = text_style(&t, TypeRole.Module)
+    let strong = text_style(&t, TypeRole.Emphasis)
+    let hint = text_style(&t, TypeRole.Auxiliary)
+    let line = measure_text(c, MIXED, body, TextOptions {})
+    let m = native_metrics(&t, line.logical.h, compact)
+    let start = x0 + m.page_inset
+    let width = 480 - 2 * m.page_inset
+    fill(c, Box { x: x0, y: y, w: 480, h: 260 }, 0, t.base)
+    fill(c, Box { x: x0, y: y, w: 480, h: m.toolbar_height }, 0, t.face)
+    var heading = "Standard"
+    if compact { heading = "Compact" }
+    var detail = "Graphite"
+    if light { detail = "Silver" }
+    if large {
+        detail = "Graphite · Large text"
+        if light { detail = "Silver · Large text · High contrast" }
+    }
+    let header = Box { x: start, y: y, w: width, h: m.toolbar_height }
+    let head = measure_text(c, heading, title, TextOptions {})
+    let top = y + (m.toolbar_height - head.logical.h) / 2 + head.baseline
+    paint_text(c, header, start, top, heading, title, TextOptions {}, t.ink)
+    paint_text(c, header, start, top, detail, hint, TextOptions { width: width, align: TextAlign.Trailing }, t.sub)
+    let field = Box { x: start + 150, y: y + m.toolbar_height + m.inline_gap, w: width - 150, h: m.field_height }
+    fill(c, field, m.field_radius, t.frame)
+    fill(c, inset(field, m.border), m.field_radius, t.deep)
+    let base = field.y + (field.h - line.logical.h) / 2 + line.baseline
+    let name = Box { x: start, y: field.y, w: 150 - m.label_gap, h: field.h }
+    paint_text(c, name, start, base, "Interface size", strong, TextOptions { width: name.w, align: TextAlign.Trailing }, t.ink)
+    let inner = inset(field, m.inline_gap)
+    paint_text(c, field, inner.x, base, "125 %",
+        text_style(&t, TypeRole.Numeric), TextOptions { width: inner.w, align: TextAlign.Trailing }, t.ink)
+    var row = Box { x: start, y: field.y + m.form_pitch, w: width, h: m.list_pitch }
+    let rtl = TextOptions { width: width, rtl: true }
+    let mixed = paint_text(c, row, start, row.y + line.baseline + 3, MIXED, body, rtl, t.ink)
+    test_expect(mixed.logical.x + mixed.logical.w == width &&
+        same(mixed, measure_text(c, MIXED, body, rtl)) && !mixed.ellipsized, "mixed sheet")
+    row.y += m.list_pitch
+    let crop = paint_text(c, row, start, row.y + line.baseline + 3, LONG, body, TextOptions { width: 245 }, t.sub)
+    test_expect(crop.ellipsized, "truncated sheet")
+    let arabic = paint_text(c, row, start, row.y + line.baseline + 3, "الإعدادات", strong, rtl, t.ink)
+    test_expect(!arabic.ellipsized && arabic.logical.x > 245, "Arabic leading edge")
+    row.y += m.list_pitch + m.mark_gap
+    fill(c, Box { x: start, y: row.y, w: width, h: 1 }, 0, t.frame)
+    row.y += m.inline_gap
+    row.h = y + 260 - row.y
+    let options = TextOptions { width: width - 74, wrap: true }
+    let lines = measure_text(c, LONG, body, options)
+    test_expect(lines.lines >= 2 && lines.logical.h <= row.h &&
+        same(lines, paint_text(c, row, start, row.y + lines.baseline, LONG, body, options, t.ink)), "wrapped sheet")
+}
+
+// A second connection observes the mapped window after a drawing-side round trip.
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+
+fn observe(id: u32) -> bool {
+    let d = XOpenDisplay(null)
+    if d == null { return false }
+    defer XCloseDisplay(d)
+    let im = XGetImage(d, id as u64, 0, 0, 960, 520, 0xffffffff, 2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    for x0 in 0..960 by 480 {
+        for y0 in 0..520 by 260 {
+            let bg = XGetPixel(im, x0 as i32, y0 as i32)
+            var marks: i64
+            for y in y0..(y0 + 40) {
+                for col in (x0 + 12)..(x0 + 140) {
+                    if XGetPixel(im, col as i32, y as i32) != bg { marks += 1 }
+                }
+            }
+            if marks < 100 { return false }
+        }
+    }
+    return true
+}
+
+fn live() -> bool {
+    var d: x.Display
+    if !x.connect(null, &d) { return false }
+    defer x.disconnect(&d)
+    let id = x.window(&d, d.screen.root, 0, 0, 960, 520, d.screen.black, 0, false)
+    if id == 0 { return false }
+    defer x.destroy(&d, id)
+    if !x.map_window(&d, id) { return false }
+    var c: Canvas
+    if !target(&d, id, 960, 520, 1.0, &c) { return false }
+    defer finish(&c)
+    sample(&c, 0, 0, false, false, false)
+    sample(&c, 480, 0, true, true, false)
+    sample(&c, 0, 260, false, true, true)
+    sample(&c, 480, 260, true, false, true)
+    // Read pixels from the mapped XCB drawable through Cairo after presentation.
+    return present(&d, &c) && cairo_surface_write_to_png(c.surface, "/output/sheet.png") == 0 && observe(id)
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
+    metrics_tests()
+    let scales = [75, 100, 125, 150, 200, 400]
+    for percent in scales {
+        for i in 0..4 { test_expect(scale_test(percent, i >= 2, i % 2 == 1), "field matches loose clip") }
+    }
+    test_expect(live(), "private XCB typography sheet")
+    return test_finish()
+}
