@@ -1,0 +1,223 @@
+// Independent XTEST and libatspi client. Use screen coordinates from Component.
+import keyed_access.reader
+import read_sheet as sheet
+import read_demo as demo
+import read_values as val
+import read_entry as entry
+import std.io
+import std.env
+import std.process
+import std.fs
+import std.mem
+
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void,screen: i32,x: i32,y: i32,delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void,button: u32,down: i32,delay: u64) -> i32
+const PRESS = "object:state-changed:pressed"
+const CHECK = "object:state-changed:checked"
+const SELECT = "object:state-changed:selected"
+struct Counts { target: *void, presses: i64, releases: i64, on: i64, off: i64, focus: i64, selection: i64 }
+var events: Counts
+var d: *void
+fn observe(e: *Event,data: *void) {
+    defer g_boxed_free(atspi_event_get_type(),e)
+    if e.source != events.target { return }
+    io_eprint(e.kind)
+    if e.detail == 1 { io_eprintln(" +") } else { io_eprintln(" -") }
+    if str_equal(e.kind,PRESS) {
+        if e.detail == 1 { events.presses += 1 } else { events.releases += 1 }
+    }
+    if str_equal(e.kind,CHECK) {
+        if e.detail == 1 { events.on += 1 } else { events.off += 1 }
+    }
+    if str_equal(e.kind,FOCUS) { events.focus += 1 }
+    if str_equal(e.kind,SELECT) { events.selection += 1 }
+}
+fn point(o: *void) -> bool {
+    var x: i32 = 1000
+    var y: i32 = 740
+    if o != null {
+        let c = atspi_accessible_get_component_iface(o)
+        if c == null { return false }
+        defer g_object_unref(c)
+        let r = atspi_component_get_extents(c,0,null)
+        if r == null { return false }
+        defer g_free(r)
+        if r.width <= 0 || r.height <= 0 { return false }
+        x = r.x+r.width/2
+        y = r.y+r.height/2
+    }
+    if XTestFakeMotionEvent(d,0,x,y,0) == 0 { return false }
+    entry.XSync(d,0)
+    sheet.pause()
+    return true
+}
+fn button(down: i32) -> bool {
+    if XTestFakeButtonEvent(d,1,down,0) == 0 { return false }
+    entry.XSync(d,0)
+    sheet.pause()
+    return true
+}
+fn begin(o: *void,label: *const u8) -> i64 {
+    io_eprintln(label)
+    events = Counts { target:o }
+    return val.checkpoint()
+}
+fn unchanged() -> bool {
+    return events.presses == 0 && events.releases == 0 && events.selection == 0 &&
+        events.focus == 0 && events.on == 0 && events.off == 0 && !state(events.target,20)
+}
+fn check_step(mark: i64,checked: bool,commit: bool) -> bool {
+    let o = events.target
+    var expected = 0
+    if commit { expected = 1 }
+    let hits = sheet.occurrences(mark,"checked")
+    if commit {
+        var phrase = "not checked"
+        if checked { phrase = "checked" }
+        if !val.spoken(mark,phrase) { return false }
+    }
+    return hits == expected && events.on+events.off == expected && (events.on == 1) == (checked && commit) &&
+        events.presses == 0 && events.releases == 0 && events.focus == 0 && events.selection == 0 &&
+        state(o,4) == checked && state(o,41) && state(o,12) && !state(o,20) && !state(o,23)
+}
+fn inspect(root: *void,native: bool) -> i64 {
+    var group = root
+    if !native { group = sheet.find(root,99,"Accent color") }
+    defer { if !native && group != null { g_object_unref(group) } }
+    let check = sheet.find(root,7,"Highlight current line")
+    let amber = sheet.find(group,44,"Amber")
+    let coral = sheet.find(group,44,"Coral")
+    var disabled = sheet.find(root,7,"Unavailable")
+    if !native { disabled = sheet.find(root,43,"Apply") }
+    let all = [check,amber,coral,disabled]
+    defer { for o in all { if o != null { g_object_unref(o) } } }
+    for i,o in all { if o == null { return 20+i } }
+    if !point(check) { return 50 }
+    if !state(check,8) { return 51 }
+    if !native && !state(check,41) { return 52 }
+    if !state(amber,4) || state(coral,4) { return 53 }
+    if native {
+        begin(check,"GTK check")
+        if !button(1) || state(check,20) || state(check,4) || !button(0) || events.on != 1 ||
+            events.presses+events.releases != 0 || !state(check,12) || !state(check,4) { return 26 }
+    } else {
+        let focus = val.checkpoint()
+        if !sheet.focus(check) || !val.spoken(focus,"Highlight current line check box checked") { return 27 }
+        var mark = begin(check,"hold")
+        if !button(1) || !check_step(mark,true,false) { return 28 }
+        mark = begin(check,"commit")
+        if !button(0) || !check_step(mark,false,true) { return 29 }
+        mark = begin(check,"Space")
+        sheet.tap(d,32)
+        if !check_step(mark,true,true) { return 30 }
+        mark = begin(check,"cancel")
+        if !button(1) || !point(null) || !button(0) || !check_step(mark,true,false) { return 31 }
+        mark = begin(check,"reenter")
+        if !point(check) || !button(1) || !point(null) || !point(check) ||
+            !check_step(mark,true,false) || !button(0) || !check_step(mark,false,true) { return 32 }
+        if !point(check) { return 33 }
+        mark = begin(check,"click")
+        if XTestFakeButtonEvent(d,1,1,0) == 0 || !button(0) || !check_step(mark,true,true) { return 34 }
+    }
+    let off = begin(disabled,"disabled")
+    if state(disabled,8) || !point(disabled) || !button(1) || !button(0) || !unchanged() ||
+        state(disabled,4) || state(disabled,12) || sheet.occurrences(off,"checked") != 0 { return 35 }
+    if !point(coral) || (!native && !state(coral,41)) { return 36 }
+    begin(coral,"radio")
+    if !button(1) || state(coral,20) || state(coral,4) || !state(amber,4) { return 37 }
+    if !point(null) || !button(0) || state(coral,4) || !state(coral,12) || events.on+events.off+events.presses+events.releases != 0 { return 38 }
+    let release = begin(coral,"radio Space")
+    sheet.tap(d,32)
+    if events.on != 1 || events.off != 0 || events.presses+events.releases != 0 || events.selection != 0 ||
+        !state(coral,12) || !state(coral,4) || state(amber,4) || state(coral,20) { return 39 }
+    let spoken = sheet.occurrences(release,"selected")
+    if spoken < 0 || spoken > 1 || events.focus != 0 || state(coral,23) { return 40 }
+    begin(amber,"radio click")
+    if !point(amber) || !button(1) || state(amber,20) || state(amber,4) || !button(0) ||
+        !state(amber,4) || state(coral,4) || events.on != 1 || events.off+events.selection+events.presses+events.releases != 0 { return 46 }
+    if native { return 0 }
+    let cmd = sheet.find(root,43,"Defaults")
+    if cmd == null { return 41 }
+    defer g_object_unref(cmd)
+    begin(cmd,"command")
+    if !point(cmd) || !button(1) || !state(cmd,20) || events.presses != 1 || !point(null) ||
+        !button(0) || state(cmd,20) || events.releases != 1 || events.on+events.off != 0 { return 42 }
+    return 0
+}
+fn reference(desktop: *void) -> i64 {
+    let cmd = ["/suite/tests/check_speech/native"]
+    let p = proc_spawn(cmd[..],null)
+    if p == null { return 43 }
+    defer { proc_kill(p); proc_close(p) }
+    for attempt in 0..300 {
+        tick()
+        for i in 0..atspi_accessible_get_child_count(desktop,null) as i64 {
+            let app = atspi_accessible_get_child_at_index(desktop,i as i32,null)
+            if app == null { continue }
+            defer g_object_unref(app)
+            let frame = sheet.find(app,23,"Choice reference")
+            if frame == null { continue }
+            defer g_object_unref(frame)
+            sheet.pause()
+            let box = atspi_accessible_get_child_at_index(frame,0,null)
+            if box == null { return 44 }
+            defer g_object_unref(box)
+            return inspect(box,true)
+        }
+    }
+    return 45
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("AT_SPI_BUS_ADDRESS") || atspi_init() != 0 { return 1 }
+    defer atspi_exit()
+    let desktop = atspi_get_desktop(0)
+    if desktop == null { return 2 }
+    defer g_object_unref(desktop)
+    let listener = atspi_event_listener_new(observe,null,null)
+    if listener == null { return 3 }
+    defer g_object_unref(listener)
+    let names = [FOCUS,PRESS,CHECK,SELECT]
+    for name in names { if atspi_event_listener_register(listener,name,null) == 0 { return 4 } }
+    defer { for name in names { atspi_event_listener_deregister(listener,name,null) } }
+    var reader: *Process
+    defer { if reader != null { proc_kill(reader); proc_close(reader) } }
+    if !env_has("SHEET_READER") { return 5 }
+    if fs_exists("/output/debug") && fs_unlink("/output/debug") != 0 { return 11 }
+    let cmd = ["/reader/usr/bin/orca","--debug-file","/tmp/debug"]
+    let opts = ProcOpts { stdout_mode: PROC_STDIO_NULL }
+    reader = proc_spawn(cmd[..],&opts)
+    if reader == null || !val.spoken(0,"Screen reader on.") { return 40 }
+    d = entry.XOpenDisplay(null)
+    if d == null { return 10 }
+    defer entry.XCloseDisplay(d)
+    let result = reference(desktop)
+    if result != 0 { return result }
+    io_print("R")
+    var app: *void
+    for attempt in 0..300 {
+        tick()
+        for i in 0..atspi_accessible_get_child_count(desktop,null) as i64 {
+            let item = atspi_accessible_get_child_at_index(desktop,i as i32,null)
+            if item == null { continue }
+            if named(item,"Reading") { app = item; break }
+            g_object_unref(item)
+        }
+        if app != null { break }
+    }
+    if app == null { return 7 }
+    defer g_object_unref(app)
+    let frame = atspi_accessible_get_child_at_index(app,0,null)
+    if frame == null { return 8 }
+    defer g_object_unref(frame)
+    if !under(frame,app,0) || atspi_accessible_get_role(frame,null) != 23 { return 9 }
+    let outcome = inspect(frame,false)
+    // The reused demo panel checks compact Ctrl+F after loss of the bus.
+    var w: u64
+    var revert: i32
+    demo.XGetInputFocus(d,&w,&revert)
+    if w <= 1 { return 47 }
+    demo.XResizeWindow(d,w,400,320)
+    entry.XSync(d,0)
+    sheet.pause()
+    return outcome
+}
