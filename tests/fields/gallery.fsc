@@ -1,0 +1,416 @@
+import std.env
+import std.math
+import std.mem
+import std.testing
+import lopix.draw.canvas
+import lopix.draw.caret
+import lopix.draw.boundaries
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.edit
+import lopix.ui.fields
+import lopix.ui.state
+import lopix.ui.layout
+import lopix.ui.control
+import lopix.ui.paint
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.windows as win
+
+const MIX = "abc אבג xyz"
+
+fn query() -> FieldSpec {
+    return FieldSpec { key: ControlKey { surface: 1, page: 1, object: 1, generation: 1, name: 1 },
+        role: FieldRole.Search, name: "Search settings", placeholder: "Search settings" }
+}
+struct Fixture {
+    c: *const Canvas, t: Theme, view: Viewport, area: Box, spec: FieldSpec,
+    state: FieldState, input: InputState,
+}
+fn frame(a: *Fixture, f: *FieldFrame) -> bool {
+    return arrange_field(a.c,&a.t,a.view,a.area,a.spec,&a.state,f)
+}
+fn send_field(a: *Fixture, e: FieldEvent) -> FieldResult {
+    var f: FieldFrame
+    if !frame(a,&f) { test_expect(false,"arrange before event"); return FieldResult {} }
+    defer close_field(&f)
+    return dispatch_field(&f,&a.state,&a.input,e)
+}
+fn key_event(a: *Fixture, sym: u32, ctrl: bool, shift: bool) -> FieldResult {
+    return send_field(a,FieldEvent { kind: FieldEventKind.Key, sym: sym, ctrl: ctrl, shift: shift })
+}
+fn point(a: *Fixture, kind: i64, dx: i64, dy: i64) -> FieldResult {
+    return send_field(a,FieldEvent { kind: kind, x: dx, y: dy })
+}
+fn insert(a: *Fixture, bytes: []const u8) -> FieldResult {
+    return send_field(a,FieldEvent { kind: FieldEventKind.Insert, bytes: bytes })
+}
+fn events(a: *Fixture) {
+    let m = &a.state.edit
+    test_expect(!insert(a,"x"[..]).handled,"no implicit focus")
+    a.input.focus = a.spec.key
+    test_expect(insert(a,"é👩🏽‍💻🇨🇦"[..]).changed,"UTF-8")
+    key_event(a,0xff50,false,false)
+    let ends = [3,18,26]
+    for end in ends {
+        test_expect(key_event(a,0xff53,false,true).selection && m.line.anchor == 0 && m.line.caret == end,"visual grapheme")
+    }
+    test_expect(key_event(a,'c',true,false).action == FieldAction.Copy,"copy")
+    let cut = key_event(a,'x',true,false)
+    test_expect(cut.action == FieldAction.Cut && cut.changed && m.line.text.len == 0,"cut")
+    test_expect(key_event(a,'v',true,false).action == FieldAction.Paste && insert(a,cut.payload.bytes[..cut.payload.len]).changed,"paste")
+    test_expect(key_event(a,'z',true,false).changed && m.line.text.len == 0 &&
+        key_event(a,'Z',true,true).changed && m.line.text.len == 26,"undo redo")
+    test_expect(insert(a,"a\nb"[..]).action == FieldAction.Rejected && m.line.text.len == 26,"whole paste rejection")
+    key_event(a,'a',true,false)
+    let stage = FieldEvent { kind: FieldEventKind.Stage, bytes: "café"[..], anchor: 3, caret: 3 }
+    test_expect(send_field(a,stage).composition && !key_event(a,0xff0d,false,false).changed &&
+        key_event(a,0xff0d,true,false).action == FieldAction.None &&
+        key_event(a,'v',true,false).action == FieldAction.None && m.composing,"preedit consumes shortcuts")
+    test_expect(send_field(a,FieldEvent { kind: FieldEventKind.Commit, bytes: "x\n"[..] }).action == FieldAction.Rejected &&
+        m.composing && key_event(a,0xff1b,false,false).composition && m.line.anchor == 0 && m.line.caret == 26,"cancel restores selection")
+    send_field(a,stage)
+    let committed = send_field(a,FieldEvent { kind: FieldEventKind.Commit, bytes: MIX[..] })
+    test_expect(committed.changed && committed.composition && committed.action == FieldAction.None &&
+        str_equal(&m.line.text.bytes,MIX),"commit once without submit")
+    test_expect(key_event(a,0xff0d,false,false).action == FieldAction.Submit &&
+        key_event(a,0xffc7,false,true).action == FieldAction.Context && !key_event(a,0xff09,false,false).handled,"local command routing")
+    key_event(a,0xff50,false,false)
+    key_event(a,0xff53,true,false)
+    test_eq_i64(m.line.caret,3,"word")
+    test_expect(key_event(a,0xff08,true,false).changed && str_equal(&m.line.text.bytes," אבג xyz") &&
+        key_event(a,'z',true,false).changed && m.line.caret == 3,"word deletion is one undo")
+    key_event(a,0xff53,false,false)
+    key_event(a,0xff53,false,false)
+    test_eq_i64(m.line.caret,8,"right enters RTL run in visual order")
+    key_event(a,0xff53,false,true)
+    test_expect(m.line.anchor == 8 && m.line.caret == 6,"reversed visual extension")
+    key_event(a,0xff51,false,false)
+    test_eq_i64(m.line.caret,8,"collapse visually left")
+    key_event(a,0xff57,false,false)
+    key_event(a,0xff08,false,false)
+    test_expect(m.line.text.len == 13,"backspace")
+    key_event(a,0xff50,false,false)
+    key_event(a,0xffff,false,false)
+    test_expect(m.line.text.len == 12,"delete")
+    a.spec.error = "Invalid"
+    test_expect(key_event(a,0xff0d,false,false).action == FieldAction.Invalid,"invalid cannot submit")
+    a.spec.error = null
+    test_expect(key_event(a,0xff1b,false,false).changed && !key_event(a,0xff1b,false,false).handled,"search clears first")
+    insert(a,"abc"[..])
+    var f: FieldFrame
+    if !frame(a,&f) { test_expect(false,"clear frame"); return }
+    defer close_field(&f)
+    let b = f.geo.clear_part.device
+    let nodes = field_nodes(&f,1)
+    a.input.scope = 1
+    test_expect(!nodes[1].hidden && nodes[1].skip_tab && !nodes[0].disabled &&
+        str_equal(describe_field(&f,&a.state,&a.input).clear_name,"Clear"),"named clear shares focus entry")
+    test_expect(same_key(field_target(&f,b.x,b.y),field_clear_key(a.spec.key)) &&
+        !same_key(field_target(&f,b.x+b.w,b.y),field_clear_key(a.spec.key)),"half-open clear")
+    point(a,FieldEventKind.Down,b.x,b.y)
+    reconcile_input(&a.input,nodes[..])
+    test_expect(same_key(a.input.focus,nodes[0].key) && same_key(a.input.capture,nodes[1].key),
+        "reconciliation preserves keyed capture")
+    point(a,FieldEventKind.Up,-1,b.y)
+    test_expect(m.line.text.len == 3 && !valid_key(a.input.capture),"outside release")
+    point(a,FieldEventKind.Down,b.x,b.y)
+    var replacement = nodes
+    replacement[1].key.generation += 1
+    reconcile_input(&a.input,replacement[..])
+    test_expect(!point(a,FieldEventKind.Up,b.x,b.y).changed && m.line.text.len == 3,"replacement cancels armed clear")
+    point(a,FieldEventKind.Down,b.x,b.y)
+    send_field(a,FieldEvent { kind: FieldEventKind.Blur })
+    test_expect(!point(a,FieldEventKind.Up,b.x,b.y).changed && m.line.text.len == 3,"blur cancels clear")
+    point(a,FieldEventKind.Down,b.x,b.y)
+    test_expect(point(a,FieldEventKind.Up,b.x,b.y).changed && m.line.text.len == 0,"inside clear")
+    a.spec.reason = "Unavailable"
+    test_expect(!insert(a,"x"[..]).handled && !valid_key(a.input.focus),"disabled")
+    var disabled: FieldFrame
+    if !frame(a,&disabled) { test_expect(false,"disabled frame"); return }
+    defer close_field(&disabled)
+    let description = describe_field(&disabled,&a.state,&a.input)
+    test_expect(!description.enabled && !description.can_clear && str_equal(description.spec.reason,"Unavailable") &&
+        !valid_key(field_target(&disabled,b.x,b.y)),"disabled reason and no actionable target")
+}
+
+fn matrix(p: i64, rtl: bool) -> bool {
+    var c: Canvas
+    if !image(980,300,p as f64/100.0,&c) { return false }
+    defer finish(&c)
+    var a = Fixture { c: &c, view: Viewport { clip: Box { w: 240, h: 70 }, percent: p, rtl: rtl },
+        area: Box { x: 3, y: 1, w: 216, h: 58 }, spec: query() }
+    if !resolve(Appearance { scale: p, light: rtl, high_contrast: rtl, large_text: rtl },&a.t) { return false }
+    let full_view = a.view
+    a.view.clip = Box { x: 10, y: 10, w: 120, h: 35 }
+    var empty: FieldFrame
+    if !frame(&a,&empty) { return false }
+    let clipped = empty.geo.outer.device
+    point(&a,FieldEventKind.Move,clipped.x,clipped.y)
+    let hover = describe_field(&empty,&a.state,&a.input)
+    test_expect(hover.hovered && !hover.focused && !hover.can_clear && clipped.x == snap_edge(10,p) &&
+        !valid_key(field_target(&empty,clipped.x-1,clipped.y)) &&
+        !valid_key(field_target(&empty,clipped.x+clipped.w,clipped.y)),"placeholder, hover and clipped semantics")
+    paint_field(&c,&a.t,&empty,&a.state,&a.input)
+    close_field(&empty)
+    a.view = full_view
+    if p == 100 && !rtl { events(&a); a.state = FieldState {}; a.spec = query() }
+    a.spec.compact = rtl
+    a.input.focus = a.spec.key
+    let m = &a.state.edit
+    edit_paste(m,"é👩🏽‍💻 abc אבג xyz"[..])
+    var f: FieldFrame
+    if !frame(&a,&f) { return false }
+    let region = f.geo.content.device
+    let stops = line_boundaries(m.line.text.bytes[..m.line.text.len])
+    var seen_mark = false
+    var seen_emoji = false
+    for col in region.x..(region.x+region.w) {
+        field_point(&f,&a.state,col,false)
+        if m.line.caret == 3 { seen_mark = true }
+        if m.line.caret == 18 { seen_emoji = true }
+        if stops.flags[m.line.caret] == 0 { close_field(&f); return false }
+    }
+    test_expect(seen_mark && seen_emoji,"reachable cluster ends across scale")
+    close_field(&f)
+    edit_select_all(m)
+    edit_paste(m,MIX[..])
+    if !frame(&a,&f) { return false }
+    if !rtl {
+        let boundary = caret_x(f.layout,4,p,true)
+        field_point(&f,&a.state,f.geo.origin+boundary-1,false)
+        test_expect(m.line.caret == 4 && a.state.weak,"weak insertion at directional boundary")
+        field_arrow(&f,&a.state,false,false,false)
+        test_eq_i64(m.line.caret,6,"weak cursor moves left into RTL run")
+    }
+    close_field(&f)
+    edit_select_all(m)
+    edit_paste(m,"An extraordinarily long localized name — ملفات المشروع — היסטוריה"[..])
+    a.area.w = 115
+    for side in 0..2 {
+        if side == 0 { edit_move(m,EditMotion.Home,false) } else { edit_move(m,EditMotion.End,false) }
+        if !frame(&a,&f) { return false }
+        let s = describe_field(&f,&a.state,&a.input)
+        test_expect(s.geo.caret.w > 0 && contains(s.geo.content.device,s.geo.caret.x,s.geo.caret.y) &&
+            s.geo.outer.device.x == snap_edge(3,p) && s.geo.clear_part.device.w == snap_edge(s.geo.clear_part.logical.x+24,p)-snap_edge(s.geo.clear_part.logical.x,p) &&
+            (s.geo.clear_part.device.x < s.geo.content.device.x) == rtl,"reveal, semantics and mirrored clear")
+        paint_field(&c,&a.t,&f,&a.state,&a.input)
+        close_field(&f)
+    }
+    return flush(&c)
+}
+
+fn palette() -> bool {
+    for i in 0..28 {
+        var t: Theme
+        if !resolve(Appearance { scale: 100, light: i >= 14, high_contrast: i%14 >= 7, accent: i%7 },&t) { return false }
+        var selected = indicator_ink(t.deep,t.action)
+        if t.ring == 3 { selected = strongest_ink(t.deep) }
+        if contrast(t.focus,t.deep) < 3.0 || contrast(selected,t.deep) < 3.0 ||
+            contrast(readable_ink(selected,t.on_selection),selected) < 4.5 ||
+            contrast(readable_ink(t.control,t.disabled_ink),t.control) < 4.5 { return false }
+    }
+    return true
+}
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+
+fn exercise(d: *const x.Display, observer: *void, id: u32, a: *Fixture) -> bool {
+    var f: FieldFrame
+    if !frame(a,&f) { return false }
+    defer close_field(&f)
+    let p = a.view.percent
+    let start = f.geo.origin+caret_x(f.layout,0,p,false)
+    let end = f.geo.origin+caret_x(f.layout,6,p,false)
+    let row = f.geo.caret.y+f.geo.caret.h/2
+    let home = XKeysymToKeycode(observer,0xff50)
+    if home == 0 || win.set_input_focus(d,id,1,0) != 0 ||
+        XTestFakeKeyEvent(observer,home as u32,1,0) == 0 ||
+        XTestFakeKeyEvent(observer,home as u32,0,0) == 0 ||
+        XTestFakeMotionEvent(observer,0,start as i32,row as i32,0) == 0 ||
+        XTestFakeButtonEvent(observer,1,1,0) == 0 ||
+        XTestFakeMotionEvent(observer,0,end as i32,row as i32,0) == 0 ||
+        XTestFakeButtonEvent(observer,1,0,0) == 0 { return false }
+    XSync(observer,0)
+    var e: ev.Event
+    var pressed = false
+    var moved = false
+    var key = false
+    while ev.next(d,false,&e) == 1 {
+        if e.window != id { continue }
+        if e.kind == 2 && e.detail == home { key = key_event(a,0xff50,false,false).selection && a.state.edit.line.caret == 0 }
+        if e.kind == 4 && e.detail == 1 { pressed = point(a,FieldEventKind.Down,e.x as i64,e.y as i64).handled }
+        if e.kind == 6 && pressed { moved = point(a,FieldEventKind.Move,e.x as i64,e.y as i64).selection }
+        if e.kind == 5 && e.detail == 1 {
+            point(a,FieldEventKind.Up,e.x as i64,e.y as i64)
+            return key && pressed && moved && !valid_key(a.input.capture) &&
+                a.state.edit.line.anchor == 0 && a.state.edit.line.caret == 6
+        }
+    }
+    return false
+}
+
+fn observe_field(observer: *void, id: u32, a: *Fixture, f: *const FieldFrame, w: i64, h: i64) -> bool {
+    let im = XGetImage(observer,id as u64,0,0,w as u32,h as u32,0xffffffff,2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    let b = f.geo.outer.device
+    let bar = f.geo.caret
+    let t = &a.t
+    let p = a.view.percent
+    test_expect(XGetPixel(im,b.x as i32,b.y as i32) == t.focus as u64 &&
+        XGetPixel(im,(b.x-1) as i32,b.y as i32) == t.face as u64 &&
+        XGetPixel(im,(b.x+b.w) as i32,b.y as i32) == t.face as u64 &&
+        XGetPixel(im,(b.x+1) as i32,(b.y+snap_edge(t.ring,p)-1) as i32) == t.focus as u64,"Xlib snapped focused well")
+    test_expect(bar.w > 0 && XGetPixel(im,bar.x as i32,(bar.y+bar.h/2) as i32) == t.ink as u64,"Xlib visible caret")
+    var marked = 0
+    let port = f.geo.content.device
+    for y in port.y..(port.y+port.h) {
+        for col in port.x..(port.x+port.w) {
+            if XGetPixel(im,col as i32,y as i32) != t.deep as u64 { marked += 1 }
+        }
+    }
+    if f.composing {
+        let x0 = f.geo.origin+caret_x(f.layout,f.start,p,false)
+        let x1 = f.geo.origin+caret_x(f.layout,f.end,p,false)
+        test_expect(XGetPixel(im,((x0+x1)/2) as i32,(bar.y+bar.h-1) as i32) == t.ink as u64,"Xlib preedit underline")
+    } else if !a.view.rtl {
+        // The logical prefix includes alef on the far right of the Hebrew
+        // run. The middle remains unselected, even though both sides light up.
+        var runs = 0
+        var active = false
+        var bg = t.action
+        if t.ring == 3 { bg = strongest_ink(t.deep) }
+        for col in port.x..(port.x+port.w) {
+            let on = XGetPixel(im,col as i32,bar.y as i32) == bg as u64
+            if on && !active { runs += 1 }
+            active = on
+        }
+        test_eq_i64(runs,2,"Xlib disjoint mixed-direction selection")
+    }
+    return marked > 50
+}
+
+fn row_field(a: *Fixture, y: i64, name: *const u8, value: []const u8, error: *const u8, reason: *const u8, numeric: bool) -> bool {
+    let t = &a.t
+    let w = a.view.clip.w
+    let narrow = w < 450
+    var spec = FieldSpec { key: query().key, name: name, reason: reason, error: error, compact: a.spec.compact }
+    spec.key.object = y
+    if numeric { spec.role = FieldRole.Numeric }
+    var s: FieldState
+    var input: InputState
+    if value.len > 0 && !edit_paste(&s.edit,value) { return false }
+    if !numeric && reason == null { input.hover = spec.key }
+    var width = w-170
+    if numeric { width = 84 }
+    let b = Box { x: 150, y: y, w: width, h: 42 }
+    var f: FieldFrame
+    if !arrange_field(a.c,t,a.view,b,spec,&s,&f) { return false }
+    defer close_field(&f)
+    let style = text_style(t,TypeRole.Body)
+    paint_text(a.c,Box { x: 12, y: y, w: 126, h: b.h },12,f.geo.baseline,name,style,
+        TextOptions { width: 126, align: TextAlign.Trailing },t.ink)
+    paint_field(a.c,t,&f,&s,&input)
+    if error != null || reason != null {
+        var text = reason
+        var fg = t.sub
+        if error != null { text = error; fg = t.error }
+        var left = 150
+        var top = y+38
+        if numeric && !narrow { left = b.x+b.w+12; top = y }
+        let msg = Box { x: left, y: top, w: w-left-12, h: 36 }
+        paint_text(a.c,msg,left,f.geo.baseline+top-y,text,style,TextOptions { width: msg.w },fg)
+    }
+    return true
+}
+
+fn scene(d: *const x.Display, observer: *void, id: u32, p: i64, light: bool, compact: bool,
+         contrast_mode: bool, rtl: bool, preview: bool, path: *const u8) -> bool {
+    var w = 552
+    var h = 270
+    if rtl { w = 400; h = 320 }
+    let dw = snap_edge(w,p)
+    let dh = snap_edge(h,p)
+    if win.configure(d,id,12,win.Changes { width: dw as u16, height: dh as u16 }) != 0 { return false }
+    var c: Canvas
+    var a = Fixture { c: &c, spec: query(), view: Viewport { clip: Box { w: w, h: h }, percent: p, rtl: rtl } }
+    a.spec.compact = compact
+    if !resolve(Appearance { light: light, scale: p, high_contrast: contrast_mode, large_text: rtl },&a.t) ||
+        !target(d,id,dw as i32,dh as i32,a.t.scale,&c) { return false }
+    defer finish(&c)
+    let t = &a.t
+    let style = text_style(t,TypeRole.Body)
+    let line = measure_text(&c,MIX,style,TextOptions {})
+    let m = native_metrics(t,line.logical.h,compact)
+    let top = m.toolbar_height
+    a.area = Box { x: 12, w: 204, h: top }
+    a.input.focus = a.spec.key
+    clear(&c,t.base)
+    fill(&c,Box { w: w, h: top },0,t.face)
+    device_fill(&c,Box { y: snap_edge(top,p), w: dw, h: 1 },p,t.separator)
+    label(&c,Box { x: 236, w: w-248, h: top },"Appearance",t.font,t.text_size+3,600,t.ink)
+    if rtl {
+        if !insert(&a,"إعدادات"[..]).changed || !exercise(d,observer,id,&a) { return false }
+        key_event(&a,'a',true,false)
+        if !insert(&a,"إعدادات التطبيقات وواجهة المستخدم — Lopix"[..]).changed { return false }
+    } else {
+        if !insert(&a,MIX[..]).changed || !exercise(d,observer,id,&a) { return false }
+    }
+    if preview {
+        key_event(&a,'a',true,false)
+        if !send_field(&a,FieldEvent { kind: FieldEventKind.Stage, bytes: "Écran"[..], caret: 3, anchor: 3 }).composition { return false }
+    }
+    var f: FieldFrame
+    if !frame(&a,&f) { return false }
+    defer close_field(&f)
+    paint_field(&c,t,&f,&a.state,&a.input)
+    var last = top+105
+    if rtl { last += 38 }
+    if !row_field(&a,top+12,"Profile","Silver — ملفات المشروع"[..],null,null,false) ||
+        !row_field(&a,top+56,"Text size","8"[..],"Minimum 10 px",null,true) ||
+        !row_field(&a,last,"Font","Adwaita Sans"[..],null,"Set by system policy",false) { return false }
+    var g: win.Geometry
+    return present(d,&c) && win.geometry(d,id,&g) == 0 && g.width as i64 == dw && g.height as i64 == dh &&
+        cairo_surface_write_to_png(c.surface,path) == 0 && observe_field(observer,id,&a,&f,dw,dh)
+}
+
+fn live_fields() -> bool {
+    var d: x.Display
+    if !x.connect(null,&d) { return false }
+    defer x.disconnect(&d)
+    let observer = XOpenDisplay(null)
+    if observer == null { return false }
+    defer XCloseDisplay(observer)
+    let id = x.window(&d,d.screen.root,0,0,552,270,d.screen.black,ev.POINTER | ev.KEYBOARD,false)
+    if id == 0 { return false }
+    defer x.destroy(&d,id)
+    if !x.map_window(&d,id) { return false }
+    return scene(&d,observer,id,100,false,false,false,false,false,"/output/graphite.png") &&
+        scene(&d,observer,id,100,true,true,false,false,false,"/output/silver.png") &&
+        scene(&d,observer,id,125,false,true,false,false,true,"/output/preedit.png") &&
+        scene(&d,observer,id,125,true,false,false,false,false,"/output/fractional.png") &&
+        scene(&d,observer,id,150,false,false,true,false,false,"/output/contrast.png") &&
+        scene(&d,observer,id,150,true,true,true,true,false,"/output/narrow.png")
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
+    let scales = [75,100,125,150,200,400]
+    test_expect(palette(),"both schemes, all accents and contrast modes")
+    for p in scales { test_expect(matrix(p,false) && matrix(p,true),"matrix") }
+    test_expect(live_fields(),"XTEST key and selection drag, independent Xlib readback")
+    return test_finish()
+}

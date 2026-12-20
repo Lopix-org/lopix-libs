@@ -1,0 +1,78 @@
+// Natural-width single paragraph. Pango indices are UTF-8 bytes, but
+// trailing counts Unicode characters, including marks within a cluster.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.metrics
+
+extern "libpango-1.0.so.0" fn pango_layout_get_cursor_pos(layout: *void, index: i32, strong: *PangoRect, weak: *PangoRect)
+extern "libpango-1.0.so.0" fn pango_layout_xy_to_index(layout: *void, x: i32, y: i32, index: *i32, trailing: *i32) -> i32
+extern "libpango-1.0.so.0" fn pango_layout_move_cursor_visually(layout: *void, strong: i32, old: i32, trailing: i32, direction: i32, index: *i32, extra: *i32)
+extern "libpango-1.0.so.0" fn pango_layout_get_line_readonly(layout: *void, line: i32) -> *void
+extern "libpango-1.0.so.0" fn pango_layout_line_get_x_ranges(line: *void, start: i32, end: i32, ranges: **i32, count: *i32)
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+
+fn caret_layout(c: *const Canvas, style: TextStyle, rtl: bool, text: []const u8) -> *void {
+    let layout = pango_cairo_create_layout(c.cr)
+    set_text_font(layout, style)
+    pango_layout_set_auto_dir(layout, 0)
+    pango_context_set_base_dir(pango_layout_get_context(layout), rtl as i32)
+    pango_layout_set_single_paragraph_mode(layout, 1)
+    pango_layout_set_text(layout, text.ptr, text.len as i32)
+    return layout
+}
+
+fn caret_byte(text: []const u8, index: i32, trailing: i32) -> i64 {
+    var n = index as i64
+    if n < 0 || n > text.len { return -1 }
+    for i in 0..trailing as i64 {
+        if n == text.len { break }
+        n += 1
+        while n < text.len && (text[n] & 0xc0) == 0x80 { n += 1 }
+    }
+    return n
+}
+
+fn caret_step(layout: *void, text: []const u8, from: i64, right: bool, weak: bool) -> i64 {
+    var index: i32
+    var trailing: i32
+    var direction = -1i32
+    if right { direction = 1 }
+    pango_layout_move_cursor_visually(layout, (!weak) as i32, from as i32, 0, direction, &index, &trailing)
+    return caret_byte(text, index, trailing)
+}
+
+fn caret_hit(layout: *void, text: []const u8, x: i64, percent: i64) -> i64 {
+    var index: i32
+    var trailing: i32
+    let dx = max_i64(-1000000, min_i64(x, 1000000))
+    // Even outside the line Pango returns the nearest visual endpoint.
+    pango_layout_xy_to_index(layout, (dx*102400/percent) as i32, 0, &index, &trailing)
+    return caret_byte(text, index, trailing)
+}
+
+fn caret_pixel(units: i32, percent: i64) -> i64 {
+    return (units as i64*percent+51200)/102400
+}
+
+fn caret_x(layout: *void, index: i64, percent: i64, weak: bool) -> i64 {
+    var a: PangoRect
+    var b: PangoRect
+    pango_layout_get_cursor_pos(layout, index as i32, &a, &b)
+    if weak { return caret_pixel(b.x, percent) }
+    return caret_pixel(a.x, percent)
+}
+
+struct CaretRanges { pairs: *i32, count: i32 }
+fn caret_ranges(layout: *void, a: i64, b: i64) -> CaretRanges {
+    var r: CaretRanges
+    if a != b {
+        pango_layout_line_get_x_ranges(pango_layout_get_line_readonly(layout, 0),
+            min_i64(a,b) as i32, max_i64(a,b) as i32, &r.pairs, &r.count)
+    }
+    return r
+}
+fn caret_release(r: *CaretRanges) {
+    g_free(r.pairs)
+    *r = CaretRanges {}
+}
