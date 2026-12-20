@@ -1,4 +1,5 @@
 import std.env
+import std.io
 import std.testing
 import std.mem
 import lopix.draw.canvas
@@ -198,14 +199,33 @@ extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
 extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
 extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
 
+fn fence(d: *const x.Display, observer: *void) -> bool {
+    XSync(observer,0)
+    // Wait for a reply on the receiving connection before polling it.
+    var focus: win.Focus
+    if win.input_focus(d,&focus) == 0 { return true }
+    io_println("XCB receiver fence failed")
+    return false
+}
+
 fn press_key(d: *const x.Display, observer: *void, a: *Collection, s: *InputState, sym: u32) -> bool {
+    if send_key(d,observer,a,s,sym) { return true }
+    io_print("collection key failed: keysym="); io_print_hex(sym as u64); io_println("")
+    return false
+}
+
+fn send_key(d: *const x.Display, observer: *void, a: *Collection, s: *InputState, sym: u32) -> bool {
     let code = XKeysymToKeycode(observer, sym as u64)
     if code == 0 || XTestFakeKeyEvent(observer, code as u32, 1, 0) == 0 ||
         XTestFakeKeyEvent(observer, code as u32, 0, 0) == 0 { return false }
-    XSync(observer, 0)
+    if !fence(d,observer) { return false }
     var e: ev.Event
     var down = false
-    while ev.next(d, false, &e) == 1 {
+    while true {
+        let status = ev.next(d,false,&e)
+        if status == 0 { break }
+        if status < 0 { io_println("XCB disconnected"); return false }
+        if e.kind == 0 { io_print("XCB error "); io_print_i64(e.detail as i64); io_println(""); return false }
         if e.detail != code { continue }
         if e.kind == 2 {
             down = true
@@ -224,6 +244,14 @@ fn press_key(d: *const x.Display, observer: *void, a: *Collection, s: *InputStat
 
 fn pointer_event(d: *const x.Display, observer: *void, a: *Collection, s: *InputState,
                  kind: i64, y: i64, result: *InputIntent) -> bool {
+    if send_pointer(d,observer,a,s,kind,y,result) { return true }
+    io_print("collection pointer failed: kind="); io_print_i64(kind)
+    io_print(" y="); io_print_i64(y); io_println("")
+    return false
+}
+
+fn send_pointer(d: *const x.Display, observer: *void, a: *Collection, s: *InputState,
+                kind: i64, y: i64, result: *InputIntent) -> bool {
     var expected = 6
     if kind == InputKind.Move {
         if XTestFakeMotionEvent(observer,0,72,y as i32,0) == 0 { return false }
@@ -233,9 +261,13 @@ fn pointer_event(d: *const x.Display, observer: *void, a: *Collection, s: *Input
         if kind == InputKind.Down { down = 1; expected = 4 }
         if XTestFakeButtonEvent(observer,1,down,0) == 0 { return false }
     }
-    XSync(observer,0)
+    if !fence(d,observer) { return false }
     var e: ev.Event
-    while ev.next(d,false,&e) == 1 {
+    while true {
+        let status = ev.next(d,false,&e)
+        if status == 0 { break }
+        if status < 0 { io_println("XCB disconnected"); return false }
+        if e.kind == 0 { io_print("XCB error "); io_print_i64(e.detail as i64); io_println(""); return false }
         if e.kind as i64 != expected { continue }
         let k = collection_hit(a,e.x as i64,e.y as i64)
         result[0] = dispatch_input(s,a.nodes,InputEvent { kind: kind, target: k })

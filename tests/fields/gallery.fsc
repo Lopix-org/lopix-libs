@@ -1,4 +1,5 @@
 import std.env
+import std.io
 import std.math
 import std.mem
 import std.testing
@@ -227,6 +228,15 @@ extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
 extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
 extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
 
+fn fence(d: *const x.Display, observer: *void) -> bool {
+    XSync(observer,0)
+    // Wait for a reply on the receiving connection before polling it.
+    var focus: win.Focus
+    if win.input_focus(d,&focus) == 0 { return true }
+    io_println("XCB receiver fence failed")
+    return false
+}
+
 fn exercise(d: *const x.Display, observer: *void, id: u32, a: *Fixture) -> bool {
     var f: FieldFrame
     if !frame(a,&f) { return false }
@@ -242,23 +252,31 @@ fn exercise(d: *const x.Display, observer: *void, id: u32, a: *Fixture) -> bool 
         XTestFakeMotionEvent(observer,0,start as i32,row as i32,0) == 0 ||
         XTestFakeButtonEvent(observer,1,1,0) == 0 ||
         XTestFakeMotionEvent(observer,0,end as i32,row as i32,0) == 0 ||
-        XTestFakeButtonEvent(observer,1,0,0) == 0 { return false }
-    XSync(observer,0)
+        XTestFakeButtonEvent(observer,1,0,0) == 0 { io_println("field Home/drag injection failed"); return false }
+    if !fence(d,observer) { return false }
     var e: ev.Event
     var pressed = false
     var moved = false
     var key = false
-    while ev.next(d,false,&e) == 1 {
+    while true {
+        let status = ev.next(d,false,&e)
+        if status == 0 { break }
+        if status < 0 { io_println("XCB disconnected"); return false }
+        if e.kind == 0 { io_print("XCB error "); io_print_i64(e.detail as i64); io_println(""); return false }
         if e.window != id { continue }
         if e.kind == 2 && e.detail == home { key = key_event(a,0xff50,false,false).selection && a.state.edit.line.caret == 0 }
         if e.kind == 4 && e.detail == 1 { pressed = point(a,FieldEventKind.Down,e.x as i64,e.y as i64).handled }
         if e.kind == 6 && pressed { moved = point(a,FieldEventKind.Move,e.x as i64,e.y as i64).selection }
         if e.kind == 5 && e.detail == 1 {
             point(a,FieldEventKind.Up,e.x as i64,e.y as i64)
+            if !key { io_println("field Home did not move caret to start") }
+            if !pressed { io_println("field drag press missing or unhandled") }
+            if !moved { io_println("field drag did not change selection") }
             return key && pressed && moved && !valid_key(a.input.capture) &&
                 a.state.edit.line.anchor == 0 && a.state.edit.line.caret == 6
         }
     }
+    io_println("field drag release missing")
     return false
 }
 

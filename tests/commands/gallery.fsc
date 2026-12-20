@@ -1,4 +1,5 @@
 import std.env
+import std.io
 import std.testing
 import lopix.draw.canvas
 import lopix.draw.text
@@ -231,7 +232,19 @@ fn capture(g: *Gallery, path: *const u8) -> bool {
     return true
 }
 
-fn inject(g: *Gallery, kind: i64, x1: i64, y: i64, sym: u32, want: i64) -> bool {
+fn inject(g: *Gallery, stage: *const u8, kind: i64, x1: i64, y: i64, sym: u32, want: i64) -> bool {
+    if send_and_dispatch(g,kind,x1,y,sym,want) { return true }
+    io_print("commands failed at "); io_print(stage)
+    io_print(" kind="); io_print_i64(kind)
+    io_print(" x="); io_print_i64(x1)
+    io_print(" y="); io_print_i64(y)
+    io_print(" keysym="); io_print_hex(sym as u64)
+    io_print(" expected command="); io_print_i64(want)
+    io_println("")
+    return false
+}
+
+fn send_and_dispatch(g: *Gallery, kind: i64, x1: i64, y: i64, sym: u32, want: i64) -> bool {
     let d = g.observer
     var code: u8
     if kind == 6 {
@@ -249,10 +262,17 @@ fn inject(g: *Gallery, kind: i64, x1: i64, y: i64, sym: u32, want: i64) -> bool 
         if sym == 0xff09 && XTestFakeKeyEvent(d,ctrl,0,0) == 0 { return false }
     }
     XSync(d,0)
+    // XSync only fences the sender. Wait for a reply on the receiver before polling.
+    var focus: win.Focus
+    if win.input_focus(g.d,&focus) != 0 { io_println("XCB receiver fence failed"); return false }
     var e: ev.Event
     var found = false
     var count: i64
-    while ev.next(g.d,false,&e) == 1 {
+    while true {
+        let status = ev.next(g.d,false,&e)
+        if status == 0 { break }
+        if status < 0 { io_println("XCB disconnected"); return false }
+        if e.kind == 0 { io_print("XCB error "); io_print_i64(e.detail as i64); io_println(""); return false }
         if e.window != g.id { continue }
         var event: InputEvent
         if e.kind == 2 || e.kind == 3 {
@@ -268,7 +288,10 @@ fn inject(g: *Gallery, kind: i64, x1: i64, y: i64, sym: u32, want: i64) -> bool 
         if e.kind as i64 == kind { found = true }
         let intent = dispatch_command(&g.p,&g.s,event,e.state as u32 & COMMAND_CTRL)
         if current_input(&g.s,g.p.nodes[..g.p.count],intent) {
-            if intent.target.name != want { return false }
+            if intent.target.name != want {
+                io_print("unexpected command "); io_print_i64(intent.target.name); io_println("")
+                return false
+            }
             count += 1
             if describe_command(&g.p,&g.s,intent.target).role == CommandRole.PageTab {
                 for &a in g.items { a.selected = same_key(a.key,intent.target) }
@@ -276,7 +299,10 @@ fn inject(g: *Gallery, kind: i64, x1: i64, y: i64, sym: u32, want: i64) -> bool 
             }
         }
     }
-    return found && ((want == 0 && count == 0) || (want != 0 && count == 1))
+    if !found { io_println("expected event missing"); return false }
+    if (want == 0 && count == 0) || (want != 0 && count == 1) { return true }
+    io_print("unexpected dispatch count "); io_print_i64(count); io_println("")
+    return false
 }
 
 fn scene(d: *const x.Display, observer: *void, id: u32, w: i64, h: i64, percent: i64,
@@ -310,8 +336,8 @@ fn scene(d: *const x.Display, observer: *void, id: u32, w: i64, h: i64, percent:
     }
     if !publish_commands(&g,v) || !capture(&g,path) { return false }
     if w == 400 && !light {
-        return win.set_input_focus(d,id,1,0) == 0 && inject(&g,2,0,0,0xff09,9) &&
-            inject(&g,2,0,0,0xff09,10) && capture(&g,"/output/reveal.png")
+        return win.set_input_focus(d,id,1,0) == 0 && inject(&g,"reveal first tab",2,0,0,0xff09,9) &&
+            inject(&g,"reveal next tab",2,0,0,0xff09,10) && capture(&g,"/output/reveal.png")
     }
     if w != 748 || light { return true }
     let reset = g.p.cells[12].box.device
@@ -319,12 +345,12 @@ fn scene(d: *const x.Display, observer: *void, id: u32, w: i64, h: i64, percent:
     let y = reset.y+reset.h/2
     let tab = g.p.cells[7].box.device
     return win.set_input_focus(d,id,1,0) == 0 &&
-        inject(&g,6,x1,y,0,0) && capture(&g,"/output/hover.png") &&
-        inject(&g,4,0,0,0,0) && capture(&g,"/output/pressed.png") &&
-        inject(&g,6,2,2,0,0) && inject(&g,5,0,0,0,0) &&
-        capture(&g,"/output/focus.png") && inject(&g,2,0,0,0x20,13) &&
-        inject(&g,6,tab.x+8,tab.y+8,0,0) && inject(&g,4,0,0,0,0) &&
-        inject(&g,5,0,0,0,8) && inject(&g,2,0,0,0xff53,9) &&
+        inject(&g,"hover Reset",6,x1,y,0,0) && capture(&g,"/output/hover.png") &&
+        inject(&g,"press Reset",4,0,0,0,0) && capture(&g,"/output/pressed.png") &&
+        inject(&g,"drag outside Reset",6,2,2,0,0) && inject(&g,"release outside Reset",5,0,0,0,0) &&
+        capture(&g,"/output/focus.png") && inject(&g,"Space activation",2,0,0,0x20,13) &&
+        inject(&g,"hover tab",6,tab.x+8,tab.y+8,0,0) && inject(&g,"press tab",4,0,0,0,0) &&
+        inject(&g,"release tab",5,0,0,0,8) && inject(&g,"Right navigation",2,0,0,0xff53,9) &&
         capture(&g,"/output/selected.png")
 }
 
