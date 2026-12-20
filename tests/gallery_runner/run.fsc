@@ -1,0 +1,130 @@
+// Independent Xlib observer and child supervisor inside tests/private.
+import std.env
+import std.io
+import std.os
+import std.process
+
+extern "libc.so.6" fn strcmp(a: *const u8, b: *const u8) -> i32
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XInternAtom(d: *void, name: *const u8, only: i32) -> u64
+extern "libX11.so.6" fn XGetSelectionOwner(d: *void, atom: u64) -> u64
+extern "libX11.so.6" fn XGetGeometry(d: *void, w: u64, root: *u64, x: *i32, y: *i32,
+    width: *u32, height: *u32, border: *u32, depth: *u32) -> i32
+extern "libX11.so.6" fn XCheckTypedEvent(d: *void, kind: i32, event: *u64) -> i32
+extern "libXfixes.so.3" fn XFixesQueryExtension(d: *void, event: *i32, error: *i32) -> i32
+extern "libXfixes.so.3" fn XFixesSelectSelectionInput(d: *void, w: u64, atom: u64, mask: u64)
+
+struct Observer { d: *void, atom: u64, event: i32, owner: u64 }
+
+fn geometry(d: *void) -> bool {
+    var root: u64
+    var x: i32
+    var y: i32
+    var w: u32
+    var h: u32
+    var border: u32
+    var depth: u32
+    var size: [16]u8
+    let n = env_get("LOPIX_GALLERY_SIZE",size[..])
+    if n <= 0 || n >= 16 || XGetGeometry(d,XDefaultRootWindow(d),&root,&x,&y,&w,&h,&border,&depth) == 0 { return false }
+    io_print("root "); io_print_i64(w as i64); io_print("x"); io_print_i64(h as i64); io_println("")
+    return (w == 800 && h == 600 && strcmp(&size,"800x600") == 0) ||
+        (w == 1024 && h == 768 && strcmp(&size,"1024x768") == 0) ||
+        (w == 1366 && h == 768 && strcmp(&size,"1366x768") == 0) ||
+        (w == 1920 && h == 1080 && strcmp(&size,"1920x1080") == 0)
+}
+
+fn stable(o: *Observer, manager: *Process) -> bool {
+    var event: [24]u64
+    // GetSelectionOwner fences the subscription and queues earlier changes.
+    return XGetSelectionOwner(o.d,o.atom) == o.owner && XCheckTypedEvent(o.d,o.event,&event) == 0 &&
+        (manager == null || proc_try_wait(manager,null) == 0)
+}
+
+fn abort_child(p: *Process) {
+    if proc_try_wait(p,null) != 0 { return }
+    proc_kill(p)
+    for i in 0..100 {
+        if proc_try_wait(p,null) != 0 { return }
+        os_sleep_ms(10)
+    }
+    io_println("Child reap timed out")
+}
+
+fn exercise(o: *Observer, manager: *Process) -> bool {
+    // XFixesSelectionNotify is event base + 0. Watch set, destroy and close.
+    XFixesSelectSelectionInput(o.d,XDefaultRootWindow(o.d),o.atom,7)
+    if !stable(o,manager) { return false }
+    io_print("_NET_WM_CM_S0 owner "); io_print_hex(o.owner); io_println("")
+    let args = ["/client"]
+    let p = proc_spawn(args[..],null)
+    if p == null { io_println("Cannot launch gallery client"); return false }
+    defer proc_close(p)
+    defer abort_child(p)
+    var status: ProcStatus
+    for i in 0..3000 {
+        let result = proc_try_wait(p,&status)
+        if !stable(o,manager) { io_println("Compositor ownership changed or process exited"); return false }
+        if result != 0 {
+            io_print("client exit "); io_print_i64(status.exit_code)
+            io_print(" signal "); io_print_i64(status.signal); io_println("")
+            return result == 1 && status.exited && status.exit_code == 0 && geometry(o.d)
+        }
+        os_sleep_ms(10)
+    }
+    io_println("Gallery client timed out")
+    return false
+}
+
+fn managed(o: *Observer, external: bool) -> bool {
+    let args = ["/manager","-n"]
+    let p = proc_spawn(args[..],null)
+    if p == null { io_println("Cannot launch compositor"); return false }
+    defer proc_close(p)
+    defer abort_child(p)
+    for i in 0..500 {
+        if proc_try_wait(p,null) != 0 { break }
+        o.owner = XGetSelectionOwner(o.d,o.atom)
+        if o.owner != 0 { break }
+        os_sleep_ms(10)
+    }
+    if o.owner == 0 { io_println("Missing compositor selection"); return false }
+    let passed = exercise(o,p)
+    if proc_try_wait(p,null) != 0 || kill(proc_pid(p) as i32,15) != 0 { return false }
+    var status: ProcStatus
+    for i in 0..200 {
+        if proc_try_wait(p,&status) == 1 && XGetSelectionOwner(o.d,o.atom) == 0 {
+            io_println("Compositor reaped and selection released")
+            if external { return passed && !status.exited && status.signal == 15 }
+            return passed && status.exited && status.exit_code == 0
+        }
+        os_sleep_ms(10)
+    }
+    io_println("Compositor shutdown timed out")
+    return false
+}
+
+fn main() -> i64 {
+    var mode: [16]u8
+    let n = env_get("LOPIX_GALLERY_MODE",mode[..])
+    if n <= 0 || n >= 16 || !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") ||
+        !env_has("DBUS_SESSION_BUS_ADDRESS") || !env_has("XAUTHORITY") { return 1 }
+    let plain = strcmp(&mode,"plain") == 0
+    let external = strcmp(&mode,"xcompmgr") == 0
+    if !plain && !external && strcmp(&mode,"composite") != 0 { return 1 }
+    io_print("Gallery mode "); io_println(&mode)
+    let d = XOpenDisplay(":77")
+    if d == null { return 2 }
+    defer XCloseDisplay(d)
+    var o = Observer { d: d, atom: XInternAtom(d,"_NET_WM_CM_S0",0) }
+    var error: i32
+    if !geometry(d) || o.atom == 0 || XGetSelectionOwner(d,o.atom) != 0 ||
+        XFixesQueryExtension(d,&o.event,&error) == 0 { return 3 }
+    if plain {
+        if !exercise(&o,null) { return 4 }
+    } else if !managed(&o,external) { return 5 }
+    return 0
+}
