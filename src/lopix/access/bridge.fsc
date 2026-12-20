@@ -88,6 +88,8 @@ fn access_connect_bridge(b: *Bridge, address: *const u8, name: *const u8, slots:
     if address == null || name == null || b.bus != null { return false }
     *b = Bridge { nodes: slots, dispatch: handler, keyed: keyed, context: context, scale: 1.0 }
     b.root.path = ROOT
+    // The registry owns the external ordering. Local children start at zero.
+    b.root.index = -1
     b.root.info.state.name = name
     for &slot in slots { slot.path = null; slot.entry = null }
     if sd_bus_new(&b.bus) < 0 || sd_bus_set_address(b.bus, address) < 0 ||
@@ -97,23 +99,70 @@ fn access_connect_bridge(b: *Bridge, address: *const u8, name: *const u8, slots:
     }
     return true
 }
+// Resolve the Socket before it can announce us. A reader may need the
+// desktop reference to finish processing that announcement before Embed
+// returns. Pin both the call and all references to the same connection.
 fn embedded(m: *void, data: *void, error: *void) -> i32 {
     let b = data as *Bridge
-    if sd_bus_message_has_signature(m, "(so)") <= 0 || sd_bus_message_enter_container(m, 'r', "so") <= 0 ||
-       sd_bus_message_read_basic(m, 's', &b.root_bus) <= 0 || sd_bus_message_read_basic(m, 'o', &b.root_path) <= 0 {
+    var owner: *const u8
+    var path: *const u8
+    if sd_bus_message_get_error(m) != null || sd_bus_message_has_signature(m, "(so)") <= 0 ||
+       !str_equal(sd_bus_message_get_sender(m), b.root_bus) ||
+       sd_bus_message_enter_container(m, 'r', "so") <= 0 ||
+       sd_bus_message_read_basic(m, 's', &owner) <= 0 || sd_bus_message_read_basic(m, 'o', &path) <= 0 ||
+       !str_equal(owner, b.root_bus) || !str_equal(path, ROOT) {
         b.failed = true
     } else {
-        b.registration = sd_bus_message_ref(m)
         b.ready = true
     }
     return 1
 }
-fn embed(b: *Bridge) -> bool {
+fn send_embed(b: *Bridge) -> bool {
     var m: *void
-    if sd_bus_get_unique_name(b.bus, &b.unique) < 0 ||
-       sd_bus_message_new_method_call(b.bus, &m, REGISTRY, ROOT, "org.a11y.atspi.Socket", "Embed") < 0 { return false }
+    if sd_bus_message_new_method_call(b.bus, &m, b.root_bus, ROOT, "org.a11y.atspi.Socket", "Embed") < 0 { return false }
     defer sd_bus_message_unref(m)
     return reference(m, b.unique, ROOT) && sd_bus_call_async(b.bus, null, m, embedded, b, 2000000) >= 0
+}
+fn registry_query(b: *Bridge, start: bool, callback: Handler) -> bool {
+    var m: *void
+    var method: *const u8 = "GetNameOwner"
+    if start { method = "StartServiceByName" }
+    if sd_bus_message_new_method_call(b.bus, &m, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", method) < 0 { return false }
+    defer sd_bus_message_unref(m)
+    return string(m, REGISTRY) && (!start || word(m, 0)) && sd_bus_call_async(b.bus, null, m, callback, b, 2000000) >= 0
+}
+fn registry_owner(m: *void, data: *void, error: *void) -> i32 {
+    let b = data as *Bridge
+    var owner: *const u8
+    if sd_bus_message_get_error(m) != null || sd_bus_message_has_signature(m, "s") <= 0 ||
+        sd_bus_message_read_basic(m, 's', &owner) <= 0 || owner[0] != ':' {
+        b.failed = true
+    } else {
+        b.registration = sd_bus_message_ref(m)
+        b.root_bus = owner
+        b.root_path = ROOT
+        if !send_embed(b) { b.failed = true }
+    }
+    return 1
+}
+fn registry_started(m: *void, data: *void, error: *void) -> i32 {
+    let b = data as *Bridge
+    if sd_bus_message_get_error(m) != null || !registry_query(b, false, registry_owner) { b.failed = true }
+    return 1
+}
+fn registry_lookup(m: *void, data: *void, error: *void) -> i32 {
+    let e = sd_bus_message_get_error(m)
+    if e == null || !str_equal(e.name, "org.freedesktop.DBus.Error.NameHasNoOwner") {
+        return registry_owner(m, data, error)
+    }
+    // Preserve D-Bus auto-activation for a cold registry. Retry only once.
+    let b = data as *Bridge
+    if !registry_query(b, true, registry_started) { b.failed = true }
+    return 1
+}
+fn embed(b: *Bridge) -> bool {
+    return sd_bus_get_unique_name(b.bus, &b.unique) >= 0 && registry_query(b, false, registry_lookup)
 }
 // Read after fully draining pump. Deadline is absolute CLOCK_MONOTONIC in
 // microseconds, UINT64_MAX when no timer is pending.
@@ -234,8 +283,7 @@ fn interfaces(m: *void, n: *Node) -> bool {
 }
 fn parent_ref(b: *Bridge, m: *void, n: *Node) -> bool {
     if n.parent != null { return reference(m, b.unique, n.parent.path) }
-    if b.ready { return reference(m, b.root_bus, b.root_path) }
-    return reference(m, "", "/org/a11y/atspi/null")
+    return reference(m, b.root_bus, b.root_path)
 }
 fn description(n: *Node) -> *const u8 {
     if n.info.text != null { return n.info.text }
@@ -539,6 +587,15 @@ fn property(b: *Bridge, n: *Node, m: *void, iface: *const u8, key: *const u8) ->
 fn properties(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
     var iface: *const u8
     var key: *const u8
+    if sd_bus_message_is_method_call(q, PROPS, "GetAll") > 0 {
+        if sd_bus_message_has_signature(q, "s") <= 0 || sd_bus_message_read_basic(q, 's', &iface) <= 0 ||
+           !str_equal(iface, ACCESS) || !container(m, 'a', "{sv}") { return false }
+        let keys = ["Parent", "ChildCount", "Name", "AccessibleId", "Description"]
+        for k in keys {
+            if !container(m, 'e', "sv") || !string(m, k) || !property(b, n, m, iface, k) || !end(m) || !end(m) { return false }
+        }
+        return end(m)
+    }
     if sd_bus_message_read_basic(q, 's', &iface) <= 0 || sd_bus_message_read_basic(q, 's', &key) <= 0 { return false }
     if sd_bus_message_is_method_call(q, PROPS, "Get") > 0 {
         return property(b, n, m, iface, key) && end(m)
@@ -632,6 +689,7 @@ fn respond(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
     return false
 }
 fn serve(b: *Bridge, q: *void) -> bool {
+    if b.failed || b.root_bus == null { return reject(q, "org.freedesktop.DBus.Error.Failed") }
     let path = sd_bus_message_get_path(q)
     var m: *void
     if sd_bus_message_new_method_return(q, &m) < 0 { return false }
