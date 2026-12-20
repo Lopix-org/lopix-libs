@@ -4,7 +4,7 @@ import lopix.x11.windows
 import lopix.x11.monitors
 import std.mem
 
-struct Mode { id: u32, width: i64, height: i64 }
+struct Mode { id: u32, scale: u32, width: i64, height: i64 }
 struct Output {
     id: u32, name: [128]u8, crtc: u32, x: i64, y: i64, mode: u32,
     rotation: u16, rotations: u16, count: i64, modes: [128]Mode,
@@ -53,6 +53,10 @@ fn same(a: *const State, b: *const State) -> bool {
     return a.width == b.width && a.height == b.height && same_outputs(a,b)
 }
 
+fn same_mode(a: *const Mode, b: *const Mode) -> bool {
+    return a.id == b.id && a.scale == b.scale && a.width == b.width && a.height == b.height
+}
+
 fn same_outputs(a: *const State, b: *const State) -> bool {
     if a.count != b.count || a.count < 0 || a.count > 16 || a.primary != b.primary { return false }
     for i in 0..a.count {
@@ -65,7 +69,7 @@ fn same_outputs(a: *const State, b: *const State) -> bool {
         for k in 0..o.count {
             let m = &o.modes[k]
             let n = mode_index(p,m.id)
-            if n < 0 || mode_index(o,m.id) != k || m.width != p.modes[n].width || m.height != p.modes[n].height { return false }
+            if n < 0 || mode_index(o,m.id) != k || !same_mode(m,&p.modes[n]) { return false }
         }
     }
     return true
@@ -97,6 +101,59 @@ fn valid_name(bytes: []const u8) -> bool {
         i += n
     }
     return true
+}
+
+fn mode_number(bytes: []const u8) -> i64 {
+    if bytes.len < 1 || bytes.len > 5 || bytes[0] == '0' { return 0 }
+    var value = 0i64
+    for i in 0..bytes.len {
+        if bytes[i] < '0' || bytes[i] > '9' { return 0 }
+        value = value*10 + (bytes[i]-'0') as i64
+    }
+    if value > 65535 { return 0 }
+    return value
+}
+
+fn native_scale(p: i64) -> bool {
+    return p == 125 || p == 150 || p == 175 || p == 200
+}
+
+fn mode_scale(name: []const u8, w: i64, h: i64) -> u32 {
+    if name.len < 14 || name.len > 22 || mem_cmp_bytes(name.ptr,"Lopix-",6) != 0 ||
+        name[9] != '%' || name[10] != '-' { return 0 }
+    let p = mode_number(name[6..9])
+    if !native_scale(p) { return 0 }
+    for i in 12..name.len {
+        if name[i] != 'x' { continue }
+        let x = mode_number(name[11..i])
+        let y = mode_number(name[i+1..])
+        if x == 0 || y == 0 || (x*100+p/2)/p != w || (y*100+p/2)/p != h { return 0 }
+        return p as u32
+    }
+    return 0
+}
+
+// The names follow all 32-byte mode records, packed without per-name padding.
+// Consume even unused records so their lengths cannot misalign later names.
+fn mode_names(s: *State, table: []const u32, names: []const u8) -> bool {
+    if table.len % 8 != 0 { return false }
+    var pos = 0i64
+    for k in 0..(table.len/8) {
+        let end = pos + (table[k*8+6] >> 16) as i64
+        if end > names.len { return false }
+        let wh = table[k*8+1]
+        let scale = mode_scale(names[pos..end],(wh & 65535) as i64,(wh >> 16) as i64)
+        pos = end
+        if scale == 0 { continue }
+        // A second global definition must never label another record's XID.
+        for j in 0..k { if table[j*8] == table[k*8] { return false } }
+        for i in 0..s.count {
+            let o = &s.outputs[i]
+            let j = mode_index(o,table[k*8])
+            if j >= 0 { o.modes[j].scale = scale }
+        }
+    }
+    return pos == names.len
 }
 
 fn add_mode(o: *Output, key: u32, table: []const u32) -> bool {
@@ -198,6 +255,8 @@ fn read_state(d: *const Display, out: *State, keep_inactive: bool) -> bool {
     for i in 0..no {
         if !connector(d,&s,ids[i],modes[0..8*nm]) { return false }
     }
+    let names = (modes+8*nm) as *u8
+    if !mode_names(&s,modes[0..8*nm],names[0..r.shorts[11] as i64]) { return false }
     if !keep_inactive { s.primary = active_primary(&s) }
     *out = s
     return true
@@ -333,7 +392,7 @@ fn valid_outputs(s: *const State) -> bool {
         for j in 0..o.count {
             let m = &o.modes[j]
             if m.id == 0 || mode_index(o,m.id) != j || m.width < 1 || m.width > 65535 ||
-                m.height < 1 || m.height > 65535 { return false }
+                m.height < 1 || m.height > 65535 || (m.scale != 0 && !native_scale(m.scale as i64)) { return false }
         }
     }
     return true
@@ -373,7 +432,7 @@ fn recovery(before: *const State, preview: *const State, live: *const State, goa
         let slot = mode_index(o,o.mode)
         if slot < 0 { return false }
         let current = &o.modes[slot]
-        if shown.width != current.width || shown.height != current.height {
+        if !same_mode(shown,current) {
             changed_elsewhere = true
             continue
         }
@@ -382,7 +441,7 @@ fn recovery(before: *const State, preview: *const State, live: *const State, goa
         if !supported(o,old.mode,old.rotation) { return false }
         let m = &old.modes[mode_index(old,old.mode)]
         let n = &o.modes[mode_index(o,old.mode)]
-        if m.width != n.width || m.height != n.height { return false }
+        if !same_mode(m,n) { return false }
         o.mode = old.mode
         o.rotation = old.rotation
         o.x = old.x

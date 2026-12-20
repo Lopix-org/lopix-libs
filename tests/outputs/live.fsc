@@ -42,6 +42,44 @@ fn observed(c: *void, root: u64, s: *const rr.State, w: i64, h: i64, primary: u3
         t.width as i64 == w && t.height as i64 == h && t.rotation == 1 && t.rotations == 1
 }
 
+fn scale_modes() {
+    test_expect(sizeof(rr.Mode) == 24 && offsetof(rr.Mode,width) == 8 && offsetof(rr.Mode,height) == 16,
+        "scale occupies the former padding")
+    test_expect(rr.mode_scale("Lopix-125%-1024x768"[..],819,614) == 125 &&
+        rr.mode_scale("Lopix-150%-1024x768"[..],683,512) == 150 &&
+        rr.mode_scale("Lopix-175%-1024x768"[..],585,439) == 175 &&
+        rr.mode_scale("Lopix-200%-65535x1"[..],32768,1) == 200,"nearest integer on both axes")
+    test_expect(rr.mode_scale("Lopix-125%-1024x768"[..],820,614) == 0 &&
+        rr.mode_scale("Lopix-125%-1024x768"[..],819,615) == 0 &&
+        rr.mode_scale("Lopix-200%-65536x1"[..],32768,1) == 0 &&
+        rr.mode_scale("Lopix-100%-800x600"[..],800,600) == 0 &&
+        rr.mode_scale("Lopix-160%-1280x960"[..],800,600) == 0,"reject mismatches and unsupported values")
+    test_expect(rr.mode_scale("800x600"[..],800,600) == 0 &&
+        rr.mode_scale("lopix-125%-1000x750"[..],800,600) == 0 &&
+        rr.mode_scale("Lopix-0125%-1000x750"[..],800,600) == 0 &&
+        rr.mode_scale("Lopix-125%-01000x750"[..],800,600) == 0 &&
+        rr.mode_scale("Lopix-125%-1000x0750"[..],800,600) == 0 &&
+        rr.mode_scale("Lopix-125%-1000x750!"[..],800,600) == 0 &&
+        rr.mode_scale("Lopix-125%-1000x"[..],800,600) == 0,"plain and noncanonical names")
+    var table: [16]u32
+    table[0] = 12
+    table[6] = 3u32 << 16
+    table[8] = 13
+    table[9] = (600u32 << 16) | 800u32
+    table[14] = 19u32 << 16
+    let names = "abcLopix-125%-1000x750"[..]
+    var s = rr.State { count: 2 }
+    test_expect(rr.add_mode(&s.outputs[0],13,table[..]) && rr.add_mode(&s.outputs[1],13,table[..]) &&
+        rr.mode_names(&s,table[..],names) && s.outputs[0].modes[0].scale == 125 &&
+        s.outputs[1].modes[0].scale == 125,"unused name before shared mode")
+    test_expect(!rr.mode_names(&s,table[..],names[..21]) && !rr.mode_names(&s,table[..8],names) &&
+        !rr.mode_names(&s,table[..15],names),"reject truncated and unclaimed name bytes and partial records")
+    table[0] = 13
+    test_expect(!rr.mode_names(&s,table[..],names),"reject relabeling through duplicate global XID")
+    table[6] = 65535u32 << 16
+    test_expect(!rr.mode_names(&s,table[..],names),"bound unused names")
+}
+
 fn repeated_modes() {
     var table: [16]u32
     table[0] = 13
@@ -278,6 +316,15 @@ fn fixtures(s: *const rr.State, small: u32, wide: u32) {
         goal.outputs[0].mode == o.mode && goal.primary == o.id && goal.width == 1024 &&
         goal.height == 768,"restore surviving mode without selecting vanished primary")
     live = preview
+    live.outputs[0].modes[rr.mode_index(o,small)].scale = 125
+    test_expect(!rr.same(&preview,&live) && !rr.arrangement(&preview,&live,&goal) &&
+        rr.recovery(&before,&preview,&live,&goal) && goal.outputs[0].mode == small,
+        "preserve externally relabeled active mode")
+    live = preview
+    live.outputs[0].modes[rr.mode_index(o,o.mode)].scale = 150
+    test_expect(!rr.same(&preview,&live) && !rr.recovery(&before,&preview,&live,&goal),
+        "refuse relabeled rollback target")
+    live = preview
     live.outputs[0] = live.outputs[1]
     live.count = 1
     live.primary = 80
@@ -320,16 +367,31 @@ fn partial(d: *const Display, small: u32) -> bool {
 }
 
 fn dual(d: *const Display) -> i64 {
+    let create = ["/usr/bin/xrandr","--newmode","Lopix-125%-1000x750","40","800","840","968","1056",
+        "600","601","605","628","+hsync","+vsync"]
+    let attach = ["/usr/bin/xrandr","--addmode","DUMMY1","Lopix-125%-1000x750"]
     let add = ["/usr/bin/xrandr","--addmode","DUMMY1","800x600"]
     let enable = ["/usr/bin/xrandr","--output","DUMMY1","--mode","800x600","--right-of","DUMMY0"]
     // Force a resource probe before reading the dummy driver's current modes.
     let query = ["/usr/bin/xrandr","--query"]
     var status: ProcStatus
-    if proc_run(add[..],null,&status) != 0 || !status.exited || status.exit_code != 0 ||
+    if proc_run(create[..],null,&status) != 0 || !status.exited || status.exit_code != 0 ||
+        proc_run(attach[..],null,&status) != 0 || !status.exited || status.exit_code != 0 ||
+        proc_run(add[..],null,&status) != 0 || !status.exited || status.exit_code != 0 ||
         proc_run(enable[..],null,&status) != 0 || !status.exited || status.exit_code != 0 ||
         proc_run(query[..],null,&status) != 0 || !status.exited || status.exit_code != 0 { return 10 }
     var s: rr.State
     if !rr.read(d,&s) || s.count != 2 || s.width != 2080 || s.height != 800 { return 11 }
+    let second = &s.outputs[1]
+    var scaled = 0u32
+    var plain = 0u32
+    for i in 0..second.count {
+        let m = &second.modes[i]
+        if m.width != 800 || m.height != 600 { continue }
+        if m.scale == 125 { scaled = m.id }
+        if m.scale == 0 { plain = m.id }
+    }
+    test_expect(scaled != 0 && plain != 0 && scaled != plain,"distinguish live equal-size modes by XID and scale")
     var desired = s
     desired.outputs[0].x = 640
     desired.outputs[0].mode = resolution(&s.outputs[0],1024,768)
@@ -378,6 +440,7 @@ fn main() -> i64 {
     let small = resolution(o,800,600)
     let wide = resolution(o,1024,576)
     if small == 0 || wide == 0 || o.rotations != 1 { return 5 }
+    scale_modes()
     repeated_modes()
     fixtures(&s,small,wide)
     test_expect(partial(&d,small) && observed(c,root,&s,1024,768,0),"rollback after checked primary failure")

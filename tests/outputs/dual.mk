@@ -17,4 +17,4 @@ dual: $(BUILD)/tests/outputs/live
 		--ro-bind "$(XINIT)" /xinit --ro-bind "$(abspath $<)" /probe \
 		-- /usr/bin/timeout 20 /usr/bin/dbus-run-session -- /xinit /probe -- /usr/lib/Xorg :99 \
 		-nolisten tcp -novtswitch -sharevts -logfile /tmp/x.log >$(BUILD)/dual.log 2>&1
-	grep -Fx 'Tests passed: 5, failed: 0' $(BUILD)/dual.log
+	grep -Fx 'Tests passed: 6, failed: 0' $(BUILD)/dual.log
