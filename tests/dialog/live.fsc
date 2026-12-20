@@ -1,0 +1,430 @@
+import std.env
+import std.testing
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.layout
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.windows as win
+import lopix.ui.state
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8, format: i32, w: i32, h: i32, stride: i32) -> *void
+struct ImageHeader {
+    w: i32, h: i32, offset: i32, format: i32, data: *u8, order: i32, unit: i32,
+    bit_order: i32, pad: i32, depth: i32, stride: i32, bits: i32,
+}
+import std.mem
+import lopix.ui.dialog
+import lopix.ui.commands
+import lopix.ui.choice
+import lopix.ui.popup
+import lopix.x11.properties as prop
+import lopix.access.bridge as at
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libX11.so.6" fn XGetInputFocus(d: *void, w: *u64, revert: *i32) -> i32
+extern "libX11.so.6" fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XCheckWindowEvent(d: *void, w: u64, mask: i64, event: *u64) -> i32
+extern "libX11.so.6" fn XGetTransientForHint(d: *void, w: u64, owner: *u64) -> i32
+
+struct Fixture {
+    d: x.Display, o: *void, owner: u32, windows: [24]u32,
+    stack: PopupStack, s: InputState, nodes: [8]InputNode,
+    views: [2]DialogView, states: [2]DialogState, t: Theme,
+    percent: i64, compact: bool, last: DialogResult, requests: i64,
+    choices: ChoiceGroup, child: bool, staged: bool,
+    protocols: u32, delete: u32,
+}
+
+fn key(token: i64, name: i64) -> ControlKey {
+    return ControlKey { surface:1,page:1,object:token+1,generation:1,name:name }
+}
+
+fn build_view(f: *Fixture, level: i64, token: i64, failure: *const u8) -> bool {
+    var c: Canvas
+    if !image(400,320,f.t.scale,&c) { return false }
+    defer finish(&c)
+    var spec = DialogSpec { key:key(token,1),token:token,title:"Save changes to Panel styles?",
+        body:"Your changes will be lost if you discard them.",failure:failure }
+    var buttons: [3]DialogButton
+    buttons[0] = DialogButton { key:key(token,2),name:"Apply",action:DialogAction.Choose }
+    buttons[1] = DialogButton { key:key(token,3),name:"Discard",action:DialogAction.Choose,reason:"Rollback unavailable" }
+    buttons[2] = DialogButton { key:key(token,4),name:"Cancel",action:DialogAction.Cancel }
+    var count = 3
+    if f.compact {
+        spec.title = "Änderungen an den Fensterdekorationen speichern?"
+        spec.body = "Beim Verwerfen gehen Ihre Änderungen verloren."
+        buttons[0].name = "Änderungen übernehmen"
+        buttons[1].name = "Verwerfen"
+        buttons[2].name = "Abbrechen"
+    }
+    if level == 1 {
+        spec.kind = DialogKind.Editor
+        spec.title = "Edit panel labels"
+        spec.body = "Choose which labels to show on this panel."
+        buttons[0].name = "OK"
+        buttons[0].action = DialogAction.Stage
+        buttons[1] = buttons[2]
+        count = 2
+    }
+    let v = Viewport { clip:Box { w:400,h:320 },percent:f.percent }
+    let p = &f.views[level]
+    if !arrange_dialog(&c,&f.t,v,f.compact,spec,buttons[..count],p) { return false }
+    for i in 0..count { f.nodes[2+level*3+i] = p.strip.nodes[i] }
+    if level == 1 {
+        let items = [Choice { key:key(token,5),name:"Show application names",checked:f.child }]
+        if !measure_choices(&c,&f.t,v,f.compact,ChoiceRole.Check,"Labels",items[..],&f.choices) { return false }
+        var row = p.editor.logical
+        row.h = f.choices.metrics.field_height
+        let text = measure_text(&c,items[0].name,text_style(&f.t,TypeRole.Body),TextOptions {})
+        let baseline = row.y+(row.h-text.logical.h)/2+text.baseline
+        if !arrange_choices(&f.choices,PropertyRow { editor:place_box(v,row),baseline:baseline }) ||
+            !choice_nodes(&f.choices,f.s.focus,token,f.nodes[7..]) { return false }
+    }
+    return true
+}
+
+fn observed(f: *Fixture, id: u32) -> bool {
+    var w: u64
+    var revert: i32
+    XGetInputFocus(f.o,&w,&revert)
+    return w == id as u64
+}
+
+fn show(f: *Fixture, token: i64) -> bool {
+    let level = f.stack.count
+    if level == 1 { f.child = f.staged }
+    if !build_view(f,level,token,null) { return false }
+    f.states[level] = DialogState {}
+    let p = &f.views[level]
+    if level == 0 && f.compact && (p.lines[0].box.logical.h <= p.strip.metrics.field_height ||
+        p.strip.cells[0].box.logical.w < p.strip.cells[0].width) { return false }
+    var parent = f.owner
+    if level > 0 { parent = f.windows[f.s.scope] }
+    let measure = PopupMeasure { work:Box { w:1024,h:768 },monitor:1,topology:1,
+        anchor:Box { x:80+level*70,y:50+level*50,w:40,h:32 } }
+    if !open_dialog(p,&f.stack,&f.s,f.nodes[..],1,f.s.focus,measure).opened { return false }
+    let b = f.stack.entries[level].placement.bounds
+    let w = x.window(&f.d,f.d.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,0,ev.KEYBOARD|ev.POINTER,false)
+    f.windows[token] = w
+    let parents = [parent]
+    let protocols = [f.delete]
+    if w == 0 || !prop.put32(&f.d,w,68,33,parents[..]) ||
+        !prop.put32(&f.d,w,f.protocols,4,protocols[..]) || !x.map_window(&f.d,w) ||
+        win.set_input_focus(&f.d,w,1,0) != 0 { return false }
+    XSelectInput(f.o,w as u64,0x20000)
+    XSync(f.o,0)
+    var hint: u64
+    var a: win.Attributes
+    return win.attributes(&f.d,w,&a) == 0 && a.map_state == 2 && observed(f,w) &&
+        XGetTransientForHint(f.o,w as u64,&hint) != 0 && hint == parent as u64 && same_key(f.s.focus,p.safe)
+}
+
+fn apply(f: *Fixture, change: PopupChange) -> bool {
+    for i in 0..change.count {
+        let id = f.windows[change.closed[i]]
+        var a: win.Attributes
+        if win.unmap(&f.d,id) != 0 || win.attributes(&f.d,id,&a) != 0 || a.map_state != 0 { return false }
+        XSync(f.o,0)
+        var event: [24]u64
+        if XCheckWindowEvent(f.o,id as u64,0x20000,&event) == 0 || event[0] as u32 != 18 ||
+            !x.destroy(&f.d,id) { return false }
+    }
+    if change.count == 0 || f.stack.owner == 0 { return true }
+    var id = f.owner
+    if f.stack.count > 0 { id = f.windows[f.s.scope] }
+    return win.set_input_focus(&f.d,id,1,0) == 0 && observed(f,id)
+}
+
+fn semantic_request(ctx: *void, k: ControlKey, r: at.Request) -> bool { return false }
+
+fn semantics(p: *const DialogView, s: *const InputState) -> bool {
+    var address: [512]u8
+    let n = env_get("DBUS_SESSION_BUS_ADDRESS",address[..])
+    var slots: [8]at.Node
+    var b: at.Bridge
+    if n <= 0 || n >= 512 || !at.open_keyed(&b,&address,"Gallery",slots[..],semantic_request,null) { return false }
+    defer at.close(&b)
+    let info = describe_dialog(p)
+    if !at.publish_key(&b,at.Publication { key:info.key,name:info.name,role:at.NativeRole.Dialog,
+        value:info.description,error:info.error,modal:info.modal,device:info.bounds,
+        state:InputSemantics { enabled:true,visible:true } }) { return false }
+    let root = at.access_find_key(&b,info.key)
+    if root == null || !root.native.modal || !str_equal(root.native.name,p.spec.title) ||
+        root.native.error != p.spec.failure || root.native.device.w != p.bounds.w { return false }
+    for i in 0..info.count {
+        let a = describe_command(&p.strip,s,p.strip.nodes[i].key)
+        if !at.publish_key(&b,at.Publication { key:a.key,parent:info.key,role:at.NativeRole.Command,
+            name:a.name,reason:a.reason,state:a.state,device:a.bounds }) { return false }
+        let child = at.access_find_key(&b,a.key)
+        if child == null || child.parent != root || child.native.device.x != a.bounds.x ||
+            child.native.state.focused != same_key(s.focus,a.key) ||
+            child.native.state.enabled != (a.reason == null) { return false }
+    }
+    return root.count == info.count
+}
+
+fn capture(f: *Fixture, path: *const u8) -> bool {
+    let level = f.stack.count-1
+    let p = &f.views[level]
+    let b = f.stack.entries[level].placement.bounds
+    var c: Canvas
+    if !target(&f.d,f.windows[f.s.scope],b.w as i32,b.h as i32,f.t.scale,&c) { return false }
+    defer finish(&c)
+    paint_dialog(&c,&f.t,p,&f.s)
+    if level == 1 {
+        paint_choices(&c,&f.t,&f.choices,&f.s,f.nodes[..])
+    }
+    var focus: win.Focus
+    if !present(&f.d,&c) || win.input_focus(&f.d,&focus) != 0 || !semantics(p,&f.s) { return false }
+    let im = XGetImage(f.o,f.d.screen.root as u64,b.x as i32,b.y as i32,b.w as u32,b.h as u32,0xffffffff,2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    let header = im as *ImageHeader
+    if header.bits != 32 || header.order != 0 || header.depth != 24 ||
+        XGetPixel(im,3,3) != f.t.face as u64 || XGetPixel(im,3,b.h as i32-3) != f.t.base as u64 { return false }
+    for &line in p.lines {
+        if line.text == null { continue }
+        let r = line.box.device
+        var ink: i64
+        for y in r.y..r.y+r.h {
+            for x0 in r.x..r.x+r.w {
+                if XGetPixel(im,x0 as i32,y as i32) != f.t.face as u64 { ink += 1 }
+            }
+        }
+        if ink < 20 { return false }
+    }
+    let surface = cairo_image_surface_create_for_data(header.data,1,header.w,header.h,header.stride)
+    defer cairo_surface_destroy(surface)
+    return cairo_surface_write_to_png(surface,path) == 0
+}
+
+fn inject(f: *Fixture, sym: u32, down: i32, px: i64, py: i64) -> bool {
+    var code: u8
+    var kind = 5-down
+    if sym == 0 {
+        if XTestFakeMotionEvent(f.o,0,px as i32,py as i32,0) == 0 ||
+            XTestFakeButtonEvent(f.o,1,down,0) == 0 { return false }
+        code = 1
+    } else {
+        kind -= 2
+        code = XKeysymToKeycode(f.o,sym as u64)
+        if code == 0 || XTestFakeKeyEvent(f.o,code as u32,down,0) == 0 { return false }
+    }
+    XSync(f.o,0)
+    var focus: win.Focus
+    if win.input_focus(&f.d,&focus) != 0 { return false }
+    var e: ev.Event
+    var found = false
+    while ev.next(&f.d,false,&e) == 1 {
+        if e.kind == 0 { return false }
+        if e.kind < 2 || e.kind > 5 { continue }
+        if found || e.synthetic || e.detail != code || e.kind as i32 != kind { return false }
+        found = true
+        let level = f.stack.count-1
+        if level < 0 {
+            if e.window != f.owner || e.kind != 3 { return false }
+            continue
+        }
+        let p = &f.views[level]
+        var input = InputEvent { sym:sym }
+        if sym == 0 {
+            input.kind = InputKind.Down
+            if down == 0 { input.kind = InputKind.Up }
+            if e.window == f.windows[f.s.scope] {
+                input.target = command_hit(&p.strip,e.x as i64,e.y as i64)
+            } else if e.window != f.owner { return false }
+        } else {
+            if e.window != f.windows[f.s.scope] { return false }
+            input.kind = InputKind.KeyDown
+            if down == 0 { input.kind = InputKind.KeyUp }
+        }
+        f.last = dispatch_dialog(p,&f.states[level],&f.stack,&f.s,f.nodes[..],input,e.state as u32 & 1,
+            e.root_x as i64,e.root_y as i64,1)
+        if f.last.editor.kind == IntentKind.Invoke {
+            let intent = choice_intent(&f.choices,&f.s,f.nodes[..],f.last.editor)
+            if intent.action != ChoiceAction.Toggle { return false }
+            f.child = intent.checked
+            if !build_view(f,level,f.s.scope,null) { return false }
+        }
+        if f.last.request.serial > 0 { f.requests += 1 }
+        if !apply(f,f.last.change) { return false }
+    }
+    return found
+}
+
+fn press(f: *Fixture, sym: u32) -> bool {
+    return inject(f,sym,1,0,0) && inject(f,sym,0,0,0)
+}
+
+fn pointer(f: *Fixture, i: i64, down: i32) -> bool {
+    let level = f.stack.count-1
+    let b = f.stack.entries[level].placement.bounds
+    let r = f.views[level].strip.cells[i].box.device
+    return inject(f,0,down,b.x+r.x+r.w/2,b.y+r.y+r.h/2)
+}
+
+fn wm_close(f: *Fixture) -> bool {
+    let id = f.windows[f.s.scope]
+    var msg = ev.Message { window:id,atom:f.protocols }
+    msg.data[0] = f.delete
+    if ev.send_message(&f.d,id,0,&msg) != 0 { return false }
+    var focus: win.Focus
+    if win.input_focus(&f.d,&focus) != 0 { return false }
+    var e: ev.Event
+    while ev.next(&f.d,false,&e) == 1 {
+        var received: ev.Message
+        if ev.message32(&e,&received) && received.window == id && received.atom == f.protocols &&
+            received.data[0] == f.delete {
+            let p = &f.views[f.stack.count-1]
+            let r = cancel_dialog(p,&f.stack,&f.s,f.nodes[..])
+            return r.action == DialogAction.Cancel && apply(f,r.change) &&
+                cancel_dialog(p,&f.stack,&f.s,f.nodes[..]).change.count == 0
+        }
+    }
+    return false
+}
+
+fn boundaries(f: *Fixture) -> bool {
+    var c: Canvas
+    if !image(400,320,1.0,&c) { return false }
+    defer finish(&c)
+    var p: DialogView
+    let spec = DialogSpec { key:key(10,1),token:10,title:"Confirm",body:"Review changes." }
+    var buttons = [DialogButton { key:key(10,2),name:"Remove",action:DialogAction.Choose },
+                   DialogButton { key:key(10,3),name:"Cancel",action:DialogAction.Cancel }]
+    var v = Viewport { clip:Box { w:400,h:320 },percent:100 }
+    test_expect(!arrange_dialog(&c,&f.t,v,false,spec,buttons[..0],&p) &&
+        !arrange_dialog(&c,&f.t,v,false,spec,buttons[..1],&p),"reject empty and unsafe defaults")
+    buttons[1].reason = "Unavailable"
+    test_expect(!arrange_dialog(&c,&f.t,v,false,spec,buttons[..],&p),"disabled Cancel cannot default to Remove")
+    buttons[1].reason = null
+    buttons[0].action = DialogAction.Cancel
+    test_expect(!arrange_dialog(&c,&f.t,v,false,spec,buttons[..],&p),"reject ambiguous default")
+    buttons[0].action = DialogAction.Stage
+    test_expect(!arrange_dialog(&c,&f.t,v,false,spec,buttons[..],&p),"reject editor action in decision")
+    buttons[0].action = DialogAction.Choose
+    v.clip.h = 50
+    test_expect(!arrange_dialog(&c,&f.t,v,false,spec,buttons[..],&p),"reject clipped body")
+    v.clip.h = 320
+    if !arrange_dialog(&c,&f.t,v,false,spec,buttons[..],&p) { return false }
+    var stack = PopupStack { owner:1,generation:1 }
+    var s = InputState { focus:key(0,1) }
+    var nodes = [f.nodes[0],p.strip.nodes[0],p.strip.nodes[1]]
+    let m = PopupMeasure { work:Box { w:800,h:600 },monitor:1,topology:1,anchor:Box { w:50,h:20 } }
+    if !open_dialog(&p,&stack,&s,nodes[..],1,s.focus,m).opened { return false }
+    var d: DialogState
+    let invoke = InputEvent { kind:InputKind.Invoke,target:buttons[0].key }
+    let q = dispatch_dialog(&p,&d,&stack,&s,nodes[..],invoke,0,0,0,0).request
+    nodes[1].disabled = true
+    test_expect(q.action == DialogAction.Choose && !current_dialog(&p,&d,&stack,&s,nodes[..],q) &&
+        finish_dialog(&p,&d,&stack,&s,nodes[..],q,true).action == DialogAction.None &&
+        stack.count == 1,"disabled before acknowledgement")
+    refresh_dialog(&p,&d,&stack,&s,nodes[..])
+    nodes[1].disabled = false
+    test_expect(!current_dialog(&p,&d,&stack,&s,nodes[..],q),"reenabling cannot revive a retired request")
+    nodes[1].key.generation += 1
+    test_expect(dispatch_dialog(&p,&d,&stack,&s,nodes[..],invoke,0,0,0,0).request.serial == 0 &&
+        !current_dialog(&p,&d,&stack,&s,nodes[..],q),"stale Invoke and obsolete ticket")
+    return cancel_dialog(&p,&stack,&s,nodes[..]).action == DialogAction.Cancel
+}
+
+fn exercise(f: *Fixture) -> bool {
+    if !boundaries(f) { return false }
+    if !show(f,1) || !capture(f,"/output/graphite-standard.png") { return false }
+    test_expect(press(f,0xff0d) && f.stack.count == 0 && f.last.action == DialogAction.Cancel &&
+        same_key(f.s.focus,key(0,1)) && f.requests == 0,"initial Enter cancels once")
+    if !show(f,2) { return false }
+    test_expect(inject(f,0,1,12,12) && f.last.change.consumed && inject(f,0,0,12,12) &&
+        f.stack.count == 1 && f.last.action == DialogAction.None && observed(f,f.windows[2]),"outside pair consumed")
+    test_expect(pointer(f,1,1) && pointer(f,1,0) && f.requests == 0 && !valid_key(f.s.capture),"disabled click")
+    test_expect(press(f,0xff09) && same_key(f.s.focus,key(2,2)) &&
+        inject(f,0xffe1,1,0,0) && press(f,0xff09) && inject(f,0xffe1,0,0,0) &&
+        same_key(f.s.focus,key(2,4)),"Tab and Shift+Tab skip disabled and wrap")
+    if !pointer(f,0,1) || !same_key(f.s.capture,key(2,2)) || !capture(f,"/output/pressed.png") || !pointer(f,0,0) { return false }
+    let q = f.last.request
+    let p = &f.views[0]
+    let d = &f.states[0]
+    let draft = 17
+    test_expect(q.action == DialogAction.Choose && press(f,0xff0d) && f.requests == 1,"one outstanding decision")
+    let failed = finish_dialog(p,d,&f.stack,&f.s,f.nodes[..],q,false)
+    if !build_view(f,0,2,"Couldn’t save changes. Check the folder permissions and try again.") ||
+        !capture(f,"/output/failure.png") { return false }
+    test_expect(failed.change.count == 0 && draft == 17 && same_key(f.s.focus,q.target) &&
+        press(f,0xff0d) && f.requests == 2 && !current_dialog(p,d,&f.stack,&f.s,f.nodes[..],q),
+        "retry from retained focus, reject obsolete reply")
+    if !build_view(f,0,2,null) || !capture(f,"/output/retry.png") { return false }
+    let done = finish_dialog(p,d,&f.stack,&f.s,f.nodes[..],f.last.request,true)
+    test_expect(done.action == DialogAction.Choose && apply(f,done.change) && f.stack.count == 0,"ack closes")
+    f.percent = 125
+    if !resolve(Appearance { light:true,scale:125 },&f.t) || !show(f,3) ||
+        !capture(f,"/output/silver-standard-125.png") || !show(f,4) ||
+        !press(f,0xff09) || !press(f,0x20) || !f.child || !capture(f,"/output/editor.png") { return false }
+    test_expect(press(f,0xff1b) && f.stack.count == 1 && same_key(f.s.focus,key(3,4)) &&
+        observed(f,f.windows[3]) && !f.staged && draft == 17,"Escape returns to parent without stage")
+    if !show(f,5) || f.child || !inject(f,0xffe1,1,0,0) || !press(f,0xff09) ||
+        !inject(f,0xffe1,0,0,0) || !same_key(f.s.focus,key(5,2)) ||
+        !press(f,0xff09) || !press(f,0xff09) || !press(f,0x20) || !press(f,0xff09) || !press(f,0xff0d) { return false }
+    let stage = finish_dialog(&f.views[1],&f.states[1],&f.stack,&f.s,f.nodes[..],f.last.request,true)
+    if stage.action == DialogAction.Stage { f.staged = f.child }
+    test_expect(f.staged && draft == 17 && apply(f,stage.change) && f.stack.count == 1 && observed(f,f.windows[3]),
+        "child OK stages only, parent still open")
+    if !wm_close(f) || f.stack.count != 0 { return false }
+    test_expect(f.staged && draft == 17 && observed(f,f.owner),"WM close returns to owner without persistence")
+    f.compact = true
+    if !resolve(Appearance { scale:125,high_contrast:true },&f.t) || !show(f,6) ||
+        !capture(f,"/output/graphite-compact-125-contrast.png") { return false }
+    let before = f.requests
+    if !pointer(f,0,1) { return false }
+    f.nodes[2].key.generation += 1
+    refresh_dialog(&f.views[0],&f.states[0],&f.stack,&f.s,f.nodes[..])
+    test_expect(pointer(f,0,0) && f.requests == before,"replacement between press and release")
+    f.nodes[0].key.generation += 1
+    let lost = reconcile_popups(&f.stack,&f.s,f.nodes[..],1,1,1)
+    test_expect(lost.count == 1 && apply(f,lost) && !valid_key(f.s.focus) &&
+        focus_input(&f.s,f.nodes[..],key(0,2)),"lost anchor returns to explicit safe fallback")
+    f.percent = 100
+    if !resolve(Appearance { light:true,scale:100 },&f.t) || !show(f,7) ||
+        !capture(f,"/output/silver-compact.png") || !show(f,8) { return false }
+    if win.unmap(&f.d,f.owner) != 0 { return false }
+    let gone = reconcile_popups(&f.stack,&f.s,f.nodes[..],0,1,1)
+    return gone.count == 2 && gone.closed[0] == 8 && gone.closed[1] == 7 &&
+        apply(f,gone) && !valid_key(f.s.focus) && f.stack.count == 0
+}
+
+fn live() -> bool {
+    var f: Fixture
+    if !x.connect(null,&f.d) { return false }
+    defer x.disconnect(&f.d)
+    f.o = XOpenDisplay(null)
+    if f.o == null { return false }
+    defer XCloseDisplay(f.o)
+    f.protocols = prop.atom(&f.d,"WM_PROTOCOLS"[..])
+    f.delete = prop.atom(&f.d,"WM_DELETE_WINDOW"[..])
+    f.owner = x.window(&f.d,f.d.screen.root,0,0,900,700,0,ev.KEYBOARD|ev.POINTER,false)
+    if f.owner == 0 || !x.map_window(&f.d,f.owner) || win.set_input_focus(&f.d,f.owner,1,0) != 0 { return false }
+    f.stack = PopupStack { owner:1,generation:1 }
+    f.nodes[0] = InputNode { key:key(0,1) }
+    f.nodes[1] = InputNode { key:key(0,2) }
+    f.s.focus = key(0,1)
+    f.percent = 100
+    return resolve(Appearance { scale:100 },&f.t) && exercise(&f)
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
+    test_expect(live(),"private transient dialog gallery")
+    return test_finish()
+}

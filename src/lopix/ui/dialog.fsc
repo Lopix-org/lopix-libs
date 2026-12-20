@@ -1,0 +1,206 @@
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.layout
+import lopix.ui.commands
+import lopix.ui.popup
+import lopix.ui.state
+
+// Borrowed presentation. Only Cancel is eligible for initial focus.
+enum DialogKind { Decision, Editor }
+enum DialogAction { None, Cancel, Choose, Stage }
+struct DialogButton { key: ControlKey, name: *const u8, reason: *const u8, action: DialogAction }
+struct DialogSpec {
+    key: ControlKey, token: i64, kind: DialogKind,
+    title: *const u8, body: *const u8, failure: *const u8,
+}
+struct DialogText { box: Placement, baseline: i64, style: TextStyle, text: *const u8 }
+struct DialogView {
+    spec: DialogSpec, bounds: Box, editor: Placement, lines: [3]DialogText,
+    strip: CommandView, actions: [COMMAND_LIMIT]DialogAction, safe: ControlKey,
+}
+struct DialogInfo {
+    key: ControlKey, name: *const u8, description: *const u8, error: *const u8,
+    modal: bool, bounds: Box, count: i64,
+}
+
+fn arrange_dialog(c: *const Canvas, t: *const Theme, v: Viewport, compact: bool,
+                  spec: DialogSpec, buttons: []const DialogButton, out: *DialogView) -> bool {
+    *out = DialogView {}
+    if t.scale != v.percent as f64/100.0 || !valid_key(spec.key) || spec.token <= 0 || v.clip.x != 0 || v.clip.y != 0 ||
+        buttons.len > COMMAND_LIMIT || spec.title == null || spec.title[0] == 0 ||
+        spec.body == null || spec.body[0] == 0 || (spec.failure != null && spec.failure[0] == 0) ||
+        (spec.kind != DialogKind.Decision && spec.kind != DialogKind.Editor) { return false }
+    var p = DialogView { spec:spec }
+    var commands: [COMMAND_LIMIT]Command
+    for i, a in buttons {
+        if same_key(a.key,spec.key) { return false }
+        if a.action == DialogAction.Cancel {
+            if valid_key(p.safe) || a.reason != null { return false }
+            p.safe = a.key
+        } else if (spec.kind == DialogKind.Editor && a.action != DialogAction.Stage) ||
+                  (spec.kind == DialogKind.Decision && a.action != DialogAction.Choose) { return false }
+        p.actions[i] = a.action
+        commands[i] = Command { key:a.key,name:a.name,reason:a.reason,part:CommandPart.Trailing }
+    }
+    if !valid_key(p.safe) || !arrange_commands(c,t,v,v.clip,compact,spec.token,commands[..buttons.len],&p.strip) {
+        return false
+    }
+    // Let the shared footer move the first action above the others before
+    // resorting to ellipsis. Preserve source order for traversal and speech.
+    for i in 0..buttons.len {
+        if p.strip.cells[i].box.logical.w < p.strip.cells[i].width && buttons.len > 1 {
+            commands[0].part = CommandPart.Leading
+            if !arrange_commands(c,t,v,v.clip,compact,spec.token,commands[..buttons.len],&p.strip) { return false }
+            break
+        }
+    }
+    p.bounds = snapped(v.clip,v.percent)
+    let m = p.strip.metrics
+    var pad = m.page_inset
+    if v.clip.w < 480 { pad = m.small_inset }
+    var y = pad
+    let width = v.clip.w-2*pad
+    var bottom = p.strip.content.logical.h-pad
+    let names = [spec.title,spec.body,spec.failure]
+    for i, name in names {
+        if name == null { continue }
+        var role = TypeRole.Body
+        if i == 0 { role = TypeRole.Module }
+        let style = text_style(t,role)
+        let r = measure_text(c,name,style,TextOptions { width:width,wrap:true,rtl:v.rtl })
+        let h = ascent_of(r)+descent_of(r)
+        if r.lines < 1 || h <= 0 || h > bottom-y { return false }
+        var top = y
+        if i == 2 { top = bottom-h; bottom = top-m.inline_gap }
+        else { y += h+m.inline_gap }
+        let b = Box { x:pad,y:top,w:width,h:h }
+        p.lines[i] = DialogText { box:place_box(v,b),baseline:top+ascent_of(r),style:style,text:name }
+    }
+    if spec.kind == DialogKind.Editor {
+        if bottom-y < m.field_height { return false }
+        p.editor = place_box(v,Box { x:pad,y:y,w:width,h:bottom-y })
+    }
+    *out = p
+    return true
+}
+
+fn paint_dialog(c: *const Canvas, t: *const Theme, p: *const DialogView, s: *const InputState) {
+    fill(c,p.strip.view.clip,0,t.face)
+    for i, &line in p.lines {
+        if line.text == null { continue }
+        let b = line.box.logical
+        var ink = t.ink
+        if i == 2 { ink = t.error }
+        paint_text(c,b,b.x,line.baseline,line.text,line.style,
+            TextOptions { width:b.w,wrap:true,rtl:p.strip.view.rtl },ink)
+    }
+    paint_commands(c,t,&p.strip,s)
+}
+
+fn describe_dialog(p: *const DialogView) -> DialogInfo {
+    return DialogInfo { key:p.spec.key,name:p.spec.title,description:p.spec.body,error:p.spec.failure,
+        modal:true,bounds:p.bounds,count:p.strip.count }
+}
+
+// A ticket is valid only while its original dialog, action and attempt are live.
+struct DialogTicket { token: i64, serial: i64, dialog: ControlKey, target: ControlKey, action: DialogAction }
+struct DialogState { serial: i64, pending: DialogTicket }
+struct DialogResult { change: PopupChange, action: DialogAction, request: DialogTicket, editor: InputIntent }
+
+fn open_dialog(p: *const DialogView, stack: *PopupStack, s: *InputState, nodes: []const InputNode,
+               generation: i64, anchor: ControlKey, measure: PopupMeasure) -> PopupChange {
+    var m = measure
+    m.width = p.bounds.w
+    m.height = p.bounds.h
+    let placement = place_popup(m)
+    if !placement.ok || placement.scroll_x || placement.scroll_y { return PopupChange {} }
+    for n in p.strip.nodes[..p.strip.count] {
+        let i = input_index(nodes,n.key)
+        if i < 0 || nodes[i].scope != p.spec.token || nodes[i].disabled != n.disabled ||
+            nodes[i].hidden || nodes[i].skip_tab || nodes[i].repeat || !nodes[i].enter || !nodes[i].space { return PopupChange {} }
+    }
+    return open_popup(stack,s,nodes,generation,PopupRequest { token:p.spec.token,policy:PopupPolicy.Modal,
+        anchor:anchor,initial:p.safe,measure:m })
+}
+
+fn dialog_top(p: *const DialogView, stack: *const PopupStack, s: *const InputState) -> bool {
+    if stack.count == 0 || s.scope != p.spec.token { return false }
+    let r = stack.entries[stack.count-1].request
+    return r.policy == PopupPolicy.Modal && r.token == p.spec.token && same_key(r.initial,p.safe)
+}
+
+fn cancel_dialog(p: *const DialogView, stack: *PopupStack, s: *InputState,
+                 nodes: []const InputNode) -> DialogResult {
+    if !dialog_top(p,stack,s) { return DialogResult {} }
+    return DialogResult { action:DialogAction.Cancel,change:close_popup(stack,s,nodes,p.spec.token) }
+}
+
+// Publish every intermediate removal or disable, even during a relayout.
+// The caller reconciles the owner stack first and discards closed states.
+fn refresh_dialog(p: *const DialogView, d: *DialogState, stack: *const PopupStack,
+                  s: *InputState, nodes: []const InputNode) {
+    if !dialog_top(p,stack,s) { return }
+    reconcile_input(s,nodes)
+    if d.pending.serial != 0 && !current_dialog(p,d,stack,s,nodes,d.pending) {
+        d.pending = DialogTicket {}
+        cancel_input(s)
+    }
+    if !valid_key(s.focus) { focus_input(s,nodes,p.safe) }
+}
+
+// Call after reconciliation. Pass root pixels for popup routing and a local
+// hit key for control dispatch. Always stop here, even for an empty result.
+fn dispatch_dialog(p: *const DialogView, d: *DialogState, stack: *PopupStack, s: *InputState,
+                   nodes: []const InputNode, e: InputEvent, mods: u32, x: i64, y: i64, button: u8) -> DialogResult {
+    if !dialog_top(p,stack,s) { return DialogResult {} }
+    if input_target(s,nodes,p.safe) < 0 { return cancel_dialog(p,stack,s,nodes) }
+    let route = route_popup(stack,s,nodes,e,x,y,button)
+    if route.count > 0 { return DialogResult { change:route,action:DialogAction.Cancel } }
+    if route.consumed { return DialogResult { change:route } }
+    if route.route != p.spec.token ||
+        ((e.kind == InputKind.Down || e.kind == InputKind.Up) && button != 1) { return DialogResult {} }
+    if d.pending.serial != 0 && e.kind != InputKind.Blur {
+        if current_dialog(p,d,stack,s,nodes,d.pending) { return DialogResult {} }
+        // Never let an obsolete reply complete a different action.
+        refresh_dialog(p,d,stack,s,nodes)
+        return DialogResult {}
+    }
+    let intent = dispatch_surface_command(&p.strip,s,nodes,e,mods)
+    if !current_input(s,nodes,intent) { return DialogResult {} }
+    let i = input_index(p.strip.nodes[..p.strip.count],intent.target)
+    if i < 0 {
+        if p.spec.kind == DialogKind.Editor { return DialogResult { editor:intent } }
+        return DialogResult {}
+    }
+    if p.strip.nodes[i].disabled { return DialogResult {} }
+    if p.actions[i] == DialogAction.Cancel { return cancel_dialog(p,stack,s,nodes) }
+    d.serial += 1
+    d.pending = DialogTicket { token:p.spec.token,serial:d.serial,dialog:p.spec.key,
+        target:intent.target,action:p.actions[i] }
+    return DialogResult { request:d.pending }
+}
+
+fn current_dialog(p: *const DialogView, d: *const DialogState, stack: *const PopupStack,
+                  s: *const InputState, nodes: []const InputNode, q: DialogTicket) -> bool {
+    if !dialog_top(p,stack,s) || input_target(s,nodes,p.safe) < 0 { return false }
+    let i = input_target(s,p.strip.nodes[..p.strip.count],q.target)
+    return q.token == p.spec.token && q.serial > 0 &&
+        q.serial == d.pending.serial && q.token == d.pending.token && same_key(q.dialog,p.spec.key) &&
+        same_key(q.dialog,d.pending.dialog) && same_key(q.target,d.pending.target) &&
+        q.action == d.pending.action && i >= 0 && p.actions[i] == q.action && input_target(s,nodes,q.target) >= 0
+}
+
+// On failure publish a new view with the inline explanation and keep the draft.
+// Only the successful result authorizes the parent to stage a child edit.
+fn finish_dialog(p: *const DialogView, d: *DialogState, stack: *PopupStack, s: *InputState,
+                 nodes: []const InputNode, q: DialogTicket, success: bool) -> DialogResult {
+    if !current_dialog(p,d,stack,s,nodes,q) { return DialogResult {} }
+    d.pending = DialogTicket {}
+    if !success {
+        focus_input(s,nodes,q.target)
+        return DialogResult {}
+    }
+    return DialogResult { action:q.action,request:q,change:close_popup(stack,s,nodes,p.spec.token) }
+}
