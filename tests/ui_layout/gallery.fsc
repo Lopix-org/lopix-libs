@@ -1,0 +1,361 @@
+import std.env
+import std.testing
+import std.math
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.layout
+import lopix.ui.scroll
+import lopix.ui.splitter
+import lopix.ui.control
+import lopix.ui.paint
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.windows as win
+
+const LONG = "Benachrichtigungen für angeschlossene Bildschirme"
+const MIXED = "ملفات المشروع — Lopix 42"
+
+fn limits() -> SplitLimits {
+    return SplitLimits { minimum: 184, maximum: 320, initial: 224, content_min: 464 }
+}
+
+fn flows() {
+    let v = Viewport { clip: Box { w: 200, h: 200 }, percent: 125 }
+    let a = Track { minimum: 10, preferred: 20, maximum: 25, stretch: true }
+    let b = Track { minimum: 10, preferred: 30, maximum: 100, stretch: true }
+    let fixed = Track { minimum: 10, preferred: 10, maximum: 30 }
+    let items = [a, b, fixed]
+    var out: [3]Placement
+    var area = Box { w: 110, h: 33 }
+    let row = arrange_flow(v, area, false, 5, 1, items[..], out[..])
+    test_expect(row.ok && row.used == 110 && out[0].logical.w == 25 &&
+        out[1].logical.w == 65 && out[2].logical.w == 10, "stretch redistributes cap")
+    let col = arrange_flow(v, area, true, 5, 1, items[..], out[..])
+    test_expect(col.ok && col.gap == 1 && col.used == 33 && out[2].logical.y == 23, "column reduced gap")
+    area.w = 20
+    let short = arrange_flow(v, area, false, 5, 1, items[..], out[..])
+    test_expect(short.overflow && short.used == 32 && out[2].logical.w == 10, "preserve minima")
+    area.w = 55
+    let partial = arrange_flow(v, area, false, 5, 1, items[..], out[..])
+    test_expect(partial.ok && out[0].logical.w == 15 && out[1].logical.w == 20, "proportional growth")
+    area.w = 9223372036854775807
+    test_expect(!arrange_flow(v, area, true, 5, 1, items[..], out[..]).ok, "reject overflow")
+    test_expect(snap_edge(-2, 125) == -3 && snap_edge(2, 125) == 3, "signed ties")
+    let invalid = Viewport { clip: v.clip, percent: 401 }
+    test_expect(place_box(invalid, v.clip).device.w == 0 &&
+        !arrange_scroll(v, v.clip, 9223372036854775807, 0, 1, false).ok &&
+        !arrange_split(v, area, NativeMetrics {}, limits(), 224, false).ok, "reject invalid geometry")
+    let rtl = Viewport { clip: v.clip, percent: 125, rtl: true }
+    let reverse = arrange_flow(rtl, v.clip, false, 0, 0, items[..], out[..])
+    test_expect(reverse.ok && reverse.used == 135 && out[0].logical.x == 175 &&
+        out[1].device.x+out[1].device.w == out[0].device.x, "RTL leaves unused space at trailing edge")
+}
+
+fn interaction(v: Viewport, m: NativeMetrics) {
+    var area = Box { w: 960, h: 600 }
+    let s = arrange_split(v, area, m, limits(), 224, false)
+    let h = s.handle.device
+    let x0 = h.x
+    var sign = 1
+    if v.rtl { sign = -1 }
+    test_expect(s.ok && s.enabled && s.seam.w == 1 && h.w >= 5 &&
+        split_drag(s, x0, h.y, x0+sign*v.percent, false) == 320 &&
+        split_drag(s, x0, h.y, x0-sign*v.percent, false) == 184 &&
+        split_drag(s, x0, h.y, x0+20, true) == 224 &&
+        split_drag(s, x0+h.w, h.y, x0+40, false) == 224, "handle, clamps, cancel and outside")
+    test_expect(split_key(s, SplitCommand.Left, 8) == 224-sign*8 &&
+        split_key(s, SplitCommand.Right, 8) == 224+sign*8, "physical arrows")
+    let off = arrange_split(v, area, m, limits(), 224, true)
+    test_expect(split_key(off, SplitCommand.End, 1) == 224 &&
+        split_drag(off, x0, h.y, x0+40, false) == 224, "disabled splitter")
+    let reduced = arrange_split(v, Box { w: 648, h: 300 }, m, limits(), 300, false)
+    let tiled = arrange_split(v, Box { w: 647, h: 300 }, m, limits(), reduced.preferred, false)
+    let wide = arrange_split(v, area, m, limits(), tiled.preferred, false)
+    test_expect(reduced.width == 184 && tiled.collapsed && tiled.handle.device.w == 0 &&
+        tiled.content.logical.w == 647 && wide.width == 300 &&
+        split_key(wide, SplitCommand.Default, 0) == 224, "temporary collapse and restore")
+
+    let track = Box { x: 20, y: 10, w: 14, h: 100 }
+    let sc = arrange_scroll(v, track, 500, 120, 16, false)
+    let thumb = sc.thumb
+    test_expect(thumb.h > 0 && scroll_drag(sc, thumb.x, thumb.y, -100, false) == 0 &&
+        scroll_drag(sc, thumb.x, thumb.y, 1000, false) == 400 &&
+        scroll_drag(sc, thumb.x, thumb.y, 1000, true) == 120 &&
+        scroll_drag(sc, thumb.x+thumb.w, thumb.y, 1000, false) == 120, "thumb endpoints and cancellation")
+    test_expect(scroll_key(sc, ScrollCommand.PageDown, 8).preferred == 220 &&
+        scroll_key(sc, ScrollCommand.Up, 8).preferred == 112 &&
+        scroll_reveal(sc, 230, 20).preferred == 150 && scroll_reveal(sc, 90, 15).preferred == 90 &&
+        !scroll_reveal(sc, 150, 20).consumed, "keyboard and focus reveal")
+    let end = arrange_scroll(v, track, 200, sc.preferred, 16, false)
+    test_expect(end.offset == 100 && end.preferred == 120 && !scroll_by(end, 1).consumed &&
+        scroll_by(end, -2).preferred == 98 && scroll_by(sc, 999).consumed, "boundary and preference")
+    let blocked = arrange_scroll(v, track, 500, 120, 16, true)
+    test_expect(!scroll_by(blocked, 10).consumed &&
+        scroll_drag(blocked, thumb.x, thumb.y, 900, false) == 120, "disabled scroll")
+    let old = [ScrollItem { key: 10, top: 100, height: 40 }, ScrollItem { key: 11, top: 140, height: 40 }]
+    let fresh = [ScrollItem { key: 11, top: 80, height: 60 }, ScrollItem { key: 10, top: 140, height: 60 }]
+    test_expect(scroll_anchor(sc, old[..], fresh[..]) == 160 &&
+        scroll_anchor(sc, old[..], fresh[..1]) == 60, "visible survivor keeps screen offset")
+    let smaller = [ScrollItem { key: 10, top: 100, height: 8 }]
+    let resized = arrange_scroll(v, Box { w: 10, h: 130 }, 500, end.preferred, 16, false)
+    test_expect(scroll_anchor(sc, old[..], smaller[..]) == 107 &&
+        scroll_anchor(sc, old[..], fresh[..0]) == 120 && resized.offset == 120,
+        "shrunken anchor, removal and expansion")
+    let partial = Viewport { clip: Box { x: 20, y: 40, w: 10, h: 5 }, percent: v.percent }
+    let clipped = arrange_scroll(partial, track, 500, 120, 16, false)
+    test_expect(clipped.thumb.y == snap_edge(40, v.percent) &&
+        clipped.thumb.h == snap_edge(45, v.percent)-clipped.thumb.y && clipped.travel == sc.travel,
+        "clipping preserves thumb transfer function")
+}
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+
+fn raster(c: *const Canvas, t: *const Theme, percent: i64) -> bool {
+    let v = Viewport { clip: Box { x: 3, y: 1, w: 13, h: 8 }, percent: percent }
+    let p = place_box(v, Box { x: -4, y: -2, w: 15, h: 12 })
+    let item = Control { role: Role.Button, bounds: p.device }
+    let bounds = semantics(&item).bounds
+    clear(c, t.base)
+    device_fill(c, p.device, percent, t.focus)
+    if !flush(c) { return false }
+    let pixels = cairo_image_surface_get_data(c.surface)
+    let stride = cairo_image_surface_get_stride(c.surface) as i64 / 4
+    for y in 0..40 {
+        for col in 0..64 {
+            let inside = col >= (3*percent+50)/100 && col < (11*percent+50)/100 &&
+                y >= (percent+50)/100 && y < (9*percent+50)/100
+            var expected = t.base
+            if inside { expected = t.focus }
+            if contains(bounds, col, y) != inside || (pixels[y*stride+col] & 0xffffff) != expected {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn matrix(percent: i64, rtl: bool) -> bool {
+    var t: Theme
+    if !resolve(Appearance { scale: percent, large_text: rtl, light: rtl }, &t) { return false }
+    var c: Canvas
+    if !image(640, 320, t.scale, &c) { return false }
+    defer finish(&c)
+    test_expect(raster(&c, &t, percent), "paint, semantics and hits share snapped clipped edges")
+    var v = Viewport { clip: Box { x: -7, y: -4, w: 1000, h: 600 }, percent: percent, rtl: rtl }
+    interaction(v, native_metrics(&t, 20, rtl))
+    var edge = snap_edge(-7, percent)
+    for i in -7..990 {
+        let b = place_box(v, Box { x: i, y: -7, w: 1, h: 10 }).device
+        if b.w > 0 {
+            if edge != b.x || b.y != snap_edge(-4, percent) || contains(b, b.x+b.w, b.y) { return false }
+            edge += b.w
+        }
+    }
+    test_expect(edge == snap_edge(990, percent), "adjacent snapped edges")
+    let rows = [Property { label: LONG, value: MIXED, label_min: 50, editor_min: 90 },
+                Property { label: "Size", value: "14 px", editor_min: 75, reset_width: 32 }]
+    var out: [2]PropertyRow
+    let area = Box { x: -5, y: 10, w: 370, h: 200 }
+    let f = arrange_form(&c, &t, v, area, rtl, rows[..], out[..])
+    let a = out[0]
+    let b = out[1]
+    test_expect(f.ok && f.column <= 148 && !a.stacked && a.label_baseline == a.baseline &&
+        measure_text(&c, LONG, text_style(&t, TypeRole.Body), a.label_options).lines > 1 &&
+        b.editor.logical.w < 150 && b.reset.device.w > 0 && a.reset.device.w == 0, "wrap, cap, baseline, reset")
+    test_expect((a.editor.logical.x < a.label.logical.x) == rtl &&
+        (b.reset.logical.x < b.editor.logical.x) == rtl, "mirrored columns")
+    paint_property(&c, &t, v, f, rows[0], a, false)
+    v.clip = Box { y: 20, w: 140, h: 30 }
+    let narrow = arrange_form(&c, &t, v, Box { w: 140 }, rtl, rows[..], out[..])
+    test_expect(narrow.ok && out[0].stacked && out[0].label_baseline < out[0].baseline &&
+        out[0].editor.device.h == 0 && out[0].label.device.y == snap_edge(20, percent), "stack and clip")
+    test_expect(!arrange_form(&c, &t, v, Box { w: 45 }, rtl, rows[..], out[..]).ok, "impossible minima")
+    return flush(&c)
+}
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+
+fn arrow(d: *const x.Display, observer: *void, id: u32, s: SplitView) -> i64 {
+    let code = XKeysymToKeycode(observer, 0xff53)
+    if code == 0 || win.set_input_focus(d, id, 1, 0) != 0 ||
+        XTestFakeKeyEvent(observer, code as u32, 1, 0) == 0 ||
+        XTestFakeKeyEvent(observer, code as u32, 0, 0) == 0 { return 0 }
+    XSync(observer, 0)
+    var e: ev.Event
+    while ev.next(d, false, &e) == 1 {
+        if e.kind == 2 && e.detail == code { return split_key(s, SplitCommand.Right, 8) }
+    }
+    return 0
+}
+
+fn drag(d: *const x.Display, observer: *void, s: SplitView) -> i64 {
+    if XTestFakeMotionEvent(observer, 0, 222, 80, 0) == 0 ||
+        XTestFakeButtonEvent(observer, 1, 1, 0) == 0 ||
+        XTestFakeMotionEvent(observer, 0, 260, 80, 0) == 0 ||
+        XTestFakeButtonEvent(observer, 1, 0, 0) == 0 { return 0 }
+    XSync(observer, 0)
+    var press: ev.Event
+    var e: ev.Event
+    while ev.next(d, false, &e) == 1 {
+        if e.kind == 4 { press = e }
+        if e.kind == 5 && press.kind == 4 {
+            return split_drag(s, press.x as i64, press.y as i64, e.x as i64, false)
+        }
+    }
+    return 0
+}
+
+fn heading(c: *const Canvas, t: *const Theme, b: Box, name: *const u8, role: i64) {
+    let style = text_style(t, role)
+    let o = TextOptions { width: b.w }
+    let a = measure_text(c, name, style, o)
+    paint_text(c, b, b.x, b.y+(b.h-a.logical.h)/2+a.baseline, name, style, o, t.ink)
+}
+
+fn observe(observer: *void, id: u32, w: i64, h: i64, t: *const Theme,
+           s: SplitView, focus: Box, thumb: Box, label_box: Box) -> bool {
+    let im = XGetImage(observer, id as u64, 0, 0, w as u32, h as u32, 0xffffffff, 2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    if !s.collapsed {
+        let line = s.seam.x as i32
+        test_expect(XGetPixel(im, line-1, 10) == t.base as u64 &&
+            XGetPixel(im, line, 10) == t.field_edge as u64 &&
+            XGetPixel(im, line+1, 10) == t.face as u64, "one pixel seam on server")
+    }
+    test_expect(XGetPixel(im, (focus.x+focus.w/2) as i32, (focus.y+1) as i32) == t.focus as u64,
+        "visible keyboard focus")
+    test_expect(thumb.h > 0 && XGetPixel(im, thumb.x as i32, thumb.y as i32) == t.field_edge as u64 &&
+        XGetPixel(im, thumb.x as i32, (thumb.y+thumb.h) as i32) != t.field_edge as u64, "thumb edge")
+    var count: i64
+    for y in label_box.y..(label_box.y+label_box.h) {
+        for col in label_box.x..(label_box.x+label_box.w) {
+            if XGetPixel(im, col as i32, y as i32) != t.face as u64 { count += 1 }
+        }
+    }
+    return count > 40
+}
+
+fn scene(d: *const x.Display, observer: *void, id: u32, w: i64, h: i64, percent: i64,
+         light: bool, compact: bool, preferred: i64, path: *const u8) -> bool {
+    var t: Theme
+    if !resolve(Appearance { light: light, scale: percent, large_text: w < 600 }, &t) { return false }
+    let dw = snap_edge(w, percent)
+    let dh = snap_edge(h, percent)
+    if win.configure(d, id, 12, win.Changes { width: dw as u16, height: dh as u16 }) != 0 { return false }
+    var c: Canvas
+    if !target(d, id, dw as i32, dh as i32, t.scale, &c) { return false }
+    defer finish(&c)
+    let area = Box { w: w, h: h }
+    let v = Viewport { clip: area, percent: percent }
+    let line = measure_text(&c, MIXED, text_style(&t, TypeRole.Body), TextOptions {})
+    let m = native_metrics(&t, line.logical.h, compact)
+    let s = arrange_split(v, area, m, limits(), preferred, false)
+    let content = s.content.logical
+    let pad = m.page_inset
+    let top = m.toolbar_height
+    clear(&c, t.face)
+    if !s.collapsed {
+        device_fill(&c, s.pane.device, percent, t.base)
+        heading(&c, &t, Box { x: pad, w: s.width-2*pad, h: top }, "Personalization", TypeRole.Emphasis)
+        let names = ["Appearance", "Component styles", "Interface size", "Accessibility"]
+        for i in 0..names[..].len {
+            heading(&c, &t, Box { x: pad, y: top+i*m.list_pitch, w: s.width-2*pad, h: m.list_pitch },
+                names[i], TypeRole.Body)
+        }
+        paint_splitter(&c, &t, s, false)
+    } else {
+        let pages = Control { name: "Pages", role: Role.Button,
+            bounds: Box { x: pad, y: (top-m.field_height)/2, w: 90, h: m.field_height } }
+        button(&c, &t, &pages)
+    }
+    var title_x = content.x+pad
+    if s.collapsed { title_x += 90+m.inline_gap }
+    heading(&c, &t, Box { x: title_x, w: w-title_x-pad, h: top }, "Appearance", TypeRole.Module)
+    let footer = h-m.strip_height
+    let action = Control { name: "Reset", role: Role.Button, focused: true,
+        bounds: Box { x: w-pad-100, y: footer+(m.strip_height-m.field_height)/2, w: 100, h: m.field_height } }
+    button(&c, &t, &action)
+    var body_height = footer-top
+    if s.collapsed { body_height -= pad }
+    let track = Box { x: w-m.inline_gap*2, y: top, w: m.inline_gap*2, h: body_height }
+    var body = v
+    body.clip = Box { x: content.x+pad, y: top, w: content.w-2*pad-track.w, h: track.h }
+    let rows = [
+        Property { label: "Color scheme", value: "Follow desktop", editor_min: 144 },
+        Property { label: LONG, value: MIXED, editor_min: 185, label_min: 145 },
+        Property { label: "Text size", value: "18 px", editor_min: 80 },
+        Property { label: "Font", value: "Adwaita Sans" },
+        Property { label: "Accent", value: "Amber" },
+        Property { label: "Window titles", value: "Follow desktop" },
+        Property { label: "Panel density", value: "Standard" },
+        Property { label: "Application style", value: "Unavailable" },
+        Property { label: "Border", value: "1 px" },
+        Property { label: "Corner radius", value: "2 px" },
+        Property { label: "Taskbar height", value: "48 px" },
+        Property { label: "Interface size", value: "100%" },
+        Property { label: "Motion", value: "Reduced" },
+        Property { label: "Contrast", value: "Standard" },
+        Property { label: "Display", value: "Built-in display" },
+        Property { label: "Language", value: "English" }]
+    var out: [16]PropertyRow
+    let f = arrange_form(&c, &t, body, body.clip, compact, rows[..], out[..])
+    if !f.ok { return false }
+    for i in 0..rows[..].len { paint_property(&c, &t, body, f, rows[i], out[i], i == 7) }
+    let scroll = arrange_scroll(v, track, f.height, 0, m.min_target, false)
+    paint_scroll(&c, &t, scroll, false)
+    var g: win.Geometry
+    return present(d, &c) && win.geometry(d, id, &g) == 0 && g.width as i64 == dw && g.height as i64 == dh &&
+        cairo_surface_write_to_png(c.surface, path) == 0 &&
+        observe(observer, id, dw, dh, &t, s, place_box(v, action.bounds).device, scroll.thumb, out[1].label.device)
+}
+
+fn live() -> bool {
+    var d: x.Display
+    if !x.connect(null, &d) { return false }
+    defer x.disconnect(&d)
+    let observer = XOpenDisplay(null)
+    if observer == null { return false }
+    defer XCloseDisplay(observer)
+    let id = x.window(&d, d.screen.root, 0, 0, 960, 600, d.screen.black, ev.POINTER | ev.KEYBOARD, false)
+    if id == 0 { return false }
+    defer x.destroy(&d, id)
+    if !x.map_window(&d, id) { return false }
+    if !scene(&d, observer, id, 960, 600, 100, false, false, 224, "/output/graphite.png") { return false }
+    var t: Theme
+    if !resolve(Appearance { scale: 100 }, &t) { return false }
+    let b = Box { w: 960, h: 600 }
+    let s = arrange_split(Viewport { clip: b, percent: 100 }, b, native_metrics(&t, 18, false), limits(), 224, false)
+    let changed = drag(&d, observer, s)
+    test_expect(changed == 262, "XTEST drag from handle margin")
+    let moved = arrange_split(Viewport { clip: b, percent: 100 }, b, native_metrics(&t, 18, false), limits(), changed, false)
+    let adjusted = arrow(&d, observer, id, moved)
+    test_expect(adjusted == 270, "XTEST right arrow adjusts width")
+    return scene(&d, observer, id, 748, 508, 125, true, true, adjusted, "/output/silver.png") &&
+        scene(&d, observer, id, 400, 320, 150, false, true, adjusted, "/output/tiled.png") &&
+        scene(&d, observer, id, 960, 600, 100, true, false, adjusted, "/output/restored.png")
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
+    flows()
+    let scales = [75, 100, 125, 150, 200, 400]
+    for percent in scales {
+        test_expect(matrix(percent, false) && matrix(percent, true), "scale and direction")
+    }
+    test_expect(live(), "private mapped gallery and independent readback")
+    return test_finish()
+}

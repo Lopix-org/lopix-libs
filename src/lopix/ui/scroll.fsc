@@ -1,0 +1,95 @@
+import std.math
+import lopix.draw.canvas
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.theme.index
+
+struct ScrollView {
+    ok: bool, enabled: bool, percent: i64, preferred: i64, offset: i64, limit: i64, page: i64,
+    track: Placement, thumb: Box, travel: i64, position: i64,
+}
+struct ScrollMove { preferred: i64, consumed: bool }
+
+fn arrange_scroll(v: Viewport, track: Box, content: i64, preferred: i64,
+                  min_thumb: i64, disabled: bool) -> ScrollView {
+    if !valid_view(v) || !layout_box(track) || !extent_ok(content) || !extent_ok(preferred) ||
+        !extent_ok(min_thumb) || track.h == 0 { return ScrollView {} }
+    let limit = max_i64(0, content-track.h)
+    var s = ScrollView { ok: true, percent: v.percent, preferred: preferred, offset: min_i64(preferred, limit),
+        limit: limit, page: track.h, track: place_box(v, track), enabled: !disabled && limit > 0 }
+    if limit == 0 { return s }
+    let b = snapped(track, v.percent)
+    if b.h <= 0 { return s }
+    let floor = max_i64(1, snap_edge(min_thumb, v.percent))
+    let length = min_i64(max_i64(1, b.h-1), max_i64(floor, b.h*track.h/content))
+    s.travel = max_i64(0, b.h-length)
+    s.position = (s.travel*s.offset+limit/2)/limit
+    s.thumb = intersect_device(s.track.device, Box { x: b.x, y: b.y+s.position,
+        w: b.w, h: min_i64(length, b.h) })
+    return s
+}
+
+fn scroll_by(s: ScrollView, delta: i64) -> ScrollMove {
+    if s.enabled && delta >= -LAYOUT_LIMIT && delta <= LAYOUT_LIMIT {
+        let next = layout_clamp(s.offset+delta, 0, s.limit)
+        if next != s.offset { return ScrollMove { preferred: next, consumed: true } }
+    }
+    return ScrollMove { preferred: s.preferred }
+}
+
+enum ScrollCommand { Up, Down, PageUp, PageDown, Home, End }
+fn scroll_key(s: ScrollView, command: i64, line: i64) -> ScrollMove {
+    if command == ScrollCommand.Home { return scroll_by(s, -s.limit) }
+    if command == ScrollCommand.End { return scroll_by(s, s.limit) }
+    if command == ScrollCommand.PageUp { return scroll_by(s, -s.page) }
+    if command == ScrollCommand.PageDown { return scroll_by(s, s.page) }
+    if extent_ok(line) {
+        if command == ScrollCommand.Up { return scroll_by(s, -line) }
+        if command == ScrollCommand.Down { return scroll_by(s, line) }
+    }
+    return scroll_by(s, 0)
+}
+
+fn scroll_reveal(s: ScrollView, top: i64, height: i64) -> ScrollMove {
+    if extent_ok(top) && extent_ok(height) && height > 0 && top+height <= s.limit+s.page {
+        if top < s.offset || height > s.page { return scroll_by(s, top-s.offset) }
+        if top+height > s.offset+s.page { return scroll_by(s, top+height-s.offset-s.page) }
+    }
+    return scroll_by(s, 0)
+}
+
+fn scroll_drag(s: ScrollView, x: i64, y: i64, current_y: i64, cancel_drag: bool) -> i64 {
+    if !s.enabled || cancel_drag || !contains(s.thumb, x, y) || current_y == y ||
+        s.travel == 0 || current_y < -400000000 || current_y > 400000000 { return s.preferred }
+    let position = layout_clamp(s.position+current_y-y, 0, s.travel)
+    return (position*s.limit+s.travel/2)/s.travel
+}
+
+struct ScrollItem { key: i64, top: i64, height: i64 }
+
+// Position the first old visible survivor at the same viewport coordinate.
+// Both lists are ordered by top. Keep the unclamped preference for resize.
+fn scroll_anchor(s: ScrollView, old: []const ScrollItem, fresh: []const ScrollItem) -> i64 {
+    if !s.ok { return s.preferred }
+    for a in old {
+        if !extent_ok(a.top) || !extent_ok(a.height) || a.height == 0 { continue }
+        if a.top >= s.offset+s.page { break }
+        if a.top+a.height <= s.offset { continue }
+        for b in fresh {
+            if a.key == b.key && extent_ok(b.top) && extent_ok(b.height) && b.height > 0 {
+                if a.top == b.top && s.offset-a.top < b.height { return s.preferred }
+                return layout_clamp(b.top+min_i64(s.offset-a.top, b.height-1), 0, LAYOUT_LIMIT)
+            }
+        }
+    }
+    return s.preferred
+}
+
+fn paint_scroll(c: *const Canvas, t: *const Theme, s: ScrollView, focused: bool) {
+    if !s.ok { return }
+    device_fill(c, s.track.device, s.percent, t.base)
+    var ink = t.field_edge
+    if !s.enabled { ink = t.disabled_ink }
+    else if focused { ink = t.focus }
+    device_fill(c, s.thumb, s.percent, ink)
+}

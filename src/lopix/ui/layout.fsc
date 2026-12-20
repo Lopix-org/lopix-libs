@@ -1,0 +1,258 @@
+import std.math
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+
+// All input edges are logical. Device rectangles alone are published to input.
+const LAYOUT_LIMIT = 100000000
+struct Viewport { clip: Box, percent: i64, rtl: bool }
+struct Placement { logical: Box, device: Box }
+
+fn extent_ok(n: i64) -> bool { return n >= 0 && n <= LAYOUT_LIMIT }
+fn layout_box(b: Box) -> bool {
+    return extent_ok(b.w) && extent_ok(b.h) && b.x >= -LAYOUT_LIMIT &&
+        b.x <= LAYOUT_LIMIT-b.w && b.y >= -LAYOUT_LIMIT && b.y <= LAYOUT_LIMIT-b.h
+}
+fn valid_view(v: Viewport) -> bool {
+    return v.percent >= 75 && v.percent <= 400 && layout_box(v.clip)
+}
+fn layout_clamp(n: i64, low: i64, high: i64) -> i64 { return max_i64(low, min_i64(high, n)) }
+
+fn snap_edge(n: i64, percent: i64) -> i64 {
+    if n < -LAYOUT_LIMIT || n > LAYOUT_LIMIT || percent < 75 || percent > 400 { return 0 }
+    if n < 0 { return (n*percent-50)/100 }
+    return (n*percent+50)/100
+}
+fn snapped(b: Box, percent: i64) -> Box {
+    if !layout_box(b) { return Box {} }
+    let x = snap_edge(b.x, percent)
+    let y = snap_edge(b.y, percent)
+    return Box { x: x, y: y, w: snap_edge(b.x+b.w, percent)-x, h: snap_edge(b.y+b.h, percent)-y }
+}
+fn intersect_device(a: Box, b: Box) -> Box {
+    let x = max_i64(a.x, b.x)
+    let y = max_i64(a.y, b.y)
+    let w = min_i64(a.x+a.w, b.x+b.w)-x
+    let h = min_i64(a.y+a.h, b.y+b.h)-y
+    if w <= 0 || h <= 0 { return Box {} }
+    return Box { x: x, y: y, w: w, h: h }
+}
+fn place_box(v: Viewport, b: Box) -> Placement {
+    if !valid_view(v) || !layout_box(b) { return Placement {} }
+    return Placement { logical: b, device: intersect_device(snapped(b, v.percent), snapped(v.clip, v.percent)) }
+}
+
+// Save and clip on exact device edges while retaining the logical text transform.
+fn device_clip(c: *const Canvas, b: Box, percent: i64) {
+    cairo_save(c.cr)
+    cairo_new_path(c.cr)
+    if percent >= 75 && percent <= 400 && b.w > 0 && b.h > 0 {
+        let unit = 100.0 / percent as f64
+        cairo_rectangle(c.cr, b.x as f64*unit, b.y as f64*unit, b.w as f64*unit, b.h as f64*unit)
+    }
+    cairo_clip(c.cr)
+}
+fn device_fill(c: *const Canvas, b: Box, percent: i64, rgb: u32) {
+    device_clip(c, b, percent)
+    clear(c, rgb)
+    restore(c)
+}
+
+struct Track { minimum: i64, preferred: i64, maximum: i64, stretch: bool }
+struct Flow { ok: bool, used: i64, gap: i64, overflow: bool }
+
+fn stretch_used(items: []const Track, share: i64) -> i64 {
+    var used: i64
+    for a in items {
+        if a.stretch { used += min_i64(share, a.maximum-a.preferred) }
+    }
+    return used
+}
+
+// Divide scarce growth in proportion to demand. Once preferred sizes fit,
+// find the largest equal stretch share, redistributing capped shares.
+fn arrange_flow(v: Viewport, area: Box, vertical: bool, gap: i64, floor: i64,
+                items: []const Track, out: []Placement) -> Flow {
+    if !valid_view(v) || !layout_box(area) || !extent_ok(gap) || floor < 0 || floor > gap ||
+        items.len > 1000000 || out.len < items.len { return Flow {} }
+    var size = area.w
+    if vertical { size = area.h }
+    var minimum: i64
+    var demand: i64
+    for a in items {
+        if a.minimum < 0 || a.minimum > a.preferred || a.preferred > a.maximum ||
+            !extent_ok(a.maximum) { return Flow {} }
+        minimum += a.minimum
+        demand += a.preferred-a.minimum
+        if minimum+demand > LAYOUT_LIMIT { return Flow {} }
+    }
+    let spaces = max_i64(0, items.len-1)
+    var spacing = gap
+    if spaces > 0 { spacing = layout_clamp((size-minimum)/spaces, floor, gap) }
+    let base = minimum+spacing*spaces
+    if base > LAYOUT_LIMIT { return Flow {} }
+    let growth = layout_clamp(size-base, 0, demand)
+    let extra = max_i64(0, size-base-demand)
+    var share: i64
+    var high = extra
+    while share < high {
+        let mid = (share+high+1)/2
+        if stretch_used(items, mid) <= extra { share = mid } else { high = mid-1 }
+    }
+    var left = extra-stretch_used(items, share)
+    var cursor: i64
+    var wanted: i64
+    for i in 0..items.len {
+        let a = items[i]
+        let start = cursor
+        let before = wanted*growth/max_i64(1, demand)
+        wanted += a.preferred-a.minimum
+        cursor += a.minimum + wanted*growth/max_i64(1, demand)-before
+        if a.stretch {
+            cursor += min_i64(share, a.maximum-a.preferred)
+            if left > 0 && a.maximum-a.preferred > share { cursor += 1; left -= 1 }
+        }
+        var b = area
+        if vertical { b.y += start; b.h = cursor-start }
+        else {
+            b.x += start; b.w = cursor-start
+            if v.rtl { b.x = area.x+area.w-cursor }
+        }
+        if !layout_box(b) { return Flow {} }
+        out[i] = place_box(v, b)
+        if i < spaces { cursor += spacing }
+    }
+    return Flow { ok: true, used: cursor, gap: spacing, overflow: cursor > size }
+}
+
+struct Property {
+    label: *const u8, value: *const u8,
+    label_min: i64, editor_min: i64, editor_preferred: i64, reset_width: i64,
+}
+struct PropertyRow {
+    label: Placement, editor: Placement, reset: Placement, stacked: bool,
+    label_options: TextOptions, value_options: TextOptions,
+    label_baseline: i64, baseline: i64, pad: i64,
+}
+struct Form { ok: bool, column: i64, height: i64, metrics: NativeMetrics }
+
+fn ascent_of(r: TextMeasure) -> i64 { return r.baseline-min_i64(r.logical.y, r.ink.y) }
+fn descent_of(r: TextMeasure) -> i64 {
+    return max_i64(r.logical.y+r.logical.h, r.ink.y+r.ink.h)-r.baseline
+}
+fn leading_part(v: Viewport, area: Box, offset: i64, y: i64, w: i64, h: i64) -> Placement {
+    var x = area.x+offset
+    if v.rtl { x = area.x+area.w-offset-w }
+    return place_box(v, Box { x: x, y: y, w: w, h: h })
+}
+
+fn arrange_form(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, compact: bool,
+                rows: []const Property, out: []PropertyRow) -> Form {
+    if !valid_view(v) || !layout_box(area) || area.w < 1 || area.w > 2097151 ||
+        rows.len > 1000000 || out.len < rows.len { return Form {} }
+    let style = text_style(t, TypeRole.Body)
+    let natural = TextOptions { rtl: v.rtl }
+    var above: i64
+    var below: i64
+    for i in 0..rows.len {
+        let p = rows[i]
+        if !extent_ok(p.label_min) || !extent_ok(p.editor_min) ||
+            !extent_ok(p.editor_preferred) || !extent_ok(p.reset_width) { return Form {} }
+        let a = measure_text(c, p.label, style, natural)
+        let b = measure_text(c, p.value, style, natural)
+        if a.lines != 1 || b.lines != 1 { return Form {} }
+        above = max_i64(above, max_i64(ascent_of(a), ascent_of(b)))
+        below = max_i64(below, max_i64(descent_of(a), descent_of(b)))
+        out[i] = PropertyRow {}
+        out[i].label_options.width = max_i64(1, max_i64(a.logical.w, p.label_min))
+        out[i].value_options.width = b.logical.w
+    }
+    let m = native_metrics(t, above+below, compact)
+    let pad = max_i64(m.inline_gap, m.border+3)
+    let guard = m.mark_gap
+    var column = area.w*2/5
+    var widest: i64
+    // Exclude rows that require a full line before constraining the common edge.
+    for i in 0..rows.len {
+        let p = rows[i]
+        var tail: i64
+        if p.reset_width > 0 { tail = max_i64(m.min_target, p.reset_width)+m.inline_gap }
+        let minimum = max_i64(p.editor_min, 2*pad+1)
+        if minimum+tail > area.w || p.label_min+2*guard > area.w { return Form {} }
+        let room = min_i64(area.w*2/5, area.w-minimum-tail-m.label_gap)
+        out[i].stacked = room < max_i64(1, p.label_min)+2*guard
+        if !out[i].stacked {
+            column = min_i64(column, room)
+            widest = max_i64(widest, out[i].label_options.width+2*guard)
+        }
+    }
+    column = min_i64(column, widest)
+    var y = area.y
+    for i in 0..rows.len {
+        let p = rows[i]
+        var r = out[i]
+        r.pad = pad
+        var opt = TextOptions { width: column-2*guard, wrap: true, rtl: v.rtl, align: TextAlign.Trailing }
+        var a: TextMeasure
+        if opt.width < max_i64(1, p.label_min) { r.stacked = true }
+        if !r.stacked {
+            a = measure_text(c, p.label, style, opt)
+            if a.logical.w > opt.width { r.stacked = true }
+        }
+        var start = column+m.label_gap
+        var label_w = column
+        if r.stacked {
+            label_w = area.w
+            opt.width = area.w-2*guard
+            opt.align = TextAlign.Leading
+            a = measure_text(c, p.label, style, opt)
+            start = 0
+        }
+        if a.lines < 1 || a.logical.w > opt.width { return Form {} }
+        r.label_options = opt
+        let label_y = y
+        let rise = max_i64(above, ascent_of(a))
+        let center = (m.field_height-above-below)/2
+        r.label_baseline = y+center+rise
+        let bottom = r.label_baseline+descent_of(a)+center
+        if r.stacked { y = bottom+m.mark_gap }
+        else { y += rise-above }
+        r.baseline = y+center+above
+        var available = area.w-start
+        var reset: i64
+        if p.reset_width > 0 {
+            reset = max_i64(m.min_target, p.reset_width)
+            available -= reset+m.inline_gap
+        }
+        let preferred = max_i64(p.editor_preferred, r.value_options.width+2*pad)
+        let width = min_i64(available, max_i64(2*pad+1, max_i64(preferred, p.editor_min)))
+        r.value_options = TextOptions { width: width-2*pad, rtl: v.rtl }
+        r.label = leading_part(v, area, 0, label_y, label_w, bottom-label_y)
+        r.editor = leading_part(v, area, start, y, width, m.field_height)
+        if reset > 0 {
+            r.reset = leading_part(v, area, start+width+m.inline_gap, y, reset, m.field_height)
+        }
+        y = max_i64(bottom, y+m.field_height)
+        if i+1 < rows.len { y += m.form_pitch-m.field_height }
+        if y > LAYOUT_LIMIT || y-area.y > LAYOUT_LIMIT { return Form {} }
+        out[i] = r
+    }
+    return Form { ok: true, column: column, height: y-area.y, metrics: m }
+}
+
+fn paint_property(c: *const Canvas, t: *const Theme, v: Viewport, f: Form, p: Property,
+                  r: PropertyRow, disabled: bool) {
+    if !f.ok || !valid_view(v) { return }
+    let style = text_style(t, TypeRole.Body)
+    var ink = t.ink
+    if disabled { ink = t.disabled_ink }
+    let a = r.label.logical
+    let b = r.editor.logical
+    device_clip(c, r.label.device, v.percent)
+    paint_text(c, inset(a, -2), a.x+f.metrics.mark_gap, r.label_baseline, p.label, style, r.label_options, ink)
+    restore(c)
+    device_clip(c, r.editor.device, v.percent)
+    paint_text(c, inset(b, -2), b.x+r.pad, r.baseline, p.value, style, r.value_options, ink)
+    restore(c)
+}
