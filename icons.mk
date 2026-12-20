@@ -1,7 +1,10 @@
 include Makefile
 
-.PHONY: icons
-icons: $(BUILD)/tests/icons/sheet $(BUILD)/tests/private $(BUILD)/tests/contracts/live
+.PHONY: icons icons-imports
+icons-imports:
+	$(COMPILE) -I tests --check tests/icons/imports.fsc
+
+icons: icons-imports $(BUILD)/tests/icons/sheet $(BUILD)/tests/private $(BUILD)/tests/contracts/live
 	mkdir -p $(BUILD)/icons
 	$(ISOLATE) --chdir /tmp/home --bind "$(abspath $(BUILD))/icons" /output \
 		--ro-bind "$(abspath $(SERVER))" /server \
