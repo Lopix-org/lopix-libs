@@ -1,0 +1,189 @@
+import std.mem
+import std.math
+import lopix.draw.boundaries
+
+const EDIT_LIMIT = BOUNDARY_LIMIT
+const EDIT_HISTORY = 16
+struct EditText { bytes: [EDIT_LIMIT + 1]u8, len: i64 }
+struct EditLine { text: EditText, anchor: i64, caret: i64 }
+struct EditModel {
+    line: EditLine,
+    composing: bool, preedit: EditLine,
+    history: [EDIT_HISTORY]EditLine, past: i64, future: i64,
+}
+
+enum EditMotion { Previous, Next, WordPrevious, WordNext, Home, End }
+enum EditDelete { Backspace, Forward, Clear }
+
+fn edit_submit(m: *const EditModel, out: *EditText) -> bool {
+    if m.composing { return false }
+    *out = m.line.text
+    return true
+}
+
+fn edit_hit(m: *EditModel, offset: i64, extend: bool) -> bool {
+    if m.composing || offset < 0 || offset > m.line.text.len { return false }
+    let stops = line_boundaries(m.line.text.bytes[..m.line.text.len])
+    if stops.flags[offset] == 0 { return false }
+    if !extend { m.line.anchor = offset }
+    m.line.caret = offset
+    return true
+}
+
+fn edit_select_all(m: *EditModel) -> bool {
+    if m.composing { return false }
+    m.line.anchor = 0
+    m.line.caret = m.line.text.len
+    return true
+}
+
+fn edit_destination(line: *const EditLine, motion: EditMotion) -> i64 {
+    let n = line.text.len
+    if motion == EditMotion.Home { return 0 }
+    if motion == EditMotion.End { return n }
+    let stops = line_boundaries(line.text.bytes[..n])
+    var mask = TEXT_CURSOR
+    if motion == EditMotion.WordPrevious { mask = TEXT_WORD_START }
+    if motion == EditMotion.WordNext { mask = TEXT_WORD_END }
+    if motion == EditMotion.Previous || motion == EditMotion.WordPrevious {
+        for i in 0..line.caret rev {
+            if (stops.flags[i] & mask) != 0 { return i }
+        }
+        return 0
+    }
+    for i in (line.caret + 1)..(n + 1) {
+        if (stops.flags[i] & mask) != 0 { return i }
+    }
+    return n
+}
+
+fn edit_move(m: *EditModel, motion: EditMotion, extend: bool) -> bool {
+    if m.composing || motion < EditMotion.Previous || motion > EditMotion.End { return false }
+    let a = m.line.anchor
+    let c = m.line.caret
+    if !extend && a != c && motion == EditMotion.Previous {
+        m.line.caret = min_i64(a,c)
+    } else if !extend && a != c && motion == EditMotion.Next {
+        m.line.caret = max_i64(a,c)
+    } else {
+        m.line.caret = edit_destination(&m.line, motion)
+    }
+    if !extend { m.line.anchor = m.line.caret }
+    return true
+}
+
+// The past occupies [0,past), the future [past,past+future).
+// Swapping preserves directional selections on either side of a change.
+fn edit_undo(m: *EditModel) -> bool {
+    if m.composing || m.past == 0 { return false }
+    m.past -= 1
+    let old = m.history[m.past]
+    m.history[m.past] = m.line
+    m.line = old
+    m.future += 1
+    return true
+}
+
+fn edit_redo(m: *EditModel) -> bool {
+    if m.composing || m.future == 0 { return false }
+    let next = m.history[m.past]
+    m.history[m.past] = m.line
+    m.line = next
+    m.past += 1
+    m.future -= 1
+    return true
+}
+
+// Internal splice. Check both ends even for direct calls. A new join may
+// absorb following marks or connect emoji, so resolve the caret again.
+fn edit_splice(m: *EditModel, lo: i64, hi: i64, s: []const u8) -> bool {
+    let n = m.line.text.len
+    if m.composing || lo < 0 || hi < lo || hi > n || !single_line_valid(s) ||
+        n - (hi-lo) + s.len > EDIT_LIMIT { return false }
+    let before = line_boundaries(m.line.text.bytes[..n])
+    if before.flags[lo] == 0 || before.flags[hi] == 0 { return false }
+    var next: EditLine
+    next.text.len = n - (hi-lo) + s.len
+    for i in 0..lo { next.text.bytes[i] = m.line.text.bytes[i] }
+    for i, b in s { next.text.bytes[lo+i] = b }
+    for i in hi..n { next.text.bytes[lo+s.len+i-hi] = m.line.text.bytes[i] }
+    let after = line_boundaries(next.text.bytes[..next.text.len])
+    next.caret = lo + s.len
+    while next.caret < next.text.len && after.flags[next.caret] == 0 { next.caret += 1 }
+    next.anchor = next.caret
+    if n != next.text.len || mem_cmp_bytes(&next.text.bytes, &m.line.text.bytes, n) != 0 {
+        if m.past == EDIT_HISTORY {
+            for i in 1..EDIT_HISTORY { m.history[i-1] = m.history[i] }
+            m.past -= 1
+        }
+        m.history[m.past] = m.line
+        m.past += 1
+        m.future = 0
+    }
+    m.line = next
+    return true
+}
+
+fn edit_paste(m: *EditModel, s: []const u8) -> bool {
+    let a = m.line.anchor
+    let c = m.line.caret
+    return s.len > 0 && edit_splice(m, min_i64(a,c), max_i64(a,c), s)
+}
+
+fn edit_delete(m: *EditModel, action: EditDelete) -> bool {
+    if m.composing || action < EditDelete.Backspace || action > EditDelete.Clear { return false }
+    var lo = min_i64(m.line.anchor, m.line.caret)
+    var hi = max_i64(m.line.anchor, m.line.caret)
+    if action == EditDelete.Clear {
+        lo = 0
+        hi = m.line.text.len
+    } else if lo == hi {
+        if action == EditDelete.Backspace { lo = edit_destination(&m.line, EditMotion.Previous) }
+        else { hi = edit_destination(&m.line, EditMotion.Next) }
+    }
+    return lo != hi && edit_splice(m, lo, hi, ""[..])
+}
+
+fn edit_copy(m: *const EditModel, out: *EditText) -> bool {
+    if m.composing || m.line.anchor == m.line.caret { return false }
+    let lo = min_i64(m.line.anchor, m.line.caret)
+    let hi = max_i64(m.line.anchor, m.line.caret)
+    *out = EditText { len: hi-lo }
+    for i in lo..hi { out.bytes[i-lo] = m.line.text.bytes[i] }
+    return true
+}
+
+fn edit_cut(m: *EditModel, out: *EditText) -> bool {
+    return edit_copy(m, out) && edit_delete(m, EditDelete.Forward)
+}
+
+fn edit_stage(m: *EditModel, s: []const u8, anchor: i64, caret: i64) -> bool {
+    if anchor < 0 || caret < 0 || anchor > s.len || caret > s.len || s.len > EDIT_LIMIT { return false }
+    let stops = line_boundaries(s)
+    if stops.flags[anchor] == 0 || stops.flags[caret] == 0 { return false }
+    var stage = EditLine { anchor: anchor, caret: caret }
+    stage.text.len = s.len
+    for i, b in s { stage.text.bytes[i] = b }
+    m.preedit = stage
+    m.composing = true
+    return true
+}
+
+fn edit_cancel(m: *EditModel) -> bool {
+    if !m.composing { return false }
+    m.composing = false
+    m.preedit = EditLine {}
+    return true
+}
+
+// The final candidate may differ from the preedit. A failed commit retains it.
+fn edit_commit(m: *EditModel, s: []const u8) -> bool {
+    if !m.composing { return false }
+    m.composing = false
+    if !edit_paste(m, s) {
+        m.composing = true
+        return false
+    }
+    m.preedit = EditLine {}
+    return true
+}
