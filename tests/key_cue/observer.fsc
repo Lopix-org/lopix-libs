@@ -1,0 +1,87 @@
+// Independent libatspi client. GetActions has no bulk libatspi wrapper.
+import keyed_access.reader
+import lopix.service.bus
+import lopix.access.wire
+import std.mem
+import std.env
+import std.io
+
+extern "libatspi.so.0" fn atspi_action_get_key_binding(a: *void,i: i32,e: *void) -> *u8
+extern "libatspi.so.0" fn atspi_accessible_get_attributes(o: *void,e: *void) -> *void
+extern "libglib-2.0.so.0" fn g_hash_table_lookup(t: *void,k: *const u8) -> *const u8
+extern "libglib-2.0.so.0" fn g_hash_table_unref(t: *void)
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void,m: *void,timeout: u64,e: *BusError,out: **void) -> i32
+
+// Public AtspiApplication and AtspiObject prefixes on x86-64.
+struct Application { parent: [3]u64, hash: *void, name: *const u8 }
+struct Object { parent: [3]u64, app: *Application, path: *const u8 }
+fn field(reply: *void,want: *const u8) -> bool {
+    var text: *const u8
+    return sd_bus_message_read_basic(reply,'s',&text) > 0 && str_equal(text,want)
+}
+fn actions(bus: *void,o: *Object,label: *const u8,binding: *const u8) -> bool {
+    var q: *void
+    if sd_bus_message_new_method_call(bus,&q,o.app.name,o.path,"org.a11y.atspi.Action","GetActions") < 0 { return false }
+    defer sd_bus_message_unref(q)
+    var reply: *void
+    if sd_bus_call(bus,q,1000000,null,&reply) < 0 { return false }
+    defer sd_bus_message_unref(reply)
+    return sd_bus_message_enter_container(reply,'a',"(sss)") > 0 &&
+        sd_bus_message_enter_container(reply,'r',"sss") > 0 &&
+        field(reply,label) && field(reply,"") && field(reply,binding) &&
+        sd_bus_message_exit_container(reply) >= 0 && sd_bus_message_exit_container(reply) >= 0
+}
+fn inspect(bus: *void,frame: *void) -> i64 {
+    if !count(frame,11) { return 6 }
+    let raw = [";;F1","Alt+Down","","",";;","S;;","O;Alt+F:O;","P;Alt+F:P;Ctrl+P","F;;Ctrl+F",";;F2",";Alt+F:R;"]
+    let cues = ["F1","Alt+Down","","","","","","Ctrl+P","Ctrl+F","F2",""]
+    for i, binding in raw {
+        let o = atspi_accessible_get_child_at_index(frame,i as i32,null)
+        if o == null { return 7 }
+        defer g_object_unref(o)
+        let a = atspi_accessible_get_action_iface(o)
+        if a == null { return 8 }
+        defer g_object_unref(a)
+        var label = "click"
+        if i == 0 { label = "activate" }
+        if i == 1 { label = "open" }
+        let key = atspi_action_get_key_binding(a,0,null)
+        if key == null { return 9 }
+        defer g_free(key)
+        if !str_equal(key,binding) || !actions(bus,o,label,binding) { return 10+i }
+        if i == 0 && atspi_action_do_action(a,0,null) == 0 { return 21 }
+        if i == 9 && (state(o,8) || atspi_action_do_action(a,0,null) != 0) { return 22 }
+        let attrs = atspi_accessible_get_attributes(o,null)
+        if attrs == null { return 23 }
+        defer g_hash_table_unref(attrs)
+        let cue = g_hash_table_lookup(attrs,"keyshortcuts")
+        if cue == null {
+            if cues[i][0] != 0 { return 30+i }
+        } else if cues[i][0] == 0 || !str_equal(cue,cues[i]) { return 30+i }
+    }
+    io_eprintln("11 shortcut attributes and exact action bindings passed")
+    return 0
+}
+fn main() -> i64 {
+    var address: [256]u8
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") ||
+        env_get("AT_SPI_BUS_ADDRESS",address[..]) <= 0 || atspi_init() != 0 { return 1 }
+    defer atspi_exit()
+    var bus: *void
+    if sd_bus_new(&bus) < 0 { return 2 }
+    defer sd_bus_close_unref(bus)
+    if sd_bus_set_address(bus,&address) < 0 || sd_bus_set_bus_client(bus,1) < 0 || sd_bus_start(bus) < 0 { return 3 }
+    let desktop = atspi_get_desktop(0)
+    if desktop == null { return 4 }
+    defer g_object_unref(desktop)
+    io_print("R")
+    if !count(desktop,1) { return 5 }
+    let app = atspi_accessible_get_child_at_index(desktop,0,null)
+    if app == null { return 5 }
+    defer g_object_unref(app)
+    if !named(app,"Key cues") || !count(app,1) { return 5 }
+    let frame = atspi_accessible_get_child_at_index(app,0,null)
+    if frame == null { return 5 }
+    defer g_object_unref(frame)
+    return inspect(bus,frame)
+}
