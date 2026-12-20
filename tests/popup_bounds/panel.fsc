@@ -1,0 +1,115 @@
+import popup_bounds.limits
+import lopix.platform.editor as ed
+import lopix.platform.field_input as fi
+import lopix.platform.field_selection as field
+import lopix.ui.edit_menu
+import lopix.ui.fields
+import lopix.ui.edit
+import lopix.ui.layout
+import lopix.ui.state
+import lopix.ui.popup
+import lopix.draw.canvas as draw
+import lopix.draw.xcb as render
+import lopix.theme.index
+import lopix.x11.windows as win
+import lopix.x11.core as x
+import lopix.x11.keyboard as kb
+import lopix.x11.selection as clip
+import lopix.x11.events as ev
+import lopix.access.bridge as at
+import lopix.access.text as tx
+import std.env
+import std.os
+import std.io
+
+var exchange: clip.Exchange
+var keyboard: kb.Keyboard
+var d: x.Display
+var id: u32
+var a: ed.Editor
+var b: at.Bridge
+var model: FieldState
+var input: InputState
+var frame: FieldFrame
+var nodes: [10]InputNode
+var canvas: draw.Canvas
+var theme: Theme
+var actions: i64
+
+fn current() -> fi.Site {
+    return ed.site(&a,id,field.Target { frame:&frame,state:&model,input:&input,
+        nodes:nodes[..2+ed.menu_nodes(&a).len],generation:1 })
+}
+fn mutate(ctx: *void,key: ControlKey,r: *const tx.TextRequest) -> bool {
+    return ed.mutate(&a,current(),key,r) && refresh()
+}
+fn refresh() -> bool {
+    draw.clear(&canvas,theme.face)
+    paint_field(&canvas,&theme,&frame,&model,&input)
+    return render.present(&d,&canvas) && (a.popup == 0 || ed.paint(&a,&theme,&input)) &&
+        ed.publish(&b,current().target,null,mutate) && ed.publish_menu(&a,&b,current().target,"Edit")
+}
+fn request(ctx: *void,key: ControlKey,r: at.Request) -> bool {
+    if !ed.menu_request(&a,ed.standalone(&a),current(),key,r,os_clock_ns()/1000000) { return false }
+    if r == at.Request.Activate { actions += 1 }
+    return refresh()
+}
+fn main() -> i64 {
+    var address: [256]u8
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") ||
+        env_get("AT_SPI_BUS_ADDRESS",address[..]) <= 0 || !x.connect(null,&d) { return 1 }
+    defer x.disconnect(&d)
+    if !clip.open_exchange(&exchange,&d) { return 2 }
+    defer clip.close_exchange(&exchange)
+    if !kb.open(&d,"en_US.UTF-8",&keyboard) { return 3 }
+    defer kb.close(&keyboard)
+    a.stream = fi.Stream { keys:&keyboard,exchange:&exchange }
+    id = x.window(&d,d.screen.root,860,650,160,96,d.screen.black,ev.STRUCTURE|ev.KEYBOARD,false)
+    if id == 0 || !x.map_window(&d,id) || win.set_input_focus(&d,id,1,0) != 0 { return 4 }
+    defer x.destroy(&d,id)
+    var scale = 100
+    if env_has("POPUP_LARGE") { scale = 125 }
+    if !index.resolve(Appearance { scale:scale },&theme) ||
+        !render.target(&d,id,160,96,theme.scale,&canvas) { return 5 }
+    defer draw.finish(&canvas)
+    let spec = FieldSpec { key:ControlKey { surface:1,page:1,name:1,object:1,generation:1 },
+        role:FieldRole.Search,name:"Search",placeholder:"Search" }
+    let view = Viewport { clip:draw.Box { w:16000/scale,h:9600/scale },percent:scale }
+    if !edit_paste(&model.edit,"Files"[..]) ||
+        !arrange_field(&canvas,&theme,view,draw.Box { x:8,y:8,w:view.clip.w-16,h:48 },spec,&model,&frame) { return 6 }
+    defer close_field(&frame)
+    let base = field_nodes(&frame,1)
+    nodes[0] = base[0]; nodes[1] = base[1]
+    input = InputState { scope:1,focus:spec.key }
+    if !fi.bind(&a.stream,current()) { return 7 }
+    defer ed.retire(&a,current())
+    var slots: [12]at.Node
+    if !at.open_keyed(&b,&address,"Bounds",slots[..],request,null) { return 8 }
+    defer at.close(&b)
+    if !at.frame(&b,"Files",160,96,true,true) || !at.geometry(&b,860,650,theme.scale) { return 9 }
+    let labels = EditLabels { names:["Undo","Redo","Cut","Copy","Paste","Select all","Clear"],
+        shortcuts:["Ctrl+Z","Ctrl+Y","Ctrl+X","Ctrl+C","Ctrl+V","Ctrl+A","Esc"],
+        no_history:"No history",no_selection:"No selection",no_text:"No text",no_clipboard:"Clipboard empty" }
+    var anchor = frame.geo.outer.device
+    anchor.x += b.screen_x; anchor.y += b.screen_y
+    let measure = PopupMeasure { monitor:1,topology:1,work:draw.Box { w:1024,h:768 },anchor:anchor }
+    if !ed.open(&a,current(),&canvas,&theme,&labels,measure,2,true,nodes[..]) { return 10 }
+    let box = a.views[0].bounds
+    io_print("Mapped Edit window offsets "); io_print_i64(box.x-b.screen_x)
+    io_print(" "); io_print_i64(box.y-b.screen_y); io_println("")
+    if !refresh() { io_eprintln("Edit subtree publication failed"); return 11 }
+    if !limits.check_edges(&address,request) { return 14 }
+    loop {
+        var e: ev.Event
+        while ev.next(&d,false,&e) > 0 {
+            if e.kind == 22 && e.window == id &&
+                (!at.geometry(&b,e.x as i64,e.y as i64,theme.scale) || !refresh()) { return 12 }
+        }
+        let rc = at.pump(&b)
+        if rc < 0 { break }
+        if rc == 0 { os_sleep_ms(2) }
+    }
+    if actions != 1 || a.popup != 0 || !same_key(input.focus,spec.key) ||
+        model.edit.line.anchor != 0 || model.edit.line.caret != 5 { return 13 }
+    return 0
+}

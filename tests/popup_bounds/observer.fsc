@@ -1,0 +1,165 @@
+// Independent libatspi and Xlib observer. All positions are device pixels.
+import keyed_access.reader
+import std.env
+import std.io
+import std.mem
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetInputFocus(d: *void,w: *u64,revert: *i32) -> i32
+extern "libX11.so.6" fn XMoveWindow(d: *void,w: u64,x: i32,y: i32) -> i32
+extern "libX11.so.6" fn XSync(d: *void,discard: i32) -> i32
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XQueryTree(d: *void,w: u64,root: *u64,parent: *u64,children: **u64,n: *u32) -> i32
+extern "libX11.so.6" fn XFree(data: *void) -> i32
+extern "libX11.so.6" fn XGetGeometry(d: *void,w: u64,root: *u64,x: *i32,y: *i32,
+    width: *u32,height: *u32,border: *u32,depth: *u32) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void,w: u64,x: i32,y: i32,width: u32,height: u32,mask: u64,format: i32) -> *void
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8,format: i32,w: i32,h: i32,stride: i32) -> *void
+extern "libcairo.so.2" fn cairo_surface_write_to_png(surface: *void,path: *const u8) -> i32
+extern "libcairo.so.2" fn cairo_surface_destroy(surface: *void)
+struct ImageHeader {
+    w: i32,h: i32,offset: i32,format: i32,data: *u8,order: i32,unit: i32,
+    bit_order: i32,pad: i32,depth: i32,stride: i32,bits: i32,
+}
+fn capture(d: *void) -> bool {
+    let im = XGetImage(d,XDefaultRootWindow(d),624,168,400,600,0xffffffff,2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    let header = im as *ImageHeader
+    if header.bits != 32 || header.order != 0 || header.depth != 24 { return false }
+    let surface = cairo_image_surface_create_for_data(header.data,1,400,600,header.stride)
+    defer cairo_surface_destroy(surface)
+    var path = "/output/edit-100.png"
+    if env_has("POPUP_LARGE") { path = "/output/edit-125.png" }
+    return cairo_surface_write_to_png(surface,path) == 0
+}
+fn native(d: *void,w: u64,r: *Rect) -> bool {
+    var root: u64
+    var width: u32
+    var height: u32
+    var border: u32
+    var depth: u32
+    if XGetGeometry(d,w,&root,&r.x,&r.y,&width,&height,&border,&depth) == 0 { return false }
+    r.width = width as i32; r.height = height as i32
+    return border == 0
+}
+fn read_box(o: *void,coords: i32,r: *Rect) -> bool {
+    let c = atspi_accessible_get_component_iface(o)
+    if c == null { return false }
+    defer g_object_unref(c)
+    let box = atspi_component_get_extents(c,coords,null)
+    if box == null { return false }
+    defer g_free(box)
+    *r = *box
+    return true
+}
+fn relative(o: *void,coords: i32,screen: Rect,origin: Rect) -> bool {
+    var r: Rect
+    return read_box(o,coords,&r) && r.x == screen.x-origin.x && r.y == screen.y-origin.y &&
+        r.width == screen.width && r.height == screen.height
+}
+fn inspect(d: *void,owner: u64,frame: *void,entry: *void,menu: *void) -> bool {
+    var root: u64
+    var parent: u64
+    var children: *u64
+    var n: u32
+    if XQueryTree(d,XDefaultRootWindow(d),&root,&parent,&children,&n) == 0 || children == null { return false }
+    defer XFree(children)
+    var f: Rect
+    var e: Rect
+    var m: Rect
+    if n == 0 || !native(d,owner,&f) || !native(d,children[n-1],&m) ||
+        !bounds(frame,f.x,f.y,160,96) || !read_box(entry,0,&e) || e.x <= f.x || e.y <= f.y ||
+        m.x >= f.x || m.y >= f.y || m.x+m.width != 1024 || m.width <= 0 || m.height <= 0 ||
+        !bounds(menu,m.x,m.y,m.width,m.height) || !relative(menu,1,m,f) || !relative(menu,2,m,e) { return false }
+    io_print("Xlib + AT-SPI")
+    let labels = [" screen "," window "," parent "]
+    for i, origin in [Rect {},f,e] {
+        io_print(labels[i]); io_print_i64((m.x-origin.x) as i64)
+        io_print(" "); io_print_i64((m.y-origin.y) as i64)
+    }
+    io_println("")
+    var bottom = m.y
+    for i in 0..7 {
+        let item = atspi_accessible_get_child_at_index(menu,i as i32,null)
+        if item == null { return false }
+        defer g_object_unref(item)
+        var row: Rect
+        if !under(item,menu,i as i32) || !state(item,25) || !read_box(item,0,&row) ||
+            row.x <= m.x || row.width <= 0 || row.height <= 0 || row.x+row.width >= m.x+m.width ||
+            row.y < bottom || (i > 0 && row.y != bottom) || row.y+row.height >= m.y+m.height ||
+            !relative(item,1,row,f) || !relative(item,2,row,m) { return false }
+        bottom = row.y+row.height
+    }
+    return true
+}
+
+const BOUNDS = "object:bounds-changed"
+struct Changes { menu: *void, item: *void, moved: bool, child: bool }
+fn observe(event: *Event,data: *void) {
+    defer g_boxed_free(atspi_event_get_type(),event)
+    let s = data as *Changes
+    if !str_equal(event.kind,BOUNDS) { return }
+    if event.source == s.menu { s.moved = true }
+    if event.source == s.item { s.child = true }
+}
+extern "libc.so.6" fn dup2(old: i32,new_fd: i32) -> i32
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("AT_SPI_BUS_ADDRESS") || atspi_init() != 0 { return 1 }
+    defer atspi_exit()
+    let d = XOpenDisplay(null)
+    if d == null { return 2 }
+    defer XCloseDisplay(d)
+    let desktop = atspi_get_desktop(0)
+    if desktop == null { return 3 }
+    defer g_object_unref(desktop)
+    var s: Changes
+    let listener = atspi_event_listener_new(observe,&s,null)
+    if listener == null { return 4 }
+    defer g_object_unref(listener)
+    if atspi_event_listener_register(listener,BOUNDS,null) == 0 { return 5 }
+    defer atspi_event_listener_deregister(listener,BOUNDS,null)
+    io_print("R")
+    // The runner consumes one readiness byte. Send observations to its log.
+    if dup2(2,1) < 0 { return 19 }
+    if !count(desktop,1) { return 6 }
+    let app = atspi_accessible_get_child_at_index(desktop,0,null)
+    if app == null { return 7 }
+    defer g_object_unref(app)
+    let frame = atspi_accessible_get_child_at_index(app,0,null)
+    if frame == null { return 8 }
+    defer g_object_unref(frame)
+    let entry = atspi_accessible_get_child_at_index(frame,0,null)
+    if entry == null { return 9 }
+    defer g_object_unref(entry)
+    let menu = atspi_accessible_get_child_at_index(entry,1,null)
+    if menu == null { return 10 }
+    defer g_object_unref(menu)
+    if !named(menu,"Edit") || !under(menu,entry,1) || !count(menu,7) || !state(menu,25) { return 11 }
+    let item = atspi_accessible_get_child_at_index(menu,5,null)
+    if item == null { return 12 }
+    defer g_object_unref(item)
+    var owner: u64
+    var revert: i32
+    XGetInputFocus(d,&owner,&revert)
+    if !named(item,"Select all") || !bounds(frame,860,650,160,96) ||
+        !inspect(d,owner,frame,entry,menu) || !capture(d) { return 13 }
+    s.menu = menu; s.item = item
+    XMoveWindow(d,owner,844,670)
+    XSync(d,0)
+    for i in 0..200 { tick(); if s.moved && s.child { break } }
+    if !s.moved || !s.child || !bounds(frame,844,670,160,96) || !inspect(d,owner,frame,entry,menu) { return 14 }
+    let component = atspi_accessible_get_component_iface(item)
+    if component == null { return 15 }
+    defer g_object_unref(component)
+    if atspi_component_grab_focus(component,null) == 0 || !state(item,12) { return 16 }
+    let action = atspi_accessible_get_action_iface(item)
+    if action == null { return 17 }
+    defer g_object_unref(action)
+    if atspi_action_do_action(action,0,null) == 0 || !count(entry,1) || !state(entry,12) ||
+        atspi_action_do_action(action,0,null) != 0 { return 18 }
+    io_eprintln("Signed menu, seven rows, moved owner, focus, Select all and retired action passed")
+    return 0
+}

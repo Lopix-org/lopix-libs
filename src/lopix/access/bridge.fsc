@@ -273,6 +273,7 @@ fn geometry(b: *Bridge, x: i64, y: i64, scale: f64) -> bool {
     if b.screen_x == x && b.screen_y == y && b.scale == scale { return true }
     if b.keyed != null {
         if x < -2147483648 || y < -2147483648 || x > 2147483647 || y > 2147483647 { return false }
+        if b.window.path != null && !access_device_box(b.window.info.state.bounds,x,y) { return false }
         for &n in b.nodes {
             if n.path != null && !access_device_box(n.native.device, x, y) { return false }
         }
@@ -371,6 +372,7 @@ fn frame(b: *Bridge, name: *const u8, width: i64, height: i64, active: bool, sho
        height > 2147483647 || (active && !showing) { return false }
     let n = &b.window
     let info = SettingInfo { state: Semantics { name: name, enabled: true, bounds: Box { w: width, h: height } } }
+    if b.keyed != null && !access_device_box(info.state.bounds,b.screen_x,b.screen_y) { return false }
     if n.path == null {
         if b.serial != 0 || b.unique != null { return false }
         *n = Node { kind: Kind.Frame, path: FRAME, parent: &b.root, info: info }
@@ -658,7 +660,7 @@ fn serve(b: *Bridge, q: *void) -> bool {
     return sd_bus_send(b.bus, m, null) >= 0
 }
 
-// Keyed publications use the layout's final clipped, window-relative device box.
+// Keyed publications use the final device box clipped to its own surface.
 fn access_native_name(r: NativeRole) -> *const u8 {
     match r {
         NativeRole.SpinButton => { return "spin button" }
@@ -744,10 +746,17 @@ fn remove_key(b: *Bridge, key: ControlKey) -> bool {
         n = parent
     }
 }
+// Check both half-open edges before doing arithmetic on caller-supplied i64s.
+// A parent translation may be +2^31 when the parent starts at INT32_MIN.
+fn access_device_axis(start: i64, size: i64, shift: i64) -> bool {
+    if size < 0 || size > 2147483647 || start < -2147483648 || start > 2147483647-size { return false }
+    return shift >= -2147483648-start && shift <= 2147483647-size-start
+}
 fn access_device_box(r: Box, x: i64, y: i64) -> bool {
-    return r.w >= 0 && r.h >= 0 && r.w <= 2147483647 && r.h <= 2147483647 &&
-        r.x >= 0 && r.y >= 0 && r.x <= 2147483647-r.w && r.y <= 2147483647-r.h &&
-        r.x+x <= 2147483647 && r.y+y <= 2147483647
+    return access_device_axis(r.x,r.w,x) && access_device_axis(r.y,r.h,y)
+}
+fn access_parent_box(r: Box, parent: Box) -> bool {
+    return access_device_box(r,-parent.x,-parent.y)
 }
 fn publish_key(b: *Bridge, p: Publication) -> bool {
     return p.role != NativeRole.Entry && publish_native(b,p)
@@ -761,7 +770,7 @@ fn publish_native(b: *Bridge, p: Publication) -> bool {
     var parent = content(b)
     if !same_key(p.parent, ControlKey {}) {
         parent = access_find_key(b, p.parent)
-        if parent == null { return false }
+        if parent == null || !access_parent_box(r,parent.native.device) { return false }
     }
     if !same_key(p.labelled_by, ControlKey {}) {
         let label = access_find_key(b, p.labelled_by)
@@ -789,6 +798,13 @@ fn publish_native(b: *Bridge, p: Publication) -> bool {
     if n == null { return access_insert_node(b, parent, info, &p) != null }
     let old = n.native
     if n.parent != parent || old.role != p.role { return false }
+    // Children store absolute window offsets. Only direct children acquire
+    // a different parent-relative origin when this node moves.
+    if n.count > 0 && (old.device.x != r.x || old.device.y != r.y) {
+        for &slot in b.nodes {
+            if slot.path != null && slot.parent == n && !access_parent_box(slot.native.device,r) { return false }
+        }
+    }
     let showing = access_in_view(n)
     n.native = p
     return update(b, n, info) &&
@@ -815,6 +831,7 @@ fn character_extents(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
        i >= n.entry.count || sd_bus_message_read_basic(q,'u',&coords) <= 0 || coords > 2 ||
        !n.native.character(b.context,n.native.key,n.entry.bytes[i],&r) ||
        !access_device_box(r,b.screen_x,b.screen_y) { return false }
+    if n.parent.kind == Kind.Keyed && !access_parent_box(r,n.parent.native.device) { return false }
     let origin = rect(b,n,coords)
     r.x += origin.x-n.native.device.x
     r.y += origin.y-n.native.device.y

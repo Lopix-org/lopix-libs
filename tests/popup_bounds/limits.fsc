@@ -1,0 +1,75 @@
+// Run before embedding so no test-only objects appear in the live editor.
+import lopix.access.bridge as at
+import lopix.ui.state
+import lopix.draw.canvas
+import std.testing
+
+fn publication(name: i64,role: i64,box: Box) -> at.Publication {
+    return at.Publication { key:ControlKey { surface:9,page:1,object:1,name:name,generation:1 },
+        role:role,name:"Boundary",device:box,state:InputSemantics { visible:true,enabled:true } }
+}
+
+fn check_edges(address: *const u8,handler: at.KeyDispatch) -> bool {
+    var bridge: at.Bridge
+    var slots: [6]at.Node
+    let b = &bridge
+    if !at.open_keyed(b,address,"Limits",slots[..],handler,null) { return false }
+    defer at.close(b)
+    if !at.frame(b,"Edges",160,96,true,true) { return false }
+    let lo = -2147483648
+    let hi = 2147483647
+    let invalid = [Box { w:-1 },Box { h:-1 },Box { x:lo,w:hi+1 },Box { h:hi+1 },
+        Box { x:lo-1 },Box { y:lo-1 },Box { x:hi,w:1 },Box { y:hi,h:1 },
+        Box { x:-9223372036854775807 },Box { h:9223372036854775807 }]
+    for box in invalid {
+        test_expect(!at.publish_key(b,publication(1,at.NativeRole.Dialog,box)),"invalid window edge or dimension")
+    }
+    var modal = publication(1,at.NativeRole.Dialog,Box { x:-20,y:-10,w:300,h:200 })
+    modal.modal = true
+    var combo = publication(2,at.NativeRole.Combo,Box { x:-10,y:10,w:120,h:32 })
+    combo.parent = modal.key
+    var list = publication(3,at.NativeRole.List,Box { x:-30,y:-90,w:180,h:100 })
+    list.parent = combo.key
+    var item = publication(4,at.NativeRole.Item,Box { x:-28,y:-88,w:176,h:24 })
+    item.parent = list.key
+    if !at.publish_key(b,modal) || !at.publish_key(b,combo) || !at.publish_key(b,list) ||
+       !at.publish_key(b,item) { return false }
+    let row = at.access_find_key(b,item.key)
+    let popup = at.access_find_key(b,list.key)
+    if row == null || popup == null { return false }
+    test_expect(at.rect(b,popup,2).x == -20 && at.rect(b,popup,2).y == -100 &&
+        at.rect(b,row,2).x == 2 && at.rect(b,row,2).y == 2,"immediate parent at each level")
+    test_expect(!at.geometry(b,0,lo+89,1.0) && !at.geometry(b,hi-279,0,1.0) &&
+        b.screen_x == 0 && b.screen_y == 0,"descendant screen underflow and modal end overflow")
+    test_expect(at.geometry(b,hi-280,lo+90,1.0) && at.rect(b,popup,0).y == lo,"exact screen limits")
+    test_expect(!at.frame(b,"Overflow",281,96,false,false) && b.active && b.showing,"reject frame growth")
+    test_expect(!at.publish_key(b,publication(5,at.NativeRole.Label,Box { y:-91 })) &&
+        !at.publish_key(b,publication(5,at.NativeRole.Label,Box { x:280,w:1 })),"translated insertion limits")
+    if !at.geometry(b,0,0,1.0) || !at.remove_key(b,modal.key) { return false }
+
+    modal.device = Box { x:lo,y:1,w:1,h:1 }
+    combo.device = Box { x:-1,y:lo+1 }
+    if !at.publish_key(b,modal) || !at.publish_key(b,combo) { return false }
+    let node = at.access_find_key(b,combo.key)
+    if node == null { return false }
+    test_expect(!at.access_in_view(node) && at.rect(b,node,2).x == hi &&
+        at.rect(b,node,2).y == lo,"empty box at both parent limits")
+    combo.device.w = 1
+    test_expect(!at.publish_key(b,combo) && node.native.device.w == 0,"relative right edge overflow")
+    combo.device = Box { x:-1,y:lo }
+    test_expect(!at.publish_key(b,combo),"child update underflow")
+    combo.key.name = 5
+    combo.device = Box {}
+    test_expect(!at.publish_key(b,combo) && at.access_find_key(b,combo.key) == null,"child insertion overflow")
+    modal.device.y = 2
+    test_expect(!at.publish_key(b,modal) && at.rect(b,node,2).y == lo,"parent move underflow is atomic")
+    modal.device = Box {}
+    if !at.publish_key(b,modal) { return false }
+    modal.device.x = lo
+    // The child's right edge now lies one pixel beyond the relative range.
+    var child = node.native
+    child.device.w = 1
+    test_expect(at.publish_key(b,child) && !at.publish_key(b,modal) &&
+        at.rect(b,node,2).x == -1,"parent move overflow is atomic")
+    return at.remove_key(b,modal.key) && test_finish() == 0
+}
