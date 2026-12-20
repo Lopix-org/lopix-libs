@@ -4,7 +4,7 @@ import lopix.x11.windows
 import lopix.x11.monitors
 import std.mem
 
-struct Mode { id: u32, scale: u32, width: i64, height: i64 }
+struct Mode { id: u32, scale: u32, width: i64, height: i64, millihz: u32 }
 struct Output {
     id: u32, name: [128]u8, crtc: u32, x: i64, y: i64, mode: u32,
     rotation: u16, rotations: u16, count: i64, modes: [128]Mode,
@@ -54,7 +54,8 @@ fn same(a: *const State, b: *const State) -> bool {
 }
 
 fn same_mode(a: *const Mode, b: *const Mode) -> bool {
-    return a.id == b.id && a.scale == b.scale && a.width == b.width && a.height == b.height
+    return a.id == b.id && a.scale == b.scale && a.width == b.width && a.height == b.height &&
+        a.millihz == b.millihz
 }
 
 fn same_outputs(a: *const State, b: *const State) -> bool {
@@ -156,6 +157,25 @@ fn mode_names(s: *State, table: []const u32, names: []const u8) -> bool {
     return pos == names.len
 }
 
+// XCB RandR ModeInfo has a u32 pixel clock (Hz) and u16 scan totals.
+// Even the largest interlaced numerator fits in 43 bits.
+fn mode_millihz(record: []const u32) -> u32 {
+    if record.len != 8 { return 0 }
+    let clock = record[2] as i64
+    let ht = (record[4] & 65535) as i64
+    let vt = (record[6] & 65535) as i64
+    let w = (record[1] & 65535) as i64
+    let h = (record[1] >> 16) as i64
+    if clock == 0 || w == 0 || h == 0 || ht < w || vt < h { return 0 }
+    var numerator = clock*1000
+    var denominator = ht*vt
+    if (record[7] & 16) != 0 { numerator *= 2 } // interlace
+    if (record[7] & 32) != 0 { denominator *= 2 } // doublescan
+    let rate = (numerator+denominator/2)/denominator
+    if rate > 4294967295 { return 0 }
+    return rate as u32
+}
+
 fn add_mode(o: *Output, key: u32, table: []const u32) -> bool {
     if key == 0 { return false }
     if mode_index(o,key) >= 0 { return true }
@@ -166,7 +186,8 @@ fn add_mode(o: *Output, key: u32, table: []const u32) -> bool {
         let w = (wh & 65535) as i64
         let h = (wh >> 16) as i64
         if w == 0 || h == 0 { return false }
-        o.modes[o.count] = Mode { id: key, width: w, height: h }
+        o.modes[o.count] = Mode { id: key, width: w, height: h,
+            millihz: mode_millihz(table[k*8..k*8+8]) }
         o.count += 1
         return true
     }
