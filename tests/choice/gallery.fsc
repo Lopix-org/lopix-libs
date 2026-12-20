@@ -1,0 +1,448 @@
+import std.env
+import std.math
+import std.testing
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.edit
+import lopix.ui.fields
+import lopix.ui.choice
+import lopix.ui.numeric
+import lopix.ui.state
+import lopix.ui.layout
+import lopix.ui.control
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.windows as win
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+
+struct Gallery {
+    display: *const x.Display, observer: *void, id: u32, c: *const Canvas, t: Theme, v: Viewport,
+    groups: [4]ChoiceGroup, props: [5]Property, rows: [5]PropertyRow, form: Form,
+    input: InputState, nodes: [16]InputNode, spin: SpinFrame, editor: FieldState,
+    proposals: i64, last: i64,
+}
+
+fn token(n: i64) -> ControlKey {
+    return ControlKey { surface: 1, page: 1, object: n, name: 1, generation: 1 }
+}
+
+fn publish(a: *Gallery) {
+    var pos: i64
+    for i in 0..4 {
+        let g = &a.groups[i]
+        test_expect(choice_nodes(g,a.input.focus,0,a.nodes[pos..]),"publish measured choices")
+        pos += g.count
+    }
+    let buttons = spin_nodes(&a.spin,&a.editor,0)
+    for i in 0..3 { a.nodes[pos+i] = buttons[i] }
+    a.nodes[14] = InputNode { key: token(60), scope: 3 }
+    a.nodes[15] = InputNode { key: token(61), skip_tab: true }
+    reconcile_input(&a.input,a.nodes[..])
+}
+
+fn rebuild(a: *Gallery, spec: SpinSpec) -> bool {
+    close_field(&a.spin.field)
+    if !arrange_spin(a.c,&a.t,a.v,a.rows[4],spec,&a.editor,&a.spin) { return false }
+    publish(a)
+    return true
+}
+
+fn layout_gallery(a: *Gallery, compact: bool, light: bool) -> bool {
+    let schemes = [Choice { key: token(1), name: "Graphite", checked: !light },
+        Choice { key: token(2), name: "Silver", value: 1, checked: light }]
+    let names = ["Amber","Coral","Orchid","Iris","Sky","Lagoon","Leaf"]
+    var colors: [7]Choice
+    for i in 0..7 {
+        var rgb = DARK_ACTIONS[i]
+        if schemes[1].checked { rgb = LIGHT_ACTIONS[i] }
+        colors[i] = Choice { key: token(10+i), name: names[i], value: i, color: rgb, checked: i == 0 }
+    }
+    var check = [Choice { key: token(20), name: "Reduce motion", checked: true }]
+    if a.v.rtl { check[0].name = "تقليل الحركة — Lopix" }
+    let unavailable = [Choice { key: token(21), name: "Use transparency", reason: "Requires a compositor" }]
+    let c = a.c
+    let t = &a.t
+    let v = a.v
+    if !measure_choices(c,t,v,compact,ChoiceRole.Radio,"Color scheme",schemes[..],&a.groups[0]) ||
+        !measure_choices(c,t,v,compact,ChoiceRole.Swatch,"Accent color",colors[..],&a.groups[1]) ||
+        !measure_choices(c,t,v,compact,ChoiceRole.Check,"Motion",check[..],&a.groups[2]) ||
+        !measure_choices(c,t,v,compact,ChoiceRole.Check,"Effects",unavailable[..],&a.groups[3]) { return false }
+    let spec = SpinSpec { key: token(30), name: "Corner radius", unit: "px", minimum: 0, maximum: 16,
+        step: 1, page: 5, compact: compact, less: "Decrease radius", more: "Increase radius", error: "Enter 0–16 px" }
+    for i in 0..4 {
+        let g = &a.groups[i]
+        a.props[i] = Property { label: g.name, value: "", label_min: 52, editor_min: g.minimum,
+            editor_preferred: g.preferred }
+    }
+    if v.rtl {
+        a.props[1].label = "لون التمييز في سطح المكتب"
+        for i in 0..4 { a.props[i].label_min = 82 }
+    }
+    let w = spin_width(c,t,spec)
+    a.props[4] = Property { label: spec.name, value: "", label_min: 52, editor_min: w, editor_preferred: w }
+    let m = native_metrics(t,0,compact)
+    let area = Box { x: m.page_inset, y: m.toolbar_height+m.page_inset, w: v.clip.w-2*m.page_inset }
+    a.form = arrange_form(c,t,v,area,compact,a.props[..],a.rows[..])
+    if !a.form.ok { return false }
+    var dy: i64
+    for i in 0..5 {
+        let row = &a.rows[i]
+        var b = row.editor.logical
+        b.y += dy
+        row.editor = place_box(v,b)
+        b = row.label.logical
+        b.y += dy
+        row.label = place_box(v,b)
+        row.baseline += dy
+        row.label_baseline += dy
+        if i == 4 { break }
+        let g = &a.groups[i]
+        if !arrange_choices(g,*row) { return false }
+        dy += max_i64(0,g.height-max_i64(row.editor.logical.h,row.label.logical.y+row.label.logical.h-row.editor.logical.y))
+        if i == 1 { dy += m.inline_gap }
+        if i == 3 { dy += a.form.metrics.field_height }
+    }
+    return spin_write(&a.editor,4) && rebuild(a,spec)
+}
+
+fn hint(a: *Gallery, row: i64, text: *const u8, ink: u32) {
+    let r = a.rows[row]
+    let b = r.editor.logical
+    var x0 = b.x
+    if a.v.rtl { x0 = a.form.metrics.page_inset }
+    var w = a.v.clip.w-x0-a.form.metrics.page_inset
+    if a.v.rtl { w = b.x+b.w-x0 }
+    paint_text(a.c,a.v.clip,x0,r.baseline+b.h,text,text_style(&a.t,TypeRole.Auxiliary),
+        TextOptions { rtl: a.v.rtl, width: w },readable_ink(a.t.base,ink))
+}
+
+fn snapshot(a: *Gallery, path: *const u8) -> bool {
+    let t = &a.t
+    let v = a.v
+    let c = a.c
+    let m = a.form.metrics
+    clear(c,t.base)
+    let bar = Box { w: v.clip.w, h: m.toolbar_height }
+    fill(c,bar,0,t.face)
+    paint_text(c,bar,m.page_inset,bar.h/2+t.text_size/2,"Appearance",text_style(t,TypeRole.Module),
+        TextOptions { width: bar.w-2*m.page_inset, rtl: v.rtl },t.ink)
+    for i in 0..5 {
+        paint_property(c,t,v,a.form,a.props[i],a.rows[i],i == 3)
+        if i < 4 { paint_choices(c,t,&a.groups[i],&a.input,a.nodes[..]) }
+    }
+    hint(a,3,a.groups[3].items[0].model.reason,t.sub)
+    paint_spin(c,t,&a.spin,&a.editor,&a.input,a.nodes[..])
+    if a.spin.field.spec.error != null { hint(a,4,a.spin.spec.error,t.error) }
+    var geometry: win.Geometry
+    let size = snapped(v.clip,v.percent)
+    if !present(a.display,c) || win.geometry(a.display,a.id,&geometry) != 0 ||
+        geometry.width as i64 != size.w || geometry.height as i64 != size.h ||
+        cairo_surface_write_to_png(c.surface,path) != 0 { return false }
+    let im = XGetImage(a.observer,a.id as u64,0,0,size.w as u32,size.h as u32,0xffffffff,2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    for i in 0..7 {
+        let g = &a.groups[1]
+        let info = describe_choice(g,&a.input,a.nodes[..],i)
+        let b = snapped(g.items[i].mark,v.percent)
+        let guard = b.w/5
+        var marked: i64
+        var solid: i64
+        for y in (b.y+guard)..(b.y+b.h-guard) {
+            for col in (b.x+guard)..(b.x+b.w-guard) {
+                let rgb = XGetPixel(im,col as i32,y as i32) as u32
+                if rgb == info.option.color { solid += 1 }
+                else if contrast(rgb,info.option.color) >= 3.0 { marked += 1 }
+            }
+        }
+        test_expect(solid > 20 && ((marked >= 3) == info.state.checked),"Xlib swatch fill and contrasting tick")
+        let box = info.bounds
+        let edge = XGetPixel(im,box.x as i32,box.y as i32) as u32
+        if info.state.focused { test_expect(contrast(edge,t.base) >= 3.0,"separate focus ring") }
+        else if info.state.hovered { test_expect(edge == t.hover,"pointer hover") }
+    }
+    let button = a.groups[2].items[0].outer.device
+    test_expect(button.y+button.h <= a.groups[3].items[0].outer.device.y &&
+        a.spin.outer.device.h > 0 && a.spin.outer.device.y+a.spin.outer.device.h <= size.h,"reflow fits")
+    return true
+}
+
+fn accept_spin(a: *Gallery, r: SpinIntent) -> bool {
+    if r.action == SpinAction.Propose {
+        a.last = r.value.number
+        a.proposals += 1
+    }
+    return rebuild(a,a.spin.spec)
+}
+
+fn reduce_choice(a: *Gallery, g: *ChoiceGroup, r: ChoiceIntent) {
+    if r.action == ChoiceAction.None { return }
+    for i in 0..g.count {
+        let o = &g.items[i].model
+        if same_key(o.key,r.input.target) { o.checked = r.checked }
+        else if r.action == ChoiceAction.Choose { o.checked = false }
+    }
+    publish(a)
+}
+
+fn route(a: *Gallery, e: InputEvent) -> bool {
+    let input = &a.input
+    let nodes = a.nodes[..]
+    if e.kind == InputKind.KeyDown {
+        for i in 0..4 {
+            let g = &a.groups[i]
+            let r = choice_arrow(g,input,nodes,e.sym)
+            if r.action != ChoiceAction.None { reduce_choice(a,g,r); return true }
+        }
+        if same_key(input.focus,a.spin.spec.key) {
+            var key = FieldEvent { kind: FieldEventKind.Key, sym: e.sym }
+            if e.sym == '0' { key = FieldEvent { kind: FieldEventKind.Insert, bytes: "0"[..] } }
+            let spin = dispatch_spin(&a.spin,&a.editor,input,nodes,key)
+            if spin.field.handled { return accept_spin(a,spin) }
+        }
+    }
+    let intent = dispatch_input(input,nodes,e)
+    if intent.kind == IntentKind.Invoke {
+        for i in 0..4 {
+            let g = &a.groups[i]
+            reduce_choice(a,g,choice_intent(g,input,nodes,intent))
+        }
+        if !accept_spin(a,spin_button(&a.spin,&a.editor,input,nodes,intent)) { return false }
+    }
+    publish(a)
+    return true
+}
+
+fn pointer(a: *Gallery, event: ev.Event) -> bool {
+    let col = event.x as i64
+    let y = event.y as i64
+    var kind = InputKind.Move
+    if event.kind == 4 { kind = InputKind.Down }
+    if event.kind == 5 { kind = InputKind.Up }
+    if event.kind != 6 && event.detail == 4 {
+        if event.kind == 5 { return true }
+        return accept_spin(a,spin_wheel(&a.spin,&a.editor,&a.input,a.nodes[..],col,y,true))
+    }
+    var field = FieldEvent { kind: FieldEventKind.Move, x: col, y: y }
+    if kind == InputKind.Down { field.kind = FieldEventKind.Down }
+    if kind == InputKind.Up { field.kind = FieldEventKind.Up }
+    let spin = spin_pointer(&a.spin,&a.editor,&a.input,a.nodes[..],field)
+    if spin.field.handled { return accept_spin(a,spin) }
+    var hit: ControlKey
+    for i in 0..4 {
+        let key = choice_hit(&a.groups[i],col,y)
+        if valid_key(key) { hit = key }
+    }
+    return route(a,InputEvent { kind: kind, target: hit })
+}
+
+fn drain(a: *Gallery, expected: u8, sym: u32) -> bool {
+    XSync(a.observer,0)
+    var event: ev.Event
+    var saw = false
+    while ev.next(a.display,false,&event) == 1 {
+        if event.window != a.id { continue }
+        if event.kind == 2 || event.kind == 3 {
+            if event.detail != XKeysymToKeycode(a.observer,sym as u64) { return false }
+            var kind = InputKind.KeyDown
+            if event.kind == 3 { kind = InputKind.KeyUp }
+            if !route(a,InputEvent { kind: kind, sym: sym }) { return false }
+        } else if event.kind >= 4 && event.kind <= 6 {
+            if !pointer(a,event) { return false }
+        }
+        if event.kind == expected { saw = true }
+    }
+    return saw
+}
+
+fn key(a: *Gallery, sym: u32) -> bool {
+    let code = XKeysymToKeycode(a.observer,sym as u64) as u32
+    return code != 0 && XTestFakeKeyEvent(a.observer,code,1,0) != 0 &&
+        XTestFakeKeyEvent(a.observer,code,0,0) != 0 && drain(a,3,sym)
+}
+fn move(a: *Gallery, b: Box) -> bool {
+    return XTestFakeMotionEvent(a.observer,0,(b.x+b.w/2) as i32,(b.y+b.h/2) as i32,0) != 0 && drain(a,6,0)
+}
+fn press(a: *Gallery, down: bool, button: u32) -> bool {
+    if down { return XTestFakeButtonEvent(a.observer,button,1,0) != 0 && drain(a,4,0) }
+    return XTestFakeButtonEvent(a.observer,button,0,0) != 0 && drain(a,5,0)
+}
+fn click(a: *Gallery, b: Box, button: u32) -> bool {
+    return move(a,b) && press(a,true,button) && press(a,false,button)
+}
+
+fn exercise(a: *Gallery) -> bool {
+    let g = &a.groups[1]
+    let input = &a.input
+    let first = &a.groups[0]
+    if !click(a,snapped(first.items[1].text,a.v.percent),1) || !first.items[1].model.checked ||
+        !key(a,0xff51) || !first.items[0].model.checked || !key(a,0xff09) || input.focus.object != 10 { return false }
+    if !focus_input(input,a.nodes[..],token(14)) { return false }
+    publish(a)
+    if !move(a,g.items[2].outer.device) || !snapshot(a,"/output/hover.png") ||
+        !g.items[0].model.checked || !key(a,32) || !g.items[4].model.checked { return false }
+    if !press(a,true,1) || !snapshot(a,"/output/pressed.png") ||
+        !move(a,g.items[5].outer.device) || !press(a,false,1) || !g.items[4].model.checked ||
+        valid_key(input.capture) { return false }
+    if !move(a,g.items[3].outer.device) || !press(a,true,1) { return false }
+    g.items[3].model.key.generation += 1
+    publish(a)
+    if !press(a,false,1) || !g.items[4].model.checked || valid_key(input.capture) { return false }
+    for i in 0..7 {
+        if !click(a,g.items[i].outer.device,1) || !g.items[i].model.checked ||
+            !snapshot(a,"/output/checked.png") { return false }
+    }
+    if !key(a,0xff53) || !g.items[0].model.checked || !key(a,0xff09) || input.focus.object != 20 ||
+        !key(a,32) || a.groups[2].items[0].model.checked ||
+        !click(a,snapped(a.groups[2].items[0].text,a.v.percent),1) || !a.groups[2].items[0].model.checked ||
+        !click(a,a.groups[3].items[0].outer.device,1) || input.focus.object != 20 { return false }
+    let well = a.spin.field.geo.outer.device
+    if !click(a,well,4) || a.proposals != 0 || !key(a,0xff09) || input.focus.object != 30 ||
+        !key(a,0xff08) || !key(a,'0') || !key(a,0xff0d) || a.proposals != 1 || a.last != 0 ||
+        !key(a,0xff52) || a.last != 1 || !key(a,0xff55) || a.last != 6 ||
+        !key(a,0xff57) || a.last != 16 || !key(a,0xff56) || a.last != 11 ||
+        !key(a,0xff50) || a.last != 0 || !press(a,true,4) || !press(a,false,4) || a.last != 1 ||
+        !click(a,a.spin.buttons[1].device,1) || a.last != 2 ||
+        !click(a,a.spin.buttons[0].device,1) || a.last != 1 { return false }
+    let count = a.proposals
+    let bad = dispatch_spin(&a.spin,&a.editor,input,a.nodes[..],FieldEvent { kind: FieldEventKind.Insert, bytes: "99"[..] })
+    if bad.action != SpinAction.Invalid || !accept_spin(a,bad) || !key(a,0xff0d) || !key(a,0xff52) ||
+        !key(a,0xff09) || a.proposals != count || a.editor.edit.line.text.len != 3 ||
+        !snapshot(a,"/output/invalid.png") { return false }
+    let info = describe_spin(&a.spin,&a.editor,input,a.nodes[..])
+    return !info.value.valid && info.editor.spec.error != null && !info.editor.focused &&
+        info.spec.maximum == 16 && info.editor.value.len == 3
+}
+
+fn scene(d: *const x.Display, obs: *void, id: u32, p: i64, light: bool, compact: bool,
+         high: bool, rtl: bool, path: *const u8, actions: bool) -> bool {
+    var size = Box { w: 520, h: 312 }
+    if rtl { size = Box { w: 360, h: 396 } }
+    let device = snapped(size,p)
+    var canvas: Canvas
+    var a = Gallery { c: &canvas, display: d, observer: obs, id: id, v: Viewport { clip: size, percent: p, rtl: rtl } }
+    if win.configure(d,id,12,win.Changes { width: device.w as u16, height: device.h as u16 }) != 0 ||
+        !resolve(Appearance { light: light, high_contrast: high, large_text: rtl, scale: p },&a.t) ||
+        !target(d,id,device.w as i32,device.h as i32,a.t.scale,&canvas) { return false }
+    defer finish(&canvas)
+    defer close_field(&a.spin.field)
+    if !layout_gallery(&a,compact,light) { return false }
+    test_expect(push_scope(&a.input,a.nodes[..],3) && focus_input(&a.input,a.nodes[..],token(60)) &&
+        choice_arrow(&a.groups[0],&a.input,a.nodes[..],0xff53).action == ChoiceAction.None &&
+        a.input.focus.object == 60 && pop_scope(&a.input,a.nodes[..],3),"preserve child scope")
+    scope_checks(&a)
+    if !focus_input(&a.input,a.nodes[..],token(14)) || !snapshot(&a,path) { return false }
+    if actions { return exercise(&a) }
+    for i in 0..7 {
+        let item = &a.groups[1].items[i]
+        if !click(&a,item.outer.device,1) || !item.model.checked || !snapshot(&a,"/output/palette.png") { return false }
+    }
+    return true
+}
+
+fn live() -> bool {
+    var d: x.Display
+    if !x.connect(null,&d) { return false }
+    defer x.disconnect(&d)
+    let obs = XOpenDisplay(null)
+    if obs == null { return false }
+    defer XCloseDisplay(obs)
+    let id = x.window(&d,d.screen.root,0,0,520,312,d.screen.black,ev.POINTER | ev.KEYBOARD,false)
+    if id == 0 { return false }
+    defer x.destroy(&d,id)
+    if !x.map_window(&d,id) || win.set_input_focus(&d,id,1,0) != 0 { return false }
+    test_expect(scene(&d,obs,id,100,false,false,false,false,"/output/graphite.png",true),"Graphite XTEST actions")
+    test_expect(scene(&d,obs,id,100,true,true,false,false,"/output/silver.png",false),"Silver compact")
+    test_expect(scene(&d,obs,id,125,true,false,false,false,"/output/fractional.png",false),"Silver fractional")
+    test_expect(scene(&d,obs,id,125,false,true,true,false,"/output/contrast.png",false),"Graphite compact contrast")
+    test_expect(scene(&d,obs,id,150,true,false,true,true,"/output/narrow.png",false),"Silver RTL large contrast")
+    return true
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
+    boundaries()
+    test_expect(live(),"private mapped gallery")
+    return test_finish()
+}
+
+fn boundaries() {
+    var s: FieldState
+    let spec = SpinSpec { minimum: -2147483648, maximum: 2147483647, page: 2147483647, step: 1 }
+    test_expect(spin_write(&s,spec.minimum) && spin_value(spec,&s).number == -2147483648 &&
+        spin_value(spec,&s).valid,"minimum exact")
+    test_expect(spin_step(spec,&s,0,0xff55).value.number == -1 &&
+        spin_step(spec,&s,0,0xff52).value.number == 0,"signed step through explicit zero")
+    test_expect(spin_write(&s,spec.maximum) && spin_step(spec,&s,0,0xff55).action == SpinAction.None &&
+        spin_value(spec,&s).number == 2147483647,"saturated increment")
+    test_expect(edit_paste(&s.edit,"000000000000000000000"[..]) && !spin_value(spec,&s).valid,"overflow rejected")
+    test_expect(edit_select_all(&s.edit) && edit_paste(&s.edit,"-"[..]) && !spin_value(spec,&s).valid &&
+        spin_step(spec,&s,0,0xff57).action == SpinAction.Invalid && s.edit.line.text.len == 1,"retain incomplete sign")
+    test_expect(edit_paste(&s.edit,"08"[..]) && spin_value(spec,&s).number == -8 &&
+        edit_paste(&s.edit," px"[..]) && !spin_value(spec,&s).valid,"decimal digits only, separate unit")
+    var t: Theme
+    for scheme in 0..2 {
+        for hc in 0..2 {
+            for i in 0..7 {
+                test_expect(resolve(Appearance { light: scheme == 1, scale: 100, high_contrast: hc == 1, accent: i },&t) &&
+                    contrast(t.base,readable_ink(t.base,t.disabled_ink)) >= 4.5 &&
+                    contrast(t.action,readable_ink(t.action,t.on_action)) >= 4.5 &&
+                    contrast(t.action,readable_ink(t.action,t.action)) >= 4.5 &&
+                    contrast(t.hover,indicator_ink(t.hover,t.focus)) >= 3.0,"palette and forced fallback")
+            }
+        }
+    }
+}
+
+fn scope_checks(a: *Gallery) {
+    let g = &a.groups[1]
+    let s = &a.input
+    let nodes = a.nodes[..]
+    test_expect(push_scope(s,nodes,8) && choice_nodes(g,s.focus,8,a.nodes[2..9]) &&
+        focus_input(s,nodes,token(14)),"child group")
+    g.items[5].model.reason = "Unavailable"
+    g.items[2].model.selected = true
+    choice_nodes(g,s.focus,8,a.nodes[2..9])
+    let down = choice_arrow(g,s,nodes,0xff54)
+    test_expect(down.action == ChoiceAction.Choose && down.value == 6 &&
+        describe_choice(g,s,nodes,6).state.focused && describe_choice(g,s,nodes,0).state.checked &&
+        describe_choice(g,s,nodes,2).state.selected && !describe_choice(g,s,nodes,5).state.actionable,
+        "arrows skip disabled, independent selected, focused and checked")
+    let queued = down.input
+    test_expect(pop_scope(s,nodes,8) && choice_intent(g,s,nodes,queued).action == ChoiceAction.None,
+        "retired child intent")
+    g.items[5].model.reason = null
+    g.items[2].model.selected = false
+    publish(a)
+    focus_input(s,nodes,token(14))
+    publish(a)
+    test_expect(traverse_input(s,nodes,true) && s.focus.object <= 2,"one reverse Tab stop from unchecked radio")
+    dispatch_input(s,nodes,InputEvent { kind: InputKind.Down, target: token(11) })
+    dispatch_input(s,nodes,InputEvent { kind: InputKind.Blur })
+    test_expect(dispatch_input(s,nodes,InputEvent { kind: InputKind.Up, target: token(11) }).kind == IntentKind.None &&
+        !valid_key(s.capture),"blur cancels press")
+    let well = a.spin.field.geo.outer.device
+    focus_input(s,nodes,a.spin.spec.key)
+    test_expect(!spin_wheel(&a.spin,&a.editor,s,nodes,a.spin.outer.device.x-1,well.y,true).field.handled,"outside wheel")
+    let plus = a.spin.buttons[1].device
+    spin_pointer(&a.spin,&a.editor,s,nodes,FieldEvent { kind: FieldEventKind.Down, x: plus.x, y: plus.y })
+    let cancel = spin_pointer(&a.spin,&a.editor,s,nodes,FieldEvent { kind: FieldEventKind.Up, x: well.x, y: well.y })
+    test_expect(cancel.action == SpinAction.None && !valid_key(s.capture) &&
+        spin_value(a.spin.spec,&a.editor).number == 4,"step release outside cancels")
+    dispatch_input(s,nodes,InputEvent { kind: InputKind.Blur })
+    publish(a)
+}

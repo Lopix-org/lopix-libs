@@ -1,0 +1,251 @@
+import std.math
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.icons as icons
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.control as controls
+import lopix.ui.layout
+import lopix.ui.state
+
+enum ChoiceRole { Radio, Swatch, Check }
+struct Choice {
+    key: ControlKey, name: *const u8, value: i64, color: u32,
+    checked: bool, selected: bool, reason: *const u8,
+}
+const CHOICE_LIMIT = 32
+struct ChoiceItem { model: Choice, width: i64, outer: Placement, mark: Box, text: Box, baseline: i64 }
+struct ChoiceGroup {
+    role: ChoiceRole, name: *const u8, view: Viewport, metrics: NativeMetrics,
+    count: i64, minimum: i64, preferred: i64, height: i64,
+    items: [CHOICE_LIMIT]ChoiceItem, caption: Placement, caption_width: i64, caption_baseline: i64,
+}
+struct ChoiceInfo {
+    role: ChoiceRole, group: *const u8, option: Choice, state: InputSemantics, bounds: Box,
+}
+enum ChoiceAction { None, Choose, Toggle }
+struct ChoiceIntent { action: ChoiceAction, input: InputIntent, value: i64, checked: bool }
+
+fn choice_gap(g: *const ChoiceGroup) -> i64 {
+    if g.role == ChoiceRole.Swatch { return g.metrics.mark_gap/2 }
+    return g.metrics.label_gap
+}
+
+fn measure_choices(c: *const Canvas, t: *const Theme, view: Viewport, compact: bool,
+                   role: ChoiceRole, name: *const u8, options: []const Choice, g: *ChoiceGroup) -> bool {
+    if !valid_view(view) || t.scale != view.percent as f64/100.0 || name == null || name[0] == 0 ||
+        options.len < 1 || options.len > CHOICE_LIMIT || role < ChoiceRole.Radio || role > ChoiceRole.Check { return false }
+    *g = ChoiceGroup { role: role, name: name, view: view, count: options.len }
+    var above: i64
+    var below: i64
+    var checked = false
+    for i, &o in options {
+        if !valid_key(o.key) || o.name == null || o.name[0] == 0 ||
+            (o.reason != null && o.reason[0] == 0) { return false }
+        for j in 0..i { if same_key(o.key,options[j].key) { return false } }
+        if role != ChoiceRole.Check && o.checked {
+            if checked { return false }
+            checked = true
+        }
+        let line = measure_text(c,o.name,text_style(t,TypeRole.Body),TextOptions { rtl: view.rtl })
+        if line.lines != 1 { return false }
+        above = max_i64(above,ascent_of(line))
+        below = max_i64(below,descent_of(line))
+        g.items[i] = ChoiceItem { model: *o, width: line.logical.w }
+        g.caption_width = max_i64(g.caption_width,line.logical.w)
+    }
+    let m = native_metrics(t,above+below,compact)
+    g.metrics = m
+    for i in 0..g.count {
+        let item = &g.items[i]
+        item.width += m.mark+m.inline_gap+2*m.mark_gap
+        if role == ChoiceRole.Swatch { item.width = m.min_target+2*m.mark_gap }
+        if i > 0 { g.preferred += choice_gap(g) }
+        g.preferred += item.width
+        g.minimum = max_i64(g.minimum,item.width)
+    }
+    if role == ChoiceRole.Swatch {
+        g.caption_width += 2*m.mark_gap
+        g.minimum = max_i64(g.minimum,g.caption_width)
+        g.preferred += m.inline_gap+g.caption_width
+    }
+    return true
+}
+
+// The caller adds height minus the editor height to subsequent property rows.
+fn arrange_choices(g: *ChoiceGroup, row: PropertyRow) -> bool {
+    let a = row.editor.logical
+    let m = g.metrics
+    if g.count == 0 || !layout_box(a) || a.w < g.minimum || a.h < m.field_height { return false }
+    var offset: i64
+    var y = a.y
+    var baseline = row.baseline
+    let pitch = max_i64(m.form_pitch,a.h+m.mark_gap)
+    var h = a.h
+    if g.role == ChoiceRole.Swatch { h = max_i64(a.h,m.min_target+2*m.mark_gap) }
+    for i in 0..g.count {
+        let item = &g.items[i]
+        if offset+item.width > a.w { offset = 0; y += pitch; baseline += pitch }
+        let b = leading_part(g.view,a,offset,y-(h-a.h)/2,item.width,h)
+        if b.logical.w == 0 { return false }
+        item.outer = b
+        item.baseline = baseline
+        var size = m.mark
+        if g.role == ChoiceRole.Swatch { size = m.min_target }
+        item.mark = leading_part(g.view,b.logical,m.mark_gap,y+(a.h-size)/2,size,size).logical
+        let start = m.mark_gap+size+m.inline_gap
+        if g.role != ChoiceRole.Swatch {
+            item.text = leading_part(g.view,b.logical,start,y,item.width-start-m.mark_gap,a.h).logical
+        }
+        offset += item.width+choice_gap(g)
+    }
+    if g.role == ChoiceRole.Swatch {
+        offset += m.inline_gap-choice_gap(g)
+        if offset+g.caption_width > a.w { offset = 0; y += pitch; baseline += pitch }
+        g.caption = leading_part(g.view,a,offset,y,g.caption_width,a.h)
+        g.caption_baseline = baseline
+        if g.caption.logical.w == 0 { return false }
+    }
+    g.height = y-a.y+a.h
+    return true
+}
+
+fn choice_nodes(g: *const ChoiceGroup, focus: ControlKey, scope: i64, out: []InputNode) -> bool {
+    if out.len < g.count || g.height == 0 { return false }
+    var stop = -1
+    for i in 0..g.count {
+        let item = &g.items[i]
+        let o = item.model
+        out[i] = InputNode { key: o.key, scope: scope, disabled: o.reason != null,
+            hidden: item.outer.device.w == 0, checked: o.checked, selected: o.selected,
+            space: true, skip_tab: g.role != ChoiceRole.Check }
+        if out[i].hidden || out[i].disabled { continue }
+        if stop < 0 || same_key(o.key,focus) || (o.checked && !same_key(out[stop].key,focus)) { stop = i }
+    }
+    if stop >= 0 { out[stop].skip_tab = false }
+    return true
+}
+
+fn choice_hit(g: *const ChoiceGroup, x: i64, y: i64) -> ControlKey {
+    for i in 0..g.count {
+        let item = &g.items[i]
+        if controls.contains(item.outer.device,x,y) { return item.model.key }
+        if item.model.checked && g.role == ChoiceRole.Swatch && controls.contains(g.caption.device,x,y) {
+            return item.model.key
+        }
+    }
+    return ControlKey {}
+}
+
+fn describe_choice(g: *const ChoiceGroup, s: *const InputState, nodes: []const InputNode, i: i64) -> ChoiceInfo {
+    if i < 0 || i >= g.count { return ChoiceInfo {} }
+    let item = &g.items[i]
+    return ChoiceInfo { role: g.role, group: g.name, option: item.model, bounds: item.outer.device,
+        state: describe_input(s,nodes,item.model.key) }
+}
+
+// Convert the result of the owner's single dispatch_input call.
+fn choice_intent(g: *const ChoiceGroup, s: *const InputState, nodes: []const InputNode, r: InputIntent) -> ChoiceIntent {
+    if current_input(s,nodes,r) {
+        for i in 0..g.count {
+            let o = g.items[i].model
+            if !same_key(o.key,r.target) || o.reason != null { continue }
+            var result = ChoiceIntent { input: r, action: ChoiceAction.Choose, value: o.value, checked: true }
+            if g.role == ChoiceRole.Check { result.action = ChoiceAction.Toggle; result.checked = !o.checked }
+            return result
+        }
+    }
+    return ChoiceIntent {}
+}
+
+fn choice_arrow(g: *const ChoiceGroup, s: *InputState, nodes: []const InputNode, sym: u32) -> ChoiceIntent {
+    if g.role == ChoiceRole.Check || valid_key(s.capture) || sym < 0xff51 || sym > 0xff54 ||
+        input_target(s,nodes,s.focus) < 0 { return ChoiceIntent {} }
+    var back = sym == 0xff51 || sym == 0xff52
+    if g.view.rtl && (sym == 0xff51 || sym == 0xff53) { back = !back }
+    for i in 0..g.count {
+        if !same_key(g.items[i].model.key,s.focus) { continue }
+        var j = i
+        for step in 0..g.count {
+            if back { j = (j+g.count-1)%g.count } else { j = (j+1)%g.count }
+            let o = g.items[j].model
+            if o.reason == null && focus_input(s,nodes,o.key) {
+                return choice_intent(g,s,nodes,invoke_input(s,o.key))
+            }
+        }
+    }
+    return ChoiceIntent {}
+}
+
+fn paint_choices(c: *const Canvas, t: *const Theme, g: *const ChoiceGroup, s: *const InputState,
+                 nodes: []const InputNode) {
+    let m = g.metrics
+    let p = g.view.percent
+    for i in 0..g.count {
+        let item = &g.items[i]
+        let o = item.model
+        let state = describe_input(s,nodes,o.key)
+        let b = item.outer.logical
+        let mark = item.mark
+        var bg = t.base
+        if state.hovered { bg = t.hover }
+        if state.pressed { bg = t.deep }
+        var ink = t.ink
+        var edge = t.field_edge
+        if state.checked && g.role != ChoiceRole.Swatch { edge = t.action }
+        if !state.enabled { ink = t.disabled_ink; edge = t.disabled_ink }
+        device_clip(c,item.outer.device,p)
+        if state.focused {
+            device_fill(c,snapped(b,p),p,indicator_ink(bg,t.focus))
+            device_fill(c,inset(snapped(b,p),snap_edge(m.focus,p)),p,bg)
+        } else if state.hovered || state.pressed { device_fill(c,snapped(b,p),p,bg) }
+        if state.pressed && g.role == ChoiceRole.Swatch {
+            fill(c,inset(mark,-1),m.field_radius,indicator_ink(bg,t.sub))
+        }
+        let slot = icons.measure_icon(mark.x,mark.y,mark.w,p)
+        if g.role == ChoiceRole.Radio {
+            fill(c,mark,m.mark,indicator_ink(bg,edge))
+            fill(c,inset(mark,1),m.mark,t.deep)
+            if state.checked { icons.paint_icon(c,icons.Icon.Radio,slot,indicator_ink(t.deep,edge),false) }
+        } else {
+            var face = t.deep
+            if o.checked { face = edge }
+            if g.role == ChoiceRole.Swatch { face = o.color }
+            if g.role == ChoiceRole.Check || contrast(face,bg) < 3.0 || m.focus >= 3 {
+                fill(c,mark,m.field_radius,indicator_ink(bg,edge))
+                fill(c,inset(mark,1),max_i64(0,m.field_radius-1),face)
+            } else { fill(c,mark,m.field_radius,face) }
+            if o.checked {
+                var tick = slot
+                if g.role == ChoiceRole.Swatch {
+                    tick = icons.measure_icon(mark.x+m.mark_gap,mark.y+m.mark_gap,m.mark,p)
+                }
+                icons.paint_icon(c,icons.Icon.Check,tick,readable_ink(face,t.on_action),false)
+            }
+            if !state.enabled && g.role == ChoiceRole.Swatch {
+                color(c,indicator_ink(face,t.disabled_ink))
+                cairo_move_to(c.cr,(mark.x+2) as f64,(mark.y+2) as f64)
+                cairo_line_to(c.cr,(mark.x+mark.w-2) as f64,(mark.y+mark.h-2) as f64)
+                cairo_set_line_width(c.cr,2.0)
+                cairo_stroke(c.cr)
+            }
+        }
+        var text = item.text
+        var baseline = item.baseline
+        if g.role == ChoiceRole.Swatch {
+            restore(c)
+            if !o.checked { continue }
+            device_clip(c,g.caption.device,p)
+            text = g.caption.logical
+            text.x += m.mark_gap
+            text.w -= 2*m.mark_gap
+            baseline = g.caption_baseline
+            ink = t.sub
+            bg = t.base
+        }
+        paint_text(c,inset(text,-2),text.x,baseline,o.name,text_style(t,TypeRole.Body),
+            TextOptions { width: text.w, rtl: g.view.rtl },readable_ink(bg,ink))
+        restore(c)
+    }
+}
