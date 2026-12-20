@@ -26,7 +26,7 @@ struct Sheet {
     number: SpinFrame, form: Form, props: [4]Property, rows: [4]PropertyRow,
     body: Viewport, scroll: ScrollView, track: ControlKey,
     headings: [3]SheetLine, rules: [3]Box, error: SheetLine,
-    sample: Placement, lines: [6]SheetLine, paper: Theme, highlight: bool,
+    sample: Placement, lines: [10]SheetLine, paper: Theme, highlight: bool,
     nodes: [PAGE_CAPACITY+32]InputNode, count: i64, color_start: i64,
 }
 struct SheetLine {
@@ -90,29 +90,93 @@ fn heading(c: *const Canvas, t: *const Theme, f: *Sheet, area: Box, y: i64, inde
     return end+f.form.metrics.small_inset
 }
 
-fn sheet_sample(c: *const Canvas, t: *const Theme, f: *Sheet, area: Box, top: i64,
-                m: *const SheetModel, s: *const SheetState) -> i64 {
+// Pango's default WORD wrap at one unit returns the natural width of the
+// widest unbreakable run. The ordinary painter allows character fallback
+// only when even the full stacked row cannot hold that run.
+fn label_minimum(c: *const Canvas, t: *const Theme, rtl: bool, name: *const u8) -> i64 {
+    let layout = pango_cairo_create_layout(c.cr)
+    defer g_object_unref(layout)
+    set_text_font(layout,text_style(t,TypeRole.Body))
+    pango_layout_set_auto_dir(layout,0)
+    var direction = 0i32
+    if rtl { direction = 1 }
+    pango_context_set_base_dir(pango_layout_get_context(layout),direction)
+    pango_layout_set_width(layout,1024)
+    pango_layout_set_text(layout,name,-1)
+    var w: i32
+    var h: i32
+    pango_layout_get_pixel_size(layout,&w,&h)
+    return w as i64
+}
+
+const HIGHLIGHT = "Beyond the pines, the lake comes into view."
+const HIGHLIGHT_RTL = "تظهر البحيرة خلف آخر مجموعة من أشجار الصنوبر."
+
+// Leave enough room for the common label edge and every natural editor.
+// A reading column should hold at least a short sentence at the chosen size.
+fn form_width(c: *const Canvas, f: *const Sheet, usable: i64, style: TextStyle) -> i64 {
+    let g = f.form.metrics
+    let column = f.form.column
+    var needed = (5*column+1)/2
+    for p in f.props { needed = max_i64(needed,column+g.label_gap+p.editor_preferred) }
+    var mark = HIGHLIGHT
+    if f.body.rtl { mark = HIGHLIGHT_RTL }
+    let sentence = measure_text(c,mark,style,
+        TextOptions { rtl:f.body.rtl })
+    let room = usable-g.group_gap-2*g.page_inset-sentence.logical.w
+    if needed > 720 || room < needed || f.body.clip.h < 430 { return 0 }
+    return min_i64(room,min_i64(720,max_i64(needed,(usable-g.group_gap)/2)))
+}
+
+fn sheet_sample(c: *const Canvas, f: *Sheet, area: Box, top: i64,
+                style: TextStyle, wide: bool) -> i64 {
     var pad = f.form.metrics.page_inset
     if f.body.clip.h < 430 { pad = f.form.metrics.small_inset }
-    let inside = inset(area,pad)
-    let light = (m.scheme == 0 && m.light) || m.scheme == 2
-    if !resolve(Appearance { light:light,accent:m.accent,scale:f.body.percent,high_contrast:t.ring >= 3,
-        large_text:t.text_size >= 18 },&f.paper) { return -1 }
-    f.highlight = m.highlight
-    var style = text_style(&f.paper,TypeRole.Body)
-    let n = spin_value(sheet_number(m),&s.number)
-    if n.valid { style.size = n.number }
-    let english = ["Field notes","The trail turns east at the old stone bridge.",
-        "Beyond the pines, the lake comes into view.","A pair of swifts circles above the water.",
+    var inside = inset(area,pad)
+    let notes = ["Field notes","The trail turns east at the old stone bridge.",
+        HIGHLIGHT,"A pair of swifts circles above the water.",
         "We follow the shore until the path ends.","On the far bank a heron stands still."]
-    let arabic = ["ملاحظات الرحلة","ينعطف الدرب شرقًا عند الجسر الحجري القديم.",
+    let notes_rtl = ["ملاحظات الرحلة","ينعطف الدرب شرقًا عند الجسر الحجري القديم.",
         "تظهر البحيرة خلف أشجار الصنوبر.","يحلق طائران فوق الماء.",
         "نتبع الشاطئ حتى نهاية الدرب.","على الضفة الأخرى يقف مالك حزين."]
+    let reading = ["Field notes",
+        "At the old stone bridge, the trail turns east and climbs through the woods.",
+        HIGHLIGHT,
+        "A pair of swifts circles above the water, dipping down to catch insects.",
+        "We follow the shore until the path ends at a cluster of smooth grey rocks.",
+        "On the far bank a heron stands perfectly still, one foot just above the water.",
+        "A ripple crosses the shallows and scatters the reflections of the clouds.",
+        "For a moment the only sound is the wind in the reeds.",
+        "Then a bell rings twice from the village on the hill.",
+        "The heron opens its wings and flies low across the lake."]
+    let reading_rtl = ["ملاحظات الرحلة",
+        "عند الجسر الحجري القديم ينعطف الدرب شرقًا ويصعد بين الأشجار.",
+        HIGHLIGHT_RTL,
+        "يحوم طائران فوق الماء ويهبطان بين حين وآخر لالتقاط الحشرات.",
+        "نتبع الشاطئ حتى ينتهي الدرب عند مجموعة من الصخور الرمادية الملساء.",
+        "على الضفة الأخرى يقف مالك حزين بلا حراك وقد رفع قدمًا فوق الماء.",
+        "تمر موجة صغيرة في المياه الضحلة فتتبدد صور الغيوم المضيئة.",
+        "للحظة لا نسمع إلا حفيف القصب في الريح.",
+        "ثم يرن جرس مرتين في القرية على التل.",
+        "يفرد الطائر جناحيه ويطير فوق سطح البحيرة."]
+
+    var lines = notes[..]
+    if f.body.rtl { lines = notes_rtl[..] }
+    if wide {
+        lines = reading[..]
+        if f.body.rtl { lines = reading_rtl[..] }
+        // Center a single reading column, bounded by the longest sentence.
+        var limit = 0
+        for text in lines {
+            limit = max_i64(limit,measure_text(c,text,style,TextOptions { rtl:f.body.rtl }).logical.w)
+        }
+        let extra = max_i64(0,inside.w-limit)
+        inside.x += extra/2
+        inside.w -= extra
+    }
     var y = top+pad
     let gap = f.form.metrics.mark_gap
-    for i, sentence in english {
-        var text = sentence
-        if f.body.rtl { text = arabic[i] }
+    for i, text in lines {
         var face = style
         if i == 0 { face = text_style(&f.paper,TypeRole.Emphasis) }
         else if i == 1 { y += 3*gap }
@@ -141,7 +205,7 @@ fn sheet_document(c: *const Canvas, t: *const Theme, m: *const SheetModel, s: *S
     var pad = metrics.page_inset
     if v.clip.w < 480 { pad = metrics.small_inset }
     let available = min_i64(720,v.clip.w-2*pad)
-    let area = leading_part(v,v.clip,pad,v.clip.y+pad,available,0).logical
+    var area = leading_part(v,v.clip,pad,v.clip.y+pad,available,0).logical
     let spec = sheet_number(m)
     let width = spin_width(c,t,spec)
     let values = ["Follow desktop (Graphite)","Graphite","Silver"]
@@ -162,15 +226,38 @@ fn sheet_document(c: *const Canvas, t: *const Theme, m: *const SheetModel, s: *S
     if !measure_combo(c,t,v,m.compact,0,model,&f.combo) ||
         !measure_choices(c,t,v,m.compact,ChoiceRole.Swatch,m.accent_label,colors[..],&f.colors) ||
         !measure_choices(c,t,v,m.compact,ChoiceRole.Check,"Reading aid",check[..],&f.check) { return false }
-    f.props[0] = Property { label:m.scheme_label,value:"",label_min:68,
+    f.props[0] = Property { label:m.scheme_label,value:"",
         editor_min:min_i64(available,f.combo.preferred),editor_preferred:f.combo.preferred }
-    f.props[1] = Property { label:m.accent_label,value:"",label_min:68,
+    f.props[1] = Property { label:m.accent_label,value:"",
         editor_min:f.colors.minimum,editor_preferred:f.colors.preferred }
-    f.props[2] = Property { label:spec.name,value:"",label_min:68,editor_min:width,editor_preferred:width }
-    f.props[3] = Property { label:"",value:"",label_min:68,editor_min:f.check.minimum,editor_preferred:f.check.preferred }
+    f.props[2] = Property { label:spec.name,value:"",editor_min:width,editor_preferred:width }
+    f.props[3] = Property { label:"",value:"",editor_min:f.check.minimum,editor_preferred:f.check.preferred }
+    for &p in f.props {
+        p.label_min = min_i64(available-2*metrics.mark_gap,label_minimum(c,t,v.rtl,p.label))
+    }
+    let light = (m.scheme == 0 && m.light) || m.scheme == 2
+    if !resolve(Appearance { light:light,accent:m.accent,scale:v.percent,high_contrast:t.ring >= 3,
+        large_text:t.text_size >= 18 },&f.paper) { return false }
+    f.highlight = m.highlight
+    var style = text_style(&f.paper,TypeRole.Body)
+    let n = spin_value(spec,&s.number)
+    if n.valid { style.size = n.number }
     f.form = arrange_form(c,t,v,area,m.compact,f.props[..],f.rows[..])
     if !f.form.ok { return false }
     let g = f.form.metrics
+    let usable = v.clip.w-2*pad
+    var preview = area
+    var leading = 0
+    if usable > 720 { leading = form_width(c,f,usable,style) }
+    if leading > 0 {
+        let start = leading+g.group_gap
+        preview = leading_part(v,v.clip,pad+start,area.y,usable-start,0).logical
+        if leading != area.w {
+            area = leading_part(v,v.clip,pad,area.y,leading,0).logical
+            f.form = arrange_form(c,t,v,area,m.compact,f.props[..],f.rows[..])
+            if !f.form.ok { return false }
+        }
+    }
     var y = heading(c,t,f,area,area.y,0,"Page colors")
     for i in 0..4 {
         let r = &f.rows[i]
@@ -193,9 +280,10 @@ fn sheet_document(c: *const Canvas, t: *const Theme, m: *const SheetModel, s: *S
         }
         if i == 0 || i == 2 { y += g.form_pitch-g.field_height }
     }
-    y = heading(c,t,f,area,y+g.group_gap,2,"Preview")
-    y = sheet_sample(c,t,f,area,y,m,s)
-    if y < 0 { return false }
+    var top = y+g.group_gap
+    if leading > 0 { top = area.y }
+    top = heading(c,t,f,preview,top,2,"Preview")
+    y = max_i64(y,sheet_sample(c,f,preview,top,style,leading > 0))
     let rail = leading_part(v,v.clip,v.clip.w-g.inline_gap,v.clip.y,g.inline_gap,v.clip.h)
     f.scroll = arrange_scroll(v,rail.logical,y+pad-v.clip.y,s.offset,g.min_target,false)
     if !f.scroll.ok { return false }
