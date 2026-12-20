@@ -38,6 +38,12 @@ extern "libX11.so.6" fn XGetInputFocus(d: *void, w: *u64, revert: *i32) -> i32
 extern "libX11.so.6" fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
 extern "libX11.so.6" fn XCheckWindowEvent(d: *void, w: u64, mask: i64, event: *u64) -> i32
 extern "libX11.so.6" fn XGetTransientForHint(d: *void, w: u64, owner: *u64) -> i32
+extern "libX11.so.6" fn XGetGeometry(d: *void, w: u64, root: *u64, x: *i32, y: *i32,
+    width: *u32, height: *u32, border: *u32, depth: *u32) -> i32
+extern "libX11.so.6" fn XGrabPointer(d: *void, w: u64, owner: i32, mask: u32, pm: i32, km: i32, confine: u64, cursor: u64, time: u64) -> i32
+extern "libX11.so.6" fn XGrabKeyboard(d: *void, w: u64, owner: i32, pm: i32, km: i32, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabPointer(d: *void, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabKeyboard(d: *void, time: u64) -> i32
 
 struct Fixture {
     d: x.Display, o: *void, owner: u32, windows: [24]u32,
@@ -45,7 +51,7 @@ struct Fixture {
     views: [2]DialogView, states: [2]DialogState, t: Theme,
     percent: i64, compact: bool, last: DialogResult, requests: i64,
     choices: ChoiceGroup, child: bool, staged: bool,
-    protocols: u32, delete: u32,
+    protocols: u32, delete: u32, natural: bool,
 }
 
 fn key(token: i64, name: i64) -> ControlKey {
@@ -57,35 +63,55 @@ fn build_view(f: *Fixture, level: i64, token: i64, failure: *const u8) -> bool {
     if !image(400,320,f.t.scale,&c) { return false }
     defer finish(&c)
     var spec = DialogSpec { key:key(token,1),token:token,title:"Save changes to Panel styles?",
-        body:"Your changes will be lost if you discard them.",failure:failure }
+        body:"Cancel to keep editing.",failure:failure }
     var buttons: [3]DialogButton
     buttons[0] = DialogButton { key:key(token,2),name:"Apply",action:DialogAction.Choose }
-    buttons[1] = DialogButton { key:key(token,3),name:"Discard",action:DialogAction.Choose,reason:"Rollback unavailable" }
+    buttons[1] = DialogButton { key:key(token,3),name:"Discard",action:DialogAction.Choose,
+        reason:"You can’t discard changes while the preview is closing." }
     buttons[2] = DialogButton { key:key(token,4),name:"Cancel",action:DialogAction.Cancel }
     var count = 3
     if f.compact {
         spec.title = "Änderungen an den Fensterdekorationen speichern?"
-        spec.body = "Beim Verwerfen gehen Ihre Änderungen verloren."
+        spec.body = "Mit „Abbrechen“ können Sie weiterarbeiten."
+        buttons[1].reason = "Sie können Änderungen erst verwerfen, wenn die Vorschau geschlossen ist."
         buttons[0].name = "Änderungen übernehmen"
         buttons[1].name = "Verwerfen"
         buttons[2].name = "Abbrechen"
     }
+    var label = "Show application names"
     if level == 1 {
         spec.kind = DialogKind.Editor
         spec.title = "Edit panel labels"
         spec.body = "Choose which labels to show on this panel."
+        if f.compact {
+            spec.title = "Beschriftungen bearbeiten"
+            spec.body = "Welche Beschriftungen sollen erscheinen?"
+            label = "Anwendungsnamen anzeigen"
+        }
         buttons[0].name = "OK"
         buttons[0].action = DialogAction.Stage
         buttons[1] = buttons[2]
         count = 2
     }
-    let v = Viewport { clip:Box { w:400,h:320 },percent:f.percent }
+    var v = Viewport { clip:Box { w:400,h:320 },percent:f.percent }
+    if f.natural && f.compact { v.clip.w = 336 }
+    let items = [Choice { key:key(token,5),name:label,checked:f.child }]
+    if level == 1 {
+        if !measure_choices(&c,&f.t,v,f.compact,ChoiceRole.Check,"Labels",items[..],&f.choices) { return false }
+        spec.editor_height = f.choices.metrics.field_height
+    }
     let p = &f.views[level]
-    if !arrange_dialog(&c,&f.t,v,f.compact,spec,buttons[..count],p) { return false }
+    if f.natural {
+        if !preferred_dialog(&c,&f.t,v,f.compact,spec,buttons[..count],p) { return false }
+        v = p.strip.view
+        var last = p.lines[4].box.logical
+        if level == 1 { last = p.editor.logical }
+        if p.strip.footer.logical.y-last.y-last.h != p.strip.metrics.small_inset ||
+            v.clip.h != p.preferred_height || v.clip.h >= 320 { return false }
+    } else if !arrange_dialog(&c,&f.t,v,f.compact,spec,buttons[..count],p) { return false }
     for i in 0..count { f.nodes[2+level*3+i] = p.strip.nodes[i] }
     if level == 1 {
-        let items = [Choice { key:key(token,5),name:"Show application names",checked:f.child }]
-        if !measure_choices(&c,&f.t,v,f.compact,ChoiceRole.Check,"Labels",items[..],&f.choices) { return false }
+        f.choices.view = v
         var row = p.editor.logical
         row.h = f.choices.metrics.field_height
         let text = measure_text(&c,items[0].name,text_style(&f.t,TypeRole.Body),TextOptions {})
@@ -103,6 +129,34 @@ fn observed(f: *Fixture, id: u32) -> bool {
     return w == id as u64
 }
 
+fn geometry(f: *Fixture, id: u32, b: Box) -> bool {
+    var root: u64
+    var x0: i32
+    var y0: i32
+    var w: u32
+    var h: u32
+    var border: u32
+    var depth: u32
+    return XGetGeometry(f.o,id as u64,&root,&x0,&y0,&w,&h,&border,&depth) != 0 &&
+        root == f.d.screen.root as u64 && x0 as i64 == b.x && y0 as i64 == b.y &&
+        w as i64 == b.w && h as i64 == b.h && border == 0
+}
+
+fn grabs_free(f: *Fixture) -> bool {
+    let w = f.d.screen.root as u64
+    let a = XGrabPointer(f.o,w,0,12,1,1,0,0,0)
+    let b = XGrabKeyboard(f.o,w,0,1,1,0)
+    if a == 0 { XUngrabPointer(f.o,0) }
+    if b == 0 { XUngrabKeyboard(f.o,0) }
+    XSync(f.o,0)
+    return a == 0 && b == 0
+}
+
+fn owner_box(f: *Fixture, level: i64) -> Box {
+    if level > 0 { return f.stack.entries[level-1].placement.bounds }
+    return Box { w:900,h:700 }
+}
+
 fn show(f: *Fixture, token: i64) -> bool {
     let level = f.stack.count
     if level == 1 { f.child = f.staged }
@@ -115,8 +169,11 @@ fn show(f: *Fixture, token: i64) -> bool {
     if level > 0 { parent = f.windows[f.s.scope] }
     let measure = PopupMeasure { work:Box { w:1024,h:768 },monitor:1,topology:1,
         anchor:Box { x:80+level*70,y:50+level*50,w:40,h:32 } }
-    if !open_dialog(p,&f.stack,&f.s,f.nodes[..],1,f.s.focus,measure).opened { return false }
+    let owner = owner_box(f,level)
+    if !open_owned_dialog(p,&f.stack,&f.s,f.nodes[..],1,f.s.focus,measure,owner).opened { return false }
     let b = f.stack.entries[level].placement.bounds
+    if b.x != owner.x+(owner.w-b.w)/2 || b.y != owner.y+(owner.h-b.h)/2 ||
+        b.w != snap_edge(p.strip.view.clip.w,f.percent) || b.h != snap_edge(p.strip.view.clip.h,f.percent) { return false }
     let w = x.window(&f.d,f.d.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,0,ev.KEYBOARD|ev.POINTER,false)
     f.windows[token] = w
     let parents = [parent]
@@ -128,7 +185,7 @@ fn show(f: *Fixture, token: i64) -> bool {
     XSync(f.o,0)
     var hint: u64
     var a: win.Attributes
-    return win.attributes(&f.d,w,&a) == 0 && a.map_state == 2 && observed(f,w) &&
+    return win.attributes(&f.d,w,&a) == 0 && a.map_state == 2 && observed(f,w) && geometry(f,w,b) && grabs_free(f) &&
         XGetTransientForHint(f.o,w as u64,&hint) != 0 && hint == parent as u64 && same_key(f.s.focus,p.safe)
 }
 
@@ -142,7 +199,9 @@ fn apply(f: *Fixture, change: PopupChange) -> bool {
         if XCheckWindowEvent(f.o,id as u64,0x20000,&event) == 0 || event[0] as u32 != 18 ||
             !x.destroy(&f.d,id) { return false }
     }
-    if change.count == 0 || f.stack.owner == 0 { return true }
+    if change.count == 0 { return true }
+    if !grabs_free(f) { return false }
+    if f.stack.owner == 0 { return true }
     var id = f.owner
     if f.stack.count > 0 { id = f.windows[f.s.scope] }
     return win.set_input_focus(&f.d,id,1,0) == 0 && observed(f,id)
@@ -171,7 +230,7 @@ fn semantics(p: *const DialogView, s: *const InputState) -> bool {
         let child = at.access_find_key(&b,a.key)
         if child == null || child.parent != root || child.native.device.x != a.bounds.x ||
             child.native.state.focused != same_key(s.focus,a.key) ||
-            child.native.state.enabled != (a.reason == null) { return false }
+            child.native.state.enabled != (a.reason == null) || child.native.reason != p.lines[i+3].text { return false }
     }
     return root.count == info.count
 }
@@ -208,7 +267,38 @@ fn capture(f: *Fixture, path: *const u8) -> bool {
     }
     let surface = cairo_image_surface_create_for_data(header.data,1,header.w,header.h,header.stride)
     defer cairo_surface_destroy(surface)
-    return cairo_surface_write_to_png(surface,path) == 0
+    if !f.natural { return cairo_surface_write_to_png(surface,path) == 0 }
+    var name: [128]u8
+    let prefix = "/output/natural-"
+    let n = str_len(path)
+    if n < 9 || n+8 >= 128 { return false }
+    for i in 0..16 { name[i] = prefix[i] }
+    for i in 8..n { name[i+8] = path[i] }
+    name[n+8] = 0
+    return cairo_surface_write_to_png(surface,&name) == 0
+}
+
+fn resize_active(f: *Fixture, failure: *const u8) -> bool {
+    let level = f.stack.count-1
+    let token = f.s.scope
+    let id = f.windows[token]
+    let old = f.stack.entries[level].placement.bounds
+    var next = f.stack
+    let p = &f.views[level]
+    if !build_view(f,level,token,failure) || !reflow_dialog(p,&next,&f.s,1,owner_box(f,level)) { return false }
+    let b = next.entries[level].placement.bounds
+    if f.natural && ((failure != null && (b.h <= old.h || b.y >= old.y)) ||
+        (failure == null && (b.h >= old.h || b.y <= old.y))) { return false }
+    if win.configure(&f.d,id,15,win.Changes { x:b.x as i16,y:b.y as i16,
+        width:b.w as u16,height:b.h as u16 }) != 0 { return false }
+    f.stack = next
+    refresh_dialog(p,&f.states[level],&f.stack,&f.s,f.nodes[..])
+    var event: [24]u64
+    XSync(f.o,0)
+    if f.natural && (XCheckWindowEvent(f.o,id as u64,0x20000,&event) == 0 ||
+        event[0] as u32 != 22) { return false }
+    return geometry(f,id,b) && observed(f,id) &&
+        same_key(p.safe,key(token,4)) && input_target(&f.s,f.nodes[..],p.safe) >= 0
 }
 
 fn inject(f: *Fixture, sym: u32, down: i32, px: i64, py: i64) -> bool {
@@ -323,6 +413,49 @@ fn boundaries(f: *Fixture) -> bool {
     var stack = PopupStack { owner:1,generation:1 }
     var s = InputState { focus:key(0,1) }
     var nodes = [f.nodes[0],p.strip.nodes[0],p.strip.nodes[1]]
+    var probe = stack
+    var input = s
+    var center = PopupMeasure { work:Box { w:800,h:600 },monitor:1,topology:1,
+        anchor:Box { x:380,y:284,w:40,h:32 } }
+    test_expect(open_dialog(&p,&probe,&input,nodes[..],1,input.focus,center).opened &&
+        probe.entries[0].placement.bounds.x == 200 && probe.entries[0].placement.bounds.y == 140,
+        "400x320 modal overlaps centered trigger when only 284 pixels fit on either side")
+    test_expect(probe.entries[0].request.measure.anchor.y == 284 &&
+        same_key(probe.entries[0].request.anchor,s.focus) &&
+        !reflow_dialog(&p,&probe,&input,2,center.anchor),"preserve trigger and reject stale owner")
+    probe = stack
+    input = s
+    center.work = Box { x:-900,y:-650,w:800,h:600 }
+    center.anchor = Box { x:-170,y:-630,w:40,h:32 }
+    let edge = Box { x:-250,y:-680,w:160,h:140 }
+    test_expect(open_owned_dialog(&p,&probe,&input,nodes[..],1,input.focus,center,edge).opened &&
+        probe.entries[0].placement.bounds.x == -500 && probe.entries[0].placement.bounds.y == -650,
+        "clamp owner near upper right edge of negative work area")
+    probe = stack
+    input = s
+    center.work.h = 319
+    test_expect(!open_dialog(&p,&probe,&input,nodes[..],1,input.focus,center).opened &&
+        probe.count == 0 && probe.last_token == 0 && same_key(input.focus,s.focus),
+        "one pixel too short leaves owner and token untouched")
+    center.work.h = 600
+    center.work.w = 399
+    test_expect(!open_dialog(&p,&probe,&input,nodes[..],1,input.focus,center).opened &&
+        probe.count == 0 && input.scope == 0,"one pixel too narrow")
+    var measured: DialogView
+    test_expect(preferred_dialog(&c,&f.t,v,false,spec,buttons[..],&measured) &&
+        measured.bounds.h < 160 && measured.strip.footer.logical.y ==
+        measured.lines[1].box.logical.y+measured.lines[1].box.logical.h+measured.strip.metrics.small_inset,
+        "two lines leave only the normal inset above the command strip")
+    var editor = spec
+    editor.kind = DialogKind.Editor
+    editor.editor_height = 84
+    buttons[0].action = DialogAction.Stage
+    test_expect(preferred_dialog(&c,&f.t,v,false,editor,buttons[..],&measured) &&
+        measured.editor.logical.h == 84,"reserve measured multirow editor")
+    v.clip.h = measured.preferred_height-1
+    test_expect(!preferred_dialog(&c,&f.t,v,false,editor,buttons[..],&measured),
+        "reject clipped editor without squeezing Cancel")
+    buttons[0].action = DialogAction.Choose
     let m = PopupMeasure { work:Box { w:800,h:600 },monitor:1,topology:1,anchor:Box { w:50,h:20 } }
     if !open_dialog(&p,&stack,&s,nodes[..],1,s.focus,m).opened { return false }
     var d: DialogState
@@ -360,12 +493,12 @@ fn exercise(f: *Fixture) -> bool {
     let draft = 17
     test_expect(q.action == DialogAction.Choose && press(f,0xff0d) && f.requests == 1,"one outstanding decision")
     let failed = finish_dialog(p,d,&f.stack,&f.s,f.nodes[..],q,false)
-    if !build_view(f,0,2,"Couldn’t save changes. Check the folder permissions and try again.") ||
+    if !resize_active(f,"Couldn’t save changes. Check the folder permissions and try again.") ||
         !capture(f,"/output/failure.png") { return false }
     test_expect(failed.change.count == 0 && draft == 17 && same_key(f.s.focus,q.target) &&
         press(f,0xff0d) && f.requests == 2 && !current_dialog(p,d,&f.stack,&f.s,f.nodes[..],q),
         "retry from retained focus, reject obsolete reply")
-    if !build_view(f,0,2,null) || !capture(f,"/output/retry.png") { return false }
+    if !resize_active(f,null) || !capture(f,"/output/retry.png") { return false }
     let done = finish_dialog(p,d,&f.stack,&f.s,f.nodes[..],f.last.request,true)
     test_expect(done.action == DialogAction.Choose && apply(f,done.change) && f.stack.count == 0,"ack closes")
     f.percent = 125
@@ -377,6 +510,13 @@ fn exercise(f: *Fixture) -> bool {
     if !show(f,5) || f.child || !inject(f,0xffe1,1,0,0) || !press(f,0xff09) ||
         !inject(f,0xffe1,0,0,0) || !same_key(f.s.focus,key(5,2)) ||
         !press(f,0xff09) || !press(f,0xff09) || !press(f,0x20) || !press(f,0xff09) || !press(f,0xff0d) { return false }
+    let first = f.last.request
+    let rejected = finish_dialog(&f.views[1],&f.states[1],&f.stack,&f.s,f.nodes[..],first,false)
+    test_expect(first.action == DialogAction.Stage && rejected.change.count == 0 && !f.staged &&
+        resize_active(f,"The panel is busy. Try again.") && f.child && f.choices.items[0].model.checked &&
+        capture(f,"/output/editor-failure.png") && press(f,0xff09) && same_key(f.s.focus,key(5,4)) &&
+        press(f,0xff09) && press(f,0xff09) && press(f,0xff0d) && f.last.request.serial > first.serial &&
+        resize_active(f,null) && f.child,"editor retains draft and reachable Cancel through failure and retry")
     let stage = finish_dialog(&f.views[1],&f.states[1],&f.stack,&f.s,f.nodes[..],f.last.request,true)
     if stage.action == DialogAction.Stage { f.staged = f.child }
     test_expect(f.staged && draft == 17 && apply(f,stage.change) && f.stack.count == 1 && observed(f,f.windows[3]),
@@ -404,8 +544,9 @@ fn exercise(f: *Fixture) -> bool {
         apply(f,gone) && !valid_key(f.s.focus) && f.stack.count == 0
 }
 
-fn live() -> bool {
+fn live(natural: bool) -> bool {
     var f: Fixture
+    f.natural = natural
     if !x.connect(null,&f.d) { return false }
     defer x.disconnect(&f.d)
     f.o = XOpenDisplay(null)
@@ -425,6 +566,7 @@ fn live() -> bool {
 
 fn main() -> i64 {
     if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
-    test_expect(live(),"private transient dialog gallery")
+    test_expect(live(false),"private transient dialog gallery")
+    test_expect(live(true),"natural transient dialog gallery")
     return test_finish()
 }

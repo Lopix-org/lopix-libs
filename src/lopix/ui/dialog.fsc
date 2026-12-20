@@ -14,10 +14,12 @@ struct DialogButton { key: ControlKey, name: *const u8, reason: *const u8, actio
 struct DialogSpec {
     key: ControlKey, token: i64, kind: DialogKind,
     title: *const u8, body: *const u8, failure: *const u8,
+    editor_height: i64,
 }
 struct DialogText { box: Placement, baseline: i64, style: TextStyle, text: *const u8 }
 struct DialogView {
-    spec: DialogSpec, bounds: Box, editor: Placement, lines: [3]DialogText,
+    spec: DialogSpec, bounds: Box, editor: Placement, preferred_height: i64,
+    lines: [COMMAND_LIMIT+3]DialogText,
     strip: CommandView, actions: [COMMAND_LIMIT]DialogAction, safe: ControlKey,
 }
 struct DialogInfo {
@@ -62,9 +64,14 @@ fn arrange_dialog(c: *const Canvas, t: *const Theme, v: Viewport, compact: bool,
     if v.clip.w < 480 { pad = m.small_inset }
     var y = pad
     let width = v.clip.w-2*pad
-    var bottom = p.strip.content.logical.h-pad
-    let names = [spec.title,spec.body,spec.failure]
-    for i, name in names {
+    let bottom = p.strip.content.logical.h-pad
+    if !extent_ok(spec.editor_height) || width <= 0 { return false }
+    // Keep failure at index 2 and associate each reason with its command.
+    for i in 0..buttons.len+3 {
+        var name = spec.title
+        if i == 1 { name = spec.body }
+        if i == 2 { name = spec.failure }
+        if i >= 3 { name = buttons[i-3].reason }
         if name == null { continue }
         var role = TypeRole.Body
         if i == 0 { role = TypeRole.Module }
@@ -72,18 +79,30 @@ fn arrange_dialog(c: *const Canvas, t: *const Theme, v: Viewport, compact: bool,
         let r = measure_text(c,name,style,TextOptions { width:width,wrap:true,rtl:v.rtl })
         let h = ascent_of(r)+descent_of(r)
         if r.lines < 1 || h <= 0 || h > bottom-y { return false }
-        var top = y
-        if i == 2 { top = bottom-h; bottom = top-m.inline_gap }
-        else { y += h+m.inline_gap }
-        let b = Box { x:pad,y:top,w:width,h:h }
-        p.lines[i] = DialogText { box:place_box(v,b),baseline:top+ascent_of(r),style:style,text:name }
+        let b = Box { x:pad,y:y,w:width,h:h }
+        p.lines[i] = DialogText { box:place_box(v,b),baseline:y+ascent_of(r),style:style,text:name }
+        y += h+m.inline_gap
     }
     if spec.kind == DialogKind.Editor {
-        if bottom-y < m.field_height { return false }
+        var height = m.field_height
+        if spec.editor_height > height { height = spec.editor_height }
+        if bottom-y < height { return false }
         p.editor = place_box(v,Box { x:pad,y:y,w:width,h:bottom-y })
+        y += height+m.inline_gap
     }
+    p.preferred_height = y-m.inline_gap+pad+p.strip.footer.logical.h
     *out = p
     return true
+}
+
+// The supplied height is a ceiling. Rebuild snapped edges and hit targets
+// at the measured height, including any second row in the shared strip.
+fn preferred_dialog(c: *const Canvas, t: *const Theme, limit: Viewport, compact: bool,
+                    spec: DialogSpec, buttons: []const DialogButton, out: *DialogView) -> bool {
+    if !arrange_dialog(c,t,limit,compact,spec,buttons,out) { return false }
+    var v = limit
+    v.clip.h = out.preferred_height
+    return arrange_dialog(c,t,v,compact,spec,buttons,out)
 }
 
 fn paint_dialog(c: *const Canvas, t: *const Theme, p: *const DialogView, s: *const InputState) {
@@ -111,18 +130,50 @@ struct DialogResult { change: PopupChange, action: DialogAction, request: Dialog
 
 fn open_dialog(p: *const DialogView, stack: *PopupStack, s: *InputState, nodes: []const InputNode,
                generation: i64, anchor: ControlKey, measure: PopupMeasure) -> PopupChange {
+    var owner = measure.anchor
+    if stack.count > 0 { owner = stack.entries[stack.count-1].placement.bounds }
+    return open_owned_dialog(p,stack,s,nodes,generation,anchor,measure,owner)
+}
+
+fn dialog_placement(m: PopupMeasure, owner: Box) -> PopupPlacement {
+    let w = m.work
+    if !layout_box(owner) || !place_popup(m).ok || m.width > w.w || m.height > w.h { return PopupPlacement {} }
+    let x = layout_clamp(owner.x+(owner.w-m.width)/2,w.x,w.x+w.w-m.width)
+    let y = layout_clamp(owner.y+(owner.h-m.height)/2,w.y,w.y+w.h-m.height)
+    return PopupPlacement { ok:true,bounds:Box { x:x,y:y,w:m.width,h:m.height } }
+}
+
+fn open_owned_dialog(p: *const DialogView, stack: *PopupStack, s: *InputState, nodes: []const InputNode,
+                     generation: i64, anchor: ControlKey, measure: PopupMeasure, owner: Box) -> PopupChange {
     var m = measure
     m.width = p.bounds.w
     m.height = p.bounds.h
-    let placement = place_popup(m)
-    if !placement.ok || placement.scroll_x || placement.scroll_y { return PopupChange {} }
+    let placement = dialog_placement(m,owner)
+    if !placement.ok { return PopupChange {} }
     for n in p.strip.nodes[..p.strip.count] {
         let i = input_index(nodes,n.key)
         if i < 0 || nodes[i].scope != p.spec.token || nodes[i].disabled != n.disabled ||
             nodes[i].hidden || nodes[i].skip_tab || nodes[i].repeat || !nodes[i].enter || !nodes[i].space { return PopupChange {} }
     }
-    return open_popup(stack,s,nodes,generation,PopupRequest { token:p.spec.token,policy:PopupPolicy.Modal,
+    let change = open_popup(stack,s,nodes,generation,PopupRequest { token:p.spec.token,policy:PopupPolicy.Modal,
         anchor:anchor,initial:p.safe,measure:m })
+    if change.opened { stack.entries[stack.count-1].placement = placement }
+    return change
+}
+
+// Prepare on a copy of the stack. Publish only after native configure succeeds.
+fn reflow_dialog(p: *const DialogView, stack: *PopupStack, s: *const InputState,
+                 generation: i64, owner: Box) -> bool {
+    if generation <= 0 || generation != stack.generation || !dialog_top(p,stack,s) { return false }
+    let entry = &stack.entries[stack.count-1]
+    var m = entry.request.measure
+    m.width = p.bounds.w
+    m.height = p.bounds.h
+    let placement = dialog_placement(m,owner)
+    if !placement.ok { return false }
+    entry.request.measure = m
+    entry.placement = placement
+    return true
 }
 
 fn dialog_top(p: *const DialogView, stack: *const PopupStack, s: *const InputState) -> bool {
