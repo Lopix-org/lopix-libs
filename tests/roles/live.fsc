@@ -1,0 +1,133 @@
+import std.env
+import std.testing
+import lopix.theme.index
+import lopix.theme.roles
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+
+// Separate observer connection, independent of Cairo and XCB.
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(image: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(image: *void) -> i32
+
+fn box(x: i64, y: i64, w: i64, h: i64) -> Box {
+    return Box { x:x, y:y, w:w, h:h }
+}
+
+fn paint(c: *const Canvas, t: *const Theme, x: i64, y: i64, title: *const u8, light: bool, hc: bool) {
+    fill(c,box(x,y,480,256),0,t.base)
+    label(c,box(x+20,y+8,440,32),title,t.font,17,600,t.ink)
+    fill(c,box(x+20,y+44,440,1),0,t.separator)
+    let names = ["Amber","Coral","Orchid","Iris","Sky","Lagoon","Leaf"]
+    for key in 0..7 {
+        var sw: Theme
+        if !resolve(Appearance { scale:100, light:light, high_contrast:hc, accent:key },&sw) { return }
+        let left = x+20+key*64
+        let b = box(left,y+58,48,34)
+        let stroke = boundary(sw.action,t.base,sw.focus)
+        fill(c,b,3,stroke.outer)
+        fill(c,inset(b,1),2,stroke.inner)
+        fill(c,inset(b,2),1,sw.action)
+        // Every sample demonstrates a selected swatch for that accent.
+        color(c,indicator_ink(sw.action,sw.focus))
+        cairo_set_line_width(c.cr,3.0)
+        cairo_move_to(c.cr,(left+15) as f64,(y+75) as f64)
+        cairo_line_to(c.cr,(left+22) as f64,(y+81) as f64)
+        cairo_line_to(c.cr,(left+33) as f64,(y+68) as f64)
+        cairo_stroke(c.cr)
+        label(c,box(left,y+94,62,22),names[key],t.font,13,400,t.sub)
+    }
+    let row = box(x+20,y+128,212,34)
+    fill(c,row,0,t.focus)
+    fill(c,inset(row,t.ring),0,t.selection)
+    fill(c,box(x+27,y+135,3,20),0,indicator_ink(t.selection,t.action))
+    label(c,box(x+40,y+128,180,34),"Selected · focused",t.font,14,600,t.on_selection)
+    fill(c,box(x+248,y+128,212,34),0,t.inactive_selection)
+    fill(c,box(x+255,y+135,3,20),0,t.ink)
+    label(c,box(x+268,y+128,180,34),"Inactive selection",t.font,14,400,t.ink)
+    let field = box(x+20,y+174,212,30)
+    fill(c,field,2,t.field_edge)
+    fill(c,inset(field,1),1,t.deep)
+    label(c,box(x+30,y+174,184,30),"Field value",t.font,14,400,t.ink)
+    label(c,box(x+248,y+174,212,30),"Unavailable",t.font,14,400,t.disabled_ink)
+    label(c,box(x+20,y+212,134,30),"Error",t.font,14,600,t.error)
+    label(c,box(x+170,y+212,134,30),"Warning",t.font,14,600,t.warning)
+    label(c,box(x+320,y+212,134,30),"Success",t.font,14,600,t.success)
+}
+
+fn pixel(im: *void, x: i64, y: i64) -> u32 {
+    return XGetPixel(im,x as i32,y as i32) as u32
+}
+
+fn observe(id: u32) -> bool {
+    let d = XOpenDisplay(null)
+    if d == null { return false }
+    defer XCloseDisplay(d)
+    let im = XGetImage(d,id as u64,0,0,960,512,0xffffffff,2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    for i in 0..4 {
+        let x = i%2*480; let y = i/2*256
+        for key in 0..7 {
+            var t: Theme
+            if !resolve(Appearance { scale:100, light:i%2==1, high_contrast:i>=2, accent:key },&t) { return false }
+            let left = x+20+key*64
+            let stroke = boundary(t.action,t.base,t.focus)
+            test_expect(pixel(im,left,y+75)==stroke.outer && pixel(im,left+1,y+75)==stroke.inner &&
+                pixel(im,left+2,y+75)==t.action,"swatch outline and fill")
+            test_expect(pixel(im,left+22,y+80)==indicator_ink(t.action,t.focus),"check")
+            if key == 0 {
+                test_expect(pixel(im,x+100,y+128)==t.focus && pixel(im,x+100,y+128+t.ring)==t.selection &&
+                    pixel(im,x+28,y+145)==indicator_ink(t.selection,t.action),"focus, selection and marker")
+                test_expect(pixel(im,x+250,y+145)==t.inactive_selection,"inactive selection")
+                test_expect(pixel(im,x+20,y+190)==t.field_edge && pixel(im,x+21,y+190)==t.deep,"field edge")
+                test_expect(pixel(im,x+20,y+44)==t.separator,"separator")
+                let inks = [t.error,t.warning,t.success]
+                for k in 0..3 {
+                    var count: i64
+                    for line in 216..240 {
+                        for col in 20..130 {
+                            if pixel(im,x+col+k*150,y+line)==inks[k] { count += 1 }
+                        }
+                    }
+                    test_expect(count>5,"status glyph ink")
+                }
+            }
+        }
+    }
+    return true
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("XAUTHORITY") || !env_has("DISPLAY") { return 1 }
+    var d: x.Display
+    if !x.connect(null,&d) { return 2 }
+    defer x.disconnect(&d)
+    let id = x.window(&d,d.screen.root,0,0,960,512,d.screen.black,ev.EXPOSURE,false)
+    if id == 0 { return 3 }
+    defer x.destroy(&d,id)
+    if !x.map_window(&d,id) { return 4 }
+    var event: ev.Event
+    loop {
+        if ev.next(&d,true,&event) != 1 || event.kind == 0 { return 5 }
+        if event.kind == 12 && event.window == id { break }
+    }
+    var c: Canvas
+    if !target(&d,id,960,512,1.0,&c) { return 6 }
+    defer finish(&c)
+    let titles = ["Graphite","Silver","Graphite · high contrast","Silver · high contrast"]
+    for i in 0..4 {
+        var t: Theme
+        if !resolve(Appearance { scale:100, light:i%2==1, high_contrast:i>=2 },&t) { return 7 }
+        paint(&c,&t,i%2*480,i/2*256,titles[i],i%2==1,i>=2)
+    }
+    if !present(&d,&c) || prop.atom(&d,"WM_NAME"[..]) == 0 || !observe(id) { return 8 }
+    if cairo_surface_write_to_png(c.surface,"/output/roles.png") != 0 { return 9 }
+    return test_finish()
+}

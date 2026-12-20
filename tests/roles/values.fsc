@@ -1,0 +1,102 @@
+import lopix.theme.index
+import lopix.theme.roles
+import lopix.theme.layers
+import std.testing
+
+// Independent sRGB oracle. Solve y^5 = x^12 by bisection instead of pow.
+fn channel(n: u32) -> f64 {
+    if n <= 10 { return n as f64 / 3294.6 }
+    let x = (n as f64 + 14.025) / 269.025
+    let cube = x*x*x
+    let target = cube*cube*cube*cube
+    var lo = 0.0; var hi = 1.0
+    for i in 0..52 {
+        let mid = (lo+hi)/2.0
+        if mid*mid*mid*mid*mid < target { lo = mid } else { hi = mid }
+    }
+    return hi
+}
+
+fn brightness(c: u32) -> f64 {
+    return 500.0 + channel(c/65536)*2126.0 + channel(c/256%256)*7152.0 + channel(c%256)*722.0
+}
+
+fn check(a: u32, b: u32, floor: f64, name: *const u8) {
+    let x = brightness(a); let y = brightness(b)
+    test_expect(x >= floor*y || y >= floor*x, name)
+}
+
+fn edge(a: u32, b: u32, preferred: u32) {
+    let pair = boundary(a,b,preferred)
+    check(pair.inner,a,3.0,"inside edge")
+    check(pair.outer,b,3.0,"outside edge")
+    if pair.inner != pair.outer { check(pair.inner,pair.outer,3.0,"stroke separation") }
+}
+
+fn palette(t: *const Theme, hc: bool) {
+    let surfaces = [t.base,t.face,t.deep,t.control,t.hover,t.selection,t.inactive_selection]
+    for bg in surfaces {
+        check(t.ink,bg,4.5,"primary")
+        check(readable_ink(bg,t.sub),bg,4.5,"secondary")
+        check(t.disabled_ink,bg,4.5,"disabled")
+        check(t.error,bg,4.5,"error")
+        check(t.warning,bg,4.5,"warning")
+        check(t.success,bg,4.5,"success")
+        check(t.field_edge,bg,3.0,"field edge")
+        check(indicator_ink(bg,t.action),bg,3.0,"selection marker")
+        edge(bg,t.base,t.focus)
+    }
+    check(t.on_selection,t.selection,4.5,"selection text")
+    check(t.focus,t.selection,3.0,"focus inside selected row")
+    check(t.focus,t.base,3.0,"focus outside selected row")
+    check(t.on_action,t.action,4.5,"action text")
+    check(indicator_ink(t.action,t.focus),t.action,3.0,"swatch check")
+    edge(t.action,t.face,t.focus)
+    test_expect(t.selection == tint(t.face,t.action,38) && t.inactive_selection != t.selection,"selection recipe")
+    if hc {
+        test_expect(t.field_edge == t.ink && t.separator == t.ink && t.focus == t.ink &&
+            t.ring == 3 && t.inactive_selection == t.control,"explicit contrast roles")
+        test_expect(t.shadow_alpha == 0 && t.scrim_alpha == 0,"no decorative overlay")
+    } else {
+        test_expect(t.shadow_alpha > 0 && t.scrim_alpha > 0 &&
+            t.separator == t.frame && t.separator != t.field_edge,"normal decoration")
+    }
+}
+
+fn main() -> i64 {
+    for mode in 0..8 {
+        let hc = (mode & 1) != 0
+        let light = (mode & 2) != 0
+        for key in 0..7 {
+            let a = Appearance { scale: 100, light: light, compact: mode >= 4, high_contrast: hc, accent: key }
+            var t: Theme
+            test_expect(resolve(a,&t),"resolve")
+            palette(&t,hc)
+            let layers = ThemeLayers { chrome: Scheme.Light, panel: Scheme.Dark,
+                density: PanelDensity.Compact, override_accent: true, accent: (key+1)%7 }
+            var r: ResolvedTheme
+            test_expect(resolve_layers(a,layers,&r),"layers")
+            test_expect(r.chrome.base == 0xf4f5f7 && r.panel.base == 0x222326 &&
+                r.content.base == t.base && r.panel.panel_height == 36 &&
+                r.chrome.action == LIGHT_ACTIONS[layers.accent] && r.panel.action == DARK_ACTIONS[layers.accent],"mixed palette")
+            palette(&r.chrome,hc); palette(&r.panel,hc); palette(&r.content,hc)
+            edge(r.panel.selection,r.chrome.base,r.panel.focus)
+        }
+    }
+    let custom = [0u32,0xffffff,0x757575,0x767676,0x777777,0x949494,0x959595,0x00ff00,0x123abc,0xff00aa]
+    for a in custom {
+        for b in custom {
+            for opacity in 0..256 by 17 {
+                let bg = tint(a,b,opacity as u32)
+                check(readable_ink(bg,b),bg,4.5,"custom text")
+                check(indicator_ink(bg,b),bg,3.0,"custom mark")
+                edge(bg,a,b)
+            }
+        }
+    }
+    test_expect(readable_ink(0xffffff,0x767676) == 0x767676 && readable_ink(0xffffff,0x777777) == 0,"text threshold")
+    test_expect(indicator_ink(0xffffff,0x949494) == 0x949494 && indicator_ink(0xffffff,0x959595) == 0,"mark threshold")
+    let split = boundary(0,0xffffff,0)
+    test_expect(split.inner == 0xffffff && split.outer == 0,"split focus fallback")
+    return test_finish()
+}
