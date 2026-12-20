@@ -1,0 +1,610 @@
+import std.env
+import std.testing
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.layout
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+import lopix.x11.windows as win
+import lopix.ui.state
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8, format: i32, w: i32, h: i32, stride: i32) -> *void
+struct ImageHeader {
+    w: i32, h: i32, offset: i32, format: i32, data: *u8, order: i32, unit: i32,
+    bit_order: i32, pad: i32, depth: i32, stride: i32, bits: i32,
+}
+import std.mem
+import lopix.ui.dialog
+import lopix.ui.commands
+import lopix.ui.popup
+import lopix.x11.properties as prop
+import lopix.access.bridge as at
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libX11.so.6" fn XGetInputFocus(d: *void, w: *u64, revert: *i32) -> i32
+extern "libX11.so.6" fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XCheckWindowEvent(d: *void, w: u64, mask: i64, event: *u64) -> i32
+extern "libX11.so.6" fn XGetTransientForHint(d: *void, w: u64, owner: *u64) -> i32
+extern "libX11.so.6" fn XGetGeometry(d: *void, w: u64, root: *u64, x: *i32, y: *i32,
+    width: *u32, height: *u32, border: *u32, depth: *u32) -> i32
+extern "libX11.so.6" fn XGrabPointer(d: *void, w: u64, owner: i32, mask: u32, pm: i32, km: i32, confine: u64, cursor: u64, time: u64) -> i32
+extern "libX11.so.6" fn XGrabKeyboard(d: *void, w: u64, owner: i32, pm: i32, km: i32, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabPointer(d: *void, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabKeyboard(d: *void, time: u64) -> i32
+
+fn key(token: i64, name: i64) -> ControlKey {
+    return ControlKey { surface:1,page:1,object:token+1,generation:1,name:name }
+}
+
+fn observed(f: *Fixture, id: u32) -> bool {
+    var w: u64
+    var revert: i32
+    XGetInputFocus(f.o,&w,&revert)
+    return w == id as u64
+}
+
+fn geometry(f: *Fixture, id: u32, b: Box) -> bool {
+    var root: u64
+    var x0: i32
+    var y0: i32
+    var w: u32
+    var h: u32
+    var border: u32
+    var depth: u32
+    return XGetGeometry(f.o,id as u64,&root,&x0,&y0,&w,&h,&border,&depth) != 0 &&
+        root == f.d.screen.root as u64 && x0 as i64 == b.x && y0 as i64 == b.y &&
+        w as i64 == b.w && h as i64 == b.h && border == 0
+}
+
+fn grabs_free(f: *Fixture) -> bool {
+    let w = f.d.screen.root as u64
+    let a = XGrabPointer(f.o,w,0,12,1,1,0,0,0)
+    let b = XGrabKeyboard(f.o,w,0,1,1,0)
+    if a == 0 { XUngrabPointer(f.o,0) }
+    if b == 0 { XUngrabKeyboard(f.o,0) }
+    XSync(f.o,0)
+    return a == 0 && b == 0
+}
+
+fn semantic_request(ctx: *void, k: ControlKey, r: at.Request) -> bool { return false }
+import lopix.ui.combo
+import lopix.ui.collection
+import lopix.ui.control
+import lopix.ui.menu
+import lopix.ui.scroll
+import lopix.x11.grabs
+import lopix.draw.icons as icons
+import lopix.theme.roles
+
+struct Fixture {
+    keys: kb.Keyboard,
+    d: x.Display, o: *void, owner: u32, outside: u32, windows: [32]u32,
+    g: ActiveGrabs, p: PopupStack, s: InputState, nodes: [48]InputNode, count: i64,
+    dialog: DialogView, state: DialogState, menus: [2]MenuView, field: ComboField,
+    v: ComboList, items: [16]CollectionItem, rows: [16]CollectionRow, order: [16]i64,
+    t: Theme, view: Viewport, monitor: PopupMeasure, compact: bool, light: bool, serial: i64,
+    commits: i64, revision: i64, failed: i64, claim: bool, commands: i64, menu_hits: i64,
+}
+
+fn origin(f: *Fixture) -> Box { return f.p.entries[0].placement.bounds }
+fn offset(b: Box, parent: Box) -> Box {
+    var result = b
+    if b.h > 0 { result.x += parent.x; result.y += parent.y }
+    return result
+}
+fn row(f: *Fixture, i: i64) -> Box { return offset(collection_place(&f.v.list,i).device,f.v.bounds) }
+
+fn apply(f: *Fixture, change: PopupChange) -> bool {
+    for i in 0..change.count {
+        let token = change.closed[i]
+        let id = f.windows[token]
+        var a: win.Attributes
+        if win.unmap(&f.d,id) != 0 || win.attributes(&f.d,id,&a) != 0 || a.map_state != 0 ||
+            !x.destroy(&f.d,id) { return false }
+        f.windows[token] = 0
+        if token == 2 && f.p.owner != 0 && win.set_input_focus(&f.d,f.owner,1,0) != 0 { return false }
+    }
+    if change.release_keyboard && !release_keyboard(&f.d,&f.g) { return false }
+    if change.release && !release_grabs(&f.d,&f.g) { return false }
+    if f.p.count == 1 { f.count = 4 }
+    if f.p.count == 0 { f.count = 1 }
+    if f.p.count == 2 && f.p.family == f.menus[0].request.token { f.count = 4+f.menus[0].node_count }
+    return true
+}
+
+fn mount(f: *Fixture, request: PopupRequest) -> bool {
+    let nodes = f.nodes[..f.count]
+    let change = open_popup(&f.p,&f.s,nodes,1,request)
+    if !change.opened || change.acquire != (f.p.count == 2) { return false }
+    let b = f.p.entries[f.p.count-1].placement.bounds
+    let id = x.window(&f.d,f.d.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,0,0,true)
+    f.windows[request.token] = id
+    var a: win.Attributes
+    if id == 0 || !x.map_window(&f.d,id) || win.attributes(&f.d,id,&a) != 0 ||
+        a.map_state != 2 || !geometry(f,id,b) { return false }
+    if change.acquire {
+        let ok = acquire_grabs(&f.d,&f.g,f.windows[2],0)
+        if !ok { f.failed += 1 }
+        if !apply(f,popup_acquired(&f.p,&f.s,nodes,request.token,ok)) { return false }
+    }
+    return observed(f,f.windows[2])
+}
+
+fn field(f: *Fixture, c: *const Canvas) -> bool {
+    var model = ComboModel { key:key(2,5),name:"Color scheme",revision:f.revision,items:f.items[..] }
+    if f.view.rtl { model.name = "نظام الألوان" }
+    if f.view.percent == 125 && !f.compact { model.reason = "Managed by your administrator." }
+    if !measure_combo(c,&f.t,f.view,f.compact,2,model,&f.field) { return false }
+    f.nodes[1] = f.field.node
+    return true
+}
+
+fn editor(f: *Fixture) -> bool {
+    var c: Canvas
+    if !image(400,320,f.t.scale,&c) { return false }
+    defer finish(&c)
+    f.revision = 1
+    let labels = ["Follow desktop, Graphite","Graphite","Silver","Custom","Amber","Coral","Orchid","Iris",
+        "Sky","Lagoon","Leaf","Slate","Sand","Ocean","Rose","Winter"]
+    for i, label in labels {
+        f.items[i] = CollectionItem { key:key(3,i+1),name:label,checked:i == 0,icon:icons.Icon.Palette }
+    }
+    f.items[0].icon = icons.Icon.Display
+    f.items[3].reason = "No custom scheme installed"
+    var spec = DialogSpec { key:key(2,1),token:2,title:"Panel styles",body:"Color scheme",kind:DialogKind.Editor }
+    var buttons = [DialogButton { key:key(2,2),name:"OK",action:DialogAction.Stage },
+        DialogButton { key:key(2,3),name:"Cancel",action:DialogAction.Cancel }]
+    if f.view.rtl {
+        spec.title = "نمط اللوحة"
+        spec.body = "نظام الألوان"
+        f.items[0].name = "اتبع نظام ألوان سطح المكتب، غرافيت"
+        f.items[1].name = "غرافيت"
+        f.items[2].name = "فضي"
+        f.items[3].name = "مخصص"
+        f.items[3].reason = "لا توجد ألوان مخصصة"
+        buttons[0].name = "موافق"
+        buttons[1].name = "إلغاء"
+    }
+    if !field(f,&c) { return false }
+    spec.failure = f.field.model.reason
+    spec.editor_height = f.field.metrics.field_height
+    if !preferred_dialog(&c,&f.t,f.view,f.compact,spec,buttons[..],&f.dialog) ||
+        !arrange_combo(&f.field,f.dialog.strip.view,f.dialog.editor.logical) { return false }
+    f.nodes[0] = InputNode { key:key(0,1) }
+    f.nodes[2] = f.dialog.strip.nodes[0]
+    f.nodes[3] = f.dialog.strip.nodes[1]
+    f.count = 4
+    let nodes = f.nodes[..4]
+    if !focus_input(&f.s,nodes,f.nodes[0].key) ||
+        !open_owned_dialog(&f.dialog,&f.p,&f.s,nodes,1,f.s.focus,f.monitor,Box { w:780,h:560 }).opened { return false }
+    let b = origin(f)
+    let id = x.window(&f.d,f.d.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,0,ev.KEYBOARD|ev.POINTER,false)
+    f.windows[2] = id
+    let parent = [f.owner]
+    var hint: u64
+    return id != 0 && prop.put32(&f.d,id,68,33,parent[..]) && x.map_window(&f.d,id) &&
+        win.set_input_focus(&f.d,id,1,0) == 0 && observed(f,id) && geometry(f,id,b) &&
+        XGetTransientForHint(f.o,id as u64,&hint) != 0 && hint == f.owner as u64 && same_key(f.s.focus,f.dialog.safe)
+}
+
+fn dropdown(f: *Fixture) -> bool {
+    var c: Canvas
+    if !image(64,64,f.t.scale,&c) { return false }
+    defer finish(&c)
+    f.serial += 1
+    let b = origin(f)
+    if !arrange_combo_list(&c,&f.t,&f.field,f.serial,f.monitor,b.x,b.y,f.rows[..],
+        f.nodes[4..],f.order[..],&f.v) { return false }
+    f.count = 4+f.v.list.count
+    return mount(f,f.v.request)
+}
+
+fn open_level(f: *Fixture, anchor: ControlKey, box: Box) -> bool {
+    var c: Canvas
+    if !image(64,64,f.t.scale,&c) { return false }
+    defer finish(&c)
+    var item = MenuItem { target:key(4,1),name:"Style options",role:MenuRole.Submenu }
+    var measure = f.monitor
+    measure.anchor = box
+    let v = &f.menus[f.p.count-1]
+    if f.p.count == 2 {
+        measure.edge = PopupEdge.Trailing
+        item = MenuItem { target:key(4,2),name:"Show details" }
+    }
+    f.serial += 1
+    let items = [item]
+    if !arrange_menu(&c,&f.t,f.view.percent,f.compact,PopupRequest { token:f.serial,
+        anchor:anchor,measure:measure },items[..],true,v) { return false }
+    for i in 0..v.node_count { f.nodes[f.count] = v.nodes[i]; f.count += 1 }
+    return mount(f,v.request)
+}
+
+fn route(f: *Fixture, event: InputEvent, mods: u32, x: i64, y: i64, button: u8,
+         text: []const u8, now: u32) -> bool {
+    let nodes = f.nodes[..f.count]
+    if !apply(f,reconcile_popups(&f.p,&f.s,nodes,1,1,1)) { return false }
+    if f.p.draining || f.p.count == 0 { return apply(f,route_popup(&f.p,&f.s,nodes,event,x,y,button)) }
+    if f.p.family != 0 {
+        if f.p.family == f.menus[0].request.token {
+            let r = dispatch_menu(&f.p,&f.s,nodes,f.menus[..f.p.count-1],event,mods,x,y,button,0)
+            if !apply(f,r.change) { return false }
+            if r.action == MenuAction.None { return true }
+            if !current_menu(&f.menus[f.p.count-2],&f.s,nodes,r) { return false }
+            if r.action == MenuAction.Expand { return open_level(f,r.intent.target,r.anchor) }
+            f.menu_hits += 1
+            return same_key(r.target,key(4,2)) && apply(f,close_popup(&f.p,&f.s,nodes,f.p.family))
+        }
+        let update = reconcile_combo(&f.v,&f.p,&f.s,nodes,f.revision,f.view.percent)
+        if update.count != 0 { return apply(f,update) && apply(f,route_popup(&f.p,&f.s,nodes,event,x,y,button)) }
+        let r = dispatch_combo(&f.v,&f.p,&f.s,nodes,event,mods,x,y,button,text,now)
+        if !apply(f,r.change) { return false }
+        if r.intent.kind != IntentKind.Invoke { return true }
+        if !current_combo(&f.v,&f.s,nodes,f.field.model,r) ||
+            !apply(f,close_popup(&f.p,&f.s,nodes,f.p.family)) || current_combo(&f.v,&f.s,nodes,f.field.model,r) { return false }
+        for &item in f.items { item.checked = same_key(item.key,r.intent.target) }
+        f.revision += 1
+        f.commits += 1
+        var c: Canvas
+        if !image(64,64,f.t.scale,&c) { return false }
+        defer finish(&c)
+        return field(f,&c) && arrange_combo(&f.field,f.dialog.strip.view,f.dialog.editor.logical)
+    }
+    let b = origin(f)
+    let anchor = menu_context(event,mods,button,x,y,offset(f.field.box.device,b))
+    if anchor.h > 0 { return open_level(f,f.field.node.key,anchor) }
+    var e = event
+    e.target = combo_hit(&f.field,x-b.x,y-b.y)
+    if !valid_key(e.target) { e.target = command_hit(&f.dialog.strip,x-b.x,y-b.y) }
+    e = combo_shortcut(&f.field,&f.s,nodes,e,mods,!f.claim)
+    let r = dispatch_dialog(&f.dialog,&f.state,&f.p,&f.s,nodes,e,mods,x,y,button)
+    if !apply(f,r.change) { return false }
+    if r.request.serial != 0 {
+        f.commands += 1
+        return apply(f,finish_dialog(&f.dialog,&f.state,&f.p,&f.s,nodes,r.request,true).change)
+    }
+    if current_input(&f.s,nodes,r.editor) { return same_key(r.editor.target,f.field.node.key) && dropdown(f) }
+    return true
+}
+fn outside_events(f: *Fixture) -> i64 {
+    XSync(f.o,0)
+    var event: [24]u64
+    var count: i64
+    while XCheckWindowEvent(f.o,f.outside as u64,12,&event) != 0 { count += 1 }
+    return count
+}
+
+// One injected transition per turn. Fence both sockets before polling.
+fn send(f: *Fixture, kind: i64, sym: u32, button: u8, x: i64, y: i64) -> bool {
+    var detail = button
+    var pressed = 0i32
+    if kind == 2 || kind == 4 { pressed = 1 }
+    if kind <= 3 {
+        detail = XKeysymToKeycode(f.o,sym as u64)
+        if detail == 0 || XTestFakeKeyEvent(f.o,detail as u32,pressed,0) == 0 { return false }
+    } else if kind == 6 {
+        if XTestFakeMotionEvent(f.o,0,x as i32,y as i32,0) == 0 { return false }
+    } else if XTestFakeButtonEvent(f.o,button as u32,pressed,0) == 0 { return false }
+    XSync(f.o,0)
+    var focus: win.Focus
+    if win.input_focus(&f.d,&focus) != 0 { return false }
+    var found = false
+    var e: ev.Event
+    while ev.next(&f.d,false,&e) == 1 {
+        kb.observe(&f.keys,&e)
+        if e.kind == 0 { return false }
+        if e.kind < 2 || e.kind > 6 { continue }
+        if e.kind as i64 != kind || e.window != focus.window || e.synthetic || found { return false }
+        if kind != 6 && e.detail != detail { return false }
+        if kind == 6 && (e.root_x as i64 != x || e.root_y as i64 != y) { return false }
+        let kinds = [InputKind.KeyDown,InputKind.KeyUp,InputKind.Down,InputKind.Up,InputKind.Move]
+        found = true
+        var decoded: kb.Key
+        if kind == 2 && !kb.press(&f.keys,&e,&decoded) { return false }
+        if kind == 3 && !kb.resolve(&f.keys,&e,&decoded) { return false }
+        if !route(f,InputEvent { kind:kinds[kind-2],sym:decoded.sym },e.state as u32 & 13,
+            e.root_x as i64,e.root_y as i64,button,decoded.text[..decoded.len],e.time) { return false }
+    }
+    return found
+}
+
+fn tap(f: *Fixture, sym: u32) -> bool { return send(f,2,sym,0,0,0) && send(f,3,sym,0,0,0) }
+fn point(f: *Fixture, b: Box) -> bool { return send(f,6,0,0,b.x+b.w/2,b.y+b.h/2) }
+fn button(f: *Fixture, down: bool, id: u8) -> bool {
+    if down { return send(f,4,0,id,0,0) }
+    return send(f,5,0,id,0,0)
+}
+
+fn semantics(f: *Fixture, expanded: bool) -> bool {
+    var address: [512]u8
+    let n = env_get("DBUS_SESSION_BUS_ADDRESS",address[..])
+    var slots: [24]at.Node
+    var b: at.Bridge
+    if n <= 0 || n >= 512 || !at.open_keyed(&b,&address,"Gallery",slots[..],semantic_request,null) { return false }
+    defer at.close(&b)
+    let field_key = f.field.node.key
+    let a = describe_combo(&f.field,&f.s,f.nodes[..f.count],&f.p,&f.v)
+    let info = describe_dialog(&f.dialog)
+    if !at.publish_key(&b,at.Publication { key:info.key,name:info.name,role:at.NativeRole.Dialog,
+        modal:true,device:offset(info.bounds,origin(f)),state:InputSemantics { enabled:true,visible:true } }) ||
+        !at.publish_key(&b,at.Publication { key:field_key,parent:info.key,role:at.NativeRole.Combo,
+        name:a.name,value:a.value,reason:a.reason,expandable:true,expanded:a.expanded,
+        state:a.state,device:offset(a.bounds,origin(f)) }) { return false }
+    let parent = at.access_find_key(&b,field_key)
+    if parent == null || parent.native.role != at.NativeRole.Combo || parent.native.expanded != expanded ||
+        parent.native.state.focused != same_key(f.s.focus,field_key) || !str_equal(parent.native.value,f.field.value) ||
+        parent.native.device.w != f.field.box.device.w || parent.native.reason != f.field.model.reason ||
+        parent.native.state.enabled == f.field.node.disabled { return false }
+    if !expanded { return true }
+    for i, item in f.items {
+        let r = describe_collection(&f.v.list,&f.s,item.key)
+        if !at.publish_key(&b,at.Publication { key:r.key,parent:field_key,role:at.NativeRole.Item,
+            name:r.name,reason:r.reason,state:r.state,device:offset(r.bounds,f.v.bounds) }) { return false }
+        let node = at.access_find_key(&b,r.key)
+        let area = row(f,i)
+        if node == null || node.parent != parent || node.native.role != at.NativeRole.Item ||
+            node.native.reason != item.reason || node.native.state.enabled != (item.reason == null) ||
+            node.native.state.checked != item.checked || node.native.state.focused != same_key(f.s.focus,item.key) ||
+            node.native.state.selected != same_key(f.v.list.selected,item.key) ||
+            node.native.device.x != area.x || node.native.device.y != area.y ||
+            node.native.device.w != area.w || node.native.device.h != area.h { return false }
+    }
+    return parent.count == f.v.list.count
+}
+
+fn capture(f: *Fixture, path: *const u8) -> bool {
+    let area = origin(f)
+    var c: Canvas
+    if !target(&f.d,f.windows[2],area.w as i32,area.h as i32,f.t.scale,&c) { return false }
+    defer finish(&c)
+    let expanded = f.p.family != 0 && f.p.family == f.v.request.token
+    paint_dialog(&c,&f.t,&f.dialog,&f.s)
+    paint_combo(&c,&f.t,&f.field,&f.s,f.nodes[..f.count],expanded)
+    if !present(&f.d,&c) || !semantics(f,expanded) { return false }
+    for i in 1..f.p.count {
+        let entry = f.p.entries[i]
+        let b = entry.placement.bounds
+        var surface: Canvas
+        let id = f.windows[entry.request.token]
+        if !target(&f.d,id,b.w as i32,b.h as i32,f.t.scale,&surface) { return false }
+        defer finish(&surface)
+        if expanded { paint_combo_list(&surface,&f.t,&f.v,&f.s) }
+        else {
+            var child: ControlKey
+            if i+1 < f.p.count { child = f.p.entries[i+1].request.anchor }
+            paint_menu(&surface,&f.t,&f.menus[i-1],&f.s,child)
+        }
+        if !present(&f.d,&surface) || !geometry(f,id,b) { return false }
+    }
+    var focus: win.Focus
+    if win.input_focus(&f.d,&focus) != 0 || !observed(f,f.windows[2]) { return false }
+    let im = XGetImage(f.o,f.d.screen.root as u64,0,0,780,560,0xffffffff,2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    let header = im as *ImageHeader
+    if header.bits != 32 || header.order != 0 || header.depth != 24 { return false }
+    let surface = cairo_image_surface_create_for_data(header.data,1,780,560,header.stride)
+    defer cairo_surface_destroy(surface)
+    if cairo_surface_write_to_png(surface,path) != 0 { return false }
+    // Read a text-only region, independent of the border and dropdown icon.
+    let field_box = offset(f.field.box.device,area)
+    let gap = snap_edge(f.field.metrics.inline_gap,f.view.percent)
+    let arrow = snap_edge(f.field.metrics.toolbar_icon,f.view.percent)
+    var left = field_box.x+gap
+    if f.view.rtl { left += arrow+gap }
+    var ink: i64
+    let base = XGetPixel(im,left as i32,(field_box.y+gap) as i32)
+    for y in field_box.y+gap..field_box.y+field_box.h-gap {
+        for x0 in left..left+field_box.w-3*gap-arrow {
+            if XGetPixel(im,x0 as i32,y as i32) != base { ink += 1 }
+        }
+    }
+    if ink < 20 { return false }
+    if expanded {
+        let b = f.v.bounds
+        if XGetPixel(im,b.x as i32,b.y as i32) != f.t.field_edge as u64 { return false }
+        let i = input_index(f.v.list.nodes,f.s.focus)
+        let a = row(f,i)
+        if a.h > 0 {
+            var bg = f.t.selection
+            if describe_input(&f.s,f.nodes[..f.count],f.s.focus).pressed { bg = f.t.deep }
+            let ring = XGetPixel(im,a.x as i32,(a.y+a.h/2) as i32)
+            if ring != indicator_ink(bg,f.t.focus) as u64 || contrast(bg,ring as u32) < 3.0 { return false }
+        }
+    }
+    return true
+}
+
+fn alt_down(f: *Fixture) -> bool {
+    return send(f,2,0xffe9,0,0,0) && tap(f,0xff54) && send(f,3,0xffe9,0,0,0)
+}
+
+fn exercise(f: *Fixture) -> bool {
+    let k = f.field.node.key
+    let b = offset(f.field.box.device,origin(f))
+    if f.field.node.disabled {
+        return point(f,b) && button(f,true,1) && button(f,false,1) && f.p.count == 1 &&
+            capture(f,"/output/disabled-125.png") && same_key(f.s.focus,f.dialog.safe) && tap(f,0xff1b)
+    }
+    if !tap(f,0xff09) || !same_key(f.s.focus,k) { return false }
+    if f.view.rtl {
+        return alt_down(f) && capture(f,"/output/rtl-narrow-150.png") && tap(f,0xff57) &&
+            f.v.list.scroll.offset > 0 && capture(f,"/output/reveal-150.png") && tap(f,0xff1b) && tap(f,0xff1b)
+    }
+    if f.compact {
+        return tap(f,0xffc1) && f.p.count == 2 && tap(f,0xff54) &&
+            capture(f,"/output/silver-compact-contrast-125.png") && tap(f,0xff1b) && tap(f,0xff1b)
+    }
+    if f.light {
+        f.claim = true
+        f.dialog.strip.cells[0].item.sym = 0xffc1
+        return alt_down(f) && tap(f,0xffc1) && f.commands == 0 && f.p.count == 2 &&
+            capture(f,"/output/silver.png") && tap(f,0xff1b) && tap(f,0xffc1) && f.commands == 1 && f.p.count == 0
+    }
+    f.dialog.strip.cells[0].item.sym = 0xff54
+    f.dialog.strip.cells[0].item.modifiers = COMMAND_ALT
+    test_expect(capture(f,"/output/focus.png"),"editor Tab focuses closed field")
+    test_expect(tap(f,0xff67) && tap(f,0xff53) && f.p.count == 3 && capture(f,"/output/cascade.png") &&
+        tap(f,0xff1b) && f.p.count == 2 && tap(f,0xff53) && tap(f,0xff0d) && f.menu_hits == 1 &&
+        f.p.count == 1 && same_key(f.s.focus,k) && grabs_free(f),"menu cascade shares editor stack")
+    if !alt_down(f) || f.p.count != 2 { return false }
+    test_expect(tap(f,115) && tap(f,105) && same_key(f.s.focus,f.items[2].key) && f.items[0].checked &&
+        point(f,row(f,1)) && f.commits == 0 && capture(f,"/output/graphite-hover.png"),"prefix, hover, checked and pending")
+    test_expect(point(f,row(f,3)) && button(f,true,1) && button(f,false,1) && f.commits == 0 &&
+        same_key(f.s.focus,f.items[2].key),"disabled choice has no effect")
+    let thumb = offset(f.v.list.scroll.thumb,f.v.bounds)
+    test_expect(point(f,thumb) && button(f,true,1) && f.v.drag.enabled &&
+        send(f,6,0,0,thumb.x+2,thumb.y+thumb.h/2+f.v.drag.travel) && button(f,false,1) &&
+        f.v.list.scroll.offset == f.v.list.scroll.limit && button(f,true,4) && button(f,false,4) &&
+        f.v.list.scroll.offset < f.v.list.scroll.limit && f.commits == 0,"thumb and wheel scroll without committing")
+    test_expect(tap(f,0xff54) && same_key(f.s.focus,f.items[4].key) && tap(f,0xff52) &&
+        tap(f,0xff56) && f.v.list.scroll.offset > 0 && tap(f,0xff55) && tap(f,0xff57) &&
+        same_key(f.s.focus,f.items[15].key) && tap(f,0xff50) && f.v.list.scroll.offset == 0,"arrows skip disabled and page reveal")
+    test_expect(tap(f,0xff1b) && f.p.count == 1 && same_key(f.s.focus,k) && f.commits == 0 &&
+        capture(f,"/output/cancel.png") && grabs_free(f),"Escape restores editor")
+    test_expect(point(f,b) && button(f,true,1) && capture(f,"/output/pressed.png") && button(f,false,1) &&
+        f.p.count == 2 && point(f,row(f,1)) && button(f,true,1) && capture(f,"/output/row-pressed.png") &&
+        point(f,row(f,2)) && button(f,false,1) && f.commits == 0,"drag off armed choice")
+    test_expect(button(f,true,1) && button(f,false,1) && f.commits == 1 &&
+        str_equal(f.field.value,"Silver") && f.p.count == 1,"pointer commits once")
+    test_expect(alt_down(f) && tap(f,0xff52) && tap(f,0xff0d) && f.commits == 2 &&
+        str_equal(f.field.value,"Graphite") && f.p.count == 1,"Enter commits once")
+    XSelectInput(f.o,f.outside as u64,12)
+    test_expect(alt_down(f) && point(f,Box { x:900,y:650 }) && button(f,true,1) && f.p.draining &&
+        button(f,false,1) && !f.p.draining && outside_events(f) == 0 && grabs_free(f),"outside release drained")
+    XTestFakeButtonEvent(f.o,1,1,0)
+    XTestFakeButtonEvent(f.o,1,0,0)
+    test_expect(outside_events(f) == 2,"next outside click delivered")
+    if XGrabKeyboard(f.o,f.d.screen.root as u64,0,1,1,0) != 0 { return false }
+    let failed = point(f,b) && button(f,true,1) && button(f,false,1)
+    XUngrabKeyboard(f.o,0)
+    XSync(f.o,0)
+    test_expect(failed && f.failed == 1 && f.p.count == 1 && same_key(f.s.focus,k) && grabs_free(f),
+        "keyboard conflict rolls back partial grab")
+    if !alt_down(f) || !point(f,row(f,2)) || !button(f,true,1) { return false }
+    f.items[2].key.generation += 1
+    f.revision += 1
+    test_expect(button(f,false,1) && f.commits == 2 && f.p.count == 1 && !valid_key(f.s.capture) && grabs_free(f),
+        "model replacement during press")
+    f.field.model.revision = f.revision
+    test_expect(alt_down(f) && apply(f,reconcile_combo(&f.v,&f.p,&f.s,f.nodes[..f.count],f.revision,125)) &&
+        f.p.count == 1 && grabs_free(f) && same_key(f.s.focus,k),"scale loss")
+    return tap(f,0xff1b) && f.p.count == 0 && f.commands == 0
+}
+
+fn live(display: x.Display, light: bool, compact: bool, rtl: bool, percent: i64) -> bool {
+    var f: Fixture
+    f.d = display
+    if !kb.open(&f.d,"en_US.UTF-8",&f.keys) { return false }
+    defer kb.close(&f.keys)
+    f.o = XOpenDisplay(null)
+    if f.o == null { return false }
+    defer XCloseDisplay(f.o)
+    f.owner = x.window(&f.d,f.d.screen.root,0,0,780,560,0,ev.KEYBOARD|ev.POINTER,false)
+    f.outside = x.window(&f.d,f.d.screen.root,800,600,160,120,0,0,false)
+    if f.owner == 0 || f.outside == 0 || !x.map_window(&f.d,f.owner) ||
+        !x.map_window(&f.d,f.outside) || win.set_input_focus(&f.d,f.owner,1,0) != 0 { return false }
+    defer x.destroy(&f.d,f.owner)
+    defer x.destroy(&f.d,f.outside)
+    defer release_grabs(&f.d,&f.g)
+    f.p = PopupStack { owner:1,generation:1 }
+    f.serial = 4
+    f.compact = compact
+    f.light = light
+    f.view = Viewport { clip:Box { w:316,h:320 },percent:percent,rtl:rtl }
+    f.monitor = PopupMeasure { work:Box { x:10,y:10,w:760,h:540 },monitor:1,topology:1,rtl:rtl }
+    if rtl { f.view.clip.w = 216; f.monitor.work = Box { x:216,y:10,w:348,h:540 } }
+    if !index.resolve(Appearance { scale:percent,light:light,high_contrast:compact },&f.t) || !editor(&f) { return false }
+    if percent == 150 && !rtl {
+        if !tap(&f,0xff09) || !alt_down(&f) || f.p.count != 2 || win.unmap(&f.d,f.owner) != 0 { return false }
+        let change = reconcile_popups(&f.p,&f.s,f.nodes[..f.count],0,1,1)
+        return change.count == 2 && change.closed[0] == f.v.request.token && change.closed[1] == 2 &&
+            apply(&f,change) && !valid_key(f.s.focus) && !valid_key(f.s.capture) && grabs_free(&f)
+    }
+    if !exercise(&f) { return false }
+    return f.p.count == 0 && same_key(f.s.focus,f.nodes[0].key) && observed(&f,f.owner) && grabs_free(&f)
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
+    matrix()
+    var display: x.Display
+    if !x.connect(null,&display) { return 1 }
+    defer x.disconnect(&display)
+    test_expect(live(display,false,false,false,100),"Graphite popup coordination and owner return")
+    test_expect(live(display,true,false,false,100),"Silver claimed F4 stays local outside popup")
+    test_expect(live(display,true,true,false,125),"compact contrast local F4")
+    test_expect(live(display,false,false,true,150),"narrow translated RTL")
+    test_expect(live(display,false,false,false,125),"disabled field and reason")
+    test_expect(live(display,false,false,false,150),"owner loss unwinds child first")
+    return test_finish()
+}
+
+fn matrix() {
+    for percent in [75,100,125,150,200,400] {
+        var t: Theme
+        var c: Canvas
+        if !index.resolve(Appearance { scale:percent,large_text:percent == 150 },&t) ||
+            !image(64,64,t.scale,&c) { test_expect(false,"measurement surface"); return }
+        defer finish(&c)
+        for rtl in [false,true] {
+            let view = Viewport { clip:Box { w:360,h:120 },percent:percent,rtl:rtl }
+            var items = [CollectionItem { key:key(3,1),name:"Follow desktop, Graphite",checked:true },
+                CollectionItem { key:key(3,2),name:"Graphite" },CollectionItem { key:key(3,3),name:"Silver" }]
+            var f: ComboField
+            var model = ComboModel { key:key(2,1),name:"Color scheme",revision:1,items:items[..0] }
+            test_expect(!measure_combo(&c,&t,view,false,0,model,&f),"empty model rejected")
+            model.items = items[..]
+            items[1].checked = true
+            test_expect(!measure_combo(&c,&t,view,false,0,model,&f),"ambiguous checked model rejected")
+            items[1].checked = false
+            if !measure_combo(&c,&t,view,false,0,model,&f) ||
+                !arrange_combo(&f,view,Box { x:11,y:7,w:140,h:f.metrics.field_height }) {
+                test_expect(false,"field geometry"); return
+            }
+            var rows: [3]CollectionRow
+            var nodes: [4]InputNode
+            var order: [3]i64
+            nodes[0] = f.node
+            var list: ComboList
+            let work = Box { x:1000,y:300,w:2000,h:1000 }
+            let monitor = PopupMeasure { monitor:2,topology:5,work:work }
+            if !arrange_combo_list(&c,&t,&f,7,monitor,1800,1040,rows[..],nodes[1..],order[..],&list) {
+                test_expect(false,"monitor placement"); return
+            }
+            let b = list.bounds
+            let a = list.request.measure.anchor
+            test_expect(b.x >= work.x && b.x+b.w <= work.x+work.w && b.y >= work.y && b.y+b.h <= work.y+work.h &&
+                ((rtl && b.x+b.w == a.x+a.w) || (!rtl && b.x == a.x)) &&
+                ((b.y == a.y+a.h) || (b.y+b.h == a.y)),"mirrored placement on invoking monitor")
+            for i in 0..3 {
+                let r = collection_place(&list.list,i).device
+                test_expect(r.h > 0 && same_key(collection_hit(&list.list,r.x,r.y+r.h-1),items[i].key) &&
+                    !same_key(collection_hit(&list.list,r.x,r.y+r.h),items[i].key),"half-open snapped rows")
+            }
+            var p = PopupStack { owner:1,generation:1 }
+            var s = InputState { focus:f.node.key }
+            if !open_popup(&p,&s,nodes[..],1,list.request).acquire { test_expect(false,"scope"); return }
+            popup_acquired(&p,&s,nodes[..],7,true)
+            let invoke = InputEvent { kind:InputKind.Invoke,target:items[1].key }
+            let result = dispatch_combo(&list,&p,&s,nodes[..],invoke,0,0,0,0,""[..],0)
+            test_expect(current_combo(&list,&s,nodes[..],model,result),"semantic invocation")
+            items[1].key.generation += 1
+            test_expect(!current_combo(&list,&s,nodes[..],model,result),"replacement rejects delayed invocation")
+            let loss = reconcile_popups(&p,&s,nodes[..],1,2,6)
+            test_expect(loss.release && loss.count == 1 && same_key(s.focus,f.node.key),"topology loss restores owner")
+        }
+    }
+}

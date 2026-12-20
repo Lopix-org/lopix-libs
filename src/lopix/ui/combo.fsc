@@ -1,0 +1,310 @@
+// Finite choices. The owner alone updates checked values after reduction.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.icons as icons
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.availability
+import lopix.ui.collection
+import lopix.ui.commands
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.popup
+import lopix.ui.scroll
+import lopix.ui.state
+
+struct ComboModel {
+    key: ControlKey, revision: i64, name: *const u8, reason: *const u8,
+    items: []const CollectionItem,
+}
+struct ComboField {
+    model: ComboModel, node: InputNode, value: *const u8, metrics: NativeMetrics,
+    view: Viewport, compact: bool, box: Placement, minimum: i64, preferred: i64,
+}
+struct ComboList {
+    request: PopupRequest, bounds: Box, revision: i64, list: Collection,
+    drag: ScrollView, dx: i64, dy: i64,
+    prefix: [256]u8, length: i64, typed: u32,
+}
+struct ComboResult { change: PopupChange, intent: InputIntent, revision: i64 }
+struct ComboInfo {
+    key: ControlKey, name: *const u8, value: *const u8, reason: *const u8,
+    bounds: Box, state: InputSemantics, expanded: bool,
+}
+
+fn describe_combo(f: *const ComboField, s: *const InputState, nodes: []const InputNode,
+                  p: *const PopupStack, v: *const ComboList) -> ComboInfo {
+    let expanded = p.family != 0 && p.family == v.request.token && same_key(v.request.anchor,f.node.key)
+    return ComboInfo { key:f.node.key,name:f.model.name,value:f.value,reason:f.model.reason,
+        bounds:f.box.device,state:describe_input(s,nodes,f.node.key),expanded:expanded }
+}
+
+fn measure_combo(c: *const Canvas, t: *const Theme, v: Viewport, compact: bool,
+                 scope: i64, model: ComboModel, field: *ComboField) -> bool {
+    *field = ComboField {}
+    if !valid_view(v) || t.scale != v.percent as f64/100.0 || !valid_key(model.key) || model.revision <= 0 || scope < 0 ||
+        model.name == null || model.name[0] == 0 || (model.reason != null && model.reason[0] == 0) ||
+        model.items.len == 0 || model.items.len >= INPUT_LIMIT { return false }
+    var width: i64
+    var height: i64
+    var value: *const u8
+    var enabled = false
+    for i, item in model.items {
+        if item.group || item.depth != 0 || item.collapsed || !valid_key(item.key) ||
+            same_key(item.key,model.key) || item.name == null || item.name[0] == 0 ||
+            (item.reason != null && item.reason[0] == 0) { return false }
+        for j in 0..i { if same_key(item.key,model.items[j].key) { return false } }
+        if item.checked {
+            if value != null { return false }
+            value = item.name
+        }
+        if item.reason == null { enabled = true }
+        let r = measure_text(c,item.name,text_style(t,TypeRole.Body),TextOptions { rtl:v.rtl })
+        width = max_i64(width,r.logical.w)
+        height = max_i64(height,ascent_of(r)+descent_of(r))
+    }
+    if value == null || (!enabled && model.reason == null) { return false }
+    let m = native_metrics(t,height,compact)
+    let fixed = 3*m.inline_gap+m.toolbar_icon
+    *field = ComboField { model:model,value:value,metrics:m,view:v,compact:compact,
+        node:InputNode { key:model.key,scope:scope,disabled:model.reason != null,space:true,enter:true },
+        minimum:fixed+m.min_target,preferred:fixed+max_i64(m.min_target,width) }
+    return true
+}
+
+fn arrange_combo(f: *ComboField, v: Viewport, area: Box) -> bool {
+    f.box = Placement {}
+    if !valid_key(f.node.key) || !valid_view(v) || v.percent != f.view.percent || v.rtl != f.view.rtl ||
+        !layout_box(area) || area.w < f.minimum || area.w > 2097151 || area.h < f.metrics.field_height { return false }
+    f.view = v
+    f.box = place_box(v,area)
+    return true
+}
+
+fn combo_hit(f: *const ComboField, x: i64, y: i64) -> ControlKey {
+    if contains(f.box.device,x,y) { return f.node.key }
+    return ControlKey {}
+}
+
+// Convert a focused shortcut to Invoke before routing through the owner.
+// F4 availability includes desktop reservations and the local command map.
+fn combo_shortcut(f: *const ComboField, s: *const InputState, nodes: []const InputNode,
+                  e: InputEvent, mods: u32, f4_available: bool) -> InputEvent {
+    if e.kind == InputKind.KeyDown && !e.repeat && !valid_key(s.capture) &&
+        same_key(s.focus,f.node.key) && input_target(s,nodes,s.focus) >= 0 &&
+        ((e.sym == 0xff54 && mods == COMMAND_ALT) || (e.sym == 0xffc1 && mods == 0 && f4_available)) {
+        return InputEvent { kind:InputKind.Invoke,target:s.focus }
+    }
+    return e
+}
+
+// Supply the field window's root origin in device pixels. The collection's
+// nodes live directly in the owner's arena so selection and traversal agree.
+fn arrange_combo_list(c: *const Canvas, t: *const Theme, f: *const ComboField, token: i64,
+                      monitor: PopupMeasure, x: i64, y: i64, rows: []CollectionRow,
+                      nodes: []InputNode, order: []i64, out: *ComboList) -> bool {
+    *out = ComboList {}
+    if token <= 0 || f.node.disabled || f.box.device.h == 0 || f.box.device.w == 0 ||
+        t.scale != f.view.percent as f64/100.0 { return false }
+    let m = f.metrics
+    let pad = m.mark_gap
+    let scale = f.view.percent
+    var v = ComboList { revision:f.model.revision,
+        request:PopupRequest { token:token,anchor:f.node.key,measure:monitor } }
+    let a = &v.list
+    if !arrange_collection(c,t,f.view,Box { w:f.preferred,h:m.field_height },f.compact,
+        token,f.model.items,rows,nodes,order,null,a) { return false }
+    var width = m.min_target
+    var tallest: i64
+    v.request.initial = a.entry
+    for i, &r in a.rows {
+        let opt = TextOptions { rtl:f.view.rtl }
+        let label = measure_text(c,r.item.name,text_style(t,TypeRole.Emphasis),opt)
+        width = max_i64(width,label.logical.w)
+        tallest = max_i64(tallest,r.height)
+        if r.item.reason != null {
+            let note = measure_text(c,r.item.reason,text_style(t,TypeRole.Auxiliary),opt)
+            width = max_i64(width,note.logical.w)
+        }
+        if r.item.checked && !a.nodes[i].disabled { v.request.initial = r.item.key }
+    }
+    let last = a.rows[a.count-1]
+    let fixed = 3*m.inline_gap+m.category_icon+m.mark+m.mark_gap
+    let measure = &v.request.measure
+    measure.anchor = f.box.device
+    measure.anchor.x += x
+    measure.anchor.y += y
+    measure.edge = PopupEdge.Below
+    measure.rtl = f.view.rtl
+    measure.height = snap_edge(last.top+last.height+2*pad,scale)
+    measure.width = max_i64(measure.anchor.w,snap_edge(width+fixed+2*pad,scale))
+    if place_popup(*measure).scroll_y {
+        measure.width = max_i64(measure.anchor.w,snap_edge(width+fixed+2*pad+2*m.inline_gap,scale))
+    }
+    let placed = place_popup(*measure)
+    if !placed.ok { return false }
+    v.bounds = placed.bounds
+    a.area = Box { x:pad,y:pad,w:(v.bounds.w*100+49)/scale-2*pad,h:(v.bounds.h*100+49)/scale-2*pad }
+    if a.area.h < tallest || a.area.w < fixed+m.min_target { return false }
+    a.view.clip = a.area
+    collection_entry(a,v.request.initial)
+    collection_window(a,0)
+    if !a.scroll.ok || a.body.w < fixed+m.min_target || !collection_reveal(a,v.request.initial) { return false }
+    collection_select(a,v.request.initial)
+    *out = v
+    return true
+}
+
+fn paint_combo(c: *const Canvas, t: *const Theme, f: *const ComboField,
+               s: *const InputState, nodes: []const InputNode, expanded: bool) {
+    let state = describe_input(s,nodes,f.node.key)
+    if !state.visible || f.box.device.h == 0 { return }
+    let b = f.box.logical
+    let m = f.metrics
+    let v = f.view
+    var bg = t.control
+    var ink = t.ink
+    if state.hovered { bg = t.hover }
+    if state.pressed || expanded { bg = t.deep }
+    if !state.enabled { ink = t.disabled_ink }
+    device_clip(c,f.box.device,v.percent)
+    defer restore(c)
+    fill(c,b,m.field_radius,t.field_edge)
+    let border = max_i64(1,m.border)
+    fill(c,inset(b,border),m.field_radius,bg)
+    if state.focused {
+        fill(c,inset(b,border),m.field_radius,indicator_ink(bg,t.focus))
+        fill(c,inset(b,border+m.focus),m.field_radius,bg)
+    }
+    let start = b.w-m.inline_gap-m.toolbar_icon
+    let label = leading_part(v,b,m.inline_gap,b.y,start-2*m.inline_gap,b.h)
+    collection_label(c,label.logical,v.rtl,f.value,text_style(t,TypeRole.Body),readable_ink(bg,ink))
+    collection_symbol(c,v,b,start,m.toolbar_icon,icons.Icon.Dropdown,indicator_ink(bg,ink))
+    if !state.enabled { paint_unavailable(c,v,snapped(b,v.percent),CueSpace.Regular,bg,indicator_ink(bg,ink)) }
+}
+
+fn paint_combo_list(c: *const Canvas, t: *const Theme, v: *const ComboList, s: *const InputState) {
+    clear(c,t.field_edge)
+    device_fill(c,inset(Box { w:v.bounds.w,h:v.bounds.h },1),v.list.view.percent,t.face)
+    paint_collection(c,t,&v.list,s)
+}
+
+// Reconcile the complete popup stack first. Increment revision for every
+// model or placement change, including an intermediate removal.
+fn reconcile_combo(v: *ComboList, p: *PopupStack, s: *InputState, nodes: []const InputNode,
+                   revision: i64, percent: i64) -> PopupChange {
+    if p.family != v.request.token || p.family == 0 { return PopupChange {} }
+    if revision != v.revision || percent != v.list.view.percent || input_target(s,nodes,s.focus) < 0 {
+        v.drag = ScrollView {}
+        return close_popup(p,s,nodes,v.request.token)
+    }
+    return PopupChange {}
+}
+
+fn current_combo(v: *const ComboList, s: *const InputState, nodes: []const InputNode,
+                 model: ComboModel, result: ComboResult) -> bool {
+    let q = result.intent
+    if result.revision != v.revision || model.revision != v.revision || model.reason != null ||
+        !same_key(model.key,v.request.anchor) || s.scope != v.request.token ||
+        !current_input(s,nodes,q) || !current_input(s,v.list.nodes,q) { return false }
+    let i = input_index(v.list.nodes,q.target)
+    return model.items.len == v.list.count && same_key(model.items[i].key,q.target) && model.items[i].reason == null
+}
+
+// Accumulate complete UTF-8 commits, never a partial code point. Repeating
+// an unmatched extension starts a fresh search at the following row.
+fn combo_type(v: *ComboList, s: *InputState, text: []const u8, now: u32) -> bool {
+    if text.len == 0 || text.len > 256 || text[0] < 32 || text[0] == 127 { return false }
+    if now < v.typed || now-v.typed > 750 || v.length+text.len > 256 { v.length = 0 }
+    v.typed = now
+    let fresh = v.length == 0
+    for i, ch in text { v.prefix[v.length+i] = ch }
+    v.length += text.len
+    if collection_type(&v.list,s,v.prefix[..v.length],fresh) { return true }
+    v.length = 0
+    if fresh || !collection_type(&v.list,s,text,true) { return false }
+    for i, ch in text { v.prefix[i] = ch }
+    v.length = text.len
+    return true
+}
+
+// Pass committed text on KeyDown and the event time in milliseconds.
+fn dispatch_combo(v: *ComboList, p: *PopupStack, s: *InputState, nodes: []const InputNode,
+                  event: InputEvent, mods: u32, root_x: i64, root_y: i64, button: u8,
+                  text: []const u8, now: u32) -> ComboResult {
+    let a = &v.list
+    let down = event.kind == InputKind.Down
+    let move = event.kind == InputKind.Move
+    let key = event.kind == InputKind.KeyDown
+    var used = ComboResult { change:PopupChange { consumed:true } }
+    if key && event.sym == 0xff1b && v.drag.enabled && p.family == v.request.token {
+        collection_window(a,v.drag.preferred)
+        v.drag = ScrollView {}
+        return used
+    }
+    used.change = route_popup(p,s,nodes,event,root_x,root_y,button)
+    if used.change.consumed || p.family == 0 { return used }
+    used.change.consumed = true
+    if p.family != v.request.token || used.change.route != s.scope || s.scope != v.request.token { return used }
+    if event.kind == InputKind.Blur {
+        used.change = close_popup(p,s,nodes,v.request.token)
+        used.change.consumed = true
+        dispatch_input(s,nodes,event)
+        return used
+    }
+    var local = event
+    let x = root_x-v.bounds.x
+    let y = root_y-v.bounds.y
+    if down { v.length = 0 }
+    if v.drag.enabled {
+        if move { collection_window(a,scroll_drag(v.drag,v.dx,v.dy,y,false)) }
+        if event.kind == InputKind.Up && button == 1 { v.drag = ScrollView {} }
+        return used
+    }
+    if down && !valid_key(s.capture) && a.scroll.enabled {
+        let track = a.scroll
+        if button == 4 || button == 5 {
+            var delta = a.metrics.list_pitch
+            if button == 4 { delta = -delta }
+            collection_window(a,scroll_by(track,delta).preferred)
+            s.hover = ControlKey {}
+            return used
+        }
+        if button == 1 && contains(track.track.device,x,y) {
+            if contains(track.thumb,x,y) { v.drag = track; v.dx = x; v.dy = y }
+            else {
+                var delta = track.page
+                if y < track.thumb.y { delta = -delta }
+                collection_window(a,scroll_by(track,delta).preferred)
+            }
+            s.hover = ControlKey {}
+            return used
+        }
+    }
+    if move || down || event.kind == InputKind.Up {
+        if !move && button != 1 { return used }
+        local.target = collection_hit(a,x,y)
+    } else if key && !valid_key(s.capture) {
+        if mods != 0 && mods != COMMAND_SHIFT { return used }
+        let moved = collection_move(a,s,event.sym,false)
+        if moved { v.length = 0 }
+        if moved || combo_type(v,s,text,now) {
+            s.hover = ControlKey {}
+            collection_select(a,s.focus)
+            return used
+        }
+        if mods != 0 { return used }
+    }
+    let intent = dispatch_input(s,nodes,local)
+    if down || key {
+        collection_follow(a,s,key)
+        collection_select(a,s.focus)
+    }
+    if current_input(s,nodes,intent) {
+        used.intent = collection_action(a,s,intent)
+        used.revision = v.revision
+    }
+    return used
+}
