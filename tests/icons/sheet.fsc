@@ -1,0 +1,270 @@
+import lopix.draw.canvas
+import lopix.draw.icons
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.x11.core as x
+import lopix.x11.windows as win
+import std.env
+import std.math
+import std.io
+import std.testing
+
+// Independent Xlib observer. Capture every client pixel after an ordered reply.
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, id: u64, x: i32, y: i32, w: u32, h: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+extern "libcairo.so.2" fn cairo_surface_mark_dirty(s: *void)
+
+const W = 936
+const H = 576
+const SIZES: [4]i64 = [16,20,24,32]
+
+fn pixels(c: *const Canvas) -> *u32 {
+    return cairo_image_surface_get_data(c.surface)
+}
+fn read_window(observer: *void, id: u32, dest: *const Canvas) -> bool {
+    let im = XGetImage(observer,id as u64,0,0,936,576,0xffffffff,2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    if !flush(dest) { return false }
+    let data = pixels(dest)
+    for y in 0..H {
+        for x in 0..W {
+            data[y*W+x] = XGetPixel(im,x as i32,y as i32) as u32
+        }
+    }
+    cairo_surface_mark_dirty(dest.surface)
+    return true
+}
+
+fn save(c: *const Canvas, variant: i64, percent: i64, live: bool) -> bool {
+    var path: [64]u8
+    var pos: i64
+    var prefix = "/output/image-"
+    if live { prefix = "/output/window-" }
+    var scheme = "graphite-"
+    if variant%2 == 1 { scheme = "silver-" }
+    var mode = ""
+    if variant >= 2 { mode = "contrast-rtl-" }
+    var suffix = "100.png"
+    if percent == 125 { suffix = "125.png" }
+    if percent == 150 { suffix = "150.png" }
+    if percent == 200 { suffix = "200.png" }
+    let parts = [prefix,scheme,mode,suffix]
+    for part in parts {
+        var i: i64
+        while part[i] != 0 { path[pos] = part[i]; pos += 1; i += 1 }
+    }
+    return cairo_surface_write_to_png(c.surface,&path) == 0
+}
+
+fn scene(c: *const Canvas, t: *const Theme, percent: i64, rtl: bool) {
+    clear(c,t.base)
+    for row, size in SIZES {
+        for id in 0..26 {
+            let side = size*percent/100
+            let x = (id%13)*72+(72-side)/2
+            let y = (row*2+id/13)*72+(72-side)/2
+            var slot = measure_icon(0,0,size,percent)
+            slot.device.x = x; slot.device.y = y
+            paint_icon(c,id,slot,t.focus,rtl)
+        }
+    }
+}
+
+fn inspect(c: *const Canvas, t: *const Theme, percent: i64) {
+    let data = pixels(c)
+    for row, size in SIZES {
+        let side = size*percent/100
+        for id in 0..26 {
+            var ink: i64
+            var spill: i64
+            var strong: i64
+            let start = (row*2+id/13)*72*W+(id%13)*72
+            for y in 0..72 {
+                for x in 0..72 {
+                    let p = data[start+y*W+x] & 0xffffff
+                    if p == t.base { continue }
+                    let a = (72-side)/2
+                    if x < a || y < a || x >= a+side || y >= a+side { spill += 1 }
+                    ink += 1
+                    if p == t.focus { strong += 1 }
+                }
+            }
+            if strong == 0 || spill != 0 || ink < side || ink > side*side*3/4 {
+                io_print("symbol "); io_print_i64(id); io_print(" size "); io_print_i64(size)
+                io_print(" percent "); io_print_i64(percent); io_println("")
+            }
+            test_expect(strong > 0 && ink >= side && ink <= side*side*3/4,"meaningful foreground and open space")
+            test_expect(spill == 0,"clean gutters")
+        }
+    }
+}
+
+fn cell(id: i64, row: i64, side: i64) -> i64 {
+    let margin = (72-side)/2
+    return ((row*2+id/13)*72+margin)*W+(id%13)*72+margin
+}
+
+fn compare(off: *const Canvas, live: *const Canvas, percent: i64, bg: u32) {
+    let a = pixels(off); let b = pixels(live)
+    for row, size in SIZES {
+        let n = size*percent/100
+        for id in 0..26 {
+            let start = cell(id,row,n)
+            var error: i64
+            for y in 0..n {
+                for x in 0..n {
+                    let i = start+y*W+x
+                    for shift in 0..24 by 8 {
+                        error += abs_i64(((a[i] >> shift) & 255) as i64-((b[i] >> shift) & 255) as i64)
+                    }
+                }
+            }
+            // Cairo image and X Render can differ at antialiased edges.
+            test_expect(error < 3*n*n*5,"window vs image mean channel error below five")
+            for prior in 0..id {
+                let other = cell(prior,row,n)
+                var different: i64
+                for y in 0..n {
+                    for x in 0..n {
+                        let i = y*W+x
+                        if b[start+i] != b[other+i] { different += 1 }
+                    }
+                }
+                test_expect(different >= n/2,"distinct live silhouettes")
+            }
+        }
+        let grid = cell(Icon.Workspaces,row,n)
+        var gap = true
+        for i in 0..n {
+            if (b[grid+n/2+i*W] & 0xffffff) != bg || (b[grid+i+n/2*W] & 0xffffff) != bg { gap = false }
+        }
+        test_expect(gap,"workspace quadrants separated on both axes")
+    }
+}
+fn samples(d: *const x.Display, observer: *void, id: u32, percent: i64) -> bool {
+    var window: Canvas
+    var off: Canvas
+    var live: Canvas
+    let scale = percent as f64/100.0
+    if !target(d,id,936,576,scale,&window) { return false }
+    defer finish(&window)
+    if !image(936,576,scale,&off) { return false }
+    defer finish(&off)
+    if !image(936,576,1.0,&live) { return false }
+    defer finish(&live)
+    if cairo_image_surface_get_stride(off.surface) != 3744 || cairo_image_surface_get_stride(live.surface) != 3744 { return false }
+    for variant in 0..4 {
+        var t: Theme
+        if !resolve(Appearance { light:variant%2 == 1, high_contrast:variant >= 2, scale:percent },&t) { return false }
+        scene(&off,&t,percent,variant >= 2)
+        scene(&window,&t,percent,variant >= 2)
+        var geom: win.Geometry
+        if !flush(&off) || !present(d,&window) || win.geometry(d,id,&geom) != 0 ||
+           !read_window(observer,id,&live) { return false }
+        inspect(&off,&t,percent); inspect(&live,&t,percent)
+        compare(&off,&live,percent,t.base)
+        if !save(&off,variant,percent,false) || !save(&live,variant,percent,true) { return false }
+    }
+    return true
+}
+
+fn contracts() -> bool {
+    var c: Canvas
+    if !image(288,144,1.0,&c) { return false }
+    defer finish(&c)
+    if cairo_image_surface_get_stride(c.surface) != 1152 { return false }
+    let scales = [75,100,125,150,200,400]
+    for percent in scales {
+        let category = measure_icon(3,7,18,percent)
+        test_expect(category.master == 20 && category.device.x == (3*percent+50)/100 &&
+            category.device.y+category.device.h == (25*percent+50)/100,"category placement")
+        clear(&c,0)
+        paint_icon(&c,Icon.Palette,category,0xffffff,false)
+        if !flush(&c) { return false }
+        let category_pixels = pixels(&c)
+        var marks: i64
+        var outside: i64
+        let box = category.device
+        for y in 0..144 {
+            for x in 0..288 {
+                if (category_pixels[y*288+x] & 255) == 0 { continue }
+                marks += 1
+                if x < box.x || x >= box.x+box.w || y < box.y || y >= box.y+box.h { outside += 1 }
+            }
+        }
+        test_expect(marks > box.w && outside == 0,"18-unit palette ink within snapped edges")
+        for i in -20..20 {
+            let a = measure_icon(i,i+1,18,percent).device
+            let b = measure_icon(i+18,i+19,18,percent).device
+            test_expect(a.x+a.w == b.x && a.y+a.h == b.y,"shared logical edges snap once")
+        }
+        for size in SIZES {
+            var a = measure_icon(0,0,size,percent)
+            test_expect(a.master == size && a.device.w == size*percent/100,"optical master and extent")
+            var b = a; b.device.x = 144
+            for id in 0..26 {
+                clear(&c,0)
+                paint_icon(&c,id,a,0xffffff,false)
+                var other = id
+                if id == Icon.Missing { other = -77 }
+                paint_icon(&c,other,b,0xffffff,true)
+                if !flush(&c) { return false }
+                let data = pixels(&c)
+                let mirror = id == Icon.Back || id == Icon.Forward || id == Icon.Reset || id == Icon.Disclosure
+                var delta: i64
+                var changed: i64
+                let n = a.device.w
+                for y in 0..n {
+                    for x in 0..n {
+                        let p = data[y*288+x] & 255
+                        var col = x
+                        if mirror { col = n-1-x }
+                        let q = data[y*288+144+col] & 255
+                        delta += abs_i64(p as i64-q as i64)
+                        if p != (data[y*288+144+x] & 255) { changed += 1 }
+                    }
+                }
+                test_expect((mirror && changed > n && delta < n*50) || (!mirror && changed == 0),"RTL mirror or stable identity and fallback")
+            }
+        }
+    }
+    clear(&c,0)
+    clip(&c,Box { x:5,y:5,w:6,h:6 })
+    paint_icon(&c,Icon.Menu,measure_icon(0,0,16,100),0xffffff,false)
+    restore(&c)
+    if !flush(&c) { return false }
+    let data = pixels(&c)
+    for y in 0..16 {
+        for x in 0..16 {
+            let mark = x >= 5 && x < 11 && y >= 7 && y < 9
+            test_expect(((data[y*288+x] & 0xffffff) == 0xffffff) == mark,"damage clip and snapped menu bar")
+        }
+    }
+    return true
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
+    if !contracts() { return 2 }
+    var d: x.Display
+    if !x.connect(null,&d) { return 3 }
+    defer x.disconnect(&d)
+    let id = x.window(&d,d.screen.root,0,0,936,576,d.screen.black,0,false)
+    if id == 0 { return 4 }
+    defer x.destroy(&d,id)
+    if !x.map_window(&d,id) { return 5 }
+    let observer = XOpenDisplay(null)
+    if observer == null { return 6 }
+    defer XCloseDisplay(observer)
+    let matrix = [100,125,150,200]
+    for percent in matrix {
+        if !samples(&d,observer,id,percent) { return 7 }
+    }
+    return test_finish()
+}
