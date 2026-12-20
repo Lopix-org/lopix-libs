@@ -1,5 +1,8 @@
 include Makefile
 
+$(BUILD)/tests/dialog/live: COMPILE += -I tests
+$(BUILD)/tests/dialog/live: tests/gallery_runner/frame.fsc
+
 .PHONY: dialog
 dialog: $(BUILD)/tests/dialog/live $(BUILD)/tests/private $(BUILD)/tests/contracts/live
 	mkdir -p $(BUILD)/dialog

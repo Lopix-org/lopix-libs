@@ -1,3 +1,5 @@
+import std.math
+import gallery_runner.frame
 import std.env
 import std.testing
 import lopix.draw.canvas
@@ -5,6 +7,7 @@ import lopix.draw.text
 import lopix.draw.xcb
 import lopix.theme.index
 import lopix.theme.metrics
+import lopix.theme.roles
 import lopix.ui.layout
 import lopix.x11.core as x
 import lopix.x11.events as ev
@@ -13,19 +16,13 @@ import lopix.ui.state
 
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
 extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
-extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
 extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
-extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
 extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
 extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
 extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
 
 extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
 extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8, format: i32, w: i32, h: i32, stride: i32) -> *void
-struct ImageHeader {
-    w: i32, h: i32, offset: i32, format: i32, data: *u8, order: i32, unit: i32,
-    bit_order: i32, pad: i32, depth: i32, stride: i32, bits: i32,
-}
 import std.mem
 import lopix.ui.dialog
 import lopix.ui.commands
@@ -154,7 +151,7 @@ fn grabs_free(f: *Fixture) -> bool {
 
 fn owner_box(f: *Fixture, level: i64) -> Box {
     if level > 0 { return f.stack.entries[level-1].placement.bounds }
-    return Box { w:900,h:700 }
+    return Box { w:min_i64(900,f.d.screen.width as i64),h:min_i64(700,f.d.screen.height as i64) }
 }
 
 fn show(f: *Fixture, token: i64) -> bool {
@@ -167,19 +164,19 @@ fn show(f: *Fixture, token: i64) -> bool {
         p.strip.cells[0].box.logical.w < p.strip.cells[0].width) { return false }
     var parent = f.owner
     if level > 0 { parent = f.windows[f.s.scope] }
-    let measure = PopupMeasure { work:Box { w:1024,h:768 },monitor:1,topology:1,
+    let measure = PopupMeasure { work:Box { w:f.d.screen.width as i64,h:f.d.screen.height as i64 },monitor:1,topology:1,
         anchor:Box { x:80+level*70,y:50+level*50,w:40,h:32 } }
     let owner = owner_box(f,level)
     if !open_owned_dialog(p,&f.stack,&f.s,f.nodes[..],1,f.s.focus,measure,owner).opened { return false }
     let b = f.stack.entries[level].placement.bounds
     if b.x != owner.x+(owner.w-b.w)/2 || b.y != owner.y+(owner.h-b.h)/2 ||
         b.w != snap_edge(p.strip.view.clip.w,f.percent) || b.h != snap_edge(p.strip.view.clip.h,f.percent) { return false }
-    let w = x.window(&f.d,f.d.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,0,ev.KEYBOARD|ev.POINTER,false)
+    let w = x.window(&f.d,f.d.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,token as u32,ev.KEYBOARD|ev.POINTER,false)
     f.windows[token] = w
     let parents = [parent]
     let protocols = [f.delete]
     if w == 0 || !prop.put32(&f.d,w,68,33,parents[..]) ||
-        !prop.put32(&f.d,w,f.protocols,4,protocols[..]) || !x.map_window(&f.d,w) ||
+        !prop.put32(&f.d,w,f.protocols,4,protocols[..]) || !x.map_window(&f.d,w) || !wait_mapped(&f.d,f.o,w) ||
         win.set_input_focus(&f.d,w,1,0) != 0 { return false }
     XSelectInput(f.o,w as u64,0x20000)
     XSync(f.o,0)
@@ -235,6 +232,17 @@ fn semantics(p: *const DialogView, s: *const InputState) -> bool {
     return root.count == info.count
 }
 
+fn ink_pixels(im: *ImageHeader, dialog: Box, r: Box, ink: u32) -> i64 {
+    if r.x < 0 || r.y < 0 || r.x+r.w > dialog.w || r.y+r.h > dialog.h { return 0 }
+    var count: i64
+    for y in r.y..r.y+r.h {
+        for x0 in r.x..r.x+r.w {
+            if XGetPixel(im,(dialog.x+x0) as i32,(dialog.y+y) as i32) == ink as u64 { count += 1 }
+        }
+    }
+    return count
+}
+
 fn capture(f: *Fixture, path: *const u8) -> bool {
     let level = f.stack.count-1
     let p = &f.views[level]
@@ -248,24 +256,36 @@ fn capture(f: *Fixture, path: *const u8) -> bool {
     }
     var focus: win.Focus
     if !present(&f.d,&c) || win.input_focus(&f.d,&focus) != 0 || !semantics(p,&f.s) { return false }
-    let im = XGetImage(f.o,f.d.screen.root as u64,b.x as i32,b.y as i32,b.w as u32,b.h as u32,0xffffffff,2)
+    var layers: [3]u32
+    layers[0] = f.owner
+    for i in 0..f.stack.count { layers[i+1] = f.windows[f.stack.entries[i].request.token] }
+    let im = wait_opaque(&f.d,f.o,layers[..f.stack.count+1],path)
     if im == null { return false }
     defer XDestroyImage(im)
-    let header = im as *ImageHeader
-    if header.bits != 32 || header.order != 0 || header.depth != 24 ||
-        XGetPixel(im,3,3) != f.t.face as u64 || XGetPixel(im,3,b.h as i32-3) != f.t.base as u64 { return false }
+    if im.bits != 32 || im.order != 0 || im.depth != 24 ||
+        XGetPixel(im,b.x as i32+3,b.y as i32+3) != f.t.face as u64 ||
+        XGetPixel(im,b.x as i32+3,(b.y+b.h) as i32-3) != f.t.base as u64 { return false }
+    if level == 1 {
+        let item = &f.choices.items[0]
+        let mark = inset(snapped(item.mark,f.percent),3)
+        let label = snapped(item.text,f.percent)
+        if !item.model.checked || ink_pixels(im,b,mark,readable_ink(f.t.action,f.t.on_action)) < 4 ||
+            ink_pixels(im,b,label,f.t.ink) < 20 { return false }
+    }
     for &line in p.lines {
         if line.text == null { continue }
         let r = line.box.device
         var ink: i64
         for y in r.y..r.y+r.h {
             for x0 in r.x..r.x+r.w {
-                if XGetPixel(im,x0 as i32,y as i32) != f.t.face as u64 { ink += 1 }
+                if XGetPixel(im,(b.x+x0) as i32,(b.y+y) as i32) != f.t.face as u64 { ink += 1 }
             }
         }
         if ink < 20 { return false }
     }
-    let surface = cairo_image_surface_create_for_data(header.data,1,header.w,header.h,header.stride)
+    // Keep the original dialog extent from this same verified owner frame.
+    let data = im.data+b.y*im.stride as i64+b.x*4
+    let surface = cairo_image_surface_create_for_data(data,1,b.w as i32,b.h as i32,im.stride)
     defer cairo_surface_destroy(surface)
     if !f.natural { return cairo_surface_write_to_png(surface,path) == 0 }
     var name: [128]u8
@@ -554,7 +574,8 @@ fn live(natural: bool) -> bool {
     defer XCloseDisplay(f.o)
     f.protocols = prop.atom(&f.d,"WM_PROTOCOLS"[..])
     f.delete = prop.atom(&f.d,"WM_DELETE_WINDOW"[..])
-    f.owner = x.window(&f.d,f.d.screen.root,0,0,900,700,0,ev.KEYBOARD|ev.POINTER,false)
+    let owner = owner_box(&f,0)
+    f.owner = x.window(&f.d,f.d.screen.root,0,0,owner.w as u16,owner.h as u16,0,ev.KEYBOARD|ev.POINTER,false)
     if f.owner == 0 || !x.map_window(&f.d,f.owner) || win.set_input_focus(&f.d,f.owner,1,0) != 0 { return false }
     f.stack = PopupStack { owner:1,generation:1 }
     f.nodes[0] = InputNode { key:key(0,1) }

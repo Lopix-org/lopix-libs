@@ -1,3 +1,4 @@
+import gallery_runner.frame
 import lopix.ui.menu
 import lopix.ui.commands
 import lopix.ui.scroll
@@ -21,9 +22,7 @@ import lopix.x11.grabs
 
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
 extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
-extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
 extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
-extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
 extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
 extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
 extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
@@ -35,10 +34,6 @@ extern "libX11.so.6" fn XGetInputFocus(d: *void, w: *u64, revert: *i32) -> i32
 extern "libX11.so.6" fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
 extern "libX11.so.6" fn XCheckWindowEvent(d: *void, w: u64, mask: i64, event: *u64) -> i32
 extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8, format: i32, w: i32, h: i32, stride: i32) -> *void
-struct ImageHeader {
-    w: i32, h: i32, offset: i32, format: i32, data: *u8, order: i32, unit: i32,
-    bit_order: i32, pad: i32, depth: i32, stride: i32, bits: i32,
-}
 
 fn key(i: i64) -> ControlKey {
     return ControlKey { surface:1,page:1,object:i,generation:1,name:1 }
@@ -73,7 +68,10 @@ fn outside_events(f: *Fixture) -> i64 {
     XSync(f.o,0)
     var event: [24]u64
     var count: i64
-    while XCheckWindowEvent(f.o,f.outside as u64,12,&event) != 0 { count += 1 }
+    while XCheckWindowEvent(f.o,f.outside as u64,12,&event) != 0 {
+        if event[0] as u32 != (4+count) as u32 { return -1 }
+        count += 1
+    }
     return count
 }
 
@@ -143,10 +141,11 @@ fn open_view(f: *Fixture, anchor: ControlKey, b: Box, keyboard: bool, more: bool
     if !change.opened || change.acquire != (n == 0) { return false }
     let area = v.bounds
     let id = x.window(&f.d,f.d.screen.root,area.x as i16,area.y as i16,area.w as u16,area.h as u16,
-        f.d.screen.white,ev.KEYBOARD|ev.POINTER,true)
+        token as u32,ev.KEYBOARD|ev.POINTER,true)
     f.windows[token] = id
     var a: win.Attributes
     if id == 0 || !x.map_window(&f.d,id) || win.attributes(&f.d,id,&a) != 0 || a.map_state != 2 { return false }
+    if !wait_mapped(&f.d,f.o,id) { return false }
     if change.acquire {
         let ok = acquire_grabs(&f.d,&f.g,f.owner,0)
         let result = popup_acquired(&f.p,&f.s,f.nodes[..f.count],token,ok)
@@ -255,12 +254,14 @@ fn capture(f: *Fixture, path: *const u8) -> bool {
             geo.x as i64 != b.x || geo.y as i64 != b.y ||
             geo.width as i64 != b.w || geo.height as i64 != b.h { return false }
     }
-    let im = XGetImage(f.o,f.d.screen.root as u64,0,0,640,420,0xffffffff,2)
+    var layers: [3]u32
+    layers[0] = f.owner
+    for i in 0..f.p.count { layers[i+1] = f.windows[f.p.entries[i].request.token] }
+    let im = wait_opaque(&f.d,f.o,layers[..f.p.count+1],path)
     if im == null { return false }
     defer XDestroyImage(im)
-    let header = im as *ImageHeader
-    if header.bits != 32 || header.order != 0 || header.depth != 24 { return false }
-    let surface = cairo_image_surface_create_for_data(header.data,1,640,420,header.stride)
+    if im.bits != 32 || im.order != 0 || im.depth != 24 { return false }
+    let surface = cairo_image_surface_create_for_data(im.data,1,640,420,im.stride)
     defer cairo_surface_destroy(surface)
     if cairo_surface_write_to_png(surface,path) != 0 { return false }
     for i in 0..f.p.count {
@@ -339,7 +340,7 @@ fn exercise(f: *Fixture) -> bool {
         route(f,InputEvent { kind:InputKind.Invoke,target:retired },0,0,0,0) &&
         f.commands == 3,"duplicate release and stale semantic handle")
     XSelectInput(f.o,f.outside as u64,12)
-    test_expect(point(f,Box { x:900,y:650 }) && button(f,true,1) && f.p.draining &&
+    test_expect(point(f,Box { x:720,y:520 }) && button(f,true,1) && f.p.draining &&
         button(f,false,1) && !f.p.draining && !f.g.pointer && outside_events(f) == 0,"outside drain")
     XTestFakeButtonEvent(f.o,1,1,0)
     XTestFakeButtonEvent(f.o,1,0,0)
@@ -372,7 +373,7 @@ fn live() -> bool {
     if f.o == null { return false }
     defer XCloseDisplay(f.o)
     f.owner = x.window(&f.d,f.d.screen.root,0,0,640,420,0,ev.KEYBOARD|ev.POINTER,false)
-    f.outside = x.window(&f.d,f.d.screen.root,800,600,160,120,0,0,false)
+    f.outside = x.window(&f.d,f.d.screen.root,640,460,160,120,0,0,false)
     if f.owner == 0 || f.outside == 0 || !x.map_window(&f.d,f.owner) ||
         !x.map_window(&f.d,f.outside) || win.set_input_focus(&f.d,f.owner,1,0) != 0 { return false }
     defer release_grabs(&f.d,&f.g)

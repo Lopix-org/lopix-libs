@@ -1,5 +1,8 @@
 include Makefile
 
+$(BUILD)/tests/popup_owner/live: COMPILE += -I tests
+$(BUILD)/tests/popup_owner/live: tests/gallery_runner/frame.fsc
+
 .PHONY: popup-owner
 popup-owner: $(BUILD)/tests/popup_owner/live $(BUILD)/tests/private $(BUILD)/tests/contracts/live
 	mkdir -p $(BUILD)/popup-owner

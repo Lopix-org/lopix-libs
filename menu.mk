@@ -1,5 +1,8 @@
 include Makefile
 
+$(BUILD)/tests/menu/live: COMPILE += -I tests
+$(BUILD)/tests/menu/live: tests/gallery_runner/frame.fsc
+
 .PHONY: menu
 menu: $(BUILD)/tests/menu/live $(BUILD)/tests/private $(BUILD)/tests/contracts/live
 	mkdir -p $(BUILD)/menu
