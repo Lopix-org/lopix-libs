@@ -1,0 +1,172 @@
+// One stream per open Keyboard. The owner supplies fresh borrows each turn.
+import lopix.x11.keyboard as kb
+import lopix.x11.events as ev
+import lopix.x11.selection as clip
+import lopix.platform.field_selection as bridge
+import lopix.ui.fields
+import lopix.ui.state
+
+struct Site { window: u32, target: bridge.Target, transfer: *bridge.Transfer }
+struct Stream {
+    keys: *kb.Keyboard, exchange: *clip.Exchange,
+    window: u32, key: ControlKey, scope: i64, generation: i64,
+    epoch: i64, composing: bool, group: u8,
+}
+struct Turn { resolved: bool, key: kb.Key, result: FieldResult }
+
+fn focused(s: *const Stream, site: Site) -> bool {
+    let t = site.target
+    return site.window != 0 && site.window == s.window && t.generation == s.generation &&
+        t.input.scope == s.scope && same_key(t.frame.spec.key,s.key) && same_key(t.input.focus,s.key) &&
+        t.frame.spec.reason == null && input_target(t.input,t.nodes,s.key) >= 0
+}
+
+fn active(s: *const Stream, site: Site) -> bool {
+    return focused(s,site) && !valid_key(site.target.input.capture)
+}
+
+fn reset(s: *Stream) {
+    kb.reset(s.keys)
+    s.composing = false
+    s.epoch += 1
+}
+
+fn blur(s: *Stream, site: Site) -> FieldResult {
+    reset(s)
+    s.window = 0
+    return bridge.dispatch(s.exchange,site.transfer,site.target,FieldEvent { kind: FieldEventKind.Blur },0,0)
+}
+
+// Bind after focus assignment. Blur the previous site before changing owners.
+fn bind(s: *Stream, site: Site) -> bool {
+    if site.window == 0 || site.target.state.edit.composing { return false }
+    reset(s)
+    let t = site.target
+    s.window = site.window
+    s.key = t.frame.spec.key
+    s.scope = t.input.scope
+    s.generation = t.generation
+    if s.key.part != 0 || !focused(s,site) {
+        s.window = 0
+        return false
+    }
+    return true
+}
+
+// Called on every publication of the bound editor, including transient loss.
+fn reconcile(s: *Stream, site: Site) -> FieldResult {
+    let t = site.target
+    bridge.reconcile(s.exchange,site.transfer,t)
+    if s.window == 0 { return FieldResult {} }
+    if !focused(s,site) || (valid_key(t.input.capture) && t.state.edit.composing) {
+        // Only the old editor can be blurred. Never clear a successor's focus.
+        if same_key(s.key,t.frame.spec.key) && site.window == s.window { return blur(s,site) }
+        reset(s)
+        s.window = 0
+    } else if s.composing && !t.state.edit.composing { reset(s) }
+    return FieldResult {}
+}
+
+// The IM owner sends updates with the epoch captured at the start of preedit.
+fn ime(s: *Stream, site: Site, epoch: i64, event: FieldEvent, time: u32, now: i64) -> FieldResult {
+    if epoch != s.epoch || s.composing || !active(s,site) ||
+        (event.kind != FieldEventKind.Stage && event.kind != FieldEventKind.Commit &&
+         event.kind != FieldEventKind.Cancel) { return bridge.rejected() }
+    let r = bridge.dispatch(s.exchange,site.transfer,site.target,event,time,now)
+    if !site.target.state.edit.composing { reset(s) }
+    return r
+}
+
+fn cancel(s: *Stream, site: Site) -> FieldResult {
+    reset(s)
+    return bridge.dispatch(s.exchange,site.transfer,site.target,FieldEvent { kind: FieldEventKind.Cancel },0,0)
+}
+
+// Compose has no candidate API. Show a pending mark and the latest printable
+// sequence member. Only kb.press supplies bytes for the committed line.
+fn stage(s: *Stream, site: Site, key: *const kb.Key) -> FieldResult {
+    // Modifier presses ignored by Compose must not replace the pending mark.
+    if s.composing && ((key.sym >= 0xffe1 && key.sym <= 0xffee) || key.sym == 0xfe03) {
+        return FieldResult { handled: true }
+    }
+    var mark = "…"[..]
+    if key.sym == 0xfe51 { mark = "´"[..] }
+    else if key.sym == 0xff20 { mark = "·"[..] }
+    var letter: [1]u8
+    if key.sym >= 32 && key.sym < 127 {
+        letter[0] = key.sym as u8
+        mark = letter[..]
+    }
+    let r = bridge.dispatch(s.exchange,site.transfer,site.target,
+        FieldEvent { kind: FieldEventKind.Stage, bytes: mark, caret: mark.len, anchor: mark.len },0,0)
+    s.composing = site.target.state.edit.composing
+    s.group = key.group
+    if !s.composing { reset(s) }
+    return r
+}
+
+fn deliver(s: *Stream, site: Site, key: *const kb.Key, repeat: bool, time: u32, now: i64) -> FieldResult {
+    let t = site.target
+    let ctrl = (key.mods & 4) != 0
+    let chord = (key.mods & (8u8 | 64)) != 0
+    if t.state.edit.composing && (ctrl || chord || !s.composing) {
+        if !repeat && key.sym == 0xff1b { return cancel(s,site) }
+        return FieldResult { handled: true }
+    }
+    if chord || (ctrl && (key.sym == 0xff0d || key.sym == 0xff8d || key.sym == 0xff1b)) {
+        return FieldResult {}
+    }
+    if key.status == kb.COMPOSING { return stage(s,site,key) }
+    if key.status == kb.CANCELLED { return cancel(s,site) }
+    if key.status == kb.COMPOSED {
+        reset(s)
+        var r = bridge.dispatch(s.exchange,site.transfer,t,
+            FieldEvent { kind: FieldEventKind.Commit, bytes: key.text[..key.len] },time,now)
+        if t.state.edit.composing { r.composition = cancel(s,site).composition }
+        return r
+    }
+    // XKB may supply control bytes for Tab, Return, Escape and BackSpace.
+    if !ctrl && key.len > 0 && key.text[0] >= 32 && key.text[0] != 127 {
+        return bridge.dispatch(s.exchange,site.transfer,t,
+            FieldEvent { kind: FieldEventKind.Insert, bytes: key.text[..key.len] },time,now)
+    }
+    return bridge.dispatch(s.exchange,site.transfer,t,FieldEvent { kind: FieldEventKind.Key,
+        sym: key.sym, ctrl: ctrl, shift: (key.mods & 1) != 0, repeat: repeat },time,now)
+}
+
+// Forward every event, even with Site {}. reserved gives a popup, recorder
+// or IM filter first refusal without feeding its keystrokes into Compose.
+fn dispatch(s: *Stream, site: Site, e: *const ev.Event, reserved: bool, repeat: bool, now: i64) -> Turn {
+    var out: Turn
+    let k = s.keys
+    let group = kb.group(k)
+    kb.observe(k,e)
+    if site.window != 0 { out.result = reconcile(s,site) }
+    clip.dispatch(s.exchange,e,now)
+    if e.kind == 10 && !e.synthetic && e.window == s.window && site.window == s.window && s.window != 0 {
+        out.result = blur(s,site)
+        return out
+    }
+    let live = active(s,site)
+    // Keep the field's preedit (including IM candidates) in step with observe.
+    let remap = (e.kind == 34 && e.raw.bytes[4] <= 1) || (k.base != 0 && e.kind == k.base && e.detail <= 1)
+    let moved = (e.kind == 2 || e.kind == 3) && ((e.state >> 13) & 3) != s.group as u16
+    if live && site.target.state.edit.composing && (kb.group(k) != group || remap ||
+        (s.composing && (moved || e.kind == 10))) {
+        out.result = cancel(s,site)
+        out.result.handled = false
+    }
+    if e.kind != 2 && e.kind != 3 { return out }
+    let route = live && e.window == site.window && !reserved && !e.synthetic && e.kind == 2
+    if route && (e.state & (4u16 | 8 | 64)) == 0 && (s.composing || !site.target.state.edit.composing) {
+        out.resolved = kb.press(k,e,&out.key)
+    } else { out.resolved = kb.resolve(k,e,&out.key) }
+    if !route { return out }
+    let cancelled = out.result.composition
+    if !out.resolved {
+        if s.composing { out.result = cancel(s,site) }
+        out.result.handled = true
+    } else { out.result = deliver(s,site,&out.key,repeat,e.time,now) }
+    out.result.composition = out.result.composition || cancelled
+    return out
+}

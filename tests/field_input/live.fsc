@@ -1,0 +1,392 @@
+import std.env
+import std.mem
+import std.testing
+import lopix.x11.selection as clip
+import lopix.x11.core
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+
+// Independent LP64 Xlib client. Format 32 uses longs on this side.
+struct Notice { header: [4]u64, win: u64, name: u64, target: u64, key: u64, time: u64 }
+union XEvent { words: [24]u64, notice: Notice }
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XMapWindow(d: *void, w: u64) -> i32
+extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, fg: u64, bg: u64) -> u64
+extern "libX11.so.6" fn XInternAtom(d: *void, name: *const u8, only: i32) -> u64
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XCheckTypedEvent(d: *void, kind: i32, e: *XEvent) -> i32
+extern "libX11.so.6" fn XConvertSelection(d: *void, name: u64, target: u64, key: u64, w: u64, time: u64) -> i32
+extern "libX11.so.6" fn XGetWindowProperty(d: *void, w: u64, key: u64, offset: i64, len: i64, remove: i32,
+    want: u64, kind: *u64, format: *i32, count: *u64, remaining: *u64, data: **u8) -> i32
+extern "libX11.so.6" fn XFree(p: *void) -> i32
+var x: clip.Exchange
+var peer: *void
+var win: u64
+var cb: u64
+var utf: u64
+var key: u64
+fn request(name: u64, target: u64, dest: u64, expected: u64) -> bool {
+    XConvertSelection(peer, name, target, dest, win, 0)
+    pump()
+    XSync(peer, 0)
+    var e: XEvent
+    return XCheckTypedEvent(peer, 31, &e) != 0 && e.notice.win == win && e.notice.name == name &&
+        e.notice.target == target && e.notice.key == expected
+}
+
+fn read(key_id: u64, expected: u64, format: i32, data: *const void, n: i64) -> bool {
+    var kind: u64
+    var width: i32
+    var count: u64
+    var left: u64
+    var p: *u8
+    if XGetWindowProperty(peer, win, key_id, 0, 16384, 1, 0, &kind, &width, &count, &left, &p) != 0 { return false }
+    defer { if p != null { XFree(p as *void) } }
+    var bytes = n
+    if format == 32 { bytes *= 8 }
+    return kind == expected && width == format && left == 0 && count == n as u64 &&
+        (bytes == 0 || mem_cmp_bytes(p, data as *const u8, bytes) == 0)
+}
+
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u32
+extern "libcairo.so.2" fn cairo_surface_mark_dirty(s: *void)
+
+import lopix.platform.field_selection as bridge
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.state
+import lopix.draw.canvas as draw
+import lopix.draw.xcb as render
+import lopix.theme.index
+import lopix.x11.windows as windows
+
+var id: u32
+var tr: bridge.Transfer
+var editor: FieldState
+var input: InputState
+var spec: FieldSpec
+var frame: FieldFrame
+var nodes: [2]InputNode
+var generation: i64
+var canvas: draw.Canvas
+var theme: Theme
+var last: FieldResult
+const W = 320
+const H = 64
+
+fn current() -> bridge.Target {
+    close_field(&frame)
+    let view = Viewport { clip: draw.Box { w: W, h: H }, percent: 100 }
+    test_expect(arrange_field(&canvas,&theme,view,draw.Box { x: 16, w: W-32, h: H },
+        spec,&editor,&frame),"arrange live field")
+    nodes = field_nodes(&frame,1)
+    return bridge.Target { frame: &frame, state: &editor, input: &input, nodes: nodes[..], generation: generation }
+}
+
+fn value(expected: *const u8) -> bool { return str_equal(&editor.edit.line.text.bytes,expected) }
+
+fn pump() {
+    XSync(peer,0)
+    var owner: u32
+    test_expect(prop.owner(x.display,1,&owner),"XCB barrier")
+    var e: ev.Event
+    for i in 0..256 {
+        let n = ev.next(x.display,false,&e)
+        if n == 0 { return }
+        if n < 0 { test_expect(false,"disconnected"); return }
+        test_expect(e.kind != 0,"no X error")
+        let turn = fi.dispatch(&stream,site(),&e,reserved,false,100)
+        if e.kind == 9 && e.window == id && !e.synthetic { focus() }
+        if e.kind == 2 && e.detail == wanted {
+            presses += 1
+            test_expect(!e.synthetic && turn.resolved && e.window == id,"physical press resolved")
+            last = turn.result
+            decoded = turn.key
+            if !last.handled && decoded.sym == 'f' && (decoded.mods & 4) != 0 { commands += 1 }
+        }
+        if turn.result.action == FieldAction.Submit { submits += 1 }
+        let completed = bridge.complete(&x,&tr,current(),101)
+        if completed.handled {
+            test_expect(completed.changed,"single paste completed")
+            pastes += 1
+        }
+    }
+    test_expect(false,"event budget")
+}
+
+import std.process
+import lopix.platform.field_input as fi
+import lopix.x11.keyboard as kb
+extern "libX11.so.6" fn XkbLockGroup(d: *void, device: u32, group: u32) -> i32
+var stream: fi.Stream
+var keyboard: kb.Keyboard
+var wanted: u8
+var presses: i64
+var submits: i64
+var commands: i64
+var pastes: i64
+var reserved: bool
+var decoded: kb.Key
+
+fn site() -> fi.Site { return fi.Site { window: id, target: current(), transfer: &tr } }
+fn focus() {
+    generation += 1
+    input.focus = spec.key
+    test_expect(fi.bind(&stream,site()),"bind focused editor")
+}
+
+fn key_event(code: u32, down: i32) {
+    test_expect(XTestFakeKeyEvent(peer,code,down,0) != 0,"XTEST key")
+}
+
+fn chord(mod: u32, code: u8) {
+    presses = 0
+    wanted = code
+    last = FieldResult {}
+    if mod != 0 { key_event(mod,1) }
+    key_event(code as u32,1)
+    key_event(code as u32,0)
+    if mod != 0 { key_event(mod,0) }
+    pump()
+    test_eq_i64(presses,1,"exactly one press")
+}
+
+fn tap(code: u8) { chord(0,code) }
+fn ctrl(code: u8) { chord(37,code) }
+fn load_layout(name: *const u8, variant: *const u8) {
+    let args = ["/usr/bin/setxkbmap","-layout",name,"-variant",variant,"-option","compose:menu"]
+    var status: ProcStatus
+    test_expect(proc_run(args[..],null,&status) == 0 && status.exited && status.exit_code == 0,"load private map")
+    pump()
+    test_expect(keyboard.state != null,"live XKB")
+}
+
+fn group(n: u32) {
+    test_expect(XkbLockGroup(peer,256,n) != 0,"lock group")
+    pump()
+    test_eq_i64(kb.group(&keyboard) as i64,n as i64,"observed XKB group")
+}
+
+fn capture(light: bool, path: *const u8) -> bool {
+    if !index.resolve(Appearance { light: light, scale: 100 },&theme) { return false }
+    current()
+    draw.clear(&canvas,theme.face)
+    paint_field(&canvas,&theme,&frame,&editor,&input)
+    var g: windows.Geometry
+    if !render.present(x.display,&canvas) || windows.geometry(x.display,id,&g) != 0 { return false }
+    let im = XGetImage(peer,id as u64,0,0,W as u32,H as u32,0xffffffff,2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    var image: draw.Canvas
+    if !draw.image(W as i32,H as i32,1.0,&image) { return false }
+    defer draw.finish(&image)
+    if !draw.flush(&image) { return false }
+    let pixels = cairo_image_surface_get_data(image.surface)
+    var ink = 0
+    var underline = 0
+    let content = frame.geo.content.device
+    for y in 0..H {
+        for col in 0..W {
+            let rgb = XGetPixel(im,col as i32,y as i32) as u32
+            pixels[y*W+col] = rgb
+            if rgb == theme.ink && col >= content.x && col < frame.geo.caret.x {
+                ink += 1
+                if y == frame.geo.top+frame.geo.height-1 { underline += 1 }
+            }
+        }
+    }
+    cairo_surface_mark_dirty(image.surface)
+    let box = frame.geo.outer.device
+    return pixels[box.y*W+box.x] == theme.focus && ink > 5 && (!frame.composing || underline >= 2) &&
+        draw.cairo_surface_write_to_png(image.surface,path) == 0
+}
+
+fn transfer_focus(dest: u32) {
+    var actual: windows.Focus
+    test_expect(windows.set_input_focus(x.display,dest,1,0) == 0 &&
+        windows.input_focus(x.display,&actual) == 0 && actual.window == dest,"server focus moved")
+    pump()
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("LOPIX_ISOLATED") || !env_has("XAUTHORITY") { return 1 }
+    var d: Display
+    if !connect(null, &d) { return 2 }
+    defer disconnect(&d)
+    if !clip.open_exchange(&x, &d) { return 3 }
+    defer clip.close_exchange(&x)
+    peer = XOpenDisplay(null)
+    if peer == null { return 4 }
+    defer XCloseDisplay(peer)
+    win = XCreateSimpleWindow(peer, XDefaultRootWindow(peer), 340, 0, 80, 64, 0, 0, 0)
+    XMapWindow(peer,win)
+    XSync(peer,0)
+    cb = XInternAtom(peer, "CLIPBOARD", 0)
+    utf = XInternAtom(peer,"UTF8_STRING",0)
+    key = XInternAtom(peer,"_TEST_SELECTION",0)
+    let focus_change = 1u32 << 21
+    id = window(&d,d.screen.root,0,0,W as u16,H as u16,d.screen.black,ev.POINTER | ev.KEYBOARD | focus_change,false)
+    if id == 0 { return 5 }
+    defer destroy(&d,id)
+    if !map_window(&d,id) || windows.set_input_focus(&d,id,1,0) != 0 ||
+        !render.target(&d,id,W as i32,H as i32,1.0,&canvas) { return 6 }
+    defer draw.finish(&canvas)
+    defer close_field(&frame)
+    defer bridge.retire(&x,&tr)
+    spec = FieldSpec { key: ControlKey { surface: 1, page: 2, object: 3, generation: 4, name: 5 },
+        role: FieldRole.Search, name: "Search" }
+    input.focus = spec.key
+    input.scope = 1
+    if !index.resolve(Appearance { scale: 100 },&theme) { return 7 }
+    if !kb.open(&d,"en_US.UTF-8",&keyboard) { return 8 }
+    defer kb.close(&keyboard)
+    stream = fi.Stream { keys: &keyboard, exchange: &x }
+    pump()
+    physical()
+    recovery()
+    transfers()
+    external()
+    fi.blur(&stream,site())
+    return test_finish()
+}
+
+fn physical() {
+    load_layout("us,fr","intl,")
+    chord(50,54)
+    tap(38)
+    tap(41)
+    tap(48)
+    test_expect(value("Caf") && editor.edit.composing && last.composition && decoded.status == kb.COMPOSING,"dead acute staged")
+    test_expect(capture(false,"/output/graphite-stage.png") && capture(true,"/output/silver-stage.png"),"Xlib staged")
+    tap(26)
+    test_expect(value("Café") && last.changed && !editor.edit.composing,"dead acute committed")
+    tap(65)
+    tap(135)
+    tap(32)
+    test_expect(editor.edit.composing && value("Café "),"Compose o staged")
+    tap(26)
+    test_expect(value("Café œ") && decoded.status == kb.COMPOSED,"Compose oe")
+    tap(48)
+    group(1)
+    test_expect(!editor.edit.composing && value("Café œ"),"group change cancels")
+    tap(11)
+    test_expect(value("Café œé") && decoded.group == 1,"French")
+    chord(108,26)
+    test_expect(value("Café œé€") && (decoded.mods & 128) != 0,"AltGr Euro")
+    group(0)
+    tap(11)
+    test_expect(value("Café œé€2"),"US restored")
+    tap(48)
+    load_layout("ru","")
+    test_expect(!editor.edit.composing,"remap cancels stage")
+    tap(38)
+    test_expect(value(MIXED),"Cyrillic after live replacement")
+    test_expect(capture(false,"/output/graphite-commit.png") && capture(true,"/output/silver-commit.png"),"Xlib committed")
+    load_layout("us,fr","intl,")
+}
+
+const MIXED = "Café œé€2ф"
+
+fn recovery() {
+    tap(48)
+    ctrl(52)
+    ctrl(41)
+    test_expect(last.handled && commands == 0 && editor.edit.composing && value(MIXED),"composition owns shortcut")
+    tap(9)
+    test_expect(last.handled && !editor.edit.composing && value(MIXED),"Escape cancels only")
+    tap(135)
+    tap(36)
+    test_expect(!editor.edit.composing && submits == 0 && value(MIXED),"invalid Compose Enter never submits")
+    tap(48)
+    transfer_focus(win as u32)
+    test_expect(!editor.edit.composing && !valid_key(input.focus),"native blur")
+    transfer_focus(id)
+    tap(26)
+    test_expect(value("Café œé€2фe"),"focus recovery")
+    ctrl(52)
+    ctrl(41)
+    test_expect(!last.handled && commands == 1 && value(MIXED),"Ctrl+F falls through once")
+    chord(64,38)
+    test_expect(!last.handled && value(MIXED),"Alt bypass")
+    chord(133,38)
+    test_expect(!last.handled && value(MIXED),"Super bypass")
+    ctrl(36)
+    test_expect(!last.handled && submits == 0,"modified Return available to owner")
+    tap(23)
+    test_expect(!last.handled && decoded.sym == 0xff09 && value(MIXED),"Tab reaches traversal")
+    reserved = true
+    tap(48)
+    reserved = false
+    test_expect(!last.handled && !editor.edit.composing,"popup first")
+    input.capture = field_clear_key(spec.key)
+    tap(38)
+    test_expect(!last.handled && value(MIXED),"capture first")
+    cancel_input(&input)
+    input.scope = 2
+    tap(38)
+    test_expect(!last.handled && value(MIXED),"modal scope")
+    input.scope = 1
+    focus()
+    tap(48)
+    generation += 1
+    tap(38)
+    test_expect(!last.handled && !editor.edit.composing && value(MIXED),"stale generation")
+    focus()
+    tap(48)
+    input.focus = field_clear_key(spec.key)
+    tap(26)
+    test_expect(!last.handled && !editor.edit.composing && same_key(input.focus,field_clear_key(spec.key)) &&
+        value(MIXED),"internal focus transition preserves next target")
+    focus()
+    spec.key.generation += 1
+    input.focus = spec.key
+    tap(26)
+    test_expect(!last.handled && value(MIXED),"recycled key requires a new binding")
+    focus()
+}
+
+fn transfers() {
+    ctrl(38)
+    ctrl(54)
+    test_expect(last.action == FieldAction.Copy && request(cb,utf,key,key) &&
+        read(key,utf,8,MIXED,str_len(MIXED)),"Ctrl+C external UTF8_STRING")
+    ctrl(53)
+    test_expect(last.action == FieldAction.Cut && value(""),"Ctrl+X")
+    ctrl(55)
+    pump()
+    test_expect(last.action == FieldAction.Paste && value(MIXED) && pastes == 1,"Ctrl+V via shared exchange")
+    ctrl(52)
+    test_expect(value(""),"one undo")
+    ctrl(29)
+    test_expect(value(MIXED),"one redo")
+    ctrl(52)
+    key_event(50,1)
+    ctrl(52)
+    key_event(50,0)
+    pump()
+    test_expect(value(MIXED),"Ctrl+Shift+Z redo")
+}
+
+fn external() {
+    let token = stream.epoch
+    let stage = FieldEvent { kind: FieldEventKind.Stage, bytes: "とう"[..], anchor: 6, caret: 6 }
+    let commit = FieldEvent { kind: FieldEventKind.Commit, bytes: "東京"[..] }
+    test_expect(fi.ime(&stream,site(),token,stage,0,100).composition,"owner supplied IM stage")
+    tap(36)
+    ctrl(55)
+    test_expect(last.handled && editor.edit.composing && submits == 0 && pastes == 1,"IM owns Enter and shortcut")
+    test_expect(fi.ime(&stream,site(),token,commit,0,100).changed && value("Café œé€2ф東京"),"owner supplied IM commit")
+    test_expect(fi.ime(&stream,site(),token,commit,0,100).action == FieldAction.Rejected,"stale IM")
+    let next = stream.epoch
+    test_expect(fi.ime(&stream,site(),next,stage,0,100).composition,"second IM stage")
+    tap(9)
+    test_expect(!editor.edit.composing && last.handled && value("Café œé€2ф東京"),"IM Escape consumes")
+    test_expect(fi.ime(&stream,site(),next,stage,0,100).action == FieldAction.Rejected,"late IM stage")
+    tap(36)
+    test_expect(submits == 1 && last.action == FieldAction.Submit,"separate Enter submits once")
+}
