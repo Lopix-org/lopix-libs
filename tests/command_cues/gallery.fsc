@@ -1,0 +1,268 @@
+import lopix.ui.numeric
+import lopix.ui.fields
+import lopix.theme.roles
+import lopix.ui.control as controls
+import std.env
+import std.testing
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.layout
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.windows as win
+import lopix.draw.icons as icons
+import lopix.ui.commands
+import lopix.ui.state
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+
+fn key(id: i64) -> ControlKey {
+    return ControlKey { surface:1, page:4, object:8, generation:1, name:id }
+}
+
+struct Scene {
+    d: *const x.Display, observer: *void, id: u32, c: Canvas, t: Theme, v: Viewport,
+    p: CommandView, spin: SpinFrame, editor: FieldState, nodes: [7]InputNode,
+    boxes: [6]Box, compact: bool,
+}
+
+fn render(g: *Scene, disabled: bool, path: *const u8) -> *void {
+    var reason: *const u8
+    if disabled { reason = "Document is read-only" }
+    let actions = [
+        Command { key:key(1), part:CommandPart.Navigation, name:"Back", symbol_only:true, icon:icons.Icon.Back, reason:reason },
+        Command { key:key(2), part:CommandPart.Tab, name:"Panels", selected:true, reason:reason },
+        Command { key:key(3), part:CommandPart.Tab, name:"Applications", reason:reason },
+        Command { key:key(4), part:CommandPart.Trailing, name:"Verwerfen", reason:reason }]
+    let v = g.v
+    if !arrange_commands(&g.c,&g.t,v,v.clip,g.compact,0,actions[..],&g.p) { return null }
+    let spec = SpinSpec { key:key(5), name:"Size", unit:"px", less:"Decrease", more:"Increase",
+        error:"Invalid size", minimum:0, maximum:10, step:1, page:5, compact:g.compact, reason:reason }
+    let area = g.p.content.logical
+    let row = PropertyRow { editor:place_box(v,Box { x:20,y:area.y+8,w:220,h:g.p.metrics.field_height }) }
+    if !arrange_spin(&g.c,&g.t,v,row,spec,&g.editor,&g.spin) { return null }
+    let steps = spin_nodes(&g.spin,&g.editor,0)
+    var s: InputState
+    for i,a in actions {
+        g.nodes[i] = g.p.nodes[i]
+        let info = describe_command(&g.p,&s,a.key)
+        test_expect(info.state.visible && info.state.enabled != disabled && info.reason == reason &&
+            info.name == a.name && info.state.selected == a.selected && !info.state.checked && !info.state.focused,
+            "command name, unavailable reason and independent selection")
+        g.boxes[i] = info.bounds
+    }
+    for i,n in steps { g.nodes[4+i] = n }
+    let spin = describe_spin(&g.spin,&g.editor,&s,g.nodes[..])
+    for i in 0..2 {
+        g.boxes[4+i] = spin.parts[i].device
+        test_expect(spin.spec.reason == reason && spin.buttons[i].enabled != disabled,"spin reason and state")
+    }
+    clear(&g.c,g.t.base)
+    paint_commands(&g.c,&g.t,&g.p,&s)
+    paint_spin(&g.c,&g.t,&g.spin,&g.editor,&s,g.nodes[..])
+    if !present(g.d,&g.c) || cairo_surface_write_to_png(g.c.surface,path) != 0 { return null }
+    let b = snapped(v.clip,v.percent)
+    return XGetImage(g.observer,g.id as u64,0,0,b.w as u32,b.h as u32,0xffffffff,2)
+}
+
+// Send both transitions and require the mapped client to receive them.
+fn exercise(g: *Scene, i: i64, keyboard: bool, disabled: bool) -> bool {
+    let o = g.observer
+    let b = g.boxes[i]
+    var target_key = g.nodes[i].key
+    if i >= 4 { target_key = spin_key(g.spin.spec,i-4) }
+    var s: InputState
+    var sym = 0x20u32
+    if keyboard {
+        var focus = target_key
+        if i >= 4 {
+            focus = g.spin.spec.key
+            sym = 0xff54
+            if i == 5 { sym = 0xff52 }
+        }
+        if focus_input(&s,g.nodes[..],focus) == disabled { return false }
+    } else if XTestFakeMotionEvent(o,0,(b.x+b.w/2) as i32,(b.y+b.h/2) as i32,0) == 0 { return false }
+    let code = XKeysymToKeycode(o,sym as u64)
+    for press in [1,0] {
+        if keyboard {
+            if code == 0 || XTestFakeKeyEvent(o,code as u32,press as i32,0) == 0 { return false }
+        } else if XTestFakeButtonEvent(o,1,press as i32,0) == 0 { return false }
+    }
+    XSync(o,0)
+    // Fence the receiving connection before polling its queue.
+    var geo: win.Geometry
+    if win.geometry(g.d,g.id,&geo) != 0 { return false }
+    var e: ev.Event
+    var seen: i64
+    var count: i64
+    while ev.next(g.d,false,&e) == 1 {
+        if e.window != g.id { continue }
+        var event: InputEvent
+        if keyboard {
+            if (e.kind != 2 && e.kind != 3) || e.detail != code { continue }
+            if e.kind as i64 != 2+seen { return false }
+            event.kind = InputKind.KeyDown
+            if seen == 1 { event.kind = InputKind.KeyUp }
+            event.sym = sym
+        } else {
+            if e.kind != 4 && e.kind != 5 { continue }
+            if e.kind as i64 != 4+seen { return false }
+            event.kind = InputKind.Down
+            if seen == 1 { event.kind = InputKind.Up }
+            event.target = command_hit(&g.p,e.x as i64,e.y as i64)
+            if i >= 4 && controls.contains(b,e.x as i64,e.y as i64) { event.target = target_key }
+            if !same_key(event.target,target_key) { return false }
+        }
+        seen += 1
+        if keyboard && i >= 4 {
+            if seen == 1 && dispatch_spin(&g.spin,&g.editor,&s,g.nodes[..],
+                FieldEvent { kind:FieldEventKind.Key,sym:sym }).action == SpinAction.Propose { count += 1 }
+        } else {
+            let intent = dispatch_surface_command(&g.p,&s,g.nodes[..],event,0)
+            if intent.kind != IntentKind.None {
+                if !same_key(intent.target,target_key) || !current_input(&s,g.nodes[..],intent) { return false }
+                if i >= 4 && spin_button(&g.spin,&g.editor,&s,g.nodes[..],intent).action != SpinAction.Propose { return false }
+                count += 1
+            }
+        }
+    }
+    let n = spin_value(g.spin.spec,&g.editor).number
+    if i >= 4 && !disabled {
+        if n != 5+(i-4)*2-1 || !spin_write(&g.editor,5) { return false }
+    } else if n != 5 { return false }
+    return seen == 2 && !valid_key(s.capture) && ((disabled && count == 0) || (!disabled && count == 1))
+}
+
+// At either range limit the opposite step must keep its enabled pixels.
+fn at_limit(g: *Scene, enabled: *void, disabled: *void, limit: i64) -> bool {
+    var spec = g.spin.spec
+    spec.reason = null
+    let row = PropertyRow { editor:g.spin.outer }
+    if !spin_write(&g.editor,(limit*10) as i32) { return false }
+    if !arrange_spin(&g.c,&g.t,g.v,row,spec,&g.editor,&g.spin) { return false }
+    let nodes = spin_nodes(&g.spin,&g.editor,0)
+    var s: InputState
+    if !focus_input(&s,nodes[..],g.spin.spec.key) { return false }
+    var sym = 0xff54u32
+    if limit == 1 { sym = 0xff52 }
+    if dispatch_spin(&g.spin,&g.editor,&s,nodes[..],FieldEvent { kind:FieldEventKind.Key,sym:sym }).action != SpinAction.None { return false }
+    paint_spin(&g.c,&g.t,&g.spin,&g.editor,&s,nodes[..])
+    if !present(g.d,&g.c) { return false }
+    var geo: win.Geometry
+    if win.geometry(g.d,g.id,&geo) != 0 { return false }
+    let b = snapped(g.v.clip,g.v.percent)
+    let im = XGetImage(g.observer,g.id as u64,0,0,b.w as u32,b.h as u32,0xffffffff,2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    for i in 0..2 {
+        let a = g.boxes[i+4]
+        var reference = enabled
+        if i == limit { reference = disabled }
+        for y in a.y..(a.y+a.h) {
+            for x1 in a.x..(a.x+a.w) {
+                if XGetPixel(im,x1 as i32,y as i32) != XGetPixel(reference,x1 as i32,y as i32) { return false }
+            }
+        }
+    }
+    return true
+}
+
+fn pair(d: *const x.Display, o: *void, id: u32, light: bool, hc: bool, percent: i64,
+        before: *const u8, after: *const u8) -> bool {
+    let v = Viewport { clip:Box { w:360,h:190 }, percent:percent }
+    let b = snapped(v.clip,percent)
+    var g = Scene { d:d,observer:o,id:id,v:v,compact:percent == 125 }
+    if !resolve(Appearance { light:light,high_contrast:hc,scale:percent },&g.t) ||
+        win.configure(d,id,12,win.Changes { width:b.w as u16,height:b.h as u16 }) != 0 ||
+        !target(d,id,b.w as i32,b.h as i32,g.t.scale,&g.c) { return false }
+    defer finish(&g.c)
+    if !spin_write(&g.editor,5) { return false }
+    let enabled = render(&g,false,before)
+    if enabled == null { return false }
+    defer XDestroyImage(enabled)
+    let boxes = g.boxes
+    for i in 0..6 {
+        test_expect(exercise(&g,i,false,false),"enabled pointer invokes once")
+        test_expect(exercise(&g,i,true,false),"enabled keyboard invokes once")
+    }
+    let disabled = render(&g,true,after)
+    if disabled == null { return false }
+    defer XDestroyImage(disabled)
+    let labels = ["toolbar cue","selected tab cue","tab cue","Verwerfen cue","minus cue","plus cue"]
+    for i,a in boxes {
+        let z = g.boxes[i]
+        test_expect(a.x == z.x && a.y == z.y && a.w == z.w && a.h == z.h,"unchanged hit area")
+        var changed: i64
+        var different: i64
+        var center: i64
+        for y in 0..a.h {
+            for x1 in 0..a.w {
+                let px = (a.x+x1) as i32
+                let py = (a.y+y) as i32
+                let old = XGetPixel(enabled,px,py)
+                let now = XGetPixel(disabled,px,py)
+                if old != now { different += 1 }
+                if x1 >= a.w-11*percent/100 && y < 11*percent/100 && old != now &&
+                    contrast(old as u32,now as u32) >= 3.0 { changed += 1 }
+                if x1 >= a.w/4 && x1 < 3*a.w/4 && y >= a.h/3 && y < 2*a.h/3 {
+                    if hc && old != now { return false }
+                    if contrast(now as u32,XGetPixel(disabled,(a.x+4) as i32,(a.y+a.h/2) as i32) as u32) >= 3.0 { center += 1 }
+                }
+            }
+        }
+        test_expect(different > 0,"identical enabled and unavailable bounds")
+        test_expect(changed >= 12,labels[i])
+        test_expect(center >= 4,"central glyph retained")
+        test_expect(exercise(&g,i,false,true),"pointer blocked")
+        test_expect(exercise(&g,i,true,true),"keyboard blocked")
+        if i < 4 {
+            var idle: InputState
+            test_expect(describe_command(&g.p,&idle,key(i+1)).reason == g.p.cells[i].item.reason &&
+                g.p.cells[i].item.reason != null,"disabled reason survives input")
+        }
+    }
+    test_expect(at_limit(&g,enabled,disabled,0),"minimum disables only decrement")
+    test_expect(at_limit(&g,enabled,disabled,1),"maximum disables only increment")
+    return true
+}
+
+fn live() -> bool {
+    var d: x.Display
+    if !x.connect(null,&d) { return false }
+    defer x.disconnect(&d)
+    let o = XOpenDisplay(null)
+    if o == null { return false }
+    defer XCloseDisplay(o)
+    let id = x.window(&d,d.screen.root,0,0,360,190,d.screen.black,ev.POINTER|ev.KEYBOARD,false)
+    if id == 0 { return false }
+    defer x.destroy(&d,id)
+    if !x.map_window(&d,id) || win.set_input_focus(&d,id,1,0) != 0 { return false }
+    if !pair(&d,o,id,false,true,100,"/output/graphite-100-contrast-enabled.png","/output/graphite-100-contrast-disabled.png") { return false }
+    if !pair(&d,o,id,false,true,125,"/output/graphite-125-contrast-enabled.png","/output/graphite-125-contrast-disabled.png") { return false }
+    if !pair(&d,o,id,false,false,100,"/output/graphite-100-enabled.png","/output/graphite-100-disabled.png") { return false }
+    if !pair(&d,o,id,false,false,125,"/output/graphite-125-enabled.png","/output/graphite-125-disabled.png") { return false }
+    if !pair(&d,o,id,true,true,100,"/output/silver-100-contrast-enabled.png","/output/silver-100-contrast-disabled.png") { return false }
+    if !pair(&d,o,id,true,true,125,"/output/silver-125-contrast-enabled.png","/output/silver-125-contrast-disabled.png") { return false }
+    if !pair(&d,o,id,true,false,100,"/output/silver-100-enabled.png","/output/silver-100-disabled.png") { return false }
+    if !pair(&d,o,id,true,false,125,"/output/silver-125-enabled.png","/output/silver-125-disabled.png") { return false }
+    return true
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
+    test_expect(live(),"native paired command gallery")
+    return test_finish()
+}
