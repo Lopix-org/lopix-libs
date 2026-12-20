@@ -1,0 +1,51 @@
+// Core X11, xcb/xproto.h. See core for the cookie ABI.
+import lopix.x11.core
+
+struct Pixmap { id: u32, gc: u32 }
+struct Rectangle { x: i16, y: i16, w: u16, h: u16 }
+
+extern "libxcb.so.1" fn xcb_create_pixmap_checked(c: *void, depth: u8, id: u32, drawable: u32, w: u16, h: u16) -> u32
+extern "libxcb.so.1" fn xcb_free_pixmap_checked(c: *void, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_create_gc_checked(c: *void, id: u32, drawable: u32, mask: u32, values: *const u32) -> u32
+extern "libxcb.so.1" fn xcb_free_gc_checked(c: *void, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_set_clip_rectangles(c: *void, order: u8, gc: u32, x: i16, y: i16,
+    count: u32, rects: *const Rectangle) -> u32
+extern "libxcb.so.1" fn xcb_copy_area(c: *void, src: u32, dst: u32, gc: u32, sx: i16, sy: i16,
+    dx: i16, dy: i16, w: u16, h: u16) -> u32
+
+fn release_pixmap(d: *const Display, p: *Pixmap) -> i32 {
+    var status: i32
+    if p.gc != 0 { status = check(d,xcb_free_gc_checked(d.conn,p.gc)) }
+    if p.id != 0 {
+        let result = check(d,xcb_free_pixmap_checked(d.conn,p.id))
+        if status == 0 { status = result }
+    }
+    *p = Pixmap {}
+    return status
+}
+
+// One default-depth pixmap and a dedicated CopyArea GC without graphics exposures.
+fn create_pixmap(d: *const Display, window: u32, w: u16, h: u16, p: *Pixmap) -> i32 {
+    if p.id != 0 || p.gc != 0 || w == 0 || h == 0 { return -2 }
+    let id = xcb_generate_id(d.conn)
+    let gc = xcb_generate_id(d.conn)
+    if id == 0xffffffff || gc == 0xffffffff { return -1 }
+    let status = check(d,xcb_create_pixmap_checked(d.conn,d.screen.depth,id,window,w,h))
+    if status != 0 { return status }
+    p.id = id
+    let off = 0u32
+    let result = check(d,xcb_create_gc_checked(d.conn,gc,id,65536,&off))
+    if result != 0 { release_pixmap(d,p); return result }
+    p.gc = gc
+    return 0
+}
+
+// Rectangles must be disjoint and inside bounds. Protocol errors arrive
+// through the event queue. Flushing only establishes local submission.
+fn copy_pixmap(d: *const Display, p: *const Pixmap, window: u32, bounds: Rectangle,
+               clips: []const Rectangle) -> bool {
+    if p.id == 0 || p.gc == 0 || clips.len == 0 || clips.len > 8192 { return false }
+    xcb_set_clip_rectangles(d.conn,0,p.gc,0,0,clips.len as u32,clips.ptr)
+    xcb_copy_area(d.conn,p.id,window,p.gc,bounds.x,bounds.y,bounds.x,bounds.y,bounds.w,bounds.h)
+    return xcb_flush(d.conn) > 0
+}

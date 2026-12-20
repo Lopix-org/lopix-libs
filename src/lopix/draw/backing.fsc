@@ -1,0 +1,98 @@
+// Single event-thread owner. Never copy an open Backing or its Canvas.
+import lopix.draw.canvas
+import lopix.draw.damage
+import lopix.draw.paths as paths
+import lopix.draw.xcb
+import lopix.x11.core
+import lopix.x11.pixmap as px
+
+struct Backing {
+    display: *const Display, window: u32, width: i64, height: i64, percent: i64,
+    storage: px.Pixmap, canvas: Canvas, ink: Damage, repairs: Damage, painting: bool,
+}
+
+fn backing_close(b: *Backing) -> i32 {
+    finish(&b.canvas)
+    let result = px.release_pixmap(b.display,&b.storage)
+    *b = Backing {}
+    return result
+}
+
+fn backing_damage(b: *Backing, old_ink: Box, new_ink: Box) -> bool {
+    if b.painting || b.window == 0 { return false }
+    damage_add(&b.ink,b.width,b.height,old_ink)
+    damage_add(&b.ink,b.width,b.height,new_ink)
+    return true
+}
+
+fn backing_expose(b: *Backing, area: Box) {
+    damage_add(&b.repairs,b.width,b.height,area)
+}
+
+// Configure before painting. A new generation must be fully painted.
+// Origin is deliberately absent so moving alone does not invalidate pixels.
+fn backing_configure(b: *Backing, d: *const Display, window: u32, w: i64, h: i64, percent: i64) -> i32 {
+    if b.painting { return -2 }
+    if b.window != 0 && b.display == d && b.window == window && b.width == w && b.height == h &&
+        b.percent == percent { return 0 }
+    let retired = backing_close(b)
+    if retired != 0 { return retired }
+    if d == null || d.conn == null || window == 0 || w <= 0 || h <= 0 || w > 32767 || h > 32767 ||
+        w*h > 16777216 || percent < 75 || percent > 400 { return -2 }
+    let result = px.create_pixmap(d,window,w as u16,h as u16,&b.storage)
+    if result != 0 { return result }
+    b.display = d
+    if !target(d,b.storage.id,w as i32,h as i32,percent as f64/100.0,&b.canvas) {
+        backing_close(b)
+        return -1
+    }
+    b.window = window
+    b.width = w
+    b.height = h
+    b.percent = percent
+    damage_add(&b.ink,w,h,Box { w:w,h:h })
+    return 0
+}
+
+// Borrow until submit. Paint the complete opaque scene within this clip.
+fn backing_begin(b: *Backing) -> *const Canvas {
+    if b.painting || b.ink.count == 0 { return null }
+    b.painting = true
+    let cr = b.canvas.cr
+    cairo_save(cr)
+    paths.cairo_identity_matrix(cr)
+    cairo_new_path(cr)
+    for i in 0..b.ink.count {
+        let r = b.ink.boxes[i]
+        cairo_rectangle(cr,r.x as f64,r.y as f64,r.w as f64,r.h as f64)
+    }
+    cairo_clip(cr)
+    let scale = b.percent as f64/100.0
+    cairo_scale(cr,scale,scale)
+    return &b.canvas
+}
+
+fn backing_rect(r: Box) -> px.Rectangle {
+    return px.Rectangle { x:r.x as i16,y:r.y as i16,w:r.w as u16,h:r.h as u16 }
+}
+
+enum Submission { Failed, Idle, Copied }
+fn backing_submit(b: *Backing) -> i64 {
+    if b.window == 0 || (b.ink.count != 0 && !b.painting) { return Submission.Failed }
+    if b.painting {
+        restore(&b.canvas)
+        if !flush(&b.canvas) { backing_close(b); return Submission.Failed }
+        for i in 0..b.ink.count { backing_expose(b,b.ink.boxes[i]) }
+    }
+    if b.repairs.count == 0 { return Submission.Idle }
+    var clips: [DAMAGE_LIMIT]px.Rectangle
+    for i in 0..b.repairs.count { clips[i] = backing_rect(b.repairs.boxes[i]) }
+    if !px.copy_pixmap(b.display,&b.storage,b.window,backing_rect(b.repairs.bounds),clips[..b.repairs.count]) {
+        backing_close(b)
+        return Submission.Failed
+    }
+    b.painting = false
+    b.ink = Damage {}
+    b.repairs = Damage {}
+    return Submission.Copied
+}

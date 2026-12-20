@@ -1,0 +1,308 @@
+import std.env
+import std.io
+import std.testing
+import gallery_runner.frame
+import lopix.draw.backing
+import lopix.draw.canvas
+import lopix.draw.damage
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.windows as win
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XClearArea(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, exposures: i32) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8, format: i32, w: i32, h: i32, stride: i32) -> *void
+
+// Independent observer, public Xlib-xcb and xcb/res.h.
+extern "libX11-xcb.so.1" fn XGetXCBConnection(d: *void) -> *void
+extern "libxcb.so.1" fn xcb_no_operation(c: *void) -> u32
+extern "libxcb-res.so.0" fn xcb_res_query_client_resources(c: *void, id: u32) -> u32
+extern "libxcb-res.so.0" fn xcb_res_query_client_resources_reply(c: *void, seq: u32, err: **u8) -> *u32
+
+fn resources(d: *const x.Display, o: *void, id: u32) -> i64 {
+    let c = XGetXCBConnection(o)
+    var err: *u8
+    let r = xcb_res_query_client_resources_reply(c,xcb_res_query_client_resources(c,id),&err)
+    if r == null {
+        io_print("XRes error "); io_print_i64(win.failure(d,err) as i64); io_println("")
+        return -1
+    }
+    defer d.release(r)
+    if r[2] > r[1]/2 || r[2] > 256 { return -1 }
+    var n = 0
+    for i in 0..r[2] as i64 { n += r[9+i*2] as i64 }
+    return n
+}
+
+fn damage_cases() {
+    var a: Damage
+    damage_add(&a,100,50,Box { x:-8,y:-7,w:10,h:9 })
+    damage_add(&a,100,50,Box { x:99,y:49,w:9223372036854775807,h:10 })
+    damage_add(&a,100,50,Box { x:-9223372036854775808,w:9223372036854775807,h:1 })
+    damage_add(&a,100,50,Box { x:100,w:1,h:1 })
+    damage_add(&a,100,50,Box { w:-1,h:1 })
+    test_expect(a.count == 2 && a.boxes[0].w == 2 && a.boxes[0].h == 2 &&
+        a.boxes[1].w == 1 && a.boxes[1].h == 1,"half-open clipping at both extremes")
+    damage_add(&a,100,50,Box { x:1,y:1,w:99,h:49 })
+    test_expect(a.count == 1 && a.bounds.w == 100 && a.bounds.h == 50,"bridge merges both fragments")
+    a = Damage {}
+    for i in 0..100 { damage_add(&a,100,50,Box { x:3,y:4,w:5,h:6 }) }
+    test_expect(a.count == 1 && !a.collapsed,"duplicate damage remains local")
+}
+
+fn drain(d: *const x.Display, b: *Backing) -> bool {
+    var g: win.Geometry
+    if win.geometry(d,b.window,&g) != 0 { return false }
+    var e: ev.Event
+    loop {
+        let result = ev.next(d,false,&e)
+        if result <= 0 { return result == 0 }
+        if e.kind == 0 {
+            io_print("X error "); io_print_i64(e.detail as i64)
+            io_print(" opcode "); io_print_i64(e.raw.bytes[10] as i64); io_println("")
+            return false
+        }
+        if e.kind == 12 && e.window == b.window {
+            backing_expose(b,Box { x:e.x as i64,y:e.y as i64,w:e.width as i64,h:e.height as i64 })
+        }
+    }
+}
+
+fn capture(d: *const x.Display, o: *void, id: u32, path: *const u8) -> *ImageHeader {
+    let ids = [id]
+    let im = wait_opaque(d,o,ids[..],path)
+    if im == null { return null }
+    let surface = cairo_image_surface_create_for_data(im.data,1,im.w,im.h,im.stride)
+    let result = cairo_surface_write_to_png(surface,path)
+    cairo_surface_destroy(surface)
+    if result != 0 { XDestroyImage(im); return null }
+    return im
+}
+
+fn equal(a: *ImageHeader, b: *ImageHeader) -> bool {
+    var diff: Difference
+    if a.w != b.w || a.h != b.h { return false }
+    if matches(a,b,&diff) { return true }
+    io_print("RGB mismatch at "); io_print_i64(diff.col); io_print(","); io_print_i64(diff.row)
+    io_print(" expected "); io_print_hex(diff.expected as u64); io_print(" got "); io_print_hex(diff.actual as u64); io_println("")
+    return false
+}
+
+fn has_label(im: *ImageHeader, area: Box, ink: u32) -> bool {
+    for y in area.y+5..area.y+area.h-5 {
+        for x0 in area.x+8..area.x+area.w-8 {
+            if (XGetPixel(im,x0 as i32,y as i32) & 0xffffff) == ink as u64 { return true }
+        }
+    }
+    return false
+}
+
+struct Paths {
+    before: *const u8, direct: *const u8, staged: *const u8, final: *const u8, repaired: *const u8,
+}
+
+fn background(c: *const Canvas, t: *const Theme) {
+    clear(c,t.base)
+    fill(c,Box { x:128,y:12,w:4,h:40 },0,t.action)
+}
+
+fn scene(d: *const x.Display, o: *void, b: *Backing, id_window: u32, direct: u32, light: bool, percent: i64,
+         width: i64, paths: Paths) -> bool {
+    var t: Theme
+    if !resolve(Appearance { light:light,scale:percent },&t) { return false }
+    let h = 88
+    if win.configure(d,id_window,15,win.Changes { x:40,y:40,width:width as u16,height:h as u16 }) != 0 ||
+        win.configure(d,direct,12,win.Changes { width:width as u16,height:h as u16 }) != 0 ||
+        backing_configure(b,d,id_window,width,h,percent) != 0 || !drain(d,b) { return false }
+    if b.ink.count != 1 || b.ink.bounds.w != width || b.ink.bounds.h != h ||
+        backing_submit(b) != Submission.Failed { return false }
+    let old = Control { name:"Reset",bounds:Box { x:12,y:12,w:104,h:40 } }
+    let next = Control { name:"Apply",focused:true,bounds:Box { x:144,y:12,w:104,h:40 } }
+    var ref: Canvas
+    if !target(d,direct,width as i32,h as i32,t.scale,&ref) { return false }
+    defer finish(&ref)
+    let first = backing_begin(b)
+    if first == null { return false }
+    background(first,&t)
+    button(first,&t,&old)
+    background(&ref,&t)
+    button(&ref,&t,&old)
+    if !present(d,&ref) || backing_submit(b) != Submission.Copied { return false }
+    let before = capture(d,o,b.window,paths.before)
+    if before == null { return false }
+    defer XDestroyImage(before)
+    let original = read_image(o,direct,0,0,before.w,before.h)
+    if original == null { return false }
+    defer XDestroyImage(original)
+    if !equal(before,original) || !has_label(before,snapped(old.bounds,percent),t.ink) { return false }
+
+    if !backing_damage(b,snapped(old.bounds,percent),snapped(next.bounds,percent)) || b.ink.count != 2 { return false }
+    let c = backing_begin(b)
+    if c == null || backing_begin(b) != null || backing_damage(b,old.bounds,next.bounds) { return false }
+    // Force the missing-label interval across a producer fence on both paths.
+    clear(c,t.base)
+    background(&ref,&t)
+    if !present(d,c) || !present(d,&ref) { return false }
+    let partial = capture(d,o,direct,paths.direct)
+    if partial == null { return false }
+    defer XDestroyImage(partial)
+    let staged = capture(d,o,b.window,paths.staged)
+    if staged == null { return false }
+    defer XDestroyImage(staged)
+    var diff: Difference
+    if matches(before,partial,&diff) || !equal(before,staged) ||
+        (XGetPixel(partial,30,30) & 0xffffff) != t.base as u64 { return false }
+    button(c,&t,&next)
+    button(&ref,&t,&next)
+    if !present(d,&ref) || !present(d,c) || !drain(d,b) { return false }
+    let ready = read_image(o,b.window,0,0,before.w,before.h)
+    if ready == null { return false }
+    defer XDestroyImage(ready)
+    if !equal(before,ready) || backing_submit(b) != Submission.Copied { return false }
+    let final = capture(d,o,b.window,paths.final)
+    if final == null { return false }
+    defer XDestroyImage(final)
+    let expected = read_image(o,direct,0,0,final.w,final.h)
+    if expected == null { return false }
+    defer XDestroyImage(expected)
+    if !equal(expected,final) || matches(partial,final,&diff) || !has_label(final,snapped(next.bounds,percent),t.ink) ||
+        (XGetPixel(final,(129*percent/100) as i32,30) & 0xffffff) != t.action as u64 ||
+        (XGetPixel(final,(144*percent/100) as i32,30) & 0xffffff) != t.focus as u64 { return false }
+
+    let id = b.storage.id
+    let gc = b.storage.gc
+    let count = resources(d,o,b.window)
+    for i in 0..64 {
+        let area = Box { x:2,y:1,w:2,h:2 }
+        if !backing_damage(b,area,area) || b.ink.count != 1 { return false }
+        let small = backing_begin(b)
+        if small == null { return false }
+        var rgb = t.base
+        if i%2 == 0 { rgb = t.focus }
+        clear(small,rgb)
+        if backing_submit(b) != Submission.Copied || !drain(d,b) { return false }
+        let sample = read_image(o,b.window,1,1,4,1)
+        if sample == null { return false }
+        defer XDestroyImage(sample)
+        for col in 0..4 {
+            var want = rgb
+            if col == 0 || col == 3 { want = t.base }
+            if (XGetPixel(sample,col as i32,0) & 0xffffff) != want as u64 { return false }
+        }
+    }
+    for i in 0..24 {
+        if !backing_damage(b,Box {},Box { x:i*3,y:4,w:1,h:1 }) { return false }
+    }
+    if !b.ink.collapsed || b.ink.count != 1 || b.ink.bounds.w != 70 || b.ink.bounds.h != 1 { return false }
+    let strip = backing_begin(b)
+    if strip == null { return false }
+    clear(strip,t.action)
+    if backing_submit(b) != Submission.Copied || !drain(d,b) { return false }
+    let band = read_image(o,b.window,0,4,71,1)
+    if band == null { return false }
+    defer XDestroyImage(band)
+    for col in 0..70 {
+        if (XGetPixel(band,col as i32,0) & 0xffffff) != t.action as u64 { return false }
+    }
+    if (XGetPixel(band,70,0) & 0xffffff) != t.base as u64 ||
+        !backing_damage(b,Box { x:-5,y:4,w:75,h:1 },Box {}) { return false }
+    let reset = backing_begin(b)
+    if reset == null { return false }
+    clear(reset,t.base)
+    if backing_submit(b) != Submission.Copied || !drain(d,b) { return false }
+    let after = resources(d,o,b.window)
+    io_print("XRes before/after small damage "); io_print_i64(count); io_print("/"); io_print_i64(after); io_println("")
+    if count <= 0 || after != count { return false }
+
+    if win.configure(d,b.window,3,win.Changes { x:60,y:100 }) != 0 ||
+        backing_configure(b,d,id_window,width,h,percent) != 0 || b.storage.id != id || b.storage.gc != gc ||
+        backing_begin(b) != null || !drain(d,b) { return false }
+    if b.repairs.count != 0 && backing_submit(b) != Submission.Copied { return false }
+    XClearArea(o,b.window as u64,180,24,24,16,1)
+    XSync(o,0)
+    let erased = read_image(o,b.window,0,0,final.w,final.h)
+    if erased == null { return false }
+    defer XDestroyImage(erased)
+    if matches(final,erased,&diff) || !drain(d,b) || b.repairs.count == 0 ||
+        backing_begin(b) != null || backing_submit(b) != Submission.Copied { return false }
+    let repaired = capture(d,o,b.window,paths.repaired)
+    if repaired == null { return false }
+    defer XDestroyImage(repaired)
+    if !equal(final,repaired) || !drain(d,b) { return false }
+    let start = xcb_no_operation(d.conn)
+    for i in 0..100 {
+        if backing_begin(b) != null || backing_submit(b) != Submission.Idle { return false }
+    }
+    return xcb_no_operation(d.conn) == start+1
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("LOPIX_GALLERY_MODE") || !env_has("XAUTHORITY") { return 1 }
+    damage_cases()
+    var d: x.Display
+    if !x.connect(null,&d) { return 1 }
+    defer x.disconnect(&d)
+    let o = XOpenDisplay(null)
+    if o == null { return 1 }
+    defer XCloseDisplay(o)
+    let direct = x.window(&d,d.screen.root,420,40,340,88,0,0,true)
+    if direct == 0 { return 1 }
+    defer x.destroy(&d,direct)
+    let id = x.window(&d,d.screen.root,40,40,340,88,0,ev.EXPOSURE,true)
+    if id == 0 { return 1 }
+    defer x.destroy(&d,id)
+    if !x.map_window(&d,direct) || !x.map_window(&d,id) { return 1 }
+    var b: Backing
+    defer backing_close(&b)
+    test_expect(backing_configure(&b,&d,id,8192,8192,100) == -2 &&
+        backing_configure(&b,&d,id,100,100,0) == -2 && b.storage.id == 0,"reject impossible allocations")
+    test_expect(scene(&d,o,&b,id,direct,false,100,340,Paths {
+        before:"/output/graphite-100-before.png",direct:"/output/graphite-100-direct.png",
+        staged:"/output/graphite-100-staged.png",final:"/output/graphite-100-final.png",repaired:"/output/graphite-100-repaired.png"
+    }),"Graphite 100% initial paint, partial, publication and repair")
+    test_expect(scene(&d,o,&b,id,direct,false,125,340,Paths {
+        before:"/output/graphite-125-before.png",direct:"/output/graphite-125-direct.png",
+        staged:"/output/graphite-125-staged.png",final:"/output/graphite-125-final.png",repaired:"/output/graphite-125-repaired.png"
+    }),"Graphite scale-only invalidation")
+    test_expect(scene(&d,o,&b,id,direct,true,125,360,Paths {
+        before:"/output/silver-125-before.png",direct:"/output/silver-125-direct.png",
+        staged:"/output/silver-125-staged.png",final:"/output/silver-125-final.png",repaired:"/output/silver-125-repaired.png"
+    }),"Silver size-only invalidation")
+    test_expect(scene(&d,o,&b,id,direct,true,100,360,Paths {
+        before:"/output/silver-100-before.png",direct:"/output/silver-100-direct.png",
+        staged:"/output/silver-100-staged.png",final:"/output/silver-100-final.png",repaired:"/output/silver-100-repaired.png"
+    }),"Silver scale-only invalidation")
+    test_expect(drain(&d,&b) && backing_close(&b) == 0,"no asynchronous X errors and release")
+    let baseline = resources(&d,o,id)
+    let stale = x.xcb_generate_id(d.conn)
+    test_expect(stale != 0 && backing_configure(&b,&d,stale,360,88,100) == 9 && b.storage.id == 0,
+        "checked BadDrawable on create leaves no owner")
+    if backing_configure(&b,&d,id,360,88,100) != 0 { return 1 }
+    let broken = backing_begin(&b)
+    if broken == null { return 1 }
+    // Poison the context. No copy may escape, even with a pending repair.
+    cairo_restore(broken.cr)
+    cairo_restore(broken.cr)
+    backing_expose(&b,Box { w:360,h:88 })
+    test_expect(backing_submit(&b) == Submission.Failed && b.storage.id == 0 &&
+        b.canvas.cr == null && resources(&d,o,id) == baseline,"Cairo failure retires the incomplete generation")
+    for i in 0..16 {
+        if backing_configure(&b,&d,id,360,88,100) != 0 || backing_begin(&b) == null ||
+            backing_close(&b) != 0 { return 1 }
+    }
+    let remaining = resources(&d,o,id)
+    io_print("XRes before/after 16 abandoned updates "); io_print_i64(baseline)
+    io_print("/"); io_print_i64(remaining); io_println("")
+    var observed = Backing { window:id }
+    test_expect(drain(&d,&observed) && baseline > 0 && baseline == remaining && b.storage.id == 0 && b.storage.gc == 0 &&
+        b.canvas.cr == null && backing_close(&b) == 0,"bounded teardown and double close")
+    return test_finish()
+}
