@@ -1,0 +1,401 @@
+import sheet.client as app
+import sheet.model
+import lopix.ui.state
+import lopix.ui.collection
+import lopix.ui.commands
+import lopix.draw.canvas
+import lopix.x11.windows as win
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.selection as sel
+import lopix.x11.keyboard as kb
+import gallery_runner.frame as frame
+import std.testing
+import std.env
+import std.io
+import std.math
+import std.process
+import std.mem
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XSync(d: *void,discard: i32) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void,sym: u64) -> u8
+extern "libX11.so.6" fn XClearArea(d: *void,w: u64,x: i32,y: i32,width: u32,height: u32,expose: i32) -> i32
+extern "libX11.so.6" fn XResizeWindow(d: *void,w: u64,width: u32,height: u32) -> i32
+extern "libX11.so.6" fn XGetGeometry(d: *void,w: u64,root: *u64,x: *i32,y: *i32,
+    width: *u32,height: *u32,border: *u32,depth: *u32) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void,screen: i32,x: i32,y: i32,delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void,button: u32,pressed: i32,delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void,code: u32,pressed: i32,delay: u64) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8,format: i32,w: i32,h: i32,stride: i32) -> *void
+var d: *void
+fn pump() {
+    XSync(d,0)
+    for i in 0..9 {
+        var focus: win.Focus
+        test_expect(win.input_focus(&app.display,&focus) == 0 && app.turn(false),"native turn")
+    }
+}
+fn key(sym: u64,down: i32) {
+    let code = XKeysymToKeycode(d,sym)
+    test_expect(code != 0 && XTestFakeKeyEvent(d,code as u32,down,0) != 0,"XTEST key")
+}
+fn chord(mod: u64,sym: u64) {
+    if mod != 0 { key(mod,1) }
+    key(sym,1)
+    key(sym,0)
+    if mod != 0 { key(mod,0) }
+    pump()
+}
+fn tap(sym: u64) { chord(0,sym) }
+fn ctrl(sym: u64) { chord(0xffe3,sym) }
+fn point(b: Box) {
+    test_expect(b.w > 0 && b.h > 0 && XTestFakeMotionEvent(d,0,(b.x+b.w/2) as i32,(b.y+b.h/2) as i32,0) != 0,"pointer")
+    pump()
+}
+fn button(n: u32,down: i32) {
+    test_expect(XTestFakeButtonEvent(d,n,down,0) != 0,"button")
+    pump()
+}
+fn click(b: Box) { point(b); button(1,1); button(1,0) }
+fn resize(w: i64,h: i64) {
+    XResizeWindow(d,app.id as u64,w as u32,h as u32)
+    pump()
+    test_expect(app.client.w == w && app.client.h == h,"ConfigureNotify")
+}
+fn geometry(id: u32,b: Box) -> bool {
+    var root: u64
+    var left: i32
+    var top: i32
+    var w: u32
+    var h: u32
+    var border: u32
+    var depth: u32
+    return XGetGeometry(d,id as u64,&root,&left,&top,&w,&h,&border,&depth) != 0 &&
+        root == app.display.screen.root as u64 && left as i64 == b.x && top as i64 == b.y &&
+        w as i64 == b.w && h as i64 == b.h && border == 0 && depth == 24
+}
+fn capture(path: *const u8) -> bool {
+    io_println(path)
+    var ids = [app.id,app.child_id]
+    var n = 1
+    if app.search.popup != 0 { ids[1] = app.search.popup }
+    if ids[1] != 0 { n = 2 }
+    if !geometry(app.id,app.client) || (app.child_id != 0 && !geometry(app.child_id,app.area)) { return false }
+    let im = frame.wait_opaque(&app.display,d,ids[..n],path)
+    if im == null { return false }
+    defer frame.XDestroyImage(im)
+    let img = cairo_image_surface_create_for_data(im.data,1,im.w,im.h,im.stride)
+    if img == null { return false }
+    defer cairo_surface_destroy(img)
+    pixels(im,path)
+    let row = (im.data+2*im.stride as i64) as *u32
+    test_expect((row[3] & 0xffffff) == app.theme.face || (row[3] & 0xffffff) == app.theme.base,"toolbar RGB")
+    return cairo_surface_write_to_png(img,path) == 0
+}
+fn snap(path: *const u8) { test_expect(capture(path),"bounded root readback") }
+fn command(name: i64) -> Box { return describe_command(&app.f.commands,&app.input,app.key(name)).bounds }
+fn exercise() {
+    resize(748,508)
+    snap("/output/before.png")
+    XClearArea(d,app.id as u64,0,0,100,100,1)
+    pump()
+    snap("/output/repaired.png")
+    let check = app.f.check.items[0].outer.device
+    point(check)
+    button(1,1)
+    point(app.f.combo.box.device)
+    button(1,0)
+    test_expect(app.book.highlight && !app.book.dirty,"release outside cancels")
+    point(check)
+    button(1,1)
+    test_expect(win.set_input_focus(&app.display,app.display.screen.root,1,0) == 0,"lose focus")
+    pump()
+    button(1,0)
+    test_expect(app.book.highlight && !valid_key(app.input.capture),"focus loss cancels press")
+    test_expect(win.set_input_focus(&app.display,app.id,1,0) == 0,"restore focus")
+    pump()
+    point(app.f.colors.items[4].outer.device)
+    snap("/output/hover.png")
+    button(1,1)
+    snap("/output/press.png")
+    test_expect(app.book.accent == 0,"no commit on press")
+    button(1,0)
+    test_expect(app.book.accent == 4 && app.book.dirty,"swatch")
+    snap("/output/selected.png")
+    tap(0xff53)
+    test_expect(app.book.accent == 5,"radio arrow")
+    tap(0xff09)
+    test_expect(app.input.focus.name == SheetPart.Size,"tab to size")
+    ctrl('a')
+    tap('9')
+    tap('9')
+    test_expect(app.f.error.text != null,"invalid draft")
+    snap("/output/invalid.png")
+    ctrl('w')
+    test_expect(app.layer == app.Layer.Decision && app.input.focus.name == 201,"safe leave")
+    snap("/output/dialog.png")
+    tap(0xff1b)
+    test_expect(!app.done && app.f.error.text != null && app.input.focus.name == SheetPart.Size,"cancel")
+    click(command(SheetPart.Reset))
+    test_expect(!app.book.dirty && app.book.accent == 0,"reset")
+    click(app.f.combo.box.device)
+    test_expect(app.layer == app.Layer.Combo,"combo opened")
+    tap(0xff54)
+    snap("/output/combo.png")
+    tap(0xff0d)
+    test_expect(app.layer == app.Layer.Base && app.book.scheme == 1,"choose once")
+    chord(0xffe9,0xff54)
+    click(app.f.check.items[0].outer.device)
+    test_expect(app.layer == app.Layer.Base && app.book.highlight,"outside release consumed")
+    click(app.f.check.items[0].outer.device)
+    test_expect(!app.book.highlight,"check label")
+    click(command(SheetPart.Apply))
+    test_expect(!app.book.dirty && !app.saved[1].highlight,"apply")
+    click(command(SheetPart.Defaults))
+    test_expect(app.book.dirty && app.last_size == 16,"defaults")
+    click(command(SheetPart.Reset))
+    test_expect(!app.book.highlight && app.last_size == 18,"reset saved")
+    click(app.f.check.items[0].outer.device)
+    click(collection_place(&app.f.pages.tree,2).device)
+    test_expect(app.layer == app.Layer.Decision,"dirty navigation")
+    tap(0xff09)
+    tap(0xff0d)
+    test_expect(app.current == 2 && !app.saved[1].highlight,"discard and navigate")
+    chord(0xffe9,0xff51)
+    click(app.f.check.items[0].outer.device)
+    chord(0xffe9,0xff53)
+    chord(0xffe1,0xff09)
+    tap(0xff0d)
+    test_expect(app.current == 2 && app.saved[1].highlight,"apply and navigate")
+    chord(0xffe9,0xff51)
+    let handle = app.f.split.handle.device
+    point(handle)
+    button(1,1)
+    var to = handle
+    to.x += 24
+    point(to)
+    button(1,0)
+    test_expect(app.draft.width == 248,"split drag")
+    click(app.f.split.handle.device)
+    click(app.f.split.handle.device)
+    test_expect(app.draft.width == 224,"split restore")
+    ctrl('f')
+    multilingual()
+    tap('n')
+    tap('i')
+    test_expect(app.book.items.len == 2,"live search")
+    ctrl('a')
+    ctrl('c')
+    tap(0xff1b)
+    ctrl('v')
+    test_expect(app.draft.search.edit.line.text.len == 2,"clipboard")
+    chord(0xffe1,0xffc7)
+    test_expect(app.search.popup != 0,"editor menu")
+    snap("/output/menu.png")
+    tap(0xff1b)
+    tap(0xff0d)
+    tap(0xff0d)
+    test_expect(app.current == 2 && app.book.back,"open filtered profile")
+    chord(0xffe9,0xff51)
+    test_expect(app.current == 1 && app.book.forward,"back")
+    click(command(SheetPart.Forward))
+    test_expect(app.current == 2,"forward")
+    ctrl('f')
+    tap(0xff1b)
+    point(collection_place(&app.f.pages.tree,5).device)
+    button(1,1)
+    // Simulate catalog withdrawal and replacement while the real button is down.
+    let old = app.input.capture
+    let before = app.catalog[5]
+    app.catalog[5].name = null
+    app.rebuild = true
+    pump()
+    test_expect(app.book.items.len == 11 && !valid_key(app.input.capture),"removed before release")
+    snap("/output/removed.png")
+    app.catalog[5].key.generation += 1
+    app.catalog[5].name = "Travel guides"
+    app.rebuild = true
+    pump()
+    test_expect(valid_key(old) && !valid_key(app.input.capture) && input_index(app.nodes(),old) < 0,"retired key")
+    snap("/output/replacement.png")
+    button(1,0)
+    test_expect(app.current == 2,"no replacement invocation")
+    app.catalog[5] = before
+    app.catalog[5].key.generation += 2
+    app.rebuild = true
+    pump()
+    click(app.f.combo.box.device)
+    tap(0xff1b)
+    resize(490,min_i64(610,app.display.screen.height as i64))
+    test_expect(app.f.split.collapsed && app.input.focus.name == SheetPart.Scheme,"tile focus")
+    snap("/output/tiled.png")
+    resize(400,320)
+    ctrl('f')
+    test_expect(app.layer == app.Layer.Pages && app.input.focus.name == SheetPart.Search,"narrow search")
+    snap("/output/pages.png")
+    chord(0xffe1,0xffc7)
+    test_expect(app.search.popup != 0 && app.stack.count == 2,"compact child menu")
+    snap("/output/pages-menu.png")
+    tap(0xff1b)
+    test_expect(app.layer == app.Layer.Pages && app.input.focus.name == SheetPart.Search,"nested Escape")
+    tap(0xff09)
+    tap(0xff57)
+    test_expect(app.input.focus.object == 12 && app.f.pages.tree.scroll.offset > 0,"tree reveal")
+    snap("/output/pages-end.png")
+    tap(0xff1b)
+    test_expect(app.input.focus.name == SheetPart.Scheme,"return to combo")
+    tap(0xff09)
+    tap(0xff53)
+    ctrl('f')
+    tap('b')
+    tap(0xff0d)
+    tap(0xff0d)
+    test_expect(app.layer == app.Layer.Decision,"dirty compact navigation")
+    snap("/output/narrow-decision.png")
+    tap(0xff1b)
+    test_expect(app.current == 2 && app.book.dirty,"compact cancel")
+    click(command(SheetPart.Reset))
+    ctrl('f')
+    tap(0xff1b)
+    tap(0xff1b)
+    tap(0xffbe)
+    test_expect(app.layer == app.Layer.Help,"help")
+    snap("/output/help.png")
+    test_expect(app.input.focus.name == 201,"help close focused")
+    tap(0xff1b)
+    tap(0xffc3)
+    chord(0xffe1,0xff09)
+    resize(748,508)
+    test_expect(!app.f.split.collapsed && app.draft.width == 224,"restore")
+    snap("/output/after.png")
+    ctrl('f')
+    tap(0xff09)
+    test_expect(app.input.focus.name == SheetPart.Page,"single tree stop")
+    tap(0xff09)
+    test_expect(app.input.focus.name == SheetPart.Divider,"splitter keyboard entry")
+    tap(0xff53)
+    test_expect(app.draft.width == 232,"keyboard splitter step")
+    tap(0xff0d)
+    test_expect(app.draft.width == 224,"keyboard splitter reset")
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") || !x.connect(null,&app.display) { return 1 }
+    defer x.disconnect(&app.display)
+    if !sel.open_exchange(&app.exchange,&app.display) { return 2 }
+    defer sel.close_exchange(&app.exchange)
+    if !kb.open(&app.display,"en_US.UTF-8",&app.keymap) { return 3 }
+    defer kb.close(&app.keymap)
+    defer app.stop()
+    if !app.start() || win.set_input_focus(&app.display,app.id,1,0) != 0 { return 4 }
+    d = XOpenDisplay(null)
+    if d == null { return 5 }
+    defer XCloseDisplay(d)
+    pump()
+    exercise()
+    matrix()
+    let m = ev.Message { window:app.id,atom:app.protocols,data:[app.delete,0,0,0,0] }
+    test_expect(ev.send_message(&app.display,app.id,0,&m) == 0,"WM close")
+    pump()
+    test_expect(app.done,"cooperative exit")
+    return test_finish()
+}
+
+// Host configuration changes use the same scale-fit and layout path as ConfigureNotify.
+fn style(p: i64,light: bool,compact: bool,contrast: bool,rtl: bool,path: *const u8) {
+    app.appearance.scale = p
+    app.appearance.light = light
+    app.appearance.high_contrast = contrast
+    app.appearance.large_text = contrast
+    app.book.light = light
+    app.book.compact = compact
+    app.viewport.rtl = rtl
+    test_expect(app.resize(app.client.w,app.client.h),"configuration reflow")
+    pump()
+    test_expect(app.viewport.percent == sheet_scale(p,app.client.w,app.client.h),"fit scale")
+    test_expect(command(SheetPart.Apply).h > 0 && command(SheetPart.Reset).h > 0,"footer visible")
+    snap(path)
+}
+fn matrix() {
+    chord(0xffe9,0xff51)
+    resize(app.display.screen.width as i64,app.display.screen.height as i64)
+    style(100,false,false,false,false,"/output/graphite.png")
+    style(100,true,false,false,false,"/output/silver.png")
+    style(100,false,true,false,false,"/output/graphite-compact.png")
+    style(100,true,true,false,false,"/output/silver-compact.png")
+    style(75,true,false,false,false,"/output/75.png")
+    style(125,false,true,false,false,"/output/125.png")
+    style(150,true,true,false,false,"/output/150.png")
+    style(200,false,false,false,false,"/output/200.png")
+    style(400,true,false,false,false,"/output/400-fit.png")
+    app.book.scheme_label = "Farbschema für die Leseansicht"
+    app.book.accent_label = "لون التمييز في المستند — PDF"
+    style(100,false,false,true,true,"/output/contrast-rtl.png")
+    resize(400,320)
+    snap("/output/narrow-rtl.png")
+    click(command(SheetPart.More))
+    test_expect(app.layer == app.Layer.More,"overflow")
+    snap("/output/more.png")
+    tap(0xff0d)
+    test_expect(app.layer == app.Layer.Help,"overflow help")
+    tap(0xff1b)
+    ctrl('f')
+    snap("/output/rtl-pages.png")
+    tap(0xff1b)
+}
+fn remap(name: *const u8,option: *const u8) {
+    let args = ["/usr/bin/setxkbmap","-layout",name,"-option","","-option",option]
+    var status: ProcStatus
+    test_expect(proc_run(args[..],null,&status) == 0 && status.exited && status.exit_code == 0,"private map")
+    pump()
+}
+fn physical(code: u32) {
+    XTestFakeKeyEvent(d,code,1,0)
+    XTestFakeKeyEvent(d,code,0,0)
+    pump()
+}
+fn multilingual() {
+    remap("us","compose:menu")
+    physical(135)
+    physical(32)
+    test_expect(app.draft.search.edit.composing && app.book.items.len == 12,"uncommitted preedit")
+    physical(26)
+    physical(135)
+    remap("ru","")
+    physical(38)
+    remap("us","")
+    let q = &app.draft.search.edit.line.text
+    test_expect(str_equal(&q.bytes,"œф") && app.book.items.len == 0,"compose and remap")
+    ctrl('a')
+    ctrl('x')
+    ctrl('v')
+    test_expect(str_equal(&q.bytes,"œф"),"multilingual paste")
+    ctrl('z')
+    test_expect(q.len == 0,"undo")
+}
+
+fn rgb(im: *frame.ImageHeader,xp: i64,yp: i64) -> u32 {
+    return ((im.data+yp*im.stride as i64) as *u32)[xp] & 0xffffff
+}
+var original: u64
+fn pixels(im: *frame.ImageHeader,path: *const u8) {
+    if str_equal(path,"/output/before.png") {
+        original = hash_fnv1a(im.data,im.stride as i64*im.h as i64)
+        test_expect(rgb(im,2,93) == 0xff814c && rgb(im,5,5) == 0x1c1d20 &&
+            rgb(im,237,120) == 0x222326 && rgb(im,500,140) == 0x6bb6ff,"Graphite selected row, pane, form, Sky")
+    }
+    if str_equal(path,"/output/repaired.png") {
+        test_expect(original == hash_fnv1a(im.data,im.stride as i64*im.h as i64),"exposure restores exact image")
+    }
+    if str_equal(path,"/output/hover.png") { test_expect(rgb(im,490,140) == app.theme.hover,"hover edge") }
+    if str_equal(path,"/output/press.png") {
+        test_expect(rgb(im,490,140) == 0xff895a && rgb(im,650,482) == 0x303135,"focus while Apply still disabled")
+    }
+    if str_equal(path,"/output/selected.png") {
+        test_expect(rgb(im,650,482) == 0xff814c && rgb(im,490,140) == 0xff895a,"Apply enabled and focus retained")
+    }
+    if str_equal(path,"/output/silver.png") {
+        test_expect(rgb(im,5,5) == 0xfdfdfe && rgb(im,237,120) == 0xf4f5f7,"Silver surfaces")
+    }
+}

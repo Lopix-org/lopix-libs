@@ -1,0 +1,1079 @@
+// Single-window example. All retained owners have process lifetime.
+// A frame borrows its matching item bank until the next successful swap.
+import std.env
+import std.mem
+import std.math
+import std.os
+import std.io
+import sheet.model
+import sheet.view
+import sheet.pages
+import sheet.access as speech
+import lopix.ui.state
+import lopix.ui.layout
+import lopix.ui.control
+import lopix.ui.splitter
+import lopix.ui.scroll
+import lopix.ui.collection
+import lopix.ui.choice
+import lopix.ui.combo
+import lopix.ui.commands
+import lopix.ui.popup
+import lopix.ui.menu
+import lopix.ui.dialog
+import lopix.ui.edit
+import lopix.ui.edit_menu
+import lopix.ui.fields
+import lopix.ui.numeric
+import lopix.theme.index
+import lopix.draw.canvas
+import lopix.draw.backing
+import lopix.draw.icons as icons
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.windows as win
+import lopix.x11.properties as prop
+import lopix.x11.selection as sel
+import lopix.x11.keyboard as kb
+import lopix.x11.grabs
+import lopix.platform.editor as ed
+import lopix.platform.field_input as fi
+import lopix.platform.field_selection as field
+import lopix.access.bridge as at
+import lopix.access.text as tx
+
+struct Profile { scheme: i64, accent: i64, size: i64, highlight: bool }
+struct Visit { index: i64, step: i64, quit: bool }
+enum Layer { Base, Pages, Combo, More, Decision, Help }
+var display: x.Display
+var id: u32
+var protocols: u32
+var delete: u32
+var client: Box
+var surface: Backing
+var viewport: Viewport
+var theme: Theme
+var appearance: Appearance
+var book: SheetModel
+var draft: SheetState
+var input: InputState
+var frames: [2]Sheet
+var bank: i64
+var f: *Sheet
+var catalog: [12]CollectionItem
+var results: [2][12]CollectionItem
+var saved: [12]Profile
+var history: [32]i64
+var position: i64
+var length: i64
+var current: i64
+var pending: Visit
+var last_size: i64
+var layer: Layer
+var token: i64 = 1
+var stack: PopupStack
+var lease: ActiveGrabs
+var child_id: u32
+var overlay: Backing
+var area: Box
+var list: ComboList
+var options: [3]CollectionRow
+var order: [3]i64
+var menus: [1]MenuView
+var prompt: DialogView
+var decision: DialogState
+var base: i64
+var search: ed.Editor
+var keymap: kb.Keyboard
+var exchange: sel.Exchange
+var labels: EditLabels
+var bridge: at.Bridge
+var access: speech.SheetAccess
+var slots: [144]at.Node
+var published: ControlKey
+var online: bool
+var active: bool
+var mapped: bool
+var done: bool
+var failed: bool
+var repaint: bool
+var rebuild: bool
+var reveal: bool
+var refocus: ControlKey
+var split: SplitView
+var drag: ScrollView
+var dx: i64
+var dy: i64
+var clicked: u32
+var tree_offset: i64
+var number_transfer: field.Transfer
+var filtered: bool
+var hidden_focus: ControlKey
+var pointer_known: bool
+var pointer_x: i64
+var pointer_y: i64
+
+fn now() -> i64 { return os_clock_ns()/1000000 }
+fn nodes() -> []InputNode { return f.nodes[..f.count] }
+fn owner() -> ed.Owner { return ed.Owner { stack:&stack,grabs:&lease } }
+fn key(name: i64) -> ControlKey { return sheet_key(&book,name,1) }
+fn numeric_target() -> field.Target {
+    return field.Target { frame:&f.number.field,state:&draft.number,input:&input,nodes:nodes(),generation:book.generation }
+}
+fn site() -> fi.Site {
+    return ed.site(&search,id,field.Target { frame:&f.pages.search,state:&draft.search,input:&input,
+        nodes:nodes(),generation:book.generation })
+}
+fn factory() -> Profile { return Profile { size:16,highlight:true } }
+fn stage(p: Profile) {
+    book.scheme = p.scheme
+    book.accent = p.accent
+    book.highlight = p.highlight
+    draft.number = FieldState {}
+    spin_write(&draft.number,p.size as i32)
+    draft.number.edit.past = 0
+    last_size = p.size
+    rebuild = true
+}
+fn save() -> bool {
+    let n = spin_value(sheet_number(&book),&draft.number)
+    if !n.valid { return false }
+    saved[current] = Profile { scheme:book.scheme,accent:book.accent,highlight:book.highlight,size:n.number }
+    rebuild = true
+    return true
+}
+fn visit(v: Visit) {
+    if v.quit { done = true; return }
+    if v.step != 0 { position += v.step }
+    else if length > 0 {
+        if position == 31 {
+            for i in 0..31 { history[i] = history[i+1] }
+        } else { position += 1 }
+    }
+    if v.step == 0 { length = position+1; history[position] = v.index }
+    current = history[position]
+    book.back = position > 0
+    book.forward = position+1 < length
+    book.selected = catalog[current].key
+    book.title = catalog[current].name
+    book.page = current+1
+    if f != null { refocus = key(SheetPart.Scheme) }
+    draft.offset = 0
+    stage(saved[current])
+}
+fn matches(name: *const u8) -> bool {
+    let q = &draft.search.edit.line.text
+    for i in 0..(str_len(name)-q.len+1) {
+        var ok = true
+        for j in 0..q.len {
+            if collection_lower(name[i+j]) != collection_lower(q.bytes[j]) { ok = false; break }
+        }
+        if ok { return true }
+    }
+    return false
+}
+fn filter() {
+    var n = 0
+    for i in 0..12 by 4 {
+        let start = n
+        results[bank][n] = catalog[i]
+        if draft.search.edit.line.text.len > 0 { results[bank][n].collapsed = false }
+        n += 1
+        for j in (i+1)..(i+4) {
+            if catalog[j].name != null && (matches(catalog[i].name) || matches(catalog[j].name)) {
+                results[bank][n] = catalog[j]
+                n += 1
+            }
+        }
+        if n == start+1 { n = start }
+    }
+    book.items = results[bank][..n]
+}
+fn append(items: []const InputNode) {
+    for node in items { sheet_add(f,node) }
+}
+fn relayout() -> bool {
+    let old = f
+    var previous: *const Collection
+    if old != null && old.pages.count > 0 {
+        previous = &old.pages.tree
+        tree_offset = previous.scroll.preferred
+    }
+    bank = 1-bank
+    f = &frames[bank]
+    filter()
+    if filtered != (draft.search.edit.line.text.len != 0) { previous = null; filtered = !filtered; tree_offset = 0 }
+    let p = saved[current]
+    let n = spin_value(sheet_number(&book),&draft.number)
+    if n.valid { last_size = n.number }
+    book.dirty = !n.valid || n.number != p.size || book.scheme != p.scheme ||
+        book.accent != p.accent || book.highlight != p.highlight
+    book.revision += 1
+    let c = &surface.canvas
+    if !arrange_sheet(c,&theme,viewport,&book,&draft,input.focus,previous,f) { return false }
+    base = f.count
+    if layer == Layer.Pages {
+        if !arrange_pages(c,&theme,viewport,area,f.commands.toolbar.logical.h,stack.entries[0].request.token,
+            &book,&draft,previous,f.nodes[base..],&f.pages) { return false }
+        f.count += f.pages.count
+    }
+    if f.pages.count > 0 && previous == null { collection_window(&f.pages.tree,tree_offset) }
+    append(ed.menu_nodes(&search))
+    for i in 0..3 { f.options[i].icon = icons.Icon.Palette }
+    f.options[0].icon = icons.Icon.Display
+    if pointer_known && stack.family == 0 {
+        let px = pointer_x-client.x
+        let py = pointer_y-client.y
+        var hit = sheet_hit(f,px,py)
+        if layer == Layer.Pages { hit = pages_hit(&f.pages,px,py) }
+        dispatch_input(&input,nodes(),InputEvent { kind:InputKind.Move,target:hit })
+    }
+    if old != null { close_sheet(old) }
+    rebuild = false
+    repaint = true
+    return true
+}
+fn screen(b: Box) -> Box {
+    var r = b
+    r.x += client.x
+    r.y += client.y
+    return r
+}
+fn measure(anchor: Box) -> PopupMeasure {
+    return PopupMeasure { monitor:1,topology:1,work:client,anchor:screen(anchor),rtl:viewport.rtl }
+}
+fn change(r: PopupChange) {
+    for i in 0..r.count {
+        if r.closed[i] == search.views[0].request.token {
+            ed.unmap(&search)
+            f.count = base
+            if layer == Layer.Pages { f.count += f.pages.count }
+            continue
+        }
+        if layer == Layer.Pages {
+            if !ed.retire_owned(&search,owner(),site()) { failed = true }
+            rebuild = true
+        }
+        if child_id != 0 {
+            backing_close(&overlay)
+            x.destroy(&display,child_id)
+            child_id = 0
+        }
+        layer = Layer.Base
+        f.count = base
+    }
+    if !ed.apply_owned(&search,owner(),r) { failed = true }
+    repaint = true
+}
+fn dismiss() {
+    if stack.count > 0 { change(close_popup(&stack,&input,nodes(),stack.entries[0].request.token)) }
+}
+fn mount(kind: Layer,r: PopupChange) {
+    if !r.opened { f.count = base; return }
+    layer = kind
+    area = stack.entries[0].placement.bounds
+    child_id = x.window(&display,display.screen.root,area.x as i16,area.y as i16,area.w as u16,area.h as u16,
+        theme.base,ev.EXPOSURE|ev.POINTER,true)
+    let ok = child_id != 0 && prop.put32(&display,child_id,68,33,(&id)[..1]) &&
+        backing_configure(&overlay,&display,child_id,area.w,area.h,viewport.percent) == 0 && x.map_window(&display,child_id)
+    if r.acquire {
+        change(popup_acquired(&stack,&input,nodes(),token,ok && acquire_grabs(&display,&lease,id,0)))
+    } else if !ok { dismiss() }
+    repaint = true
+}
+fn open_combo() {
+    token += 1
+    if !arrange_combo_list(&surface.canvas,&theme,&f.combo,token,measure(f.combo.box.device),
+        client.x,client.y,options[..],f.nodes[base..base+3],order[..],&list) { return }
+    f.count += 3
+    mount(Layer.Combo,open_popup(&stack,&input,nodes(),1,list.request))
+}
+fn more() {
+    token += 1
+    var items: [10]MenuItem
+    let n = menu_overflow(&f.commands,items[..])
+    let k = key(SheetPart.More)
+    let q = PopupRequest { token:token,anchor:k,measure:measure(describe_command(&f.commands,&input,k).bounds) }
+    let v = &menus[0]
+    if !arrange_menu(&surface.canvas,&theme,viewport.percent,book.compact,q,items[..n],true,v) { return }
+    append(v.nodes[..v.node_count])
+    mount(Layer.More,open_popup(&stack,&input,nodes(),1,v.request))
+}
+fn open_pages() {
+    if !f.split.collapsed || layer == Layer.Pages {
+        focus_input(&input,nodes(),key(SheetPart.Search))
+        return
+    }
+    token += 1
+    let k = key(SheetPart.Pages)
+    var m = measure(describe_command(&f.commands,&input,k).bounds)
+    let bar = f.commands.toolbar.logical.h
+    area = Box { y:bar,w:min_i64(312,viewport.clip.w),h:viewport.clip.h-bar }
+    if viewport.rtl { area.x = viewport.clip.w-area.w }
+    let box = screen(snapped(area,viewport.percent))
+    m.width = box.w
+    m.height = box.h
+    if !arrange_pages(&surface.canvas,&theme,viewport,area,bar,token,&book,&draft,null,f.nodes[base..],&f.pages) {
+        rebuild = true
+        return
+    }
+    collection_window(&f.pages.tree,tree_offset)
+    f.count += f.pages.count
+    let q = PopupRequest { token:token,policy:PopupPolicy.Modal,anchor:k,initial:key(SheetPart.Search),measure:m }
+    if open_popup(&stack,&input,nodes(),1,q).opened {
+        stack.entries[0].placement.bounds = box
+        layer = Layer.Pages
+    } else { rebuild = true }
+}
+fn ask(help: bool) {
+    token += 1
+    var k = key(200)
+    k.surface = token
+    var spec = DialogSpec { token:token,key:k,title:"Save changes?",body:"Apply this reading profile for this session?" }
+    var buttons: [3]DialogButton
+    let names = ["Cancel","Discard","Apply"]
+    for i,name in names {
+        k.name = 201+i
+        buttons[i] = DialogButton { key:k,name:name,action:DialogAction.Choose }
+    }
+    buttons[0].action = DialogAction.Cancel
+    var count = 3
+    var kind = Layer.Decision
+    if help {
+        spec.title = "Reading profiles"
+        spec.body = "Ctrl+F searches profiles. F6 moves between panes. Defaults stages a preset. Reset undoes edits. Apply keeps changes until you close this window."
+        buttons[0].name = "Close"
+        count = 1
+        kind = Layer.Help
+    } else if !spin_value(sheet_number(&book),&draft.number).valid { buttons[2].reason = "Enter 10–36 px to apply." }
+    var limit = viewport
+    limit.clip.w = min_i64(440,limit.clip.w)
+    if !preferred_dialog(&surface.canvas,&theme,limit,book.compact,spec,buttons[..count],&prompt) { return }
+    append(prompt.strip.nodes[..prompt.strip.count])
+    decision = DialogState {}
+    mount(kind,open_owned_dialog(&prompt,&stack,&input,nodes(),1,key(SheetPart.Defaults),measure(f.commands.footer.device),client))
+}
+fn leave(v: Visit) {
+    dismiss()
+    if !v.quit && v.step == 0 && v.index == current { return }
+    if rebuild && !reconcile() { failed = true; return }
+    if book.dirty { pending = v; ask(false) }
+    else { visit(v) }
+}
+
+fn sync_tree() {
+    let tree = &f.pages.tree
+    if draft.search.edit.line.text.len == 0 {
+        for &row in tree.rows {
+            if row.item.group { catalog[row.item.key.object-1].collapsed = row.item.collapsed }
+        }
+    }
+    var start = 0
+    if layer == Layer.Pages { start = base }
+    pages_track(&f.pages,f.nodes[start..])
+    reconcile_input(&input,nodes())
+}
+fn reduce(r: InputIntent) -> bool {
+    if !current_input(&input,nodes(),r) { return false }
+    let k = r.target
+    match k.name {
+        SheetPart.Page => {
+            let a = collection_action(&f.pages.tree,&input,r)
+            sync_tree()
+            if a.kind == IntentKind.Invoke { leave(Visit { index:k.object-1 }) }
+        }
+        SheetPart.Search => {
+            if !ed.clear_action(&search,site(),k) { return false }
+            rebuild = true
+        }
+        SheetPart.Pages => { open_pages() }
+        SheetPart.Back => { leave(Visit { step:-1 }) }
+        SheetPart.Forward => { leave(Visit { step:1 }) }
+        SheetPart.Help => { ask(true) }
+        SheetPart.More => { more() }
+        SheetPart.Scheme => { open_combo() }
+        SheetPart.Highlight => {
+            let a = choice_intent(&f.check,&input,nodes(),r)
+            if a.action != ChoiceAction.Toggle { return false }
+            book.highlight = a.checked
+            rebuild = true
+        }
+        SheetPart.Accent => {
+            let a = choice_intent(&f.colors,&input,nodes(),r)
+            if a.action != ChoiceAction.Choose { return false }
+            book.accent = a.value
+            rebuild = true
+        }
+        SheetPart.Size => {
+            if spin_button(&f.number,&draft.number,&input,nodes(),r).action != SpinAction.Propose { return false }
+            rebuild = true
+        }
+        SheetPart.Defaults => { stage(factory()) }
+        SheetPart.Reset => { stage(saved[current]) }
+        SheetPart.Apply => { return save() }
+        _ => { return false }
+    }
+    return true
+}
+fn child(e: InputEvent,mods: u32,xp: i64,yp: i64,button: u8,text: []const u8,time: u32) -> bool {
+    if layer == Layer.Combo {
+        let r = dispatch_combo(&list,&stack,&input,nodes(),e,mods,xp,yp,button,text,time)
+        let accept = current_combo(&list,&input,nodes(),f.combo.model,r)
+        change(r.change)
+        if accept {
+            book.scheme = r.intent.target.object-1
+            dismiss()
+            rebuild = true
+        }
+        return accept
+    }
+    if layer == Layer.More {
+        let r = dispatch_menu(&stack,&input,nodes(),menus[..],e,mods,xp,yp,button,now())
+        let accept = current_menu(&menus[0],&input,nodes(),r) && r.action == MenuAction.Invoke
+        change(r.change)
+        if accept {
+            dismiss()
+            if r.target.name == SheetPart.Help && current_overflow(&f.commands,r.target) { ask(true) }
+        }
+        return accept
+    }
+    var event = e
+    if event.kind <= InputKind.Up { event.target = command_hit(&prompt.strip,xp-area.x,yp-area.y) }
+    let r = dispatch_dialog(&prompt,&decision,&stack,&input,nodes(),event,mods,xp,yp,button)
+    change(r.change)
+    if r.request.serial == 0 { return r.action == DialogAction.Cancel }
+    if !current_dialog(&prompt,&decision,&stack,&input,nodes(),r.request) { return false }
+    let ok = r.request.target.name == 202 || save()
+    let end = finish_dialog(&prompt,&decision,&stack,&input,nodes(),r.request,ok)
+    change(end.change)
+    if end.action == DialogAction.Choose { visit(pending) }
+    return ok
+}
+fn set_scroll(tree: bool,n: i64) {
+    if tree { collection_window(&f.pages.tree,n) }
+    else { draft.offset = n; rebuild = true }
+}
+fn pointer(e: *const ev.Event,a: InputEvent) {
+    let px = e.root_x as i64-client.x
+    let py = e.root_y as i64-client.y
+    var event = a
+    event.target = sheet_hit(f,px,py)
+    if layer == Layer.Pages { event.target = pages_hit(&f.pages,px,py) }
+    let down = e.kind == 4
+    if down && !valid_key(input.capture) {
+        if layer == Layer.Base && (e.detail == 8 || e.detail == 9) {
+            if e.detail == 8 && book.back { leave(Visit { step:-1 }) }
+            if e.detail == 9 && book.forward { leave(Visit { step:1 }) }
+            return
+        }
+        if e.detail == 4 || e.detail == 5 {
+            let up = e.detail == 4
+            if layer == Layer.Base && spin_wheel(&f.number,&draft.number,&input,nodes(),px,py,up).field.handled {
+                rebuild = true
+                return
+            }
+            let tree = contains(f.pages.pane.device,px,py)
+            var bar = f.scroll
+            if tree { bar = f.pages.tree.scroll }
+            var delta = 3*f.commands.metrics.form_pitch
+            if up { delta = -delta }
+            set_scroll(tree,scroll_by(bar,delta).preferred)
+            return
+        }
+    }
+    if e.kind != 6 && e.detail != 1 { return }
+    var target = event.target
+    if valid_key(input.capture) { target = input.capture }
+    if target.name == SheetPart.Size {
+        var p = FieldEvent { kind:FieldEventKind.Move,x:px,y:py,shift:(e.state & 1) != 0 }
+        if down { p.kind = FieldEventKind.Down }
+        if e.kind == 5 { p.kind = FieldEventKind.Up }
+        let r = spin_pointer(&f.number,&draft.number,&input,nodes(),p)
+        if r.field.changed || r.field.selection { rebuild = true }
+        return
+    }
+    if down && !valid_key(input.capture) {
+        dx = px
+        dy = py
+        drag = ScrollView {}
+        split = SplitView {}
+        if target.name == SheetPart.Divider {
+            split = f.split
+            if clicked != 0 && e.time >= clicked && e.time-clicked < 400 {
+                draft.width = split.limits.initial
+                rebuild = true
+                split = SplitView {}
+                clicked = 0
+            } else { clicked = e.time }
+        } else {
+            clicked = 0
+            let tree = target.name == SheetPart.PageScroll
+            if tree || target.name == SheetPart.DocumentScroll {
+                drag = f.scroll
+                if tree { drag = f.pages.tree.scroll }
+                if !contains(drag.thumb,px,py) {
+                    var step = drag.page
+                    if py < drag.thumb.y { step = -step }
+                    set_scroll(tree,scroll_by(drag,step).preferred)
+                    drag = ScrollView {}
+                }
+            }
+        }
+    } else if valid_key(input.capture) && e.kind == 6 {
+        if split.enabled && target.name == SheetPart.Divider {
+            draft.width = split_drag(split,dx,dy,px,false)
+            clicked = 0
+            rebuild = true
+        }
+        if drag.enabled { set_scroll(target.name == SheetPart.PageScroll,scroll_drag(drag,dx,dy,py,false)) }
+    }
+    reduce(dispatch_input(&input,nodes(),event))
+}
+fn pane(reverse: bool) {
+    let k = input.focus.name
+    var i = 1
+    if k == SheetPart.Search || k == SheetPart.Page || k == SheetPart.Divider || k == SheetPart.Pages { i = 0 }
+    if k >= SheetPart.Defaults && k <= SheetPart.Apply { i = 2 }
+    if reverse { i = (i+2)%3 } else { i = (i+1)%3 }
+    if i == 0 {
+        if f.split.collapsed { focus_input(&input,nodes(),key(SheetPart.Pages)) }
+        else { open_pages() }
+    }
+    if i == 1 { focus_input(&input,nodes(),f.combo.node.key) }
+    if i == 2 { focus_input(&input,nodes(),key(SheetPart.Defaults)) }
+}
+fn keystroke(event: InputEvent,mods: u32,text: []const u8) {
+    let sym = event.sym
+    let k = input.focus.name
+    if event.kind == InputKind.KeyDown && valid_key(input.capture) && sym == 0xff1b {
+        if input.capture.name == SheetPart.Divider && split.enabled {
+            draft.width = split_drag(split,dx,dy,dx,true)
+            rebuild = true
+        }
+        if drag.enabled { set_scroll(input.capture.name == SheetPart.PageScroll,drag.preferred) }
+    }
+    if event.kind == InputKind.KeyDown && !valid_key(input.capture) {
+        if event.repeat && (mods != 0 || sym == 0xffbe || sym == 0xffc3) { return }
+        if sym == 0xff1b && draft.search.edit.line.text.len > 0 && f.pages.count > 0 {
+            edit_delete(&draft.search.edit,EditDelete.Clear)
+            rebuild = true
+            return
+        }
+        if mods == COMMAND_CTRL && sym == 'f' { open_pages(); return }
+        if layer == Layer.Base {
+            if mods == COMMAND_CTRL && sym == 'w' { leave(Visit { quit:true }); return }
+            if sym == 0xffbe { ask(true); return }
+            if sym == 0xffc3 { pane(event.backwards); return }
+            if sym == '/' && k != SheetPart.Size { open_pages(); return }
+        }
+        if k == SheetPart.Page && mods == 0 {
+            if collection_move(&f.pages.tree,&input,sym,false) { sync_tree(); return }
+            if text.len > 0 && text[0] > 32 && text[0] != 127 &&
+                collection_type(&f.pages.tree,&input,text,true) { return }
+        }
+        if k == SheetPart.Search && sym == 0xff54 {
+            focus_input(&input,nodes(),f.pages.tree.entry)
+            return
+        }
+        if k == SheetPart.Accent && mods == 0 {
+            let a = choice_arrow(&f.colors,&input,nodes(),sym)
+            if a.action == ChoiceAction.Choose { book.accent = a.value; rebuild = true; return }
+        }
+        if k == SheetPart.Divider && mods == 0 {
+            var cmd = -1
+            match sym {
+                0xff51 => { cmd = SplitCommand.Left }
+                0xff53 => { cmd = SplitCommand.Right }
+                0xff50 => { cmd = SplitCommand.Home }
+                0xff57 => { cmd = SplitCommand.End }
+                0xff0d => { cmd = SplitCommand.Default }
+            }
+            if cmd >= 0 { draft.width = split_key(f.split,cmd,8); rebuild = true; return }
+        }
+        if k == SheetPart.Size && (mods & COMMAND_ALT) == 0 {
+            var edit = FieldEvent { kind:FieldEventKind.Key,sym:sym,shift:event.backwards,ctrl:(mods & COMMAND_CTRL) != 0 }
+            if !edit.ctrl && text.len > 0 && text[0] >= 32 && text[0] != 127 { edit.kind = FieldEventKind.Insert; edit.bytes = text }
+            if edit.ctrl && (sym == 'c' || sym == 'x' || sym == 'v') {
+                field.dispatch(&exchange,&number_transfer,numeric_target(),edit,0,now())
+                rebuild = true
+                return
+            }
+            if edit.ctrl && sym == 0xff0d { reduce(dispatch_surface_command(&f.commands,&input,nodes(),event,mods)); return }
+            let r = dispatch_spin(&f.number,&draft.number,&input,nodes(),edit)
+            if r.field.handled { rebuild = true; return }
+        }
+        if layer == Layer.Base && (sym == 0xff55 || sym == 0xff56) {
+            var delta = f.scroll.page
+            if sym == 0xff55 { delta = -delta }
+            set_scroll(false,scroll_by(f.scroll,delta).preferred)
+            return
+        }
+    }
+    if layer == Layer.Pages { reduce(dispatch_input(&input,nodes(),event)); return }
+    let a = combo_shortcut(&f.combo,&input,nodes(),event,mods,true)
+    let r = dispatch_surface_command(&f.commands,&input,nodes(),a,mods)
+    if r.kind == IntentKind.Cancel { leave(Visit { quit:true }) }
+    else { reduce(r) }
+}
+
+fn accessible() -> speech.SheetSite {
+    var s = speech.SheetSite { frame:f,model:&book,state:&draft,input:&input,size:last_size,
+        adjust:adjust,character:character,edit:mutate }
+    if stack.count > 0 { s.popup = stack.entries[0].request.anchor }
+    return s
+}
+fn character(ctx: *void,k: ControlKey,i: i64,out: *Box) -> bool {
+    return f.pages.count > 0 && ed.character(site().target,k,i,out)
+}
+fn mutate(ctx: *void,k: ControlKey,r: *const tx.TextRequest) -> bool {
+    if f.pages.count == 0 || !ed.mutate(&search,site(),k,r) { return false }
+    rebuild = true
+    return settle()
+}
+fn clipboard(ctx: *void,phase: tx.ClipboardPhase,r: *const tx.ClipboardRequest,out: *EditText) -> tx.ClipboardResult {
+    return ed.clipboard(&search,site(),phase,r,out)
+}
+fn adjust(ctx: *void,k: ControlKey,revision: i64,n: i64) -> bool {
+    if !speech.sheet_can_write(accessible(),k,revision,n) { return false }
+    match k.name {
+        SheetPart.Size => { if !spin_write(&draft.number,n as i32) { return false } }
+        SheetPart.Divider => { draft.width = n }
+        SheetPart.DocumentScroll => { draft.offset = n }
+        SheetPart.PageScroll => { collection_window(&f.pages.tree,n) }
+        _ => { return false }
+    }
+    rebuild = true
+    return settle()
+}
+fn request(ctx: *void,k: ControlKey,r: at.Request) -> bool {
+    if search.popup != 0 { return ed.menu_request(&search,owner(),site(),k,r,now()) && settle() }
+    if !speech.sheet_available(accessible(),k) { return false }
+    if r == at.Request.Activate {
+        let event = InputEvent { kind:InputKind.Invoke,target:k }
+        if child_id != 0 { return child(event,0,0,0,0,""[..],0) && settle() }
+        return reduce(dispatch_input(&input,nodes(),event)) && settle()
+    }
+    if r == at.Request.Focus {
+        if !focus_input(&input,nodes(),k) { return false }
+        reveal = true
+    } else if r != at.Request.Reveal { return false }
+    if k.name == SheetPart.Page { collection_reveal(&f.pages.tree,k) }
+    if layer == Layer.Combo { collection_reveal(&list.list,k) }
+    if layer == Layer.More { menu_reveal(&menus[0],k) }
+    let move = sheet_reveal(f,k)
+    if move.consumed { set_scroll(false,move.preferred) }
+    return settle()
+}
+fn popup_item(p: at.Publication) -> bool {
+    if p.state.focused && at.access_find_key(&bridge,p.key) == null {
+        var initial = p
+        initial.state.focused = false
+        initial.state.selected = false
+        if !at.publish_key(&bridge,initial) { return false }
+    }
+    return at.publish_key(&bridge,p)
+}
+fn relative(b: Box) -> Box {
+    var box = b
+    box.x += area.x-client.x
+    box.y += area.y-client.y
+    return box
+}
+fn publish() -> bool {
+    if valid_key(published) && (child_id == 0 || token != published.surface) {
+        if !at.remove_key(&bridge,published) { return false }
+        published = ControlKey {}
+    }
+    let entry = key(SheetPart.Search)
+    let first = same_key(input.focus,entry) && at.access_find_key(&bridge,entry) == null
+    if first { input.focus = ControlKey {} }
+    let ok = speech.publish_sheet(&access,&bridge,accessible(),client,active,mapped)
+    if first { input.focus = entry }
+    if !ok || (first && !ed.publish(&bridge,site().target,character,mutate)) ||
+        !ed.publish_menu(&search,&bridge,site().target,"Edit") { return false }
+    if child_id == 0 { return true }
+    var k = key(200)
+    k.surface = token
+    var root = speech.passive(k,at.NativeRole.Dialog,prompt.spec.title,relative(Box { w:area.w,h:area.h }))
+    if layer == Layer.Combo || layer == Layer.More {
+        root.parent = stack.entries[0].request.anchor
+        root.role = at.NativeRole.List
+        root.name = book.scheme_label
+        if layer == Layer.More { root.role = at.NativeRole.Menu; root.name = "More" }
+    } else { root.modal = true; root.value = prompt.spec.body }
+    if !at.publish_key(&bridge,root) { return false }
+    published = k
+    for node in f.nodes[base..f.count] {
+        var p = at.Publication { key:node.key,parent:k,state:describe_input(&input,nodes(),node.key) }
+        if layer == Layer.Combo {
+            let d = describe_collection(&list.list,&input,node.key)
+            p.name = d.name
+            p.device = relative(d.bounds)
+            p.role = at.NativeRole.Item
+        } else if layer == Layer.More {
+            let d = describe_menu(&menus[0],&input,node.key,ControlKey {})
+            p.name = d.item.name
+            p.device = relative(d.bounds)
+            p.role = at.NativeRole.MenuItem
+            p.reason = d.item.reason
+        } else {
+            let d = describe_command(&prompt.strip,&input,node.key)
+            p.name = d.name
+            p.device = relative(d.bounds)
+            p.role = at.NativeRole.Command
+            p.reason = d.reason
+        }
+        if !popup_item(p) { return false }
+    }
+    return true
+}
+fn reconcile() -> bool {
+    if rebuild && !relayout() { return false }
+    let r = reconcile_popups(&stack,&input,nodes(),1,1,1)
+    if r.count > 0 { change(r) }
+    if layer == Layer.Combo {
+        let c = reconcile_combo(&list,&stack,&input,nodes(),book.revision,viewport.percent)
+        if c.count > 0 { change(c) }
+    }
+    if layer == Layer.Help || layer == Layer.Decision { refresh_dialog(&prompt,&decision,&stack,&input,nodes()) }
+    if valid_key(refocus) {
+        if !f.split.collapsed && refocus.name == SheetPart.Pages && valid_key(hidden_focus) { refocus = hidden_focus }
+        if !focus_input(&input,nodes(),refocus) {
+            if f.split.collapsed { hidden_focus = refocus; focus_input(&input,nodes(),key(SheetPart.Pages)) }
+            else { focus_input(&input,nodes(),key(SheetPart.Search)) }
+        }
+        refocus = ControlKey {}
+        reveal = true
+    }
+    if reveal {
+        let move = sheet_reveal(f,input.focus)
+        if move.consumed && child_id == 0 { draft.offset = move.preferred; rebuild = true }
+    }
+    if rebuild && !relayout() { return false }
+    sheet_stops(f,input.focus)
+    if f.pages.count > 0 {
+        collection_follow(&f.pages.tree,&input,reveal)
+        let had = search.popup != 0
+        ed.reconcile_owned(&search,owner(),site(),1,1)
+        if had && search.popup == 0 { f.count -= search.views[0].node_count }
+        if same_key(input.focus,f.pages.search.spec.key) && !fi.focused(&search.stream,site()) {
+            fi.bind(&search.stream,site())
+        }
+    }
+    field.reconcile(&exchange,&number_transfer,numeric_target())
+    reveal = false
+    return !failed
+}
+fn paint() -> bool {
+    if repaint {
+        backing_damage(&surface,Box {},Box { w:client.w,h:client.h })
+        let c = backing_begin(&surface)
+        if c == null { return false }
+        clear(c,theme.base)
+        paint_sheet(c,&theme,f,&draft,&input,layer == Layer.Combo)
+        if layer == Layer.Pages {
+            device_fill(c,inset(f.pages.pane.device,-1),viewport.percent,theme.field_edge)
+            paint_pages(c,&theme,&f.pages,&draft,&input)
+        }
+        if child_id != 0 {
+            backing_damage(&overlay,Box {},Box { w:area.w,h:area.h })
+            let o = backing_begin(&overlay)
+            if o == null { return false }
+            if layer == Layer.Combo { paint_combo_list(o,&theme,&list,&input) }
+            else if layer == Layer.More { paint_menu(o,&theme,&menus[0],&input,ControlKey {}) }
+            else {
+                paint_dialog(o,&theme,&prompt,&input)
+                let p = viewport.percent
+                device_fill(o,Box { w:area.w,h:1 },p,theme.field_edge)
+                device_fill(o,Box { y:area.h-1,w:area.w,h:1 },p,theme.field_edge)
+                device_fill(o,Box { w:1,h:area.h },p,theme.field_edge)
+                device_fill(o,Box { x:area.w-1,w:1,h:area.h },p,theme.field_edge)
+            }
+        }
+        if search.popup != 0 && !ed.paint(&search,&theme,&input) { return false }
+    }
+    if backing_submit(&surface) == Submission.Failed ||
+        (child_id != 0 && backing_submit(&overlay) == Submission.Failed) { return false }
+    if repaint && online && !publish() {
+        io_eprintln("Reading accessibility publication failed")
+        bridge.failed = true
+    }
+    repaint = false
+    return true
+}
+fn settle() -> bool {
+    repaint = true
+    if !reconcile() || !paint() { failed = true }
+    return !failed && !bridge.failed
+}
+fn resize(w: i64,h: i64) -> bool {
+    let scale = sheet_scale(appearance.scale,w,h)
+    if scale == 0 { return false }
+    if f != null {
+        dismiss()
+        refocus = input.focus
+        if f.pages.count > 0 && !ed.retire_owned(&search,owner(),site()) { return false }
+        cancel_input(&input)
+    }
+    client.w = w
+    client.h = h
+    viewport.percent = scale
+    viewport.clip = Box { w:(100*w+scale/2)/scale,h:(100*h+scale/2)/scale }
+    var a = appearance
+    a.scale = scale
+    rebuild = true
+    return index.resolve(a,&theme) && backing_configure(&surface,&display,id,w,h,scale) == 0 && reconcile()
+}
+fn locate() {
+    var w = id
+    var px = 0
+    var py = 0
+    for i in 0..12 {
+        var shape: win.Geometry
+        var tree: win.Tree
+        var children: [32]u32
+        if win.geometry(&display,w,&shape) != 0 || win.query_tree(&display,w,children[..],&tree) != 0 { return }
+        px += shape.x as i64+shape.border as i64
+        py += shape.y as i64+shape.border as i64
+        if tree.parent == display.screen.root { client.x = px; client.y = py; return }
+        w = tree.parent
+    }
+}
+fn route(e: *const ev.Event,repeat: bool) {
+    if e.kind == 0 { io_eprintln("Reading X error"); failed = true; return }
+    let old = input.focus
+    let menu = search.popup != 0
+    var turn: fi.Turn
+    if f.pages.count != 0 {
+        turn = ed.dispatch_owned(&search,owner(),site(),e,child_id != 0,repeat,now())
+    } else { turn = fi.dispatch(&search.stream,fi.Site {},e,true,repeat,now()) }
+    if menu && search.popup == 0 { f.count -= search.views[0].node_count }
+    let r = turn.result
+    if r.changed || r.selection || r.composition { rebuild = true }
+    if e.kind == 12 {
+        var b = Box { x:e.x as i64,y:e.y as i64,w:e.width as i64,h:e.height as i64 }
+        if e.window == id { backing_expose(&surface,b) }
+        if e.window == child_id { backing_expose(&overlay,b) }
+        if e.window == search.popup { repaint = true }
+        return
+    }
+    if e.window == id {
+        if e.kind == 22 || e.kind == 21 {
+            locate()
+            if e.kind == 22 && (e.width as i64 != client.w || e.height as i64 != client.h) {
+                if !resize(e.width as i64,e.height as i64) { failed = true }
+            } else { dismiss() }
+            repaint = true
+        }
+        if e.kind == 33 && e.detail == 32 && e.atom == protocols && e.raw.words[3] == delete {
+            if layer != Layer.Decision { leave(Visit { quit:true }) }
+        }
+        if e.kind == 17 { done = true; return }
+        if e.kind == 19 { mapped = true; repaint = true; locate() }
+        if e.kind == 18 { mapped = false; dismiss(); cancel_input(&input); repaint = true }
+        if (e.kind == 9 || e.kind == 10) && e.state != 1 && e.state != 2 {
+            active = e.kind == 9
+            if !active {
+                dismiss()
+                cancel_input(&input)
+                input.hover = ControlKey {}
+                if !valid_key(input.focus) { input.focus = old }
+            }
+            repaint = true
+        }
+        if e.kind == 8 && !valid_key(input.capture) { pointer_known = false; input.hover = ControlKey {}; repaint = true }
+    }
+    if e.kind < 2 || e.kind > 6 || e.synthetic || (e.window != id && e.window != child_id) { return }
+    repaint = true
+    let kinds = [InputKind.KeyDown,InputKind.KeyUp,InputKind.Down,InputKind.Up,InputKind.Move]
+    let mods = e.state as u32 & 13
+    if e.kind >= 4 {
+        pointer_known = true
+        pointer_x = e.root_x as i64
+        pointer_y = e.root_y as i64
+    }
+    let a = InputEvent { kind:kinds[e.kind-2],sym:turn.key.sym,backwards:(mods & 1) != 0,repeat:repeat }
+    if e.kind == 2 && !r.handled && mods < 4 && turn.resolved && turn.key.len == 0 {
+        let n = kb.xkb_keysym_to_utf8(turn.key.sym,&turn.key.text,128)
+        if n > 1 { turn.key.len = n as i64-1 }
+    }
+    let text = turn.key.text[..turn.key.len]
+    if r.action == FieldAction.Context {
+        token += 1
+        if ed.open_owned(&search,owner(),site(),&surface.canvas,&theme,&labels,measure(r.anchor),token,e.kind == 2,f.nodes[..]) {
+            f.count += search.views[0].node_count
+        }
+    } else if r.action == FieldAction.Submit {
+        for &row in f.pages.tree.rows {
+            if !row.item.group && row.item.reason == null && focus_input(&input,nodes(),row.item.key) { break }
+        }
+    } else if !r.handled && !menu {
+        if child_id != 0 { child(a,mods,e.root_x as i64,e.root_y as i64,e.detail,text,e.time) }
+        else {
+            if layer == Layer.Pages && e.kind == 2 && a.sym == 0xff1b && draft.search.edit.line.text.len > 0 {
+                keystroke(a,mods,text)
+                return
+            }
+            let route = route_popup(&stack,&input,nodes(),a,e.root_x as i64,e.root_y as i64,e.detail)
+            if route.count > 0 || route.release { change(route) }
+            if route.consumed {
+                if layer == Layer.Pages && e.kind == 4 && !stack.draining { dismiss() }
+            } else if e.kind >= 4 { pointer(e,a) }
+            else if turn.resolved { keystroke(a,mods,text) }
+        }
+    }
+    if !same_key(old,input.focus) && e.kind <= 3 { reveal = true }
+}
+
+// Linux x86-64 poll(2). The bridge and XCB retain their own descriptors.
+struct PollFd { fd: i32, events: i16, returned: i16 }
+fn idle() -> bool {
+    var watch = at.Interest { fd:-1 }
+    var deadline = sel.deadline(&exchange)
+    if online {
+        if !at.interest(&bridge,&watch) { bridge.failed = true; return true }
+        if watch.deadline_us != 0xffffffffffffffffu64 {
+            let due = (watch.deadline_us as i64+999)/1000
+            if deadline == 0 || due < deadline { deadline = due }
+        }
+    }
+    var timeout = -1
+    if deadline != 0 { timeout = max_i64(0,deadline-now()) }
+    var fds = [PollFd { fd:x.xcb_get_file_descriptor(display.conn),events:1 },
+        PollFd { fd:watch.fd,events:watch.events }]
+    let rc = @syscall(7,&fds,2,timeout)
+    return rc >= 0 || rc == -4
+}
+fn turn(block: bool) -> bool {
+    var busy = false
+    var queue: [48]ev.Event
+    var count = 0
+    while count < 48 {
+        let n = ev.next(&display,false,&queue[count])
+        if n < 0 { return false }
+        if n == 0 { break }
+        count += 1
+    }
+    // Core autorepeat sends an adjacent release and press with the same
+    // timestamp. Keep the original arm until the final physical release.
+    var repeated = false
+    for i in 0..count {
+        let e = &queue[i]
+        let pair = e.kind == 3 && i+1 < count && queue[i+1].kind == 2 &&
+            queue[i+1].detail == e.detail && queue[i+1].time == e.time && queue[i+1].window == e.window
+        busy = true
+        route(e,pair || repeated)
+        repeated = pair
+        if done { return true }
+        if !reconcile() { return false }
+    }
+    if field.complete(&exchange,&number_transfer,numeric_target(),now()).handled { rebuild = true; busy = true }
+    if f.pages.count > 0 && ed.complete(&search,site(),now()).handled { rebuild = true; busy = true }
+    else { sel.expire(&exchange,now()) }
+    if !reconcile() || !paint() { return false }
+    if online {
+        for i in 0..16 {
+            let n = at.pump(&bridge)
+            if n < 0 {
+                at.close(&bridge)
+                online = false
+                io_eprintln("Reading accessibility offline")
+                break
+            }
+            if n == 0 { break }
+            busy = true
+        }
+    }
+    return !failed && (busy || !block || idle())
+}
+fn property() -> bool {
+    protocols = prop.atom(&display,"WM_PROTOCOLS"[..])
+    delete = prop.atom(&display,"WM_DELETE_WINDOW"[..])
+    let title = "Reading view"[..]
+    let atoms = [delete]
+    var hints: [18]u32
+    hints[0] = 16
+    hints[5] = 300
+    hints[6] = 240
+    return prop.put8(&display,id,39,31,title) &&
+        prop.put8(&display,id,prop.atom(&display,"_NET_WM_NAME"[..]),prop.atom(&display,"UTF8_STRING"[..]),title) &&
+        prop.put8(&display,id,67,31,"reading-view\0LopixReading\0"[..]) &&
+        prop.put32(&display,id,40,41,hints[..]) && prop.put32(&display,id,protocols,4,atoms[..])
+}
+fn start() -> bool {
+    var scale = 100
+    var buf: [32]u8
+    let n = env_get("READING_SCALE",buf[..])
+    if n >= 0 {
+        if n > 3 { return false }
+        scale = 0
+        for ch in buf[..n] {
+            if ch < 48 || ch > 57 { return false }
+            scale = scale*10+ch as i64-48
+        }
+        if scale < 75 || scale > 400 { return false }
+    }
+    appearance = Appearance { scale:scale,light:env_has("READING_SILVER"),high_contrast:env_has("READING_CONTRAST"),
+        large_text:env_has("READING_LARGE"),reduced_motion:true }
+    viewport.rtl = env_has("READING_RTL")
+    if !reader_example(&book,&draft,catalog[..],appearance.light) { return false }
+    book.compact = env_has("READING_COMPACT")
+    let names = ["Everyday","Reading view","Night reading","Large print","Documents","Books","Articles",
+        "Notes","Special formats","Sheet music","Read aloud","Manuscripts"]
+    for i,name in names {
+        catalog[i].name = name
+        saved[i] = Profile { size:17+i,accent:(i-1)%7,highlight:i%2 != 0 }
+    }
+    saved[2].scheme = 1
+    saved[3].size = 30
+    saved[5].scheme = 2
+    if env_has("READING_LONG") {
+        book.scheme_label = "Farbschema für die Leseansicht"
+        book.accent_label = "لون التمييز في المستند — PDF"
+        catalog[2].name = "Nachts lesen — المكتبة"
+    }
+    visit(Visit { index:1 })
+    stack = PopupStack { owner:1,generation:1 }
+    search.stream = fi.Stream { keys:&keymap,exchange:&exchange }
+    labels = EditLabels { names:["Undo","Redo","Cut","Copy","Paste","Select all","Clear"],
+        shortcuts:["Ctrl+Z","Ctrl+Y","Ctrl+X","Ctrl+C","Ctrl+V","Ctrl+A","Esc"],
+        no_history:"No history",no_selection:"No selection",no_text:"No text",no_clipboard:"Clipboard empty" }
+    let w = min_i64(display.screen.width as i64,snap_edge(960,scale))
+    let h = min_i64(display.screen.height as i64,snap_edge(600,scale))
+    id = x.window(&display,display.screen.root,0,0,w as u16,h as u16,display.screen.black,
+        ev.KEYBOARD|ev.POINTER|ev.STRUCTURE|ev.EXPOSURE|ev.PROPERTY|0x200000,false)
+    if id == 0 || !property() || !resize(w,h) || !x.map_window(&display,id) { return false }
+    var address: [512]u8
+    let size = env_get("AT_SPI_BUS_ADDRESS",address[..])
+    if size > 0 && size < 512 && at.open_keyed(&bridge,&address,"Reading",slots[..],request,&book) {
+        online = at.enable_clipboard(&bridge,clipboard)
+        if !online { at.close(&bridge) }
+    }
+    return paint()
+}
+fn stop() {
+    if online { at.close(&bridge) }
+    if f != null {
+        dismiss()
+        field.retire(&exchange,&number_transfer)
+        if f.pages.count > 0 { ed.retire_owned(&search,owner(),site()) }
+    }
+    release_grabs(&display,&lease)
+    for &frame in frames { close_sheet(frame) }
+    backing_close(&surface)
+    if id != 0 { x.destroy(&display,id) }
+}
+fn run() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !x.connect(null,&display) { return 1 }
+    defer x.disconnect(&display)
+    if !sel.open_exchange(&exchange,&display) { return 2 }
+    defer sel.close_exchange(&exchange)
+    if !kb.open(&display,"en_US.UTF-8",&keymap) { return 3 }
+    defer kb.close(&keymap)
+    defer stop()
+    if !start() { return 4 }
+    while !done {
+        if !turn(true) { return 6 }
+    }
+    return 0
+}

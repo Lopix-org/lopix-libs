@@ -1,0 +1,58 @@
+// Standalone binary smoke with an independent X client, no WM.
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+import lopix.x11.windows as win
+import std.process
+import std.env
+import std.mem
+import std.io
+import std.os
+
+fn find(d: *x.Display) -> u32 {
+    var ids: [32]u32
+    var tree: win.Tree
+    if win.query_tree(d,d.screen.root,ids[..],&tree) != 0 { return 0 }
+    for w in ids[..tree.count] {
+        var attr: win.Attributes
+        var bytes: [80]u8
+        let expected = "reading-view\0LopixReading\0"[..]
+        if win.attributes(d,w,&attr) == 0 && attr.map_state == 2 && !attr.override_redirect &&
+            prop.get8(d,w,67,31,bytes[..]) == expected.len && mem_cmp_bytes(&bytes,expected.ptr,expected.len) == 0 &&
+            prop.get8(d,w,39,31,bytes[..]) == 12 && mem_cmp_bytes(&bytes,"Reading view",12) == 0 { return w }
+    }
+    return 0
+}
+fn main() -> i64 {
+    var d: x.Display
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("LOPIX_ISOLATED") || !x.connect(null,&d) { return 1 }
+    defer x.disconnect(&d)
+    let args = ["/suite/examples/property_sheet"]
+    let vars = [ProcEnvPair { key:"READING_SILVER",val:"1" },ProcEnvPair { key:"READING_SCALE",val:"125" },
+        ProcEnvPair { key:"READING_COMPACT",val:"1" },ProcEnvPair { key:"AT_SPI_BUS_ADDRESS",val:"unix:path=/tmp/home/absent" }]
+    let opts = ProcOpts { env_overrides:vars[..] }
+    let p = proc_spawn(args[..],&opts)
+    if p == null { return 2 }
+    let result = inspect(&d)
+    if result != 0 { proc_kill(p) }
+    var status: ProcStatus
+    if proc_wait(p,&status) != 0 || !status.exited || status.exit_code != 0 { return 6 }
+    if result == 0 { io_println("Standalone title, class, resize and WM_DELETE_WINDOW passed") }
+    return result
+}
+fn inspect(d: *x.Display) -> i64 {
+    var id: u32
+    for i in 0..200 {
+        id = find(d)
+        if id != 0 { break }
+        os_sleep_ms(10)
+    }
+    let protocols = prop.atom(d,"WM_PROTOCOLS"[..])
+    let delete = prop.atom(d,"WM_DELETE_WINDOW"[..])
+    var atoms: [8]u32
+    if id == 0 || prop.get32(d,id,protocols,4,atoms[..]) != 1 || atoms[0] != delete { return 3 }
+    if win.configure(d,id,12,win.Changes { width:400,height:320 }) != 0 { return 4 }
+    let m = ev.Message { window:id,atom:protocols,data:[delete,0,0,0,0] }
+    if ev.send_message(d,id,0,&m) != 0 { return 5 }
+    return 0
+}
