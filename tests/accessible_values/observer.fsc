@@ -1,0 +1,215 @@
+// Public libatspi client. No model or bridge imports.
+import keyed_access.reader
+import lopix.service.bus
+import lopix.access.wire as wire
+import std.mem
+import std.env
+import std.io
+import std.process
+import std.os
+import std.fs
+
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void,m: *void,timeout: u64,e: *BusError,out: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_error_free(e: *BusError)
+extern "libatspi.so.0" fn atspi_accessible_get_value_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_value_get_minimum_value(v: *void,e: *void) -> f64
+extern "libatspi.so.0" fn atspi_value_get_maximum_value(v: *void,e: *void) -> f64
+extern "libatspi.so.0" fn atspi_value_get_current_value(v: *void,e: *void) -> f64
+extern "libatspi.so.0" fn atspi_value_get_minimum_increment(v: *void,e: *void) -> f64
+extern "libatspi.so.0" fn atspi_value_get_text(v: *void,e: *void) -> *u8
+extern "libatspi.so.0" fn atspi_value_set_current_value(v: *void,n: f64,e: **void) -> i32
+extern "libatspi.so.0" fn atspi_action_get_key_binding(a: *void,i: i32,e: *void) -> *u8
+extern "libatspi.so.0" fn atspi_action_get_action_name(a: *void,i: i32,e: *void) -> *u8
+
+struct Events { spin: *void, focus: i64, values: i64, descriptions: i64 }
+fn observe(ev: *Event,data: *void) {
+    defer g_boxed_free(atspi_event_get_type(),ev)
+    let s = data as *Events
+    if ev.source != s.spin { return }
+    if str_equal(ev.kind,FOCUS) { s.focus += 1 }
+    if str_equal(ev.kind,VALUE) { s.values += 1 }
+    if str_equal(ev.kind,DESCRIPTION) { s.descriptions += 1 }
+}
+fn equals(s: *u8,want: *const u8) -> bool {
+    if s == null { return false }
+    defer g_free(s)
+    return str_equal(s,want)
+}
+// Public atspi-object.h and atspi-application.h prefixes on x86-64.
+// This libatspi aborts on an error reply to Set. Inspect errors directly.
+struct Application { parent: [3]u64, hash: *void, name: *const u8 }
+struct Object { parent: [3]u64, app: *Application, path: *const u8 }
+fn expect_error(v: *void,n: f64,want: *const u8) -> bool {
+    let o = v as *Object
+    var address: [256]u8
+    var bus: *void
+    if env_get("AT_SPI_BUS_ADDRESS",address[..]) <= 0 || wire.sd_bus_new(&bus) < 0 { return false }
+    defer sd_bus_close_unref(bus)
+    var q: *void
+    if wire.sd_bus_set_address(bus,&address) < 0 || wire.sd_bus_set_bus_client(bus,1) < 0 ||
+       wire.sd_bus_start(bus) < 0 || sd_bus_message_new_method_call(bus,&q,o.app.name,o.path,
+       "org.freedesktop.DBus.Properties","Set") < 0 { return false }
+    defer sd_bus_message_unref(q)
+    if !wire.string(q,"org.a11y.atspi.Value") || !wire.string(q,"CurrentValue") ||
+       !wire.container(q,'v',"d") || !wire.number(q,n) || !wire.end(q) { return false }
+    var error: BusError
+    defer sd_bus_error_free(&error)
+    return sd_bus_call(bus,q,1000000,&error,null) < 0 && error.name != null && str_equal(error.name,want)
+}
+fn rejected(v: *void,n: f64) -> bool {
+    return expect_error(v,n,"org.freedesktop.DBus.Error.InvalidArgs")
+}
+fn set_exact(v: *void,n: f64) -> bool {
+    return atspi_value_set_current_value(v,n,null) != 0 && atspi_value_get_current_value(v,null) == n
+}
+fn inspect(f: *void,s: *Events) -> i64 {
+    if !count(f,9) { return 10 }
+    var values: [5]*void
+    var actions: [4]*void
+    defer {
+        for v in values { if v != null { g_object_unref(v) } }
+        for a in actions { if a != null { g_object_unref(a) } }
+    }
+    let roles = [52,51,53,51,51,43,129,8,45]
+    let labels = ["click","open","toggle","select"]
+    for i in 0..9 {
+        let o = atspi_accessible_get_child_at_index(f,i as i32,null)
+        if o == null { return 11 }
+        defer g_object_unref(o)
+        if atspi_accessible_get_role(o,null) as i64 != roles[i] { return 12 }
+        if i < 5 {
+            values[i] = atspi_accessible_get_value_iface(o)
+            if values[i] == null { return 13 }
+            if i == 0 { s.spin = o }
+            if i == 3 && state(o,8) || i == 4 && state(o,25) { return 14 }
+            continue
+        }
+        let a = atspi_accessible_get_action_iface(o)
+        actions[i-5] = a
+        if a == null || !equals(atspi_action_get_action_name(a,0,null),labels[i-5]) { return 15 }
+        if i == 5 && (!state(o,39) || !equals(atspi_action_get_key_binding(a,0,null),";;Ctrl+N")) { return 16 }
+        if i == 6 && !state(o,42) || i >= 7 && (!state(o,41) || state(o,4) != (i == 7)) { return 17 }
+    }
+    let spin = values[0]
+    var stale = *(spin as *Object)
+    var path: [128]u8
+    if str_len(stale.path) >= 128 { return 32 }
+    mem_copy_bytes(&path,stale.path,str_len(stale.path)+1)
+    stale.path = &path
+    let slider = values[1]
+    let pane = values[2]
+    if atspi_value_get_minimum_value(spin,null) != 0.0 || atspi_value_get_maximum_value(spin,null) != 32.0 ||
+       atspi_value_get_minimum_increment(spin,null) != 2.0 || atspi_value_get_current_value(spin,null) != 14.0 ||
+       !equals(atspi_value_get_text(spin,null),"Follow desktop, 14 pixels") { return 18 }
+    let c = atspi_accessible_get_component_iface(s.spin)
+    if c == null { return 19 }
+    defer g_object_unref(c)
+    let before = checkpoint()
+    if atspi_component_grab_focus(c,null) == 0 { return 20 }
+    if env_has("VALUE_READER") && !spoken(before,"Text size spin button Follow desktop, 14 pixels") { return 21 }
+    tick()
+    let bits = 0x7ff8000000000000u64
+    var nan: f64
+    mem_copy_bytes(&nan as *u8,&bits as *const u8,8)
+    if !rejected(spin,nan) || !equals(atspi_value_get_text(values[3],null),"40 percent") { return 33 }
+    if !rejected(spin,-1.0) || !rejected(spin,33.0) || !rejected(spin,15.5) ||
+       !rejected(values[3],50.0) || !rejected(values[4],50.0) || atspi_value_get_current_value(spin,null) != 14.0 { return 22 }
+    let mark = checkpoint()
+    if !set_exact(spin,17.0) || !equals(atspi_value_get_text(spin,null),"17 pixels") { return 23 }
+    if env_has("VALUE_READER") && !spoken(mark,"17 pixels") { return 24 }
+    if !set_exact(spin,17.0) || !set_exact(slider,0.0) || !equals(atspi_value_get_text(slider,null),"0 percent") ||
+       atspi_value_get_maximum_value(pane,null) != 256.0 || !rejected(pane,257.0) || !set_exact(pane,256.0) ||
+       !equals(atspi_value_get_text(pane,null),"256 pixels") { return 25 }
+    tick()
+    if s.focus != 1 || s.values != 1 || s.descriptions != 1 || !state(s.spin,12) { return 26 }
+    if atspi_action_do_action(actions[0],0,null) == 0 || !rejected(spin,19.0) ||
+       atspi_action_do_action(actions[0],0,null) == 0 { return 27 }
+    tick()
+    let fresh = atspi_accessible_get_child_at_index(f,8,null)
+    if fresh == null { return 28 }
+    defer g_object_unref(fresh)
+    if fresh == s.spin || !named(fresh,"Text size") ||
+       !expect_error(&stale,20.0,"org.freedesktop.DBus.Error.UnknownObject") { return 29 }
+    let v = atspi_accessible_get_value_iface(fresh)
+    if v == null { return 30 }
+    defer g_object_unref(v)
+    if atspi_value_get_current_value(v,null) != 17.0 { return 31 }
+    if atspi_action_do_action(actions[0],0,null) == 0 || !rejected(v,21.0) { return 34 }
+    io_eprintln("Keyed spin, slider, split pane, live events, rejection, replacement and command cues passed")
+    return 0
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("AT_SPI_BUS_ADDRESS") || atspi_init() != 0 { return 1 }
+    defer atspi_exit()
+    let desktop = atspi_get_desktop(0)
+    if desktop == null { return 2 }
+    defer g_object_unref(desktop)
+    var s: Events
+    let listener = atspi_event_listener_new(observe,&s,null)
+    if listener == null { return 3 }
+    defer g_object_unref(listener)
+    let names = [FOCUS,DESCRIPTION,VALUE]
+    for name in names { if atspi_event_listener_register(listener,name,null) == 0 { return 4 } }
+    defer { for name in names { atspi_event_listener_deregister(listener,name,null) } }
+    var reader: *Process
+    defer { if reader != null { proc_kill(reader); proc_close(reader) } }
+    if env_has("VALUE_READER") {
+        let cmd = ["/reader/usr/bin/orca","--debug-file","/tmp/debug"]
+        let opts = ProcOpts { stdout_mode: PROC_STDIO_NULL }
+        reader = proc_spawn(cmd[..],&opts)
+        if reader == null || !spoken(0,"Screen reader on.") { return 40 }
+    }
+    if !env_has("VALUE_READER") && !count(desktop,0) { return 5 }
+    io_print("R")
+    var app: *void
+    for attempt in 0..300 {
+        tick()
+        for i in 0..atspi_accessible_get_child_count(desktop,null) as i64 {
+            let item = atspi_accessible_get_child_at_index(desktop,i as i32,null)
+            if item == null { continue }
+            if named(item,"Adjustments") { app = item; break }
+            g_object_unref(item)
+        }
+        if app != null { break }
+    }
+    if app == null { return 7 }
+    defer g_object_unref(app)
+    let frame = atspi_accessible_get_child_at_index(app,0,null)
+    if frame == null { return 8 }
+    defer g_object_unref(frame)
+    if !under(frame,app,0) || atspi_accessible_get_role(frame,null) != 23 { return 9 }
+    return inspect(frame,&s)
+}
+
+extern "libglib-2.0.so.0" fn g_file_get_contents(path: *const u8,data: **u8,length: *i64,error: *void) -> i32
+extern "libc.so.6" fn strstr(s: *u8,pattern: *const u8) -> *u8
+extern "libc.so.6" fn strchr(s: *u8,ch: i32) -> *u8
+fn checkpoint() -> i64 {
+    var s: FsStat
+    if fs_stat("/tmp/debug",&s) != 0 { return 0 }
+    return s.size
+}
+fn spoken(before: i64, expected: *const u8) -> bool {
+    var cursor = before
+    for i in 0..300 {
+        os_sleep_ms(20)
+        if checkpoint() <= cursor { continue }
+        var data: *u8
+        var size: i64
+        if g_file_get_contents("/tmp/debug",&data,&size,null) == 0 { continue }
+        defer g_free(data)
+        while cursor < size {
+            let p = strstr(data+cursor," - SPEECH OUTPUT: '")
+            if p == null { break }
+            let end = strchr(p,10)
+            if end == null { break }
+            cursor = end-data+1
+            end[0] = 0
+            io_eprintln(p)
+            let phrase = p+str_len(" - SPEECH OUTPUT: '")
+            let quote = strchr(phrase,39)
+            if quote != null { quote[0] = 0; if str_equal(phrase,expected) { return true } }
+        }
+    }
+    return false
+}
