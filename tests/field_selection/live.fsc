@@ -13,6 +13,7 @@ union XEvent { words: [24]u64, request: Request, notice: Notice }
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
 extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
 extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XMapWindow(d: *void, w: u64) -> i32
 extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, fg: u64, bg: u64) -> u64
 extern "libX11.so.6" fn XInternAtom(d: *void, name: *const u8, only: i32) -> u64
 extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
@@ -135,6 +136,12 @@ fn pump() {
         test_expect(e.kind != 0,"no X error")
         clip.dispatch(&x,&e,100)
         if e.window != id { continue }
+        if !e.synthetic && (e.kind == 9 || e.kind == 10) {
+            generation += 1
+            if e.kind == 10 { send(FieldEvent { kind: FieldEventKind.Blur }) }
+            else { input.focus = spec.key }
+            bridge.reconcile(&x,&tr,current())
+        }
         if e.kind == 2 && (e.state & 4) != 0 {
             stamp = e.time
             last = send(FieldEvent { kind: FieldEventKind.Key, ctrl: true, sym: XKeycodeToKeysym(peer,e.detail,0) as u32 })
@@ -204,6 +211,44 @@ fn capture(light: bool, path: *const u8) -> bool {
     return pixels[box.y*W+box.x] == theme.focus && ink > 20 && draw.cairo_surface_write_to_png(image.surface,path) == 0
 }
 
+fn transfer_focus(dest: u32) {
+    var actual: windows.Focus
+    test_expect(windows.set_input_focus(x.display,dest,1,0) == 0 &&
+        windows.input_focus(x.display,&actual) == 0 && actual.window == dest,"server focus moved")
+    pump()
+}
+
+fn local_paste() {
+    var other: FieldState
+    var other_frame: FieldFrame
+    var other_transfer: bridge.Transfer
+    defer bridge.retire(&x,&other_transfer)
+    defer close_field(&other_frame)
+    var destination = spec
+    destination.key.object += 1
+    var source = current()
+    test_expect(arrange_field(&canvas,&theme,frame.view,draw.Box { x: 16, w: W-32, h: H },
+        destination,&other,&other_frame),"arrange second editor")
+    let pair = field_nodes(&other_frame,1)
+    let arena = [nodes[0],nodes[1],pair[0],pair[1]]
+    source.nodes = arena[..]
+    test_expect(focus_input(&input,arena[..],destination.key),"focus second editor")
+    generation += 1
+    source.generation = generation
+    bridge.reconcile(&x,&tr,source)
+    let dest = bridge.Target { frame: &other_frame, state: &other, input: &input,
+        nodes: arena[..], generation: generation }
+    test_expect(bridge.middle(&x,&other_transfer,dest,other_frame.geo.origin,32,stamp,100).action ==
+        FieldAction.Paste,"second editor requests PRIMARY")
+    // Each conversion has an owner turn and a requestor turn.
+    for turn in 0..4 { pump() }
+    test_expect(bridge.complete(&x,&other_transfer,dest,101).changed &&
+        str_equal(&other.edit.line.text.bytes,SAMPLE) && tr.primary != 0,"second editor receives source selection")
+    test_expect(focus_input(&input,arena[..],spec.key),"restore source focus")
+    generation += 1
+    bridge.reconcile(&x,&tr,current())
+}
+
 fn normal() {
     test_expect(send(FieldEvent { kind: FieldEventKind.Insert, bytes: SAMPLE[..] }).changed,"typed draft")
     shortcut('a')
@@ -211,6 +256,16 @@ fn normal() {
     shortcut('c')
     test_expect(last.action == FieldAction.Copy && request(cb,utf,key,key) &&
         read(key,utf,8,SAMPLE,str_len(SAMPLE)),"clipboard export")
+    let source = tr.primary
+    transfer_focus(win as u32)
+    test_expect(!valid_key(input.focus) && editor.edit.line.anchor == 0 &&
+        editor.edit.line.caret == str_len(SAMPLE),"FocusOut blurred source with selection intact")
+    test_expect(request(1,utf,key,key) && read(key,utf,8,SAMPLE,str_len(SAMPLE)) &&
+        tr.primary == source,"focused Xlib peer reads original PRIMARY after Blur")
+    test_expect(request(cb,utf,key,key) && read(key,utf,8,SAMPLE,str_len(SAMPLE)),"clipboard survives Blur")
+    transfer_focus(id)
+    test_expect(same_key(input.focus,spec.key) && tr.primary == source,"FocusIn keeps original offer")
+    local_paste()
     shortcut('x')
     test_expect(last.changed && value("") && editor.edit.past == 2 && request(cb,utf,key,key) &&
         read(key,utf,8,SAMPLE,str_len(SAMPLE)),"cut after ownership")
@@ -252,12 +307,15 @@ fn main() -> i64 {
     peer = XOpenDisplay(null)
     if peer == null { return 4 }
     defer XCloseDisplay(peer)
-    win = XCreateSimpleWindow(peer, XDefaultRootWindow(peer), 0, 0, 1, 1, 0, 0, 0)
+    win = XCreateSimpleWindow(peer, XDefaultRootWindow(peer), 340, 0, 80, 64, 0, 0, 0)
+    XMapWindow(peer,win)
+    XSync(peer,0)
     cb = XInternAtom(peer, "CLIPBOARD", 0)
     targets = XInternAtom(peer, "TARGETS", 0)
     utf = XInternAtom(peer,"UTF8_STRING",0)
     key = XInternAtom(peer,"_TEST_SELECTION",0)
-    id = window(&d,d.screen.root,0,0,W as u16,H as u16,d.screen.black,ev.POINTER | ev.KEYBOARD,false)
+    let focus_change = 1u32 << 21
+    id = window(&d,d.screen.root,0,0,W as u16,H as u16,d.screen.black,ev.POINTER | ev.KEYBOARD | focus_change,false)
     if id == 0 { return 5 }
     defer destroy(&d,id)
     if !map_window(&d,id) || windows.set_input_focus(&d,id,1,0) != 0 ||
@@ -371,10 +429,20 @@ fn failures() {
     spec.reason = "Read only"
     test_expect(done().action == FieldAction.Rejected && preserved(&before),"disabled")
     spec.reason = null
+    begin()
+    take(cb,targets)
+    transfer_focus(win as u32)
+    test_expect(tr.serial == 0 && x.clipboard.receive.status == clip.Paste.Idle,"FocusOut cancels pending paste")
+    transfer_focus(id)
+    ready()
+    transfer_focus(win as u32)
+    test_expect(tr.serial == 0 && x.clipboard.receive.status == clip.Paste.Idle,"FocusOut discards ready paste")
+    transfer_focus(id)
+    test_expect(!done().handled && preserved(&before),"refocus cannot revive either paste")
     ready()
     send(FieldEvent { kind: FieldEventKind.Blur })
     input.focus = spec.key
-    test_expect(tr.serial == 0 && !done().handled && preserved(&before),"blur and refocus")
+    test_expect(tr.serial == 0 && !done().handled && preserved(&before),"Blur alone invalidates ready data")
     ready()
     test_expect(send(FieldEvent { kind: FieldEventKind.Stage, bytes: "候"[..], caret: 3 }).composition &&
         tr.serial == 0 && action(FieldAction.Paste).action == FieldAction.Rejected,"composition cancels delivery")
@@ -401,7 +469,62 @@ fn failures() {
     test_expect(action(FieldAction.Cut).changed && value(""),"explicit cut")
     shortcut('z')
     test_expect(value("new") && tr.primary != 0,"undo reoffers selected text")
+    lifetime()
     test_expect(clip.copy_text(&x,1,stamp,"other"[..]),"a successor owns PRIMARY")
     bridge.retire(&x,&tr)
     test_expect(request(1,utf,key,key) && read(key,utf,8,"other",5),"retirement keeps newer offer")
+}
+
+fn released(label: *const u8) {
+    var owner: u32
+    test_expect(tr.primary == 0 && prop.owner(x.display,1,&owner) && owner == 0,label)
+}
+
+fn reoffer() {
+    test_expect(edit_select_all(&editor.edit) && bridge.publish_primary(&x,&tr,current(),stamp),"renew live selection")
+}
+
+fn lifetime() {
+    let original = tr.primary
+    input.scope = 2
+    input.focus = ControlKey {}
+    bridge.reconcile(&x,&tr,current())
+    test_expect(tr.primary == original && request(1,utf,key,key) && read(key,utf,8,"new",3),
+        "inactive focus scope retains the live source")
+    input.scope = 1
+    input.focus = spec.key
+    edit_hit(&editor.edit,1,true)
+    bridge.reconcile(&x,&tr,current())
+    released("changed range withdraws offer")
+    reoffer()
+    edit_hit(&editor.edit,1,false)
+    bridge.reconcile(&x,&tr,current())
+    released("deselection withdraws offer")
+    reoffer()
+    editor.edit.line.text.bytes[0] = 'N'
+    bridge.reconcile(&x,&tr,current())
+    released("changed bytes at identical range withdraw offer")
+    reoffer()
+    spec.key.generation += 1
+    input.focus = spec.key
+    bridge.reconcile(&x,&tr,current())
+    released("recycled key cannot inherit offer")
+    reoffer()
+    var removed = current()
+    removed.nodes = nodes[1..]
+    bridge.reconcile(&x,&tr,removed)
+    released("removed source withdraws offer")
+    reoffer()
+    bridge.retire(&x,&tr)
+    released("retirement withdraws live offer")
+    test_expect(request(cb,utf,key,key) && read(key,utf,8,"new",3),"clipboard survives source retirement")
+    reoffer()
+    XSetSelectionOwner(peer,1,win,0)
+    XSync(peer,0)
+    bridge.retire(&x,&tr)
+    var owner: u32
+    test_expect(prop.owner(x.display,1,&owner) && owner == win as u32,"retirement before SelectionClear keeps peer owner")
+    pump()
+    shortcut('a')
+    reoffer()
 }
