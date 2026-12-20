@@ -1,0 +1,372 @@
+import lopix.platform.editor as ed
+import lopix.platform.field_input as fi
+import lopix.platform.field_selection as field
+import lopix.ui.edit_menu
+import lopix.ui.fields
+import lopix.ui.edit
+import lopix.ui.layout
+import lopix.ui.state
+import lopix.ui.popup
+import lopix.ui.menu
+import lopix.draw.canvas as draw
+import lopix.draw.xcb as render
+import lopix.theme.index
+import lopix.x11.windows as win
+import lopix.x11.core as x
+import lopix.x11.keyboard as kb
+import lopix.x11.selection as clip
+import lopix.x11.events as ev
+import lopix.access.bridge as at
+import lopix.access.text as tx
+import std.env
+import std.mem
+import std.os
+import std.process
+import std.testing
+import std.io
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+
+extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8, format: i32, w: i32, h: i32, stride: i32) -> *void
+struct ImageHeader {
+    w: i32, h: i32, offset: i32, format: i32, data: *u8, order: i32, unit: i32,
+    bit_order: i32, pad: i32, depth: i32, stride: i32, bits: i32,
+}
+
+var exchange: clip.Exchange
+var keyboard: kb.Keyboard
+var peer: *void
+var d: x.Display
+var id: u32
+var a: ed.Editor
+var b: at.Bridge
+var online: bool
+var model: FieldState
+var input: InputState
+var frame: FieldFrame
+var spec: FieldSpec
+var nodes: [12]InputNode
+var count: i64
+var serial: i64 = 10
+var canvas: draw.Canvas
+var theme: Theme
+var scale: i64
+var rtl: bool
+var submissions: i64
+var commands: i64
+var labels: EditLabels
+
+fn current() -> fi.Site {
+    return ed.site(&a,id,field.Target { frame:&frame,state:&model,input:&input,
+        nodes:nodes[..count],generation:spec.key.generation })
+}
+fn character(ctx: *void,key: ControlKey,offset: i64,out: *draw.Box) -> bool {
+    return ed.character(current().target,key,offset,out)
+}
+fn refresh() -> bool {
+    spec.error = null
+    if value("!") { spec.error = "Invalid search" }
+    close_field(&frame)
+    let v = Viewport { clip:draw.Box { w:480,h:96 },percent:scale,rtl:rtl }
+    var width = 36000/scale
+    if rtl { width = 178 }
+    if !arrange_field(&canvas,&theme,v,draw.Box { x:16,y:12,w:width,h:48 },spec,&model,&frame) { return false }
+    let base = field_nodes(&frame,1)
+    nodes[0] = base[0]
+    nodes[1] = base[1]
+    count = 2
+    for node in ed.menu_nodes(&a) { nodes[count] = node; count += 1 }
+    ed.reconcile(&a,current(),1,1)
+    draw.clear(&canvas,theme.face)
+    paint_field(&canvas,&theme,&frame,&model,&input)
+    if !render.present(&d,&canvas) || (a.popup != 0 && !ed.paint(&a,&theme,&input)) { return false }
+    return !online || ed.publish(&b,current().target,character,mutate)
+}
+fn mutate(ctx: *void,key: ControlKey,r: *const tx.TextRequest) -> bool {
+    return ed.mutate(&a,current(),key,r) && refresh()
+}
+fn transfer(ctx: *void,phase: tx.ClipboardPhase,r: *const tx.ClipboardRequest,out: *EditText) -> tx.ClipboardResult {
+    return ed.clipboard(&a,current(),phase,r,out)
+}
+fn focus() -> bool {
+    input.focus = spec.key
+    return fi.bind(&a.stream,current())
+}
+fn request(ctx: *void,key: ControlKey,r: at.Request) -> bool {
+    if r == at.Request.Activate { return ed.clear_action(&a,current(),key) && refresh() }
+    return same_key(key,spec.key) && r == at.Request.Focus && !valid_key(input.capture) &&
+        input_target(&input,nodes[..count],key) >= 0 && focus() && refresh()
+}
+fn now() -> i64 { return os_clock_ns()/1000000 }
+fn replace() -> bool {
+    if online && !at.remove_key(&b,spec.key) { return false }
+    ed.retire(&a,current())
+    spec.key.generation += 1
+    model = FieldState {}
+    return refresh() && focus() && refresh()
+}
+fn pump() {
+    XSync(peer,0)
+    for pass in 0..8 {
+        var actual: win.Focus
+        test_expect(win.input_focus(&d,&actual) == 0,"XCB barrier")
+        var e: ev.Event
+        for i in 0..96 {
+            let n = ev.next(&d,false,&e)
+            if n == 0 { break }
+            test_expect(n > 0 && e.kind != 0,"native event")
+            if n < 0 { return }
+            let turn = ed.dispatch(&a,current(),&e,false,false,now())
+            if e.kind == 9 && e.window == id && e.state == 0 { test_expect(focus(),"focus") }
+            if e.kind == 2 && !turn.result.handled && turn.resolved {
+                if turn.key.sym == 'f' && (turn.key.mods & 4) != 0 { commands += 1 }
+                if turn.key.sym == 0xffc9 { test_expect(replace(),"replacement") }
+            }
+            if turn.result.action == FieldAction.Context {
+                serial += 1
+                let m = PopupMeasure { monitor:1,topology:1,work:draw.Box { w:600,h:480 },
+                    anchor:turn.result.anchor,rtl:rtl }
+                test_expect(ed.open(&a,current(),&canvas,&theme,&labels,m,serial,e.kind == 2,nodes[..]),"open menu")
+            }
+            if online && (turn.result.action == FieldAction.Submit || turn.result.action == FieldAction.Invalid) {
+                test_expect(ed.announce(&b,current().target,spec.key,&turn.result),"search feedback")
+            } else if turn.result.action == FieldAction.Submit {
+                submissions += 1
+                test_expect(str_equal(&turn.result.payload.bytes,"œф日本"),"only committed query")
+            }
+            if (e.kind >= 2 && e.kind <= 10) || turn.result.composition {
+                test_expect(refresh(),"repaint")
+            }
+        }
+        if ed.complete(&a,current(),now()).handled { test_expect(refresh(),"paste") }
+        if a.transfer.serial == 0 { break }
+    }
+}
+fn chord(mod: u32,code: u32) {
+    if mod != 0 { XTestFakeKeyEvent(peer,mod,1,0) }
+    XTestFakeKeyEvent(peer,code,1,0)
+    XTestFakeKeyEvent(peer,code,0,0)
+    if mod != 0 { XTestFakeKeyEvent(peer,mod,0,0) }
+    pump()
+}
+fn tap(code: u32) { chord(0,code) }
+fn ctrl(code: u32) { chord(37,code) }
+fn point(px: i64,py: i64,button: u32,down: i32) {
+    XTestFakeMotionEvent(peer,0,px as i32,py as i32,0)
+    if button != 0 { XTestFakeButtonEvent(peer,button,down,0) }
+    pump()
+}
+fn click(px: i64,py: i64,button: u32) {
+    point(px,py,button,1)
+    point(px,py,button,0)
+}
+fn remap(name: *const u8,option: *const u8) {
+    let args = ["/usr/bin/setxkbmap","-layout",name,"-option","","-option",option]
+    var status: ProcStatus
+    test_expect(proc_run(args[..],null,&status) == 0 && status.exited && status.exit_code == 0,"private keymap")
+    pump()
+    test_expect(a.stream.keys.state != null,"XKB live")
+}
+fn value(s: *const u8) -> bool { return str_equal(&model.edit.line.text.bytes,s) }
+fn im(kind: FieldEventKind,text: []const u8) -> bool {
+    let r = fi.ime(&a.stream,current(),a.stream.epoch,FieldEvent { kind:kind,bytes:text,
+        caret:text.len,anchor:text.len },0,now())
+    return r.handled && r.action != FieldAction.Rejected && refresh()
+}
+fn style(light: bool,compact: bool,percent: i64,large: bool,right: bool) -> bool {
+    draw.finish(&canvas)
+    scale = percent
+    rtl = right
+    spec.compact = compact
+    return index.resolve(Appearance { light:light,scale:scale,large_text:large,high_contrast:large,compact:compact },&theme) &&
+        render.target(&d,id,480,480,theme.scale,&canvas) && refresh()
+}
+fn capture(path: *const u8) -> bool {
+    var actual: win.Focus
+    if win.input_focus(&d,&actual) != 0 || actual.window != id { return false }
+    var height = 96i32
+    if a.popup != 0 { height = (a.views[0].bounds.y+a.views[0].bounds.h+8) as i32 }
+    let image = XGetImage(peer,d.screen.root as u64,0,0,480,height as u32,0xffffffff,2)
+    if image == null { return false }
+    defer XDestroyImage(image)
+    let header = image as *ImageHeader
+    if header.bits != 32 || header.order != 0 || header.depth != 24 { return false }
+    let surface = cairo_image_surface_create_for_data(header.data,1,480,height,header.stride)
+    defer draw.cairo_surface_destroy(surface)
+    let box = frame.geo.outer.device
+    let caret = frame.geo.caret
+    if a.popup == 0 && (caret.h <= 0 || XGetPixel(image,caret.x as i32,caret.y as i32) != theme.ink as u64) { return false }
+    if a.popup == 0 && XGetPixel(image,box.x as i32,box.y as i32) != theme.focus as u64 { return false }
+    if a.popup != 0 {
+        let m = a.views[0].bounds
+        if XGetPixel(image,m.x as i32,m.y as i32) != theme.field_edge as u64 { return false }
+    }
+    return draw.cairo_surface_write_to_png(surface,path) == 0
+}
+
+fn exercise() {
+    remap("us","compose:menu")
+    tap(135)
+    tap(32)
+    test_expect(model.edit.composing && value(""),"Compose pending")
+    tap(26)
+    test_expect(value("œ"),"Compose commit")
+    tap(135)
+    remap("ru","")
+    tap(38)
+    test_expect(value("œф") && !model.edit.composing,"remap cancels before Cyrillic")
+    remap("us","")
+    let other = x.window(&d,d.screen.root,700,0,64,64,d.screen.black,ev.KEYBOARD,false)
+    defer x.destroy(&d,other)
+    test_expect(other != 0 && x.map_window(&d,other) && im(FieldEventKind.Stage,"仮"[..]) &&
+        win.set_input_focus(&d,other,1,0) == 0,"move real focus")
+    pump()
+    test_expect(!model.edit.composing && !valid_key(input.focus) && value("œф"),"blur cancelled preedit")
+    test_expect(win.set_input_focus(&d,id,1,0) == 0,"return focus")
+    pump()
+    let old = a.stream.epoch
+    test_expect(im(FieldEventKind.Stage,"候補"[..]),"stage")
+    tap(36)
+    tap(9)
+    test_expect(!model.edit.composing && value("œф") && submissions == 0 &&
+        fi.ime(&a.stream,current(),old,FieldEvent { kind:FieldEventKind.Commit,bytes:"bad"[..] },0,now()).action ==
+        FieldAction.Rejected,"cancel stale IM")
+    test_expect(im(FieldEventKind.Stage,"にほん"[..]) && im(FieldEventKind.Commit,"日本"[..]),"commit")
+    tap(36)
+    ctrl(41)
+    test_expect(submissions == 1 && commands == 1,"one submit and one host command")
+    ctrl(38)
+    ctrl(54)
+    ctrl(53)
+    test_expect(value(""),"cut")
+    ctrl(55)
+    test_expect(value("œф日本"),"paste")
+    ctrl(52)
+    test_expect(value(""),"undo")
+    ctrl(29)
+    test_expect(value("œф日本"),"redo")
+    let clear = frame.geo.clear_part.device
+    click(clear.x+5,clear.y+5,1)
+    test_expect(value(""),"pointer clear")
+    test_expect(im(FieldEventKind.Stage,"one two"[..]) && im(FieldEventKind.Commit,"one two"[..]),"words")
+    ctrl(113)
+    test_eq_i64(model.edit.line.caret,4,"word previous")
+    tap(115)
+    let px = frame.geo.caret.x
+    let py = frame.geo.caret.y+3
+    tap(110)
+    point(px,py,1,1)
+    point(frame.geo.origin,py,1,0)
+    test_expect(model.edit.line.anchor == 7 && model.edit.line.caret == 0,"reverse drag")
+    click(px,py,2)
+    test_expect(value("one twoone two"),"PRIMARY at point")
+    ctrl(52)
+    ctrl(38)
+    test_expect(capture("/output/graphite.png"),"focus and selection")
+    click(frame.geo.origin,py,3)
+    test_expect(a.popup != 0 && !a.views[0].nodes[1].disabled &&
+        capture("/output/graphite-menu.png"),"context and redo available")
+    click(clear.x+5,py,1)
+    test_expect(a.popup == 0 && !a.grabs.pointer && value("one two") && model.edit.line.anchor == 0 &&
+        model.edit.line.caret == 7 && fi.active(&a.stream,current()),"outside click consumed")
+    chord(50,76)
+    test_expect(a.popup != 0,"Shift F10")
+    tap(115)
+    tap(36)
+    test_expect(value("") && a.popup == 0,"menu clear")
+    ctrl(52)
+    tap(135)
+    test_expect(a.popup != 0,"Menu key")
+    tap(9)
+    test_expect(fi.active(&a.stream,current()) && value("one two"),"restore")
+    tap(135)
+    let row = menu_box(&a.views[0],2).device
+    click(a.views[0].bounds.x+row.x+6,a.views[0].bounds.y+row.y+6,1)
+    test_expect(a.popup == 0 && value(""),"menu pointer cut")
+    ctrl(52)
+    test_expect(value("one two"),"single menu action")
+    test_expect(style(true,true,100,false,false) && capture("/output/silver-compact.png"),"compact")
+    test_expect(style(false,false,125,true,false) && capture("/output/contrast-125.png"),"large text")
+    ctrl(38)
+    let mixed = "ملفات Search 123 مستندات محفوظة"[..]
+    test_expect(im(FieldEventKind.Stage,mixed) && im(FieldEventKind.Commit,mixed) &&
+        style(true,false,125,false,true) && capture("/output/rtl.png"),"narrow bidi")
+    var hidden: i64
+    var visible: i64
+    let clip_box = frame.geo.content.device
+    for i, byte in mixed {
+        if (byte & 192) == 128 { continue }
+        var cell: draw.Box
+        if !character(null,spec.key,i,&cell) { hidden += 1; continue }
+        visible += 1
+        test_expect(cell.x >= clip_box.x && cell.x+cell.w <= clip_box.x+clip_box.w,"clipped character")
+    }
+    test_expect(hidden > 0 && visible > 0,"scrolled mixed direction cells")
+    labels.names = ["تراجع","إعادة","قص","نسخ","لصق","تحديد الكل","مسح"]
+    labels.no_history = "غير متاح"
+    labels.no_selection = "لا تحديد"
+    tap(135)
+    test_expect(a.views[0].nodes[2].disabled && a.views[0].nodes[3].disabled,"unselected cut and copy disabled")
+    test_expect(a.popup != 0 && capture("/output/rtl-menu.png"),"localized menu")
+    test_expect(replace() && a.popup == 0 && !a.grabs.keyboard,"retire menu")
+    test_expect(style(false,false,100,false,false) && im(FieldEventKind.Stage,"Wi"[..]) &&
+        im(FieldEventKind.Commit,"Wi"[..]),"initial entry")
+    fi.blur(&a.stream,current())
+}
+fn main() -> i64 {
+    var address: [256]u8
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") ||
+        (!env_has("NO_ACCESS") && env_get("AT_SPI_BUS_ADDRESS",address[..]) <= 0) { return 1 }
+    if !x.connect(null,&d) { return 2 }
+    defer x.disconnect(&d)
+    if !clip.open_exchange(&exchange,&d) { return 3 }
+    defer clip.close_exchange(&exchange)
+    if !kb.open(&d,"en_US.UTF-8",&keyboard) { return 4 }
+    defer kb.close(&keyboard)
+    a.stream = fi.Stream { keys:&keyboard,exchange:&exchange }
+    peer = XOpenDisplay(null)
+    if peer == null { return 5 }
+    defer XCloseDisplay(peer)
+    id = x.window(&d,d.screen.root,0,0,480,480,d.screen.black,ev.KEYBOARD|ev.POINTER|(1u32<<21),false)
+    if id == 0 || !x.map_window(&d,id) || win.set_input_focus(&d,id,1,0) != 0 { return 6 }
+    defer x.destroy(&d,id)
+    defer draw.finish(&canvas)
+    defer close_field(&frame)
+    spec = FieldSpec { key:ControlKey { surface:1,page:1,name:1,object:1,generation:1 },
+        role:FieldRole.Search,name:"Search files",placeholder:"Search files" }
+    labels = EditLabels { names:["Undo","Redo","Cut","Copy","Paste","Select all","Clear"],
+        shortcuts:["Ctrl+Z","Ctrl+Y","Ctrl+X","Ctrl+C","Ctrl+V","Ctrl+A","Esc"],
+        no_history:"No history",no_selection:"No selection",no_text:"No text",no_clipboard:"Clipboard empty" }
+    input.scope = 1
+    if !style(false,false,100,false,false) || !focus() { return 7 }
+    defer ed.retire(&a,current())
+    pump()
+    if env_has("ENTRY_READER") {
+        if !im(FieldEventKind.Stage,"Wi"[..]) || !im(FieldEventKind.Commit,"Wi"[..]) { return 10 }
+        fi.blur(&a.stream,current())
+    } else { exercise() }
+    if env_has("NO_ACCESS") { return test_finish() }
+    var slots: [3]at.Node
+    if !at.open_keyed(&b,&address,"Input",slots[..],request,null) { return 8 }
+    online = true
+    if !at.frame(&b,"Files",480,480,true,true) || !refresh() || !at.enable_clipboard(&b,transfer) { return 9 }
+    loop {
+        pump()
+        let rc = at.pump(&b)
+        if rc < 0 { break }
+        if rc == 0 { os_sleep_ms(2) }
+    }
+    online = false
+    at.close(&b)
+    ctrl(38)
+    tap(38)
+    test_expect(value("a"),"editing after registry and bus exit")
+    return test_finish()
+}

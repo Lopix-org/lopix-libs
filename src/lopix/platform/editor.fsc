@@ -1,0 +1,236 @@
+import std.mem
+// One owner-thread adapter. The owner rebuilds Site after each state change.
+import lopix.platform.field_input as fi
+import lopix.platform.field_selection as field
+import lopix.platform.accessible_selection as ax
+import lopix.access.bridge as at
+import lopix.access.text as tx
+import lopix.ui.edit
+import lopix.ui.fields
+import lopix.ui.state
+import lopix.ui.layout
+import lopix.ui.menu
+import lopix.ui.edit_menu
+import lopix.ui.popup
+import lopix.draw.canvas as canvas
+import lopix.x11.selection as clip
+import lopix.draw.caret
+import lopix.draw.xcb as render
+import lopix.theme.index
+import lopix.x11.core as x
+import lopix.x11.grabs
+import lopix.x11.properties as prop
+import lopix.x11.events as ev
+
+struct Editor {
+    stream: fi.Stream, transfer: field.Transfer, job: ax.Job,
+    stack: PopupStack, grabs: ActiveGrabs, views: [1]MenuView,
+    popup: u32, saved: field.Snapshot,
+}
+
+fn site(a: *Editor, window: u32, t: field.Target) -> fi.Site {
+    return fi.Site { window:window, target:t, transfer:&a.transfer }
+}
+
+fn character(t: field.Target, key: ControlKey, offset: i64, out: *canvas.Box) -> bool {
+    let f = t.frame
+    let text = &t.state.edit.line.text
+    if !same_key(key,f.spec.key) || t.state.edit.composing || f.composing || f.layout == null || offset < 0 ||
+        offset >= text.len || (text.bytes[offset] & 192) == 128 { return false }
+    var r = caret_cell(f.layout,offset,f.view.percent)
+    r.x += f.geo.origin
+    r.y += snap_edge(f.geo.top,f.view.percent)
+    *out = intersect_device(f.geo.content.device,r)
+    return out.w > 0 && out.h > 0
+}
+
+fn publish(b: *at.Bridge, t: field.Target, bounds: at.CharacterBox, change: tx.TextDispatch) -> bool {
+    let f = t.frame
+    let p = at.Publication { key:f.spec.key, role:at.NativeRole.Entry, name:f.spec.name,
+        error:f.spec.error, reason:f.spec.reason, device:f.geo.outer.device, character:bounds,
+        state:describe_input(t.input,t.nodes,f.spec.key) }
+    if !at.publish_entry(b,p,&t.state.edit,change) { return false }
+    let info = describe_field(f,t.state,t.input)
+    if !info.can_clear {
+        return at.access_find_key(b,info.clear_key) == null || at.remove_key(b,info.clear_key)
+    }
+    return at.publish_key(b,at.Publication { key:info.clear_key, parent:f.spec.key,
+        role:at.NativeRole.Command, name:info.clear_name, device:f.geo.clear_part.device,
+        state:describe_input(t.input,t.nodes,info.clear_key) })
+}
+
+fn clear_action(a: *Editor, s: fi.Site, key: ControlKey) -> bool {
+    let t = s.target
+    if !same_key(key,field_clear_key(t.frame.spec.key)) || input_target(t.input,t.nodes,key) < 0 ||
+        !fi.active(&a.stream,s) || t.state.edit.composing { return false }
+    return field.dispatch(a.stream.exchange,&a.transfer,t,FieldEvent { kind:FieldEventKind.Clear },0,0).changed
+}
+
+fn mutate(a: *Editor, s: fi.Site, key: ControlKey, r: *const tx.TextRequest) -> bool {
+    let t = s.target
+    if !same_key(key,t.frame.spec.key) || !fi.active(&a.stream,s) ||
+        !tx.apply_text(&t.state.edit,r) { return false }
+    t.state.weak = false
+    t.state.anchor_weak = false
+    field.reconcile(a.stream.exchange,&a.transfer,t)
+    return true
+}
+
+fn clipboard(a: *Editor, s: fi.Site, phase: tx.ClipboardPhase,
+             r: *const tx.ClipboardRequest, out: *EditText) -> tx.ClipboardResult {
+    let exchange = a.stream.exchange
+    if phase == tx.ClipboardPhase.Cancel { ax.cancel(exchange,&a.job); return tx.ClipboardResult.Failed }
+    if !fi.active(&a.stream,s) { return tx.ClipboardResult.Failed }
+    if phase == tx.ClipboardPhase.Begin { return ax.begin(exchange,&a.job,s.target,r) }
+    return ax.poll(exchange,&a.job,s.target,r,out)
+}
+
+fn apply(a: *Editor, change: PopupChange) -> bool {
+    let d = a.stream.exchange.display
+    if change.count > 0 && a.popup != 0 { x.destroy(d,a.popup); a.popup = 0 }
+    if change.release { return release_grabs(d,&a.grabs) }
+    if change.release_keyboard { return release_keyboard(d,&a.grabs) }
+    return true
+}
+
+fn dismiss(a: *Editor, t: field.Target) -> bool {
+    return apply(a,close_popup(&a.stack,t.input,t.nodes,a.stack.family))
+}
+
+fn retire(a: *Editor, s: fi.Site) {
+    dismiss(a,s.target)
+    release_grabs(a.stream.exchange.display,&a.grabs)
+    a.stack = PopupStack {}
+    ax.cancel(a.stream.exchange,&a.job)
+    field.retire(a.stream.exchange,&a.transfer)
+    fi.blur(&a.stream,s)
+}
+
+// Append the menu nodes to the owner's arena before each subsequent event.
+fn menu_nodes(a: *const Editor) -> []const InputNode {
+    let v = &a.views[0]
+    if a.popup == 0 { return v.nodes[..0] }
+    return v.nodes[..v.node_count]
+}
+
+fn paint(a: *Editor, theme: *const Theme, input: *const InputState) -> bool {
+    let d = a.stream.exchange.display
+    let v = &a.views[0]
+    var c: canvas.Canvas
+    if a.popup == 0 || !render.target(d,a.popup,v.bounds.w as i32,v.bounds.h as i32,theme.scale,&c) { return false }
+    defer canvas.finish(&c)
+    paint_menu(&c,theme,v,input,ControlKey {})
+    return render.present(d,&c)
+}
+
+// measure.anchor is the context result translated to root pixels.
+fn open(a: *Editor, s: fi.Site, c: *const canvas.Canvas, theme: *const Theme, labels: *const EditLabels,
+        measure: PopupMeasure, token: i64, keyboard: bool, arena: []InputNode) -> bool {
+    let t = s.target
+    let f = t.frame
+    if a.popup != 0 || a.stack.draining || !fi.active(&a.stream,s) || t.state.edit.composing ||
+        !menu_text(labels.no_history) || !menu_text(labels.no_selection) ||
+        !menu_text(labels.no_text) || !menu_text(labels.no_clipboard) { return false }
+    let exchange = a.stream.exchange
+    let d = exchange.display
+    var owner: u32
+    let items = edit_items(f,&t.state.edit,labels,prop.owner(d,exchange.clipboard.atom,&owner) && owner != 0)
+    let v = &a.views[0]
+    let req = PopupRequest { token:token, anchor:f.spec.key, measure:measure }
+    if !arrange_menu(c,theme,f.view.percent,f.spec.compact,req,items[..],keyboard,v) ||
+        arena.len < t.nodes.len+v.node_count { return false }
+    for i, node in t.nodes { arena[i] = node }
+    for i in 0..v.node_count { arena[t.nodes.len+i] = v.nodes[i] }
+    let nodes = arena[..t.nodes.len+v.node_count]
+    a.saved = field.snapshot(t)
+    a.stack.owner = f.spec.key.surface
+    a.stack.generation = t.generation
+    if !open_popup(&a.stack,t.input,nodes,t.generation,v.request).opened { return false }
+    let b = v.bounds
+    a.popup = x.window(d,d.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,
+        theme.base,ev.KEYBOARD|ev.POINTER,true)
+    let ok = a.popup != 0 && x.map_window(d,a.popup) && paint(a,theme,t.input) &&
+        acquire_grabs(d,&a.grabs,s.window,0)
+    apply(a,popup_acquired(&a.stack,t.input,nodes,token,ok))
+    if ok { fi.blur(&a.stream,s); ax.reconcile(exchange,&a.job,t) }
+    return ok
+}
+
+fn reconcile(a: *Editor, s: fi.Site, monitor: i64, topology: i64) {
+    let t = s.target
+    if a.popup != 0 {
+        apply(a,reconcile_popups(&a.stack,t.input,t.nodes,t.generation,monitor,topology))
+        if a.popup != 0 && !field.same_selection(t,&a.saved) { dismiss(a,t) }
+        if a.popup == 0 && field.focused(t) && same_key(a.saved.key,t.frame.spec.key) &&
+            t.generation == a.saved.generation { fi.bind(&a.stream,s) }
+    }
+    ax.reconcile(a.stream.exchange,&a.job,t)
+    fi.reconcile(&a.stream,s)
+}
+
+fn route(a: *Editor, s: fi.Site, e: *const ev.Event, sym: u32, repeat: bool, now: i64) -> FieldResult {
+    let t = s.target
+    let kinds = [InputKind.KeyDown,InputKind.KeyUp,InputKind.Down,InputKind.Up,InputKind.Move]
+    var event = InputEvent { kind:InputKind.Blur }
+    if e.kind != 10 { event = InputEvent { kind:kinds[e.kind-2],sym:sym,repeat:repeat } }
+    let r = dispatch_menu(&a.stack,t.input,t.nodes,a.views[..a.stack.count],event,
+        e.state as u32 & 13,e.root_x as i64,e.root_y as i64,e.detail,now)
+    let invoke = r.action == MenuAction.Invoke && current_menu(&a.views[0],t.input,t.nodes,r)
+    if !apply(a,r.change) || (invoke && !dismiss(a,t)) { return field.rejected() }
+    if (invoke || r.change.count > 0) && e.kind != 10 && field.unchanged(t,&a.saved) && fi.bind(&a.stream,s) {
+        if invoke {
+            return field.dispatch(a.stream.exchange,&a.transfer,t,edit_command(r.target.part-2),e.time,now)
+        }
+    }
+    return FieldResult { handled:true }
+}
+
+// Forward every event once. FocusIn and IM callbacks belong to the owner.
+// Ignore NotifyGrab / NotifyUngrab as changes of real keyboard focus.
+fn dispatch(a: *Editor, s: fi.Site, e: *const ev.Event, reserved: bool, repeat: bool, now: i64) -> fi.Turn {
+    let t = s.target
+    ax.event(a.stream.exchange,&a.job,e)
+    let pointer = e.kind >= 4 && e.kind <= 6
+    let menu = a.popup != 0 || (pointer && a.stack.draining)
+    var event = *e
+    if e.kind == 10 && (e.state == 1 || e.state == 2) { event.window = 0 }
+    var turn = fi.dispatch(&a.stream,s,&event,reserved || menu,repeat,now)
+    if event.window != s.window || e.synthetic { return turn }
+    if menu && ((e.kind >= 2 && e.kind <= 6) || e.kind == 10) {
+        turn.result = route(a,s,e,turn.key.sym,repeat,now)
+    } else if pointer && !reserved {
+        var p = FieldEvent { kind:FieldEventKind.Move,x:e.x as i64,y:e.y as i64,shift:(e.state & 1) != 0 }
+        if e.kind == 4 && e.detail == 2 {
+            turn.result = field.middle(a.stream.exchange,&a.transfer,t,p.x,p.y,e.time,now)
+            return turn
+        }
+        if e.kind == 4 && e.detail == 3 { p.kind = FieldEventKind.Context }
+        else if e.kind == 4 && e.detail == 1 { p.kind = FieldEventKind.Down }
+        else if e.kind == 5 && e.detail == 1 { p.kind = FieldEventKind.Up }
+        else if e.kind != 6 { return turn }
+        if input_target(t.input,t.nodes,t.frame.spec.key) < 0 { return turn }
+        turn.result = field.dispatch(a.stream.exchange,&a.transfer,t,p,e.time,now)
+        if field.focused(t) && !fi.focused(&a.stream,s) { fi.bind(&a.stream,s) }
+    }
+    return turn
+}
+
+fn complete(a: *Editor, s: fi.Site, now: i64) -> FieldResult {
+    clip.expire(a.stream.exchange,now)
+    return field.complete(a.stream.exchange,&a.transfer,s.target,now)
+}
+
+// Optional feedback for explicit submission. Never echo individual keystrokes
+// or preedit, and never announce a retired or subsequently edited query.
+fn announce(b: *at.Bridge, t: field.Target, source: ControlKey, result: *const FieldResult) -> bool {
+    if !same_key(t.frame.spec.key,source) || !field.focused(t) || t.frame.spec.role != FieldRole.Search { return false }
+    let node = at.access_find_key(b,source)
+    if node == null || node.entry == null || !node.info.state.focused || !node.info.state.actionable { return false }
+    if result.action == FieldAction.Invalid && t.frame.spec.error != null {
+        return at.access_signal(b,node,at.EVENT,"Announcement","",2,0,null,t.frame.spec.error)
+    }
+    let text = &t.state.edit.line.text
+    if result.action != FieldAction.Submit || t.frame.spec.error != null || text.len == 0 ||
+        text.len != result.payload.len || mem_cmp_bytes(&text.bytes,&result.payload.bytes,text.len) != 0 { return false }
+    return at.access_signal(b,node,at.EVENT,"Announcement","",1,0,null,&text.bytes)
+}
