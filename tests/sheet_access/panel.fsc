@@ -1,0 +1,237 @@
+// Bounded test driver. F6..F11 are fixture transitions, not gallery commands.
+import mapped_sheet as live
+import sheet.access
+import sheet.view
+import sheet.model
+import sheet.pages
+import lopix.access.bridge as at
+import lopix.access.text as tx
+import lopix.platform.editor as editor
+import lopix.ui.collection
+import lopix.ui.state
+import lopix.ui.choice
+import lopix.ui.fields
+import lopix.ui.numeric
+import lopix.ui.layout
+import lopix.draw.canvas
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.x11.core as x
+import lopix.x11.windows as win
+import lopix.x11.events as ev
+import std.env
+import std.testing
+import std.os
+
+struct Panel {
+    g: live.Fixture, bridge: at.Bridge, access: SheetAccess, last: i64,
+    moved: bool, done: bool, failed: bool, stale: ControlKey,
+}
+fn site(p: *Panel) -> SheetSite {
+    let g = &p.g
+    return SheetSite { frame:&g.sheet,model:&g.model,state:&g.state,input:&g.input,size:p.last,
+        adjust:write,character:character,edit:edit }
+}
+fn character(ctx: *void,k: ControlKey,i: i64,out: *Box) -> bool {
+    let s = site(ctx as *Panel)
+    return !s.frame.split.collapsed && editor.character(sheet_search(s),k,i,out)
+}
+fn show(p: *Panel) -> bool {
+    let g = &p.g
+    let n = spin_value(g.sheet.number.spec,&g.state.number)
+    if n.valid { p.last = n.number }
+    var client = snapped(g.view.clip,g.view.percent)
+    if p.moved { client.x = 19; client.y = 23 }
+    paint_sheet(&g.canvas,&g.theme,&g.sheet,&g.state,&g.input,false)
+    p.failed = !present(&g.d,&g.canvas) || !publish_sheet(&p.access,&p.bridge,site(p),client,true,true)
+    return !p.failed
+}
+fn refresh(p: *Panel) -> bool {
+    p.g.model.revision += 1
+    return live.publish(&p.g) && show(p)
+}
+fn edit(ctx: *void,k: ControlKey,r: *const tx.TextRequest) -> bool {
+    let p = ctx as *Panel
+    let s = site(p)
+    return sheet_available(s,k) && same_key(k,s.frame.pages.search.spec.key) &&
+        tx.apply_text(&s.state.search.edit,r) && refresh(p)
+}
+fn write(ctx: *void,k: ControlKey,revision: i64,n: i64) -> bool {
+    let p = ctx as *Panel
+    if !sheet_can_write(site(p),k,revision,n) { return false }
+    let g = &p.g
+    match k.name {
+        SheetPart.Divider => { g.state.width = n }
+        SheetPart.Size => { if !spin_write(&g.state.number,n as i32) { return false } }
+        SheetPart.DocumentScroll => { g.state.offset = n }
+        SheetPart.PageScroll => { collection_window(&g.sheet.pages.tree,n); return show(p) }
+        _ => { return false }
+    }
+    return refresh(p)
+}
+fn reduce(p: *Panel,r: InputIntent) -> bool {
+    let g = &p.g
+    let f = &g.sheet
+    let nodes = f.nodes[..f.count]
+    if !current_input(&g.input,nodes,r) { return false }
+    if r.target.name == SheetPart.Page {
+        let result = collection_action(&f.pages.tree,&g.input,r)
+        if !result.handled || result.kind == IntentKind.Invoke { return false }
+        pages_track(&f.pages,f.nodes[..f.pages.count])
+        reconcile_input(&g.input,nodes)
+        return show(p)
+    }
+    if same_key(r.target,field_clear_key(f.pages.search.spec.key)) {
+        if !dispatch_field(&f.pages.search,&g.state.search,&g.input,FieldEvent { kind:FieldEventKind.Clear }).changed { return false }
+    } else if r.target.name == SheetPart.Size {
+        if spin_button(&f.number,&g.state.number,&g.input,nodes,r).action != SpinAction.Propose { return false }
+    } else {
+        let choice = choice_intent(&f.check,&g.input,nodes,r)
+        if choice.action != ChoiceAction.Toggle { return false }
+        g.model.highlight = choice.checked
+    }
+    return refresh(p)
+}
+fn request(ctx: *void,k: ControlKey,r: at.Request) -> bool {
+    let p = ctx as *Panel
+    let g = &p.g
+    let f = &g.sheet
+    let nodes = f.nodes[..f.count]
+    if valid_key(p.stale) && same_key(p.stale,k) { p.failed = true; return false }
+    if !sheet_available(site(p),k) { return false }
+    if r == at.Request.Activate {
+        return reduce(p,dispatch_input(&g.input,nodes,InputEvent { kind:InputKind.Invoke,target:k }))
+    }
+    if r == at.Request.Focus {
+        if !focus_input(&g.input,nodes,k) { return false }
+        sheet_stops(f,k)
+    } else if r != at.Request.Reveal { return false }
+    if k.name == SheetPart.Page { return collection_reveal(&f.pages.tree,k) && show(p) }
+    let move = sheet_reveal(f,k)
+    if move.consumed {
+        g.state.offset = move.preferred
+        return refresh(p)
+    }
+    return show(p)
+}
+fn fixture(p: *Panel,sym: u32) -> bool {
+    let g = &p.g
+    let f = &g.sheet
+    let nodes = f.nodes[..f.count]
+    match sym {
+        0xff54 => { return collection_move(&f.pages.tree,&g.input,sym,false) && show(p) }
+        0xff53 => {
+            let choice = choice_arrow(&f.colors,&g.input,nodes,sym)
+            if choice.action != ChoiceAction.Choose { return false }
+            g.model.accent = choice.value
+            return refresh(p)
+        }
+        0xff52 => {
+            let spin = dispatch_spin(&f.number,&g.state.number,&g.input,nodes,FieldEvent { kind:FieldEventKind.Key,sym:sym })
+            return spin.action == SpinAction.Propose && refresh(p)
+        }
+        0xffc3 => {
+            p.stale = g.items[2].key
+            g.model.items = g.items[..2]
+            return !sheet_available(site(p),p.stale) && refresh(p) && !sheet_available(site(p),p.stale)
+        }
+        0xffc4 => {
+            g.items[2].key.generation += 1
+            g.model.items = g.items[..]
+            return refresh(p) && !sheet_available(site(p),p.stale)
+        }
+        0xffc5 => {
+            return spin_write(&g.state.number,99) && refresh(p) && live.capture(g,"/output/invalid.png")
+        }
+        0xffc6 => {
+            g.input = InputState {}
+            g.model.light = true
+            g.model.dirty = false
+            g.model.compact = true
+            g.model.accent = 0
+            g.model.highlight = true
+            g.state.width = 224
+            g.view.percent = 125
+            return spin_write(&g.state.number,18) && resolve(Appearance { light:true,scale:125 },&g.theme) &&
+                live.resize(g,748,508) && show(p) && live.capture(g,"/output/silver-compact-125.png")
+        }
+        0xffc7 => {
+            p.moved = true
+            g.model.compact = false
+            g.model.scheme_label = "Inherited reading page color scheme"
+            g.model.accent_label = "Accent for the highlighted text"
+            if !resolve(Appearance { light:true,scale:125,large_text:true },&g.theme) { return false }
+            return win.configure(&g.d,g.id,3,win.Changes { x:19,y:23 }) == 0 && live.resize(g,400,320) && show(p)
+        }
+        0xffc8 => {
+            p.done = true
+            return true
+        }
+    }
+    return false
+}
+fn local(g: *live.Fixture) -> bool {
+    return focus_input(&g.input,g.sheet.nodes[..g.sheet.count],g.sheet.number.spec.key) &&
+        live.inject(g,2,Box {},0xff52,0) && spin_value(g.sheet.number.spec,&g.state.number).number == 19
+}
+fn main() -> i64 {
+    var address: [256]u8
+    let offline = env_has("NO_ACCESS")
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("LOPIX_ISOLATED") || (!offline &&
+        env_get("AT_SPI_BUS_ADDRESS",address[..]) <= 0) { return 1 }
+    var panel: Panel
+    let g = &panel.g
+    if !x.connect(null,&g.d) { return 2 }
+    defer x.disconnect(&g.d)
+    g.o = live.XOpenDisplay(null)
+    if g.o == null { return 3 }
+    defer live.XCloseDisplay(g.o)
+    g.id = x.window(&g.d,g.d.screen.root,0,0,960,600,g.d.screen.black,ev.KEYBOARD,false)
+    if g.id == 0 { return 4 }
+    defer x.destroy(&g.d,g.id)
+    defer finish(&g.canvas)
+    defer close_sheet(&g.sheet)
+    g.view.percent = 100
+    if !x.map_window(&g.d,g.id) || win.set_input_focus(&g.d,g.id,1,0) != 0 ||
+        !reader_example(&g.model,&g.state,g.items[..],false) || !resolve(Appearance { scale:100 },&g.theme) ||
+        !live.resize(g,960,600) { return 5 }
+    var slots: [SHEET_SLOTS]at.Node
+    let b = &panel.bridge
+    if at.open_keyed(b,"unix:path=/tmp/home/missing","Reading",slots[..],request,&panel) {
+        let failed = at.pump(b) < 0
+        at.close(b)
+        if !failed { return 6 }
+    }
+    if offline {
+        if env_has("AT_SPI_BUS_ADDRESS") || !local(g) || !live.capture(g,"/output/offline.png") { return 14 }
+        return test_finish()
+    }
+    if !local(g) || !spin_write(&g.state.number,18) { return 7 }
+    g.input = InputState {}
+    if !live.publish(g) || !at.open_keyed(b,&address,"Reading",slots[..],request,&panel) { return 8 }
+    defer at.close(b)
+    if !show(&panel) || !live.capture(g,"/output/graphite.png") { return 9 }
+    if write(&panel,g.sheet.divider,g.model.revision-1,216) { return 10 }
+    let keys = [0xff54,0xff53,0xff52,0x20,0xffc3,0xffc4,0xffc5,0xffc6,0xffc7,0xffc8]
+    var codes: [10]u8
+    for i,k in keys { codes[i] = live.XKeysymToKeycode(g.o,k as u64) }
+    loop {
+        var e: ev.Event
+        let status = ev.next(&g.d,false,&e)
+        if status < 0 { return 11 }
+        if status > 0 && (e.kind == 2 || e.kind == 3) && e.window == g.id && e.detail == codes[3] {
+            var kind = InputKind.KeyDown
+            if e.kind == 3 { kind = InputKind.KeyUp }
+            let intent = dispatch_input(&g.input,g.sheet.nodes[..g.sheet.count],InputEvent { kind:kind,sym:0x20 })
+            if e.kind == 3 && !reduce(&panel,intent) { return 15 }
+        } else if status > 0 && e.kind == 2 && e.window == g.id {
+            for i,code in codes { if code == e.detail && !fixture(&panel,keys[i] as u32) { return 20+i } }
+        }
+        let result = at.pump(b)
+        if panel.failed { return 12 }
+        if result < 0 { break }
+        if status == 0 && result == 0 { os_sleep_ms(1) }
+    }
+    if !panel.done || !local(g) { return 13 }
+    return test_finish()
+}

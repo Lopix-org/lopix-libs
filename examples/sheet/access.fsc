@@ -1,0 +1,270 @@
+// Reading gallery only. No retained frame pointers or application mutations.
+import std.mem
+import sheet.model
+import sheet.view
+import sheet.pages
+import lopix.access.bridge as at
+import lopix.access.text as tx
+import lopix.platform.editor as editor
+import lopix.platform.field_selection as field
+import lopix.draw.canvas
+import lopix.ui.layout
+import lopix.ui.collection
+import lopix.ui.choice
+import lopix.ui.commands
+import lopix.ui.numeric
+import lopix.ui.scroll
+import lopix.ui.state
+
+const SHEET_SLOTS = PAGE_CAPACITY+48
+enum Structure { Tree = 101, Caption, Swatches, Heading, Sample, Empty, Error }
+struct SheetWords { shortcuts: [10][48]u8, pixels: [4][40]u8, preview: [1024]u8 }
+struct SheetAccess {
+    words: [2]SheetWords, bank: i64,
+    keys: [SHEET_SLOTS]ControlKey, count: i64,
+}
+struct SheetSite {
+    frame: *const Sheet, model: *const SheetModel, state: *SheetState, input: *InputState,
+    // Last accepted size during composition or an invalid draft.
+    size: i64, popup: ControlKey,
+    adjust: at.ValueDispatch, character: at.CharacterBox, edit: tx.TextDispatch,
+}
+fn sheet_search(s: SheetSite) -> field.Target {
+    let f = s.frame
+    return field.Target { frame:&f.pages.search,state:&s.state.search,input:s.input,
+        nodes:f.nodes[..f.count],generation:s.model.generation }
+}
+fn sheet_available(s: SheetSite,k: ControlKey) -> bool {
+    let f = s.frame
+    if valid_key(s.input.capture) || input_target(s.input,f.nodes[..f.count],k) < 0 ||
+        f.combo.model.revision != s.model.revision || !same_key(f.combo.node.key,sheet_key(s.model,SheetPart.Scheme,1)) { return false }
+    if k.name == SheetPart.Page {
+        for &item in s.model.items { if same_key(item.key,k) { return item.reason == null } }
+        return false
+    }
+    return true
+}
+fn sheet_can_write(s: SheetSite,k: ControlKey,revision: i64,n: i64) -> bool {
+    if revision != s.model.revision || !sheet_available(s,k) { return false }
+    let f = s.frame
+    let spec = f.number.spec
+    if same_key(k,spec.key) {
+        return spin_value(spec,&s.state.number).valid && n >= spec.minimum as i64 && n <= spec.maximum as i64
+    }
+    if same_key(k,f.divider) { return f.split.enabled && n >= f.split.limits.minimum && n <= f.split.ceiling }
+    if same_key(k,f.track) { return f.scroll.enabled && n >= 0 && n <= f.scroll.limit }
+    return same_key(k,f.pages.track) && f.pages.tree.scroll.enabled && n >= 0 && n <= f.pages.tree.scroll.limit
+}
+fn passive(key: ControlKey,role: i64,name: *const u8,box: Box) -> at.Publication {
+    return at.Publication { key:key,role:role,name:name,device:box,state:InputSemantics { visible:true,enabled:true } }
+}
+fn remember(a: *SheetAccess,k: ControlKey) -> bool {
+    if a.count >= SHEET_SLOTS { return false }
+    a.keys[a.count] = k
+    a.count += 1
+    return true
+}
+fn put(a: *SheetAccess,b: *at.Bridge,p: at.Publication) -> bool {
+    return !p.state.visible || (remember(a,p.key) && at.publish_key(b,p))
+}
+fn retire(a: *SheetAccess,b: *at.Bridge,s: SheetSite) -> bool {
+    let f = s.frame
+    for k in a.keys[..a.count] {
+        let old = at.access_find_key(b,k)
+        if old == null { continue }
+        var keep = same_key(k,sheet_key(s.model,k.name,k.object))
+        if k.name < Structure.Tree {
+            keep = describe_input(s.input,f.nodes[..f.count],k).visible
+        } else if k.name == Structure.Tree { keep = keep && !f.split.collapsed }
+        else if k.name == Structure.Empty { keep = keep && !f.split.collapsed && f.pages.tree.rows.len == 0 }
+        else if k.name == Structure.Error { keep = keep && f.error.text != null }
+        if !keep && !at.remove_key(b,k) { return false }
+    }
+    a.count = 0
+    a.bank = 1-a.bank
+    return true
+}
+fn quantity(a: *SheetAccess,b: *at.Bridge,s: SheetSite,p: at.Publication,index: i64,
+            low: i64,high: i64,n: i64,step: i64) -> bool {
+    var out = p
+    let buf = &a.words[a.bank].pixels[index]
+    // At most 20 decimal characters plus suffix and terminator.
+    var start = 30
+    var value = n
+    if value < 0 { return false }
+    loop {
+        start -= 1
+        buf[start] = (48+value%10) as u8
+        value /= 10
+        if value == 0 { break }
+    }
+    mem_copy_bytes(&buf[30]," pixels",8)
+    out.value = &buf[start]
+    out.adjustment = at.Adjustment { minimum:low,maximum:high,current:n,step:step,unit:"px",
+        revision:s.model.revision,dispatch:s.adjust }
+    return put(a,b,out)
+}
+fn track(a: *SheetAccess,b: *at.Bridge,s: SheetSite,k: ControlKey,name: *const u8,v: ScrollView,index: i64) -> bool {
+    if !v.enabled { return true }
+    let f = s.frame
+    let p = at.Publication { key:k,name:name,role:at.NativeRole.Slider,device:v.track.device,
+        state:describe_input(s.input,f.nodes[..f.count],k) }
+    return quantity(a,b,s,p,index,0,v.limit,v.offset,1)
+}
+fn navigation(a: *SheetAccess,b: *at.Bridge,s: SheetSite) -> bool {
+    let f = s.frame
+    if f.split.collapsed { return true }
+    let t = sheet_search(s)
+    if !remember(a,t.frame.spec.key) || !editor.publish(b,t,s.character,s.edit) { return false }
+    let tree = &f.pages.tree
+    let root = sheet_key(s.model,Structure.Tree,1)
+    let box = place_box(tree.view,tree.body).device
+    if !put(a,b,passive(root,at.NativeRole.Tree,"Pages",box)) { return false }
+    if tree.rows.len == 0 {
+        var empty = passive(sheet_key(s.model,Structure.Empty,1),at.NativeRole.Label,"No matching pages",box)
+        empty.parent = root
+        if !put(a,b,empty) { return false }
+    }
+    // The bridge appends children. Keep the surviving prefix per parent,
+    // retiring only displaced siblings on insertion, reorder or reparenting.
+    for i, &row in tree.rows {
+        let d = describe_collection(tree,s.input,row.item.key)
+        if !d.state.visible { continue }
+        var parent = d.parent
+        if !valid_key(parent) { parent = root }
+        var index = 0
+        for j in 0..i { if !tree.nodes[j].hidden && tree.rows[j].parent == row.parent { index += 1 } }
+        let old = at.access_find_key(b,d.key)
+        if old != null && !same_key(old.native.parent,parent) && !at.remove_key(b,d.key) { return false }
+        let owner = at.access_find_key(b,parent)
+        if owner == null { return false }
+        while owner.count > index {
+            let child = at.child(b,owner,index)
+            if child == null { return false }
+            if same_key(child.native.key,d.key) { break }
+            if !at.remove_key(b,child.native.key) { return false }
+        }
+        if !put(a,b,at.Publication { key:d.key,parent:parent,role:at.NativeRole.TreeItem,
+            name:d.name,device:d.bounds,state:d.state,reason:d.reason,expandable:row.item.group,expanded:d.expanded }) { return false }
+    }
+    let split = f.split
+    let p = at.Publication { key:f.divider,role:at.NativeRole.SplitPane,name:"Pages width",
+        device:split.handle.device,state:describe_input(s.input,t.nodes,f.divider) }
+    return track(a,b,s,f.pages.track,"Scroll pages",tree.scroll,2) &&
+        quantity(a,b,s,p,0,split.limits.minimum,split.ceiling,split.width,8)
+}
+fn command(a: *SheetAccess,b: *at.Bridge,s: SheetSite,index: i64) -> bool {
+    let k = s.frame.commands.nodes[index].key
+    let d = describe_command(&s.frame.commands,s.input,k)
+    if !d.state.visible || d.overflow { return true }
+    var role = at.NativeRole.Command
+    if d.role == CommandRole.Heading { role = at.NativeRole.Heading }
+    if d.role == CommandRole.Status { role = at.NativeRole.Status }
+    let menu = d.role == CommandRole.MenuButton || k.name == SheetPart.Pages
+    if menu { role = at.NativeRole.MenuButton }
+    var p = at.Publication { key:k,name:d.name,reason:d.reason,role:role,state:d.state,
+        device:d.bounds,primary:d.primary,expandable:menu,expanded:menu && same_key(s.popup,k) }
+    if d.shortcut != null {
+        let n = str_len(d.shortcut)
+        if index >= 10 || n+3 > 48 { return false }
+        let key = &a.words[a.bank].shortcuts[index]
+        key[0] = 59
+        key[1] = 59
+        mem_copy_bytes(&key[2],d.shortcut,n+1)
+        p.shortcut = key
+    }
+    return put(a,b,p)
+}
+fn number(a: *SheetAccess,b: *at.Bridge,s: SheetSite,label: ControlKey) -> bool {
+    let f = s.frame
+    let nodes = f.nodes[..f.count]
+    let d = describe_spin(&f.number,&s.state.number,s.input,nodes)
+    let spec = d.spec
+    var n = d.value.number
+    var p = at.Publication { key:spec.key,labelled_by:label,role:at.NativeRole.SpinButton,
+        state:describe_input(s.input,nodes,spec.key),name:spec.name,device:d.bounds,reason:spec.reason,error:f.error.text }
+    if !d.value.valid { n = s.size; p.state.actionable = false }
+    if !quantity(a,b,s,p,1,spec.minimum as i64,spec.maximum as i64,n,spec.step as i64) { return false }
+    let names = [spec.less,spec.more]
+    let limits = ["Minimum size","Maximum size"]
+    for i in 0..2 {
+        var part = at.Publication { key:spin_key(spec,i),parent:spec.key,role:at.NativeRole.Command,
+            name:names[i],device:d.parts[i].device,state:d.buttons[i] }
+        if !part.state.enabled {
+            part.reason = limits[i]
+            if !d.value.valid { part.reason = "Finish editing text size" }
+            if f.error.text != null { part.reason = f.error.text }
+        }
+        if !put(a,b,part) { return false }
+    }
+    if f.error.text == null { return true }
+    var error = passive(sheet_key(s.model,Structure.Error,1),at.NativeRole.Label,f.error.text,place_box(f.body,f.error.box).device)
+    error.parent = spec.key
+    return put(a,b,error)
+}
+fn document(a: *SheetAccess,b: *at.Bridge,s: SheetSite) -> bool {
+    let f = s.frame
+    let nodes = f.nodes[..f.count]
+    for i in 0..4 {
+        if i == 0 || i == 2 {
+            let h = f.headings[i/2]
+            if !put(a,b,passive(sheet_key(s.model,Structure.Heading,i/2+1),at.NativeRole.Heading,h.text,
+                place_box(f.body,h.box).device)) { return false }
+        }
+        let label = sheet_key(s.model,Structure.Caption,i+1)
+        if i < 3 && !put(a,b,passive(label,at.NativeRole.Label,f.props[i].label,f.rows[i].label.device)) { return false }
+        if i == 0 {
+            let c = &f.combo
+            if !put(a,b,at.Publication { key:c.node.key,name:c.model.name,role:at.NativeRole.Combo,
+                labelled_by:label,state:describe_input(s.input,nodes,c.node.key),value:c.value,reason:c.model.reason,
+                device:c.box.device,expandable:true,expanded:same_key(s.popup,c.node.key) }) { return false }
+        } else if i == 1 {
+            var area = f.rows[i].editor.logical
+            let first = f.colors.items[0].outer.logical
+            let last = f.colors.items[f.colors.count-1].outer.logical
+            area.y = first.y
+            area.h = last.y+last.h-first.y
+            let caption = f.colors.caption.logical
+            if caption.y+caption.h > area.y+area.h { area.h = caption.y+caption.h-area.y }
+            var group = passive(sheet_key(s.model,Structure.Swatches,1),at.NativeRole.Group,f.colors.name,place_box(f.body,area).device)
+            group.labelled_by = label
+            if !put(a,b,group) { return false }
+            for j in 0..f.colors.count {
+                let d = describe_choice(&f.colors,s.input,nodes,j)
+                if !put(a,b,at.Publication { key:d.option.key,parent:group.key,role:at.NativeRole.Radio,
+                    name:d.option.name,state:d.state,device:d.bounds,reason:d.option.reason }) { return false }
+            }
+        } else if i == 2 {
+            if !number(a,b,s,label) { return false }
+        } else {
+            let d = describe_choice(&f.check,s.input,nodes,0)
+            if !put(a,b,at.Publication { key:d.option.key,role:at.NativeRole.Check,name:d.option.name,
+                state:d.state,device:d.bounds,reason:d.option.reason }) { return false }
+        }
+    }
+    let buf = &a.words[a.bank].preview
+    var length = 0
+    for &line in f.lines {
+        if line.text == null || line.text[0] == 0 { continue }
+        let n = str_len(line.text)
+        if length+n+2 > 1024 { return false }
+        if length > 0 { buf[length] = 32; length += 1 }
+        mem_copy_bytes(&buf[length],line.text,n)
+        length += n
+    }
+    buf[length] = 0
+    var sample = passive(sheet_key(s.model,Structure.Sample,1),at.NativeRole.Label,f.headings[2].text,f.sample.device)
+    sample.value = buf
+    return put(a,b,sample) && track(a,b,s,f.track,"Scroll document",f.scroll,3)
+}
+// Frame and origin are physical pixels. Close outside the callback on failure.
+fn publish_sheet(a: *SheetAccess,b: *at.Bridge,s: SheetSite,client: Box,active: bool,showing: bool) -> bool {
+    let f = s.frame
+    if !at.geometry(b,client.x,client.y,f.body.percent as f64/100.0) ||
+        !at.frame(b,s.model.title,client.w,client.h,active,showing) || !retire(a,b,s) || !navigation(a,b,s) { return false }
+    for i in 0..f.commands.count {
+        if i == f.commands.count-4 && !document(a,b,s) { return false }
+        if !command(a,b,s,i) { return false }
+    }
+    return true
+}
