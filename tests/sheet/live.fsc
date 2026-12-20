@@ -1,0 +1,404 @@
+import std.env
+import std.io
+import std.mem
+import std.testing
+import sheet.model
+import sheet.view
+import sheet.pages
+import lopix.draw.canvas
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.theme.roles
+import lopix.ui.state
+import lopix.ui.splitter
+import lopix.ui.commands
+import lopix.ui.collection
+import lopix.ui.combo
+import lopix.ui.popup
+import lopix.ui.numeric
+import lopix.ui.choice
+import lopix.ui.fields
+import lopix.ui.edit
+import lopix.ui.layout
+import lopix.ui.scroll
+import lopix.x11.core as x
+import lopix.x11.windows as win
+import lopix.x11.events as ev
+
+// Independent observer using the public Xlib XImage prefix and XTEST.
+struct ImageHeader {
+    w: i32, h: i32, offset: i32, format: i32, data: *u8, order: i32, unit: i32,
+    bit_order: i32, pad: i32, depth: i32, stride: i32, bits: i32,
+}
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetGeometry(d: *void, w: u64, root: *u64, x: *i32, y: *i32,
+    width: *u32, height: *u32, border: *u32, depth: *u32) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8, format: i32, w: i32, h: i32, stride: i32) -> *void
+extern "libcairo.so.2" fn cairo_image_surface_get_data(surface: *void) -> *u32
+
+struct Fixture {
+    d: x.Display, o: *void, id: u32, model: SheetModel, state: SheetState, items: [12]CollectionItem,
+    input: InputState, sheet: Sheet, view: Viewport, theme: Theme, canvas: Canvas,
+}
+fn publish(g: *Fixture) -> bool {
+    let f = &g.sheet
+    close_sheet(f)
+    if !arrange_sheet(&g.canvas,&g.theme,g.view,&g.model,&g.state,g.input.focus,null,f) { return false }
+    reconcile_input(&g.input,f.nodes[..f.count])
+    return true
+}
+fn fenced(g: *Fixture) -> bool {
+    var focus: win.Focus
+    return win.input_focus(&g.d,&focus) == 0
+}
+fn seen(g: *Fixture, b: Box) -> bool {
+    var root: u64
+    var left: i32
+    var top: i32
+    var w: u32
+    var h: u32
+    var border: u32
+    var depth: u32
+    return XGetGeometry(g.o,g.id as u64,&root,&left,&top,&w,&h,&border,&depth) != 0 &&
+        root == g.d.screen.root as u64 && left == 0 && top == 0 && w as i64 == b.w && h as i64 == b.h && border == 0
+}
+fn capture(g: *Fixture, path: *const u8) -> bool {
+    io_println(path)
+    let f = &g.sheet
+    let b = snapped(g.view.clip,g.view.percent)
+    let w = b.w as i32
+    let h = b.h as i32
+    paint_sheet(&g.canvas,&g.theme,f,&g.state,&g.input,false)
+    if !present(&g.d,&g.canvas) || !fenced(g) || !seen(g,b) { return false }
+    let im = XGetImage(g.o,g.d.screen.root as u64,0,0,w as u32,h as u32,0xffffffff,2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    let header = im as *ImageHeader
+    if header.bits != 32 || header.order != 0 || header.depth != 24 { return false }
+    let surface = cairo_image_surface_create_for_data(header.data,1,w,h,header.stride)
+    defer cairo_surface_destroy(surface)
+    if cairo_surface_write_to_png(surface,path) != 0 { return false }
+    var off: Canvas
+    if !image(w,h,g.theme.scale,&off) { return false }
+    defer finish(&off)
+    paint_sheet(&off,&g.theme,f,&g.state,&g.input,false)
+    if !flush(&off) { return false }
+    let data = cairo_image_surface_get_data(off.surface)
+    if data == null { return false }
+    if str_equal(path,"/output/graphite.png") && cairo_surface_write_to_png(off.surface,"/output/offscreen.png") != 0 {
+        return false
+    }
+    var matches: i64
+    var samples: i64
+    for y in 1..b.h by 7 {
+        for col in 1..b.w by 7 {
+            if (data[y*b.w+col] & 0xffffff) == XGetPixel(im,col as i32,y as i32) as u32 { matches += 1 }
+            samples += 1
+        }
+    }
+    test_expect(matches*100 > 94*samples,"mapped root and image canvas agree")
+    let nodes = f.nodes[..f.count]
+    for i in 0..7 {
+        let info = describe_choice(&f.colors,&g.input,nodes,i)
+        let mark = snapped(f.colors.items[i].mark,g.view.percent)
+        let clip = intersect_device(mark,f.commands.content.device)
+        if mark.h != clip.h { continue }
+        var solid: i64
+        var tick: i64
+        for y in mark.y+4..mark.y+mark.h-4 {
+            for col in mark.x+4..mark.x+mark.w-4 {
+                let rgb = XGetPixel(im,col as i32,y as i32) as u32
+                if rgb == info.option.color { solid += 1 }
+                if contrast(rgb,info.option.color) >= 3.0 { tick += 1 }
+            }
+        }
+        test_expect(solid > 50 && (tick > 3) == info.state.checked,"Xlib checks swatch and contrasting tick")
+        let a = info.bounds
+        if info.state.focused || info.state.hovered {
+            let edge = XGetPixel(im,a.x as i32,a.y as i32) as u32
+            if info.state.focused { test_expect(contrast(edge,g.theme.base) >= 3.0,"mapped focus ring") }
+            else { test_expect(edge == g.theme.hover,"mapped hover") }
+            if info.state.pressed {
+                test_expect(XGetPixel(im,(a.x+2) as i32,(a.y+2) as i32) as u32 == g.theme.deep,"mapped press")
+            }
+        }
+    }
+    return true
+}
+fn inject(g: *Fixture, kind: i64, b: Box, sym: u32, expected: i64) -> bool {
+    let o = g.o
+    var code: u8
+    if kind == 6 {
+        if XTestFakeMotionEvent(o,0,(b.x+b.w/2) as i32,(b.y+b.h/2) as i32,0) == 0 { return false }
+    } else if kind == 2 {
+        code = XKeysymToKeycode(o,sym as u64)
+        if code == 0 || XTestFakeKeyEvent(o,code as u32,1,0) == 0 || XTestFakeKeyEvent(o,code as u32,0,0) == 0 { return false }
+    } else {
+        var pressed: i32
+        if kind == 4 { pressed = 1 }
+        if XTestFakeButtonEvent(o,1,pressed,0) == 0 { return false }
+    }
+    XSync(o,0)
+    if !fenced(g) { return false }
+    var e: ev.Event
+    var found = false
+    var invoked: i64
+    let f = &g.sheet
+    loop {
+        let status = ev.next(&g.d,false,&e)
+        if status == 0 { break }
+        if status < 0 || e.kind == 0 { return false }
+        if e.window != g.id { continue }
+        var a: InputEvent
+        if e.kind == 2 || e.kind == 3 {
+            if e.detail != code { continue }
+            a.kind = InputKind.KeyDown
+            if e.kind == 3 { a.kind = InputKind.KeyUp }
+            a.sym = sym
+        } else if e.kind >= 4 && e.kind <= 6 {
+            a.target = sheet_hit(f,e.x as i64,e.y as i64)
+            if e.kind == 4 { a.kind = InputKind.Down }
+            if e.kind == 5 { a.kind = InputKind.Up }
+        } else { continue }
+        if e.kind as i64 == kind { found = true }
+        if a.kind == InputKind.KeyDown && same_key(g.input.focus,f.divider) && sym == 0xff53 {
+            g.state.width = split_key(f.split,SplitCommand.Right,8)
+            if !publish(g) { return false }
+            continue
+        }
+        let nodes = f.nodes[..f.count]
+        if a.kind == InputKind.KeyDown && same_key(g.input.focus,f.number.spec.key) {
+            let spin = dispatch_spin(&f.number,&g.state.number,&g.input,nodes,
+                FieldEvent { kind:FieldEventKind.Key,sym:sym })
+            if spin.field.handled {
+                if spin.action != SpinAction.Propose || !publish(g) { return false }
+                continue
+            }
+        }
+        let result = dispatch_surface_command(&f.commands,&g.input,nodes,a,0)
+        sheet_stops(f,g.input.focus)
+        if current_input(&g.input,nodes,result) {
+            if same_key(result.target,f.divider) { continue }
+            let choice = choice_intent(&f.colors,&g.input,nodes,result)
+            if choice.action != ChoiceAction.Choose { return false }
+            g.model.accent = choice.value
+            g.model.revision += 1
+            invoked += 1
+            if !publish(g) { return false }
+        }
+    }
+    return found && invoked == expected
+}
+fn resize(g: *Fixture, w: i64, h: i64) -> bool {
+    finish(&g.canvas)
+    g.view.clip = Box { w:w,h:h }
+    let b = snapped(g.view.clip,g.view.percent)
+    g.model.revision += 1
+    return win.configure(&g.d,g.id,12,win.Changes { width:b.w as u16,height:b.h as u16 }) == 0 &&
+        target(&g.d,g.id,b.w as i32,b.h as i32,g.theme.scale,&g.canvas) && publish(g)
+}
+fn interaction(g: *Fixture) -> bool {
+    let f = &g.sheet
+    let blank = Box {}
+    let sky = f.colors.items[4].outer.device
+    if !inject(g,6,sky,0,0) || !capture(g,"/output/hover.png") ||
+        !inject(g,4,blank,0,0) || !capture(g,"/output/pressed.png") ||
+        !inject(g,5,blank,0,1) || g.model.accent != 4 || !capture(g,"/output/selected.png") ||
+        !inject(g,2,blank,0xff09,0) || !same_key(g.input.focus,f.number.spec.key) ||
+        !capture(g,"/output/focus.png") || !inject(g,2,blank,0xff52,0) ||
+        spin_value(f.number.spec,&g.state.number).number != 19 || !inject(g,2,blank,0xff54,0) ||
+        spin_value(f.number.spec,&g.state.number).number != 18 { return false }
+    let row = collection_place(&f.pages.tree,2).device
+    if !inject(g,6,row,0,0) || !inject(g,4,blank,0,0) || !same_key(g.input.capture,g.items[2].key) { return false }
+    g.model.items = g.items[..2]
+    if !edit_splice(&g.state.search.edit,0,0,"Reading"[..]) || !publish(g) || valid_key(g.input.capture) ||
+        !inject(g,5,blank,0,0) || !capture(g,"/output/filtered.png") { return false }
+    g.model.items = g.items[..]
+    if !edit_splice(&g.state.search.edit,0,7,""[..]) || !publish(g) || !inject(g,6,f.split.handle.device,0,0) ||
+        !inject(g,4,blank,0,0) || !inject(g,5,blank,0,0) { return false }
+    if !inject(g,2,blank,0xff53,0) || f.split.width != 232 || !capture(g,"/output/divider.png") ||
+        !resize(g,490,610) || !f.split.collapsed || !capture(g,"/output/tiled.png") ||
+        !resize(g,400,320) || !f.scroll.enabled || !capture(g,"/output/narrow.png") { return false }
+    if !focus_input(&g.input,f.nodes[..f.count],f.number.spec.key) || !inject(g,2,blank,0xff09,0) ||
+        !same_key(g.input.focus,f.check.items[0].model.key) { return false }
+    g.state.offset = sheet_reveal(f,g.input.focus).preferred
+    if !publish(g) || !capture(g,"/output/reveal.png") || !resize(g,960,600) || f.split.width != 232 ||
+        !capture(g,"/output/restored.png") { return false }
+    g.model.items = g.items[..0]
+    return edit_splice(&g.state.search.edit,0,0,"Ocean"[..]) && spin_write(&g.state.number,99) &&
+        publish(g) && capture(g,"/output/invalid.png")
+}
+
+fn scene(g: *Fixture, w: i64, h: i64, p: i64, light: bool, compact: bool, rtl: bool, path: *const u8) -> bool {
+    g.state = SheetState {}
+    g.input = InputState {}
+    g.view = Viewport { percent:p,rtl:rtl }
+    if !reader_example(&g.model,&g.state,g.items[..],light) ||
+        !resolve(Appearance { scale:p,light:light,large_text:rtl,high_contrast:rtl },&g.theme) { return false }
+    g.model.compact = compact
+    g.model.dirty = !light
+    if rtl {
+        g.model.title = "طريقة القراءة"
+        g.model.scheme_label = "نظام ألوان صفحات الكتاب — Reader"
+        g.model.accent_label = "لون التمييز في النص المحدد"
+        g.model.check_label = "تمييز السطر الحالي"
+        g.items[1].name = g.model.title
+    }
+    defer finish(&g.canvas)
+    defer close_sheet(&g.sheet)
+    if !resize(g,w,h) || !capture(g,path) { return false }
+    if str_equal(path,"/output/graphite.png") { return interaction(g) }
+    if rtl {
+        g.state.offset = g.sheet.scroll.limit
+        return publish(g) && capture(g,"/output/scrolled.png")
+    }
+    return true
+}
+fn live() -> bool {
+    var g: Fixture
+    if !x.connect(null,&g.d) { return false }
+    defer x.disconnect(&g.d)
+    g.o = XOpenDisplay(null)
+    if g.o == null { return false }
+    defer XCloseDisplay(g.o)
+    g.id = x.window(&g.d,g.d.screen.root,0,0,960,600,g.d.screen.black,ev.POINTER|ev.KEYBOARD,false)
+    if g.id == 0 { return false }
+    defer x.destroy(&g.d,g.id)
+    if !x.map_window(&g.d,g.id) || win.set_input_focus(&g.d,g.id,1,0) != 0 { return false }
+    let normal = ["/output/graphite.png","/output/graphite-125.png","/output/graphite-150.png",
+        "/output/silver.png","/output/silver-125.png","/output/silver-150.png"]
+    let compact = ["/output/graphite-compact.png","/output/graphite-compact-125.png","/output/graphite-compact-150.png",
+        "/output/silver-compact.png","/output/silver-compact-125.png","/output/silver-compact-150.png"]
+    let widths = [960,748,664]
+    let heights = [600,508,490]
+    for i in 0..6 {
+        let j = i%3
+        if !scene(&g,widths[j],heights[j],100+j*25,i >= 3,false,false,normal[i]) ||
+            !scene(&g,widths[j],heights[j],100+j*25,i >= 3,true,false,compact[i]) { return false }
+    }
+    return scene(&g,1024,700,100,true,false,false,"/output/wide.png") &&
+        scene(&g,748,508,100,false,false,false,"/output/legacy-size.png") &&
+        scene(&g,748,400,125,true,false,true,"/output/rtl.png")
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
+    test_expect(sheet_scale(400,800,600) == 187 && sheet_scale(400,1600,1280) == 400 &&
+        sheet_scale(150,299,240) == 0,"fit floor")
+    for p in [75,100,125,150,200,400] {
+        test_expect(matrix(p,false),"LTR sheet matrix")
+        test_expect(matrix(p,true),"RTL sheet matrix")
+    }
+    test_expect(live(),"private native sheet")
+    return test_finish()
+}
+
+fn hit(g: *Fixture, b: Box, key: ControlKey) -> bool {
+    return b.w > 0 && b.h > 0 && same_key(sheet_hit(&g.sheet,b.x,b.y),key) &&
+        same_key(sheet_hit(&g.sheet,b.x+b.w-1,b.y+b.h-1),key)
+}
+
+fn matrix(p: i64, rtl: bool) -> bool {
+    var g: Fixture
+    if !reader_example(&g.model,&g.state,g.items[..],rtl) ||
+        !resolve(Appearance { scale:p,light:rtl,large_text:rtl,high_contrast:rtl },&g.theme) ||
+        !image(32,32,g.theme.scale,&g.canvas) { return false }
+    defer finish(&g.canvas)
+    defer close_sheet(&g.sheet)
+    let f = &g.sheet
+    let m = &g.model
+    m.compact = rtl
+    m.accent_label = "Hervorhebungsfarbe für die aktuelle Zeile — لون التمييز"
+    g.state.width = 291
+    g.view = Viewport { clip:Box { w:1024,h:600 },percent:p,rtl:rtl }
+    if !publish(&g) { return false }
+    let nodes = f.nodes[..f.count]
+    let selected = describe_collection(&f.pages.tree,&g.input,m.selected)
+    let disabled = describe_collection(&f.pages.tree,&g.input,g.items[10].key)
+    test_expect(selected.state.selected && !selected.state.focused && hit(&g,selected.bounds,m.selected) &&
+        !disabled.state.enabled && disabled.reason != null && !focus_input(&g.input,nodes,disabled.key),"tree semantics")
+    let search = describe_field(&f.pages.search,&g.state.search,&g.input)
+    test_expect(hit(&g,search.geo.outer.device,search.spec.key) &&
+        hit(&g,f.split.handle.device,f.divider) && f.split.width == 291,"pane and divider hits")
+    var stack: PopupStack
+    var list: ComboList
+    let info = describe_combo(&f.combo,&g.input,nodes,&stack,&list)
+    test_expect(hit(&g,info.bounds,info.key) && info.value == f.options[0].name &&
+        !info.expanded && f.combo.box.logical.w >= f.combo.preferred,"inherited value and popup anchor")
+    let size = describe_spin(&f.number,&g.state.number,&g.input,nodes)
+    test_expect(size.value.valid && size.value.number == 18 &&
+        hit(&g,size.editor.geo.outer.device,size.spec.key) && hit(&g,size.parts[1].device,spin_key(size.spec,1)),
+        "exact number and step")
+    for i in 0..7 {
+        let color = describe_choice(&f.colors,&g.input,nodes,i)
+        test_expect(hit(&g,color.bounds,color.option.key) && color.state.checked == (i == 0),"swatch extents")
+    }
+    let expected = [SheetPart.Search,SheetPart.Page,SheetPart.Divider,SheetPart.Back,SheetPart.Help,
+        SheetPart.Scheme,SheetPart.Accent,SheetPart.Size,SheetPart.Highlight,SheetPart.Defaults,SheetPart.Reset,
+        SheetPart.Apply,SheetPart.Search]
+    for part in expected {
+        test_expect(traverse_input(&g.input,nodes,false) && g.input.focus.name == part,"complete tab order")
+    }
+    let old = f.colors.items[0].model.key
+    dispatch_input(&g.input,nodes,InputEvent { kind:InputKind.Down,target:old })
+    m.generation += 1
+    m.revision += 1
+    m.dirty = false
+    m.highlight = false
+    m.scheme = 2
+    m.accent = 5
+    if !publish(&g) { return false }
+    let current = f.nodes[..f.count]
+    let key = f.colors.items[0].model.key
+    test_expect(!valid_key(g.input.capture) && !same_key(key,old) &&
+        dispatch_input(&g.input,current,InputEvent { kind:InputKind.Up,target:key }).kind == IntentKind.None &&
+        !focus_input(&g.input,current,sheet_key(m,SheetPart.Apply,1)) && !f.check.items[0].model.checked &&
+        f.colors.items[5].model.checked && str_equal(f.combo.value,"Silver"),"replace without replay")
+    for cycle in 0..2 {
+        g.view.clip = Box { w:400,h:320 }
+        g.state.offset = 0
+        if !publish(&g) { return false }
+        let pages = describe_command(&f.commands,&g.input,sheet_key(m,SheetPart.Pages,1))
+        test_expect(f.split.collapsed && hit(&g,pages.bounds,pages.key) && !valid_key(f.divider) &&
+            f.scroll.enabled && f.commands.footer.device.y+f.commands.footer.device.h == snap_edge(320,p),
+            "named Pages and fixed actions")
+        let check = f.check.items[0].model.key
+        if !focus_input(&g.input,f.nodes[..f.count],check) { return false }
+        g.state.offset = sheet_reveal(f,check).preferred
+        if !publish(&g) { return false }
+        let shown = describe_choice(&f.check,&g.input,f.nodes[..f.count],0)
+        test_expect(shown.state.focused && hit(&g,shown.bounds,check) &&
+            shown.bounds.y+shown.bounds.h <= f.commands.footer.device.y &&
+            (f.combo.box.device.w == 0 || f.combo.box.device.y >= f.commands.content.device.y) &&
+            shown.bounds.h == snapped(f.check.items[0].outer.logical,p).h,"reveal focused check, clip combo")
+        g.view.clip = Box { w:648,h:508 }
+        if !publish(&g) || f.split.width != 184 { return false }
+        g.view.clip = Box { w:1024,h:600 }
+        if !publish(&g) || f.split.width != 291 { return false }
+    }
+    if !spin_write(&g.state.number,99) { return false }
+    m.dirty = true
+    m.items = g.items[..0]
+    if !publish(&g) { return false }
+    test_expect(f.pages.tree.count == 0 && f.error.text != null && !describe_command(&f.commands,&g.input,
+        sheet_key(m,SheetPart.Apply,1)).state.enabled,"empty filter, invalid number prevents apply")
+    var popup: SheetPages
+    defer close_field(&popup.search)
+    var arena: [20]InputNode
+    m.items = g.items[..]
+    if !arrange_pages(&g.canvas,&g.theme,g.view,Box { w:224,h:220 },f.commands.toolbar.logical.h,
+        7,m,&g.state,null,arena[..],&popup) { return false }
+    test_expect(popup.tree.scroll.enabled && arena[0].scope == 7 &&
+        collection_reveal(&popup.tree,g.items[11].key) && popup.tree.scroll.offset > 0 &&
+        same_key(pages_hit(&popup,popup.tree.scroll.thumb.x,popup.tree.scroll.thumb.y),popup.track),
+        "independent Pages scope and scroll")
+    return true
+}

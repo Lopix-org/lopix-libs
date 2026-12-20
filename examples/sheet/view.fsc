@@ -1,0 +1,342 @@
+import std.math
+import sheet.model
+import sheet.pages
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.icons as icons
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.commands
+import lopix.ui.collection
+import lopix.ui.combo
+import lopix.ui.choice
+import lopix.ui.numeric
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.scroll
+import lopix.ui.splitter
+import lopix.ui.control
+import lopix.ui.state
+
+// Keep at a stable address. Collection, combo and node slices refer into this object.
+struct Sheet {
+    split: SplitView, commands: CommandView, pages: SheetPages, divider: ControlKey,
+    options: [3]CollectionItem, combo: ComboField, colors: ChoiceGroup, check: ChoiceGroup,
+    number: SpinFrame, form: Form, props: [4]Property, rows: [4]PropertyRow,
+    body: Viewport, scroll: ScrollView, track: ControlKey,
+    headings: [3]SheetLine, rules: [3]Box, error: SheetLine,
+    sample: Placement, lines: [6]SheetLine, paper: Theme, highlight: bool,
+    nodes: [PAGE_CAPACITY+32]InputNode, count: i64, color_start: i64,
+}
+struct SheetLine {
+    text: *const u8, box: Box, style: TextStyle, baseline: i64,
+}
+fn close_sheet(f: *Sheet) {
+    close_field(&f.pages.search)
+    close_field(&f.number.field)
+    *f = Sheet {}
+}
+
+fn sheet_commands(c: *const Canvas, t: *const Theme, v: Viewport, m: *const SheetModel,
+                  s: *const SheetState, f: *Sheet) -> bool {
+    var a: [10]Command
+    a[0] = Command { part:CommandPart.Navigation,key:sheet_key(m,SheetPart.Pages,1),name:"Pages",
+        icon:icons.Icon.Menu,sym:'f',modifiers:COMMAND_CTRL,shortcut:"Ctrl+F" }
+    a[1] = Command { part:CommandPart.Navigation,key:sheet_key(m,SheetPart.Back,1),name:"Back",
+        icon:icons.Icon.Back,symbol_only:true,sym:0xff51,modifiers:COMMAND_ALT,shortcut:"Alt+Left" }
+    a[2] = Command { part:CommandPart.Navigation,key:sheet_key(m,SheetPart.Forward,1),name:"Forward",
+        icon:icons.Icon.Forward,symbol_only:true,sym:0xff53,modifiers:COMMAND_ALT,shortcut:"Alt+Right" }
+    if !m.back { a[1].reason = "No earlier page" }
+    if !m.forward { a[2].reason = "No later page" }
+    a[3] = Command { part:CommandPart.Title,key:sheet_key(m,SheetPart.Title,1),name:m.title }
+    a[4] = Command { part:CommandPart.Context,key:sheet_key(m,SheetPart.Help,1),name:"Help",
+        icon:icons.Icon.Help,sym:0xffbe,shortcut:"F1" }
+    a[5] = Command { part:CommandPart.More,key:sheet_key(m,SheetPart.More,1),name:"More",icon:icons.Icon.Dropdown }
+    a[6] = Command { part:CommandPart.Leading,key:sheet_key(m,SheetPart.Defaults,1),name:"Defaults" }
+    a[7] = Command { part:CommandPart.Status,key:sheet_key(m,SheetPart.Status,1),name:"Unsaved changes" }
+    a[8] = Command { part:CommandPart.Trailing,key:sheet_key(m,SheetPart.Reset,1),name:"Reset" }
+    a[9] = Command { part:CommandPart.Trailing,key:sheet_key(m,SheetPart.Apply,1),name:"Apply",
+        primary:true,sym:0xff0d,modifiers:COMMAND_CTRL,shortcut:"Ctrl+Enter" }
+    if v.clip.w <= 430 { a[7].name = "Unsaved" }
+    if !m.dirty {
+        a[7].name = "No changes"
+        a[8].reason = a[7].name
+        a[9].reason = a[7].name
+    }
+    if !spin_value(sheet_number(m),&s.number).valid {
+        a[7].name = "Check text size"
+        a[9].reason = a[7].name
+    }
+    var first = 1
+    if f.split.collapsed { first = 0 }
+    return arrange_commands(c,t,v,f.split.content.logical,m.compact,0,a[first..],&f.commands)
+}
+
+fn sheet_line(c: *const Canvas, v: Viewport, area: Box, y: i64, text: *const u8,
+              style: TextStyle, out: *SheetLine) -> i64 {
+    let r = measure_text(c,text,style,TextOptions { rtl:v.rtl,width:area.w,wrap:true })
+    let h = ascent_of(r)+descent_of(r)
+    *out = SheetLine { text:text,style:style,box:Box { x:area.x,y:y,w:area.w,h:h },baseline:y+ascent_of(r) }
+    return y+h
+}
+
+fn heading(c: *const Canvas, t: *const Theme, f: *Sheet, area: Box, y: i64, index: i64, name: *const u8) -> i64 {
+    let v = f.body
+    let style = text_style(t,TypeRole.Emphasis)
+    let end = sheet_line(c,v,area,y,name,style,&f.headings[index])
+    let start = min_i64(area.w,measure_text(c,name,style,TextOptions { rtl:v.rtl }).logical.w+f.form.metrics.inline_gap)
+    f.rules[index] = leading_part(v,area,start,(y+end)/2,area.w-start,1).logical
+    return end+f.form.metrics.small_inset
+}
+
+fn sheet_sample(c: *const Canvas, t: *const Theme, f: *Sheet, area: Box, top: i64,
+                m: *const SheetModel, s: *const SheetState) -> i64 {
+    var pad = f.form.metrics.page_inset
+    if f.body.clip.h < 430 { pad = f.form.metrics.small_inset }
+    let inside = inset(area,pad)
+    let light = (m.scheme == 0 && m.light) || m.scheme == 2
+    if !resolve(Appearance { light:light,accent:m.accent,scale:f.body.percent,high_contrast:t.ring >= 3,
+        large_text:t.text_size >= 18 },&f.paper) { return -1 }
+    f.highlight = m.highlight
+    var style = text_style(&f.paper,TypeRole.Body)
+    let n = spin_value(sheet_number(m),&s.number)
+    if n.valid { style.size = n.number }
+    let english = ["Field notes","The trail turns east at the old stone bridge.",
+        "Beyond the pines, the lake comes into view.","A pair of swifts circles above the water.",
+        "We follow the shore until the path ends.","On the far bank a heron stands still."]
+    let arabic = ["ملاحظات الرحلة","ينعطف الدرب شرقًا عند الجسر الحجري القديم.",
+        "تظهر البحيرة خلف أشجار الصنوبر.","يحلق طائران فوق الماء.",
+        "نتبع الشاطئ حتى نهاية الدرب.","على الضفة الأخرى يقف مالك حزين."]
+    var y = top+pad
+    let gap = f.form.metrics.mark_gap
+    for i, sentence in english {
+        var text = sentence
+        if f.body.rtl { text = arabic[i] }
+        var face = style
+        if i == 0 { face = text_style(&f.paper,TypeRole.Emphasis) }
+        else if i == 1 { y += 3*gap }
+        else { y += 2*gap }
+        var line: SheetLine
+        let end = sheet_line(c,f.body,inside,y,text,face,&line)
+        if i > 2 && end+2*pad > f.body.clip.y+f.body.clip.h { y -= 2*gap; break }
+        f.lines[i] = line
+        y = end
+    }
+    f.sample.logical = Box { x:area.x,y:top,w:area.w,h:y+pad-top }
+    return y+pad
+}
+
+fn shift_row(r: *PropertyRow, v: Viewport, dy: i64) {
+    r.label.logical.y += dy
+    r.editor.logical.y += dy
+    r.label = place_box(v,r.label.logical)
+    r.editor = place_box(v,r.editor.logical)
+    r.label_baseline += dy
+    r.baseline += dy
+}
+fn sheet_document(c: *const Canvas, t: *const Theme, m: *const SheetModel, s: *SheetState, f: *Sheet) -> bool {
+    let v = f.body
+    let metrics = f.commands.metrics
+    var pad = metrics.page_inset
+    if v.clip.w < 480 { pad = metrics.small_inset }
+    let available = min_i64(720,v.clip.w-2*pad)
+    let area = leading_part(v,v.clip,pad,v.clip.y+pad,available,0).logical
+    let spec = sheet_number(m)
+    let width = spin_width(c,t,spec)
+    let values = ["Follow desktop (Graphite)","Graphite","Silver"]
+    for i, name in values {
+        f.options[i] = CollectionItem { key:sheet_key(m,SheetPart.Option,i+1),name:name,checked:i == m.scheme }
+    }
+    if m.light { f.options[0].name = "Follow desktop (Silver)" }
+    let model = ComboModel { key:sheet_key(m,SheetPart.Scheme,1),name:m.scheme_label,
+        revision:m.revision,items:f.options[..] }
+    let names = ["Amber","Coral","Orchid","Iris","Sky","Lagoon","Leaf"]
+    var colors: [7]Choice
+    for i, name in names {
+        var rgb = DARK_ACTIONS[i]
+        if m.light { rgb = LIGHT_ACTIONS[i] }
+        colors[i] = Choice { name:name,key:sheet_key(m,SheetPart.Accent,i+1),value:i,checked:m.accent == i,color:rgb }
+    }
+    let check = [Choice { key:sheet_key(m,SheetPart.Highlight,1),name:m.check_label,checked:m.highlight }]
+    if !measure_combo(c,t,v,m.compact,0,model,&f.combo) ||
+        !measure_choices(c,t,v,m.compact,ChoiceRole.Swatch,m.accent_label,colors[..],&f.colors) ||
+        !measure_choices(c,t,v,m.compact,ChoiceRole.Check,"Reading aid",check[..],&f.check) { return false }
+    f.props[0] = Property { label:m.scheme_label,value:"",label_min:68,
+        editor_min:min_i64(available,f.combo.preferred),editor_preferred:f.combo.preferred }
+    f.props[1] = Property { label:m.accent_label,value:"",label_min:68,
+        editor_min:f.colors.minimum,editor_preferred:f.colors.preferred }
+    f.props[2] = Property { label:spec.name,value:"",label_min:68,editor_min:width,editor_preferred:width }
+    f.props[3] = Property { label:"",value:"",label_min:68,editor_min:f.check.minimum,editor_preferred:f.check.preferred }
+    f.form = arrange_form(c,t,v,area,m.compact,f.props[..],f.rows[..])
+    if !f.form.ok { return false }
+    let g = f.form.metrics
+    var y = heading(c,t,f,area,area.y,0,"Page colors")
+    for i in 0..4 {
+        let r = &f.rows[i]
+        if i == 2 { y = heading(c,t,f,area,y+g.group_gap,1,"Text") }
+        if i == 3 && r.stacked { y -= r.editor.logical.y-r.label.logical.y }
+        shift_row(r,v,y-r.label.logical.y)
+        var height = r.editor.logical.h
+        if i == 0 { height = max_i64(height,f.combo.metrics.field_height) }
+        if i == 1 || i == 3 {
+            var group = &f.colors
+            if i == 3 { group = &f.check }
+            r.editor.logical.h = max_i64(height,group.metrics.field_height)
+            if !arrange_choices(group,*r) { return false }
+            height = group.height
+        }
+        if i == 0 { r.editor.logical.h = height }
+        y = max_i64(r.label.logical.y+r.label.logical.h,r.editor.logical.y+height)
+        if i == 2 && !s.number.edit.composing && !spin_value(spec,&s.number).valid {
+            y = sheet_line(c,v,r.editor.logical,y+g.mark_gap,spec.error,text_style(t,TypeRole.Auxiliary),&f.error)
+        }
+        if i == 0 || i == 2 { y += g.form_pitch-g.field_height }
+    }
+    y = heading(c,t,f,area,y+g.group_gap,2,"Preview")
+    y = sheet_sample(c,t,f,area,y,m,s)
+    if y < 0 { return false }
+    let rail = leading_part(v,v.clip,v.clip.w-g.inline_gap,v.clip.y,g.inline_gap,v.clip.h)
+    f.scroll = arrange_scroll(v,rail.logical,y+pad-v.clip.y,s.offset,g.min_target,false)
+    if !f.scroll.ok { return false }
+    let dy = -f.scroll.offset
+    for &r in f.rows { shift_row(r,v,dy) }
+    for &r in f.rules { r.y += dy }
+    for &l in f.headings { l.box.y += dy; l.baseline += dy }
+    for &l in f.lines { l.box.y += dy; l.baseline += dy }
+    f.error.box.y += dy
+    f.error.baseline += dy
+    f.sample.logical.y += dy
+    f.sample = place_box(v,f.sample.logical)
+    return arrange_combo(&f.combo,v,f.rows[0].editor.logical) && arrange_choices(&f.colors,f.rows[1]) &&
+        arrange_choices(&f.check,f.rows[3]) && arrange_spin(c,t,v,f.rows[2],spec,&s.number,&f.number)
+}
+
+// Clipping does not remove a document control from keyboard traversal.
+// Reveal before invoking. Retain the group's one Tab entry even when scrolled out.
+fn sheet_stops(f: *Sheet, focus: ControlKey) {
+    let start = f.color_start
+    choice_nodes(&f.colors,focus,0,f.nodes[start..])
+    var stop = start
+    for i in start..(start+f.colors.count) {
+        let node = &f.nodes[i]
+        node.hidden = false
+        node.skip_tab = true
+        if same_key(focus,node.key) || (node.checked && !same_key(focus,f.nodes[stop].key)) { stop = i }
+    }
+    f.nodes[stop].skip_tab = false
+}
+fn sheet_add(f: *Sheet, node: InputNode) {
+    f.nodes[f.count] = node
+    f.count += 1
+}
+fn arrange_sheet(c: *const Canvas, t: *const Theme, v: Viewport, m: *const SheetModel,
+                 s: *SheetState, focus: ControlKey, old: *const Collection, f: *Sheet) -> bool {
+    if !valid_view(v) || v.clip.w < 400 || v.clip.h < 320 || v.clip.w > 2097151 { return false }
+    f.split = arrange_split(v,v.clip,native_metrics(t,0,m.compact),
+        SplitLimits { minimum:184,initial:224,maximum:320,content_min:464 },s.width,false)
+    if !f.split.ok || !sheet_commands(c,t,v,m,s,f) { return false }
+    f.body = v
+    f.body.clip = f.commands.content.logical
+    if !f.split.collapsed {
+        if !arrange_pages(c,t,v,f.split.pane.logical,f.commands.toolbar.logical.h,0,m,s,old,f.nodes[..],&f.pages) {
+            close_sheet(f)
+            return false
+        }
+        f.count = f.pages.count
+        f.divider = sheet_key(m,SheetPart.Divider,1)
+        sheet_add(f,InputNode { key:f.divider })
+    }
+    if !sheet_document(c,t,m,s,f) { close_sheet(f); return false }
+    let footer = f.commands.count-4
+    for i in 0..footer { sheet_add(f,f.commands.nodes[i]) }
+    sheet_add(f,f.combo.node)
+    f.color_start = f.count
+    sheet_stops(f,focus)
+    f.count += f.colors.count
+    var spin = spin_nodes(&f.number,&s.number,0)
+    spin[0].hidden = false
+    for node in spin { sheet_add(f,node) }
+    choice_nodes(&f.check,focus,0,f.nodes[f.count..])
+    f.nodes[f.count].hidden = false
+    f.count += 1
+    f.track = sheet_key(m,SheetPart.DocumentScroll,1)
+    sheet_add(f,InputNode { key:f.track,skip_tab:true,hidden:!f.scroll.enabled })
+    for i in footer..f.commands.count { sheet_add(f,f.commands.nodes[i]) }
+    for i in 0..f.count {
+        if input_index(f.nodes[..f.count],f.nodes[i].key) != i { close_sheet(f); return false }
+    }
+    return true
+}
+
+fn sheet_hit(f: *const Sheet, x: i64, y: i64) -> ControlKey {
+    if contains(f.split.handle.device,x,y) { return f.divider }
+    if contains(f.split.pane.device,x,y) { return pages_hit(&f.pages,x,y) }
+    if !contains(f.commands.content.device,x,y) { return command_hit(&f.commands,x,y) }
+    if f.scroll.enabled && contains(f.scroll.track.device,x,y) { return f.track }
+    let combo = combo_hit(&f.combo,x,y)
+    if valid_key(combo) { return combo }
+    let swatch = choice_hit(&f.colors,x,y)
+    if valid_key(swatch) { return swatch }
+    let check = choice_hit(&f.check,x,y)
+    if valid_key(check) { return check }
+    return spin_hit(&f.number,x,y)
+}
+fn sheet_reveal(f: *const Sheet, key: ControlKey) -> ScrollMove {
+    var b: Box
+    if same_key(f.combo.node.key,key) { b = f.combo.box.logical }
+    for i in 0..f.colors.count {
+        if same_key(f.colors.items[i].model.key,key) { b = f.colors.items[i].outer.logical }
+    }
+    if same_key(f.check.items[0].model.key,key) { b = f.check.items[0].outer.logical }
+    if same_key(f.number.spec.key,key) || same_key(spin_key(f.number.spec,0),key) ||
+        same_key(spin_key(f.number.spec,1),key) { b = f.number.outer.logical }
+    if b.h == 0 { return ScrollMove { preferred:f.scroll.preferred } }
+    let margin = f.form.metrics.mark_gap
+    return scroll_reveal(f.scroll,b.y-f.body.clip.y+f.scroll.offset-margin,b.h+2*margin)
+}
+fn paint_line(c: *const Canvas, v: Viewport, line: SheetLine, ink: u32) {
+    if line.text == null { return }
+    paint_text(c,v.clip,line.box.x,line.baseline,line.text,line.style,
+        TextOptions { width:line.box.w,rtl:v.rtl,wrap:true },ink)
+}
+fn paint_sheet(c: *const Canvas, t: *const Theme, f: *const Sheet, s: *const SheetState,
+               input: *const InputState, expanded: bool) {
+    let v = f.body
+    let nodes = f.nodes[..f.count]
+    device_fill(c,f.split.content.device,v.percent,t.base)
+    if !f.split.collapsed {
+        paint_pages(c,t,&f.pages,s,input)
+    }
+    paint_commands(c,t,&f.commands,input)
+    if !f.split.collapsed { paint_splitter(c,t,f.split,same_key(input.focus,f.divider)) }
+    device_clip(c,f.commands.content.device,v.percent)
+    defer restore(c)
+    for i, line in f.headings {
+        paint_line(c,v,line,t.ink)
+        var rule = snapped(f.rules[i],v.percent)
+        rule.h = 1
+        device_fill(c,rule,v.percent,t.separator)
+    }
+    for i in 0..3 { paint_property(c,t,v,f.form,f.props[i],f.rows[i],false) }
+    paint_combo(c,t,&f.combo,input,nodes,expanded)
+    paint_choices(c,t,&f.colors,input,nodes)
+    paint_spin(c,t,&f.number,&s.number,input,nodes)
+    paint_choices(c,t,&f.check,input,nodes)
+    paint_line(c,v,f.error,t.error)
+    let paper = &f.paper
+    let page = snapped(f.sample.logical,v.percent)
+    device_fill(c,page,v.percent,t.field_edge)
+    device_fill(c,inset(page,1),v.percent,paper.face)
+    for i, line in f.lines {
+        var ink = paper.ink
+        if i == 0 { ink = readable_ink(paper.face,paper.action) }
+        if i == 2 && f.highlight {
+            let mark = inset(line.box,-f.form.metrics.mark_gap)
+            device_fill(c,snapped(mark,v.percent),v.percent,paper.selection)
+            ink = paper.on_selection
+        }
+        paint_line(c,v,line,ink)
+    }
+    if f.scroll.enabled { paint_scroll(c,t,f.scroll,same_key(input.focus,f.track)) }
+}
