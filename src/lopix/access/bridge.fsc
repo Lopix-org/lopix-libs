@@ -1,5 +1,7 @@
 // AT-SPI application. Single-threaded, pumped alongside the native event queue.
 import lopix.access.wire
+import lopix.access.text as tx
+import lopix.ui.edit
 import lopix.service.bus
 import lopix.ui.control
 import lopix.ui.state
@@ -24,19 +26,22 @@ const EVENT = "org.a11y.atspi.Event.Object"
 enum Request { Activate, Focus, SetValue, Select, Reveal }
 type Dispatch = fn(*void, i64, i64, i64) -> bool
 type KeyDispatch = fn(*void, ControlKey, Request) -> bool
+type CharacterBox = fn(*void, ControlKey, i64, *Box) -> bool
 enum Kind { Application, Frame, Widget, Option, Keyed }
 // AT-SPI role numbers from atspi-constants.h.
 enum NativeRole {
     Check = 7, Combo = 11, Dialog = 16, Label = 29, Item = 32, Menu = 33,
     MenuItem = 35, Tab = 37, Tabs = 38, Command = 43, Radio = 44,
-    Tree = 65, TreeItem = 91, List = 98, Group = 99,
+    Tree = 65, Entry = 79, TreeItem = 91, List = 98, Group = 99,
 }
 struct Publication {
     key: ControlKey, parent: ControlKey, labelled_by: ControlKey,
     role: NativeRole, name: *const u8, value: *const u8, reason: *const u8, error: *const u8,
     state: InputSemantics, device: Box, expandable: bool, expanded: bool, modal: bool,
+    character: CharacterBox,
 }
 struct Node {
+    entry: *tx.Entry,
     kind: i64,
     native: Publication,
     info: SettingInfo, parent: *Node, index: i64, count: i64,
@@ -51,6 +56,7 @@ struct Bridge {
     context: *void, dispatch: Dispatch, screen_x: i64, screen_y: i64, scale: f64,
 }
 fn close(b: *Bridge) {
+    for &n in b.nodes { release_entry(n) }
     sd_bus_message_unref(b.registration)
     sd_bus_close_unref(b.bus)
     *b = Bridge {}
@@ -66,7 +72,7 @@ fn access_connect_bridge(b: *Bridge, address: *const u8, name: *const u8, slots:
     *b = Bridge { nodes: slots, dispatch: handler, keyed: keyed, context: context, scale: 1.0 }
     b.root.path = ROOT
     b.root.info.state.name = name
-    for &slot in slots { slot.path = null }
+    for &slot in slots { slot.path = null; slot.entry = null }
     if sd_bus_new(&b.bus) < 0 || sd_bus_set_address(b.bus, address) < 0 ||
         sd_bus_set_bus_client(b.bus, 1) < 0 || sd_bus_start(b.bus) < 0 {
         close(b)
@@ -171,6 +177,11 @@ fn states(b: *Bridge, m: *void, n: *Node) -> bool {
     var high: u32
     if n.kind == Kind.Keyed {
         let p = n.native
+        if p.role == NativeRole.Entry {
+            bits |= 1u32 << 26
+            high |= 1u32 << 6
+            if s.actionable { bits |= 1u32 << 7 }
+        }
         if p.state.checked { bits |= 1u32 << 4 }
         if p.expandable { bits |= 1u32 << 9 }
         if p.expanded { bits |= 1u32 << 10 }
@@ -184,6 +195,7 @@ fn states(b: *Bridge, m: *void, n: *Node) -> bool {
 }
 fn interfaces(m: *void, n: *Node) -> bool {
     return container(m, 'a', "s") && string(m, ACCESS) &&
+        (role(n) != NativeRole.Entry as u32 || (string(m, tx.TEXT) && string(m, tx.EDITABLE))) &&
         (n.parent != null || string(m, APP)) && (n.parent == null || string(m, COMPONENT)) &&
         (!action(n) || string(m, ACTION)) && (!range(n) || string(m, VALUE)) &&
         (!group(n) || string(m, SELECTION)) && end(m)
@@ -274,12 +286,18 @@ fn emit(b: *Bridge, n: *Node, member: *const u8, detail: *const u8, first: i64, 
     return signal_event(b, n, EVENT, member, detail, first, target)
 }
 fn signal_event(b: *Bridge, n: *Node, iface: *const u8, member: *const u8, detail: *const u8, first: i64, target: *Node) -> bool {
+    return access_signal(b,n,iface,member,detail,first,0,target,null)
+}
+fn access_signal(b: *Bridge, n: *Node, iface: *const u8, member: *const u8, detail: *const u8,
+                 first: i64, second: i64, target: *Node, payload: *const u8) -> bool {
     if !b.ready { return true }
     var m: *void
     if sd_bus_message_new_signal(b.bus, &m, n.path, iface, member) < 0 { return false }
     defer sd_bus_message_unref(m)
-    if !string(m, detail) || !integer(m, first) || !integer(m, 0) { return false }
-    if target != null {
+    if !string(m, detail) || !integer(m, first) || !integer(m, second) { return false }
+    if payload != null {
+        if !container(m,'v',"s") || !string(m,payload) { return false }
+    } else if target != null {
         if !container(m, 'v', "(so)") || !reference(m, b.unique, target.path) { return false }
     } else if str_equal(detail, "accessible-value") && n.kind == Kind.Keyed {
         if !container(m, 'v', "s") || !string(m, access_optional_text(n.native.value)) { return false }
@@ -387,6 +405,7 @@ fn erase(b: *Bridge, n: *Node) -> bool {
         if other.path != null && other.parent == n.parent && other.index > n.index { other.index -= 1 }
     }
     n.path = null
+    release_entry(n)
     return ok
 }
 fn remove(b: *Bridge, id: i64) -> bool {
@@ -441,6 +460,10 @@ fn invoke(b: *Bridge, n: *Node, request: i64, value: i64) -> bool {
     return b.dispatch(b.context, n.info.state.id, request, value)
 }
 fn property(b: *Bridge, n: *Node, m: *void, iface: *const u8, key: *const u8) -> bool {
+    if n.entry != null && str_equal(iface,tx.TEXT) {
+        if str_equal(key,"CharacterCount") { return container(m,'v',"i") && integer(m,n.entry.count) }
+        if str_equal(key,"CaretOffset") { return container(m,'v',"i") && integer(m,n.entry.caret) }
+    }
     if str_equal(iface, ACCESS) {
         if str_equal(key, "Parent") { return container(m, 'v', "(so)") && parent_ref(b, m, n) }
         if str_equal(key, "ChildCount") { return container(m, 'v', "i") && integer(m, n.count) }
@@ -552,6 +575,12 @@ fn respond(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
         if str_equal(method, "GetSize") { return integer(m, r.w) && integer(m, r.h) }
         if str_equal(method, "GetPosition") { return integer(m, r.x) && integer(m, r.y) }
     }
+    if n.entry != null {
+        if sd_bus_message_is_method_call(q,tx.TEXT,"GetCharacterExtents") > 0 {
+            return character_extents(b,n,q,m)
+        }
+        return tx.text_reply(n.entry,q,m,b.context,n.native.key,n.info.state.actionable && (b.window.path == null || b.showing))
+    }
     return false
 }
 fn serve(b: *Bridge, q: *void) -> bool {
@@ -576,6 +605,10 @@ fn serve(b: *Bridge, q: *void) -> bool {
         }
     }
     if node == null { return reject(q, "org.freedesktop.DBus.Error.UnknownObject") }
+    // CopyText has no boolean result on the wire. Never acknowledge a no-op.
+    if node.entry != null && sd_bus_message_is_method_call(q,tx.EDITABLE,"CopyText") > 0 {
+        return reject(q,"org.freedesktop.DBus.Error.NotSupported")
+    }
     if !respond(b, node, q, m) { return reject(q, "org.freedesktop.DBus.Error.UnknownMethod") }
     return sd_bus_send(b.bus, m, null) >= 0
 }
@@ -584,6 +617,7 @@ fn serve(b: *Bridge, q: *void) -> bool {
 fn access_native_name(r: NativeRole) -> *const u8 {
     match r {
         NativeRole.Check => { return "check box" }
+        NativeRole.Entry => { return "entry" }
         NativeRole.Combo => { return "combo box" }
         NativeRole.Dialog => { return "dialog" }
         NativeRole.Label => { return "label" }
@@ -661,6 +695,9 @@ fn access_device_box(r: Box, x: i64, y: i64) -> bool {
         r.x+x <= 2147483647 && r.y+y <= 2147483647
 }
 fn publish_key(b: *Bridge, p: Publication) -> bool {
+    return p.role != NativeRole.Entry && publish_native(b,p)
+}
+fn publish_native(b: *Bridge, p: Publication) -> bool {
     let s = p.state
     let r = p.device
     if b.keyed == null || !valid_key(p.key) || access_native_name(p.role) == null ||
@@ -680,7 +717,7 @@ fn publish_key(b: *Bridge, p: Publication) -> bool {
     if p.error != null { text = p.error }
     let info = SettingInfo { text: text, state: Semantics { name: p.name, bounds: r,
         enabled: s.enabled, focused: s.focused, pressed: s.pressed, selected: s.selected,
-        actionable: s.enabled && s.actionable && access_native_action(p.role) } }
+        actionable: s.enabled && s.actionable && (access_native_action(p.role) || p.role == NativeRole.Entry) } }
     let n = access_find_key(b, p.key)
     if n == null { return access_insert_node(b, parent, info, &p) != null }
     let old = n.native
@@ -697,4 +734,72 @@ fn publish_key(b: *Bridge, p: Publication) -> bool {
         changed(b, n, "invalid-entry", old.error != null, p.error != null) &&
         (str_equal(access_optional_text(old.value), access_optional_text(p.value)) || emit(b, n, "PropertyChange", "accessible-value", 0, null)) &&
         (old.state.selected == s.selected || emit(b, parent, "SelectionChanged", "", 0, null))
+}
+
+fn character_extents(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
+    var i: i64
+    var coords: u32
+    var r: Box
+    if n.native.character == null || n.entry.composing || !tx.read_index(q,&i) || i < 0 ||
+       i >= n.entry.count || sd_bus_message_read_basic(q,'u',&coords) <= 0 || coords > 2 ||
+       !n.native.character(b.context,n.native.key,n.entry.bytes[i],&r) ||
+       !access_device_box(r,b.screen_x,b.screen_y) { return false }
+    let origin = rect(b,n,coords)
+    r.x += origin.x-n.native.device.x
+    r.y += origin.y-n.native.device.y
+    return integer(m,r.x) && integer(m,r.y) && integer(m,r.w) && integer(m,r.h)
+}
+fn release_entry(n: *Node) {
+    if n.entry != null {
+        heap_free(n.entry as *u8)
+        n.entry = null
+    }
+}
+fn entry_events(b: *Bridge, n: *Node, old: *const tx.Entry, next: *const tx.Entry) -> bool {
+    let diff = tx.difference(old,next)
+    if diff.removed > 0 {
+        let s = tx.substring(old,diff.start,diff.start+diff.removed)
+        if !access_signal(b,n,EVENT,"TextChanged","delete",diff.start,diff.removed,null,&s.bytes) { return false }
+    }
+    if diff.added > 0 {
+        let s = tx.substring(next,diff.start,diff.start+diff.added)
+        if !access_signal(b,n,EVENT,"TextChanged","insert",diff.start,diff.added,null,&s.bytes) { return false }
+    }
+    let selection = (old.anchor != old.caret || next.anchor != next.caret) &&
+                    (old.anchor != next.anchor || old.caret != next.caret)
+    return (!selection || emit(b,n,"TextSelectionChanged","",0,null)) &&
+           (old.caret == next.caret || emit(b,n,"TextCaretMoved","",next.caret,null))
+}
+fn allocate_entry(out: **tx.Entry) -> bool {
+    let p = heap_alloc_zeroed(sizeof(tx.Entry))
+    if p == null { return false }
+    *out = p as *tx.Entry
+    return true
+}
+// Publish only committed input. Never retain the controller's model or its strings.
+fn publish_entry(b: *Bridge, p: Publication, model: *const EditModel, dispatch: tx.TextDispatch) -> bool {
+    if p.role != NativeRole.Entry || p.value != null || p.name == null || model == null { return false }
+    var next: *tx.Entry
+    if !allocate_entry(&next) { return false }
+    if !tx.snapshot(next,model,dispatch) || !tx.copy_label(&next.name,p.name) ||
+       !tx.copy_label(&next.reason,p.reason) || !tx.copy_label(&next.error,p.error) {
+        heap_free(next as *u8)
+        return false
+    }
+    var owned = p
+    owned.name = &next.name.bytes
+    if p.reason != null { owned.reason = &next.reason.bytes }
+    if p.error != null { owned.error = &next.error.bytes }
+    let previous = access_find_key(b,p.key)
+    var editable = false
+    if previous != null { editable = previous.info.state.actionable }
+    let ok = publish_native(b,owned)
+    // A transport failure can occur after the node has adopted the new labels.
+    let n = access_find_key(b,p.key)
+    if n == null || n.native.name != owned.name { heap_free(next as *u8); return false }
+    let old = n.entry
+    n.entry = next
+    if old == null { return ok }
+    defer heap_free(old as *u8)
+    return ok && changed(b,n,"editable",editable,n.info.state.actionable) && entry_events(b,n,old,next)
 }

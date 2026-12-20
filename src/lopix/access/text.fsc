@@ -1,0 +1,196 @@
+// Single-line AT-SPI offsets count Unicode scalars. The editor uses bytes.
+import lopix.access.wire
+import lopix.service.bus
+import lopix.ui.edit
+import lopix.ui.state
+import lopix.draw.boundaries
+import std.mem
+import std.math
+
+const TEXT = "org.a11y.atspi.Text"
+const EDITABLE = "org.a11y.atspi.EditableText"
+extern "libglib-2.0.so.0" fn g_utf8_get_char(s: *const u8) -> u32
+
+struct TextRequest {
+    expected: EditLine, replace: bool, start: i64, end_byte: i64, insert: EditText,
+}
+type TextDispatch = fn(*void, ControlKey, *const TextRequest) -> bool
+
+// The controller resolves key, scope and availability before applying this request.
+fn apply_text(model: *EditModel, r: *const TextRequest) -> bool {
+    let line = &model.line
+    let old = &r.expected
+    if model.composing || line.anchor != old.anchor || line.caret != old.caret ||
+       line.text.len != old.text.len || old.text.len < 0 || old.text.len > EDIT_LIMIT ||
+       mem_cmp_bytes(&line.text.bytes, &old.text.bytes, old.text.len) != 0 { return false }
+    if r.replace {
+        return r.insert.len >= 0 && r.insert.len <= EDIT_LIMIT &&
+            edit_splice(model, r.start, r.end_byte, r.insert.bytes[..r.insert.len])
+    }
+    if !edit_hit(model, r.start, false) { return false }
+    if edit_hit(model, r.end_byte, true) { return true }
+    line.anchor = old.anchor
+    line.caret = old.caret
+    return false
+}
+
+struct Entry {
+    line: EditLine, composing: bool, dispatch: TextDispatch,
+    bytes: [EDIT_LIMIT+1]i64, count: i64, anchor: i64, caret: i64,
+    stops: TextBoundaries,
+    name: EditText, reason: EditText, error: EditText,
+}
+fn copy_label(out: *EditText, s: *const u8) -> bool {
+    if s == null { return true }
+    let n = str_len(s)
+    if n > EDIT_LIMIT || g_utf8_validate_len(s, n as u64, null) == 0 { return false }
+    out.len = n
+    mem_copy_bytes(&out.bytes, s, n)
+    return true
+}
+fn snapshot(e: *Entry, model: *const EditModel, dispatch: TextDispatch) -> bool {
+    let line = &model.line
+    let n = line.text.len
+    if dispatch == null || n < 0 || n > EDIT_LIMIT || line.anchor < 0 || line.anchor > n ||
+       line.caret < 0 || line.caret > n { return false }
+    e.stops = line_boundaries(line.text.bytes[..n])
+    if e.stops.flags[line.anchor] == 0 || e.stops.flags[line.caret] == 0 { return false }
+    e.line = *line
+    e.line.text.bytes[n] = 0
+    e.composing = model.composing
+    e.dispatch = dispatch
+    for i in 0..(n+1) {
+        if i < n && (line.text.bytes[i] & 0xc0) == 0x80 { continue }
+        e.bytes[e.count] = i
+        if line.anchor == i { e.anchor = e.count }
+        if line.caret == i { e.caret = e.count }
+        if i < n { e.count += 1 }
+    }
+    return true
+}
+fn stop(e: *const Entry, offset: i64) -> bool {
+    return offset >= 0 && offset <= e.count && e.stops.flags[e.bytes[offset]] != 0
+}
+fn substring(e: *const Entry, start: i64, last: i64) -> EditText {
+    var s: EditText
+    s.len = e.bytes[last]-e.bytes[start]
+    if s.len > 0 { mem_copy_bytes(&s.bytes, &e.line.text.bytes[e.bytes[start]], s.len) }
+    return s
+}
+fn same_scalar(a: *const Entry, i: i64, b: *const Entry, j: i64) -> bool {
+    let n = a.bytes[i+1]-a.bytes[i]
+    return n == b.bytes[j+1]-b.bytes[j] &&
+        mem_cmp_bytes(&a.line.text.bytes[a.bytes[i]], &b.line.text.bytes[b.bytes[j]], n) == 0
+}
+struct Difference { start: i64, removed: i64, added: i64 }
+fn difference(a: *const Entry, b: *const Entry) -> Difference {
+    var i = 0
+    while i < a.count && i < b.count && same_scalar(a,i,b,i) { i += 1 }
+    while !stop(a,i) || !stop(b,i) { i -= 1 }
+    var x = a.count
+    var y = b.count
+    while x > i && y > i && same_scalar(a,x-1,b,y-1) { x -= 1; y -= 1 }
+    while !stop(a,x) || !stop(b,y) { x += 1; y += 1 }
+    return Difference { start: i, removed: x-i, added: y-i }
+}
+fn read_index(q: *void, out: *i64) -> bool {
+    var i: i32
+    if sd_bus_message_read_basic(q, 'i', &i) <= 0 { return false }
+    *out = i as i64
+    return true
+}
+// Legacy boundary types distinguish word/sentence starts and ends.
+fn span(m: *void, e: *const Entry, i: i64, kind: u32) -> bool {
+    if kind > 6 || i < 0 || i > e.count { return false }
+    var lo = 0
+    var hi = e.count
+    if kind <= 4 && e.count > 0 {
+        var attrs: [EDIT_LIMIT+1]u32
+        pango_get_log_attrs(&e.line.text.bytes,e.line.text.len as i32,-1,null,&attrs,(e.count+1) as i32)
+        // Public PangoLogAttr flags, including sentence_start and sentence_end.
+        let masks: [5]u32 = [16,32,64,256,512]
+        let mask = masks[kind as i64]
+        lo = i
+        while lo > 0 && ((attrs[lo] & mask) == 0 || !stop(e,lo)) { lo -= 1 }
+        hi = min_i64(i+1,e.count)
+        while hi < e.count && ((attrs[hi] & mask) == 0 || !stop(e,hi)) { hi += 1 }
+    }
+    let s = substring(e,lo,hi)
+    return string(m,&s.bytes) && integer(m,lo) && integer(m,hi)
+}
+fn text_reply(e: *const Entry, q: *void, m: *void, context: *void, key: ControlKey, enabled: bool) -> bool {
+    let method = sd_bus_message_get_member(q)
+    let selected = e.anchor != e.caret
+    var a: i64
+    var b: i64
+    var replace = false
+    var data = ""
+    var length = -1
+    if sd_bus_message_is_method_call(q, TEXT, null) > 0 {
+        if str_equal(method,"GetNSelections") {
+            if selected { return integer(m,1) }
+            return integer(m,0)
+        }
+        if !read_index(q,&a) { return false }
+        if str_equal(method,"GetSelection") {
+            if a != 0 || !selected { return integer(m,-1) && integer(m,-1) }
+            return integer(m,min_i64(e.anchor,e.caret)) && integer(m,max_i64(e.anchor,e.caret))
+        }
+        if str_equal(method,"GetText") {
+            if !read_index(q,&b) { return false }
+            if b == -1 { b = e.count }
+            if a < 0 || b < a || b > e.count { return string(m,"") }
+            let s = substring(e,a,b)
+            return string(m,&s.bytes)
+        }
+        if str_equal(method,"GetCharacterAtOffset") {
+            if a < 0 || a >= e.count { return integer(m,-1) }
+            return integer(m,g_utf8_get_char(&e.line.text.bytes[e.bytes[a]]) as i64)
+        }
+        if str_equal(method,"GetStringAtOffset") || str_equal(method,"GetTextAtOffset") {
+            var kind: u32
+            if sd_bus_message_read_basic(q,'u',&kind) <= 0 { return false }
+            if str_equal(method,"GetStringAtOffset") {
+                if kind > 4 { return false }
+                let boundaries: [5]u32 = [0,1,3,5,5]
+                kind = boundaries[kind as i64]
+            }
+            return span(m,e,a,kind)
+        }
+        if str_equal(method,"SetCaretOffset") && sd_bus_message_has_signature(q,"i") > 0 {
+            b = a
+        } else if str_equal(method,"RemoveSelection") && sd_bus_message_has_signature(q,"i") > 0 {
+            if a != 0 || !selected { return boolean(m,false) }
+            a = e.caret; b = a
+        } else if str_equal(method,"AddSelection") && sd_bus_message_has_signature(q,"ii") > 0 {
+            if selected || !read_index(q,&b) || a == b { return boolean(m,false) }
+        } else if str_equal(method,"SetSelection") && sd_bus_message_has_signature(q,"iii") > 0 {
+            if a != 0 || !selected || !read_index(q,&a) || !read_index(q,&b) { return boolean(m,false) }
+        } else { return false }
+    } else if sd_bus_message_is_method_call(q, EDITABLE, null) > 0 {
+        replace = true
+        if str_equal(method,"SetTextContents") && sd_bus_message_has_signature(q,"s") > 0 {
+            if sd_bus_message_read_basic(q,'s',&data) <= 0 { return false }
+            b = e.count
+        } else if str_equal(method,"InsertText") && sd_bus_message_has_signature(q,"isi") > 0 {
+            if !read_index(q,&a) || sd_bus_message_read_basic(q,'s',&data) <= 0 || !read_index(q,&length) { return false }
+            b = a
+            if length < -1 || length == 0 || data[0] == 0 { return boolean(m,false) }
+        } else if str_equal(method,"DeleteText") && sd_bus_message_has_signature(q,"ii") > 0 {
+            if !read_index(q,&a) || !read_index(q,&b) || b <= a { return boolean(m,false) }
+        } else if str_equal(method,"CutText") || str_equal(method,"PasteText") { return boolean(m,false) }
+        else { return false }
+    } else { return false }
+    if !enabled || e.composing || !stop(e,a) || !stop(e,b) { return boolean(m,false) }
+    let n = str_len(data)
+    if n > EDIT_LIMIT { return boolean(m,false) }
+    if length < 0 || length > n { length = n }
+    let stops = line_boundaries(data[0..n])
+    if stops.flags[length] == 0 || (replace && e.line.text.len-(e.bytes[b]-e.bytes[a])+length > EDIT_LIMIT) {
+        return boolean(m,false)
+    }
+    var r = TextRequest { expected: e.line, replace: replace, start: e.bytes[a], end_byte: e.bytes[b] }
+    r.insert.len = length
+    if length > 0 { mem_copy_bytes(&r.insert.bytes,data,length) }
+    return boolean(m,e.dispatch(context,key,&r))
+}

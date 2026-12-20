@@ -1,0 +1,95 @@
+// Semantic controller fixture, with no product actions or display widgets.
+import lopix.access.bridge as at
+import lopix.access.text as tx
+import lopix.ui.edit
+import lopix.ui.state
+import lopix.draw.canvas
+import std.env
+import std.os
+import std.mem
+
+struct Model {
+    bridge: at.Bridge, input: InputState, nodes: [3]InputNode, editor: EditModel,
+    step: i64, edits: i64, rejected: bool,
+}
+fn character(ctx: *void, key: ControlKey, offset: i64, out: *Box) -> bool {
+    let m = ctx as *Model
+    if !same_key(m.nodes[0].key,key) || offset != 6 { return false }
+    *out = Box { x: 59, y: 34, w: 17, h: 20 }
+    return true
+}
+fn refresh(m: *Model) -> bool {
+    var label: [32]u8
+    mem_copy_bytes(&label,"Search settings",15)
+    for i, node in m.nodes {
+        var p = at.Publication { key: node.key, role: at.NativeRole.Entry, name: &label,
+            device: Box { x: 20, y: 30+i*35, w: 200, h: 30 },
+            state: describe_input(&m.input,m.nodes[..],node.key) }
+        if i == 2 {
+            p.role = at.NativeRole.Command
+            p.name = "Next"
+            if !at.publish_key(&m.bridge,p) { return false }
+            continue
+        }
+        if i == 1 { p.name = "Unavailable"; p.reason = "Offline" }
+        else if m.step == 1 { p.error = "Invalid query" }
+        p.character = character
+        if !at.publish_entry(&m.bridge,p,&m.editor,mutate) { return false }
+    }
+    label[0] = 'X'
+    return true
+}
+fn mutate(ctx: *void, key: ControlKey, request: *const tx.TextRequest) -> bool {
+    let m = ctx as *Model
+    m.edits += 1
+    if input_target(&m.input,m.nodes[..],key) != 0 { return false }
+    if !tx.apply_text(&m.editor,request) { m.rejected = true; return false }
+    return refresh(m) && refresh(m)
+}
+fn dispatch(ctx: *void, key: ControlKey, request: at.Request) -> bool {
+    let m = ctx as *Model
+    let i = input_target(&m.input,m.nodes[..],key)
+    if i == 0 && request == at.Request.Focus {
+        return focus_input(&m.input,m.nodes[..],key) && refresh(m)
+    }
+    if i != 2 || request != at.Request.Activate { return false }
+    m.step += 1
+    match m.step {
+        1 => { if !edit_stage(&m.editor,"候補"[..],0,6) { return false } }
+        2 => { if !edit_cancel(&m.editor) || !edit_undo(&m.editor) { return false } }
+        3 => { return edit_hit(&m.editor,0,false) } // model moves before publication
+        4 => {
+            if !at.remove_key(&m.bridge,m.nodes[0].key) { return false }
+            m.nodes[0].key.generation += 1
+        }
+        _ => { return false }
+    }
+    return refresh(m)
+}
+fn main() -> i64 {
+    var address: [256]u8
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") ||
+        env_get("AT_SPI_BUS_ADDRESS",address[..]) <= 0 { return 1 }
+    var m: Model
+    for i, &node in m.nodes {
+        node.key = ControlKey { surface: 1, page: 1, object: 1, generation: 1, name: i+1 }
+    }
+    m.nodes[1].disabled = true
+    var slots: [3]at.Node
+    let b = &m.bridge
+    if at.open_keyed(b,"unix:path=/tmp/home/absent","Input",slots[..],dispatch,&m) {
+        let failed = at.pump(b) < 0
+        at.close(b)
+        if !failed { return 2 }
+    }
+    if !edit_paste(&m.editor,"Aé界🙂é"[..]) || !at.open_keyed(b,&address,"Input",slots[..],dispatch,&m) { return 3 }
+    if !at.geometry(b,10,20,1.0) || !at.frame(b,"Fields",400,240,true,true) || !refresh(&m) { at.close(b); return 4 }
+    loop {
+        let rc = at.pump(b)
+        if rc < 0 { break }
+        if rc == 0 { os_sleep_ms(1) }
+    }
+    at.close(b)
+    if m.step != 4 || !m.rejected || m.edits != 8 || !edit_paste(&m.editor,"!"[..]) { return 5 }
+    return 0
+}
