@@ -1,0 +1,188 @@
+import lopix.ui.state
+import std.testing
+
+fn command(id: i64) -> InputNode {
+    return InputNode { key: ControlKey { surface: 1, page: 2, object: id, generation: 3, name: 4 },
+        space: true, enter: true }
+}
+
+fn hit(s: *InputState, nodes: []const InputNode, kind: i64, k: ControlKey) -> InputIntent {
+    return dispatch_input(s, nodes, InputEvent { kind: kind, target: k })
+}
+
+fn key(s: *InputState, nodes: []const InputNode, kind: i64, sym: u32, repeat: bool) -> i64 {
+    return dispatch_input(s, nodes, InputEvent { kind: kind, sym: sym, repeat: repeat }).kind
+}
+
+fn pointer_sequence() {
+    var s: InputState
+    var rows = [command(1), command(2)]
+    rows[0].selected = true
+    rows[1].checked = true
+    let a = rows[0].key
+    let b = rows[1].key
+    hit(&s, rows[..], InputKind.Down, a)
+    hit(&s, rows[..], InputKind.Move, b)
+    let x = describe_input(&s, rows[..], a)
+    let y = describe_input(&s, rows[..], b)
+    test_expect(x.focused && x.selected && !x.checked && !x.pressed && !x.hovered, "drag out")
+    test_expect(y.hovered && y.checked && !y.selected && !y.pressed && !y.focused, "other row")
+    let sorted = [rows[1], rows[0]]
+    hit(&s, sorted[..], InputKind.Move, a)
+    test_expect(describe_input(&s, sorted[..], a).pressed, "re-entry after reorder")
+    let result = hit(&s, sorted[..], InputKind.Up, a)
+    test_expect(result.handled && current_input(&s, sorted[..], result) && same_key(result.target, a),
+        "release resolves original row")
+    test_expect(!valid_key(s.capture) && same_key(s.focus, a), "released, focus preserved")
+    test_expect(hit(&s, rows[..], InputKind.Up, a).kind == IntentKind.None, "no double release")
+    hit(&s, rows[..], InputKind.Down, a)
+    test_expect(hit(&s, rows[..], InputKind.Up, ControlKey {}).kind == IntentKind.None &&
+        !valid_key(s.capture), "outside cancels")
+    hit(&s, rows[..], InputKind.Down, a)
+    hit(&s, rows[..], InputKind.Move, ControlKey {})
+    test_expect(hit(&s, rows[1..], InputKind.Up, b).kind == IntentKind.None &&
+        !valid_key(s.focus) && !valid_key(s.capture), "I01 removed selected row")
+    hit(&s, rows[1..], InputKind.Down, a)
+    test_expect(!valid_key(s.capture), "missing down")
+    for i in 0..6 {
+        rows[0].key = a
+        hit(&s, rows[..], InputKind.Down, a)
+        if i == 0 { rows[0].key.generation += 1 }
+        if i == 1 { rows[0].key.page += 1 }
+        if i == 2 { rows[0].key.surface += 1 }
+        if i == 3 { rows[0].key.name += 1 }
+        if i == 4 { rows[0].key.part += 1 }
+        if i == 5 { rows[0].key.object += 10 }
+        test_expect(hit(&s, rows[..], InputKind.Up, rows[0].key).kind == IntentKind.None &&
+            !valid_key(s.capture) && !valid_key(s.focus), "replacement rejects release")
+        test_expect(!current_input(&s, rows[..], result) && !focus_input(&s, rows[..], a) &&
+            hit(&s, rows[..], InputKind.Invoke, a).kind == IntentKind.None, "stale action and focus")
+    }
+}
+
+fn validity() {
+    var s: InputState
+    var rows = [command(1), command(1)]
+    let a = rows[0].key
+    hit(&s, rows[..], InputKind.Down, a)
+    test_expect(!valid_key(s.capture), "ambiguous identity")
+    let nodes = rows[..1]
+    for i in 0..2 {
+        hit(&s, nodes, InputKind.Down, a)
+        rows[0].disabled = i == 0
+        rows[0].hidden = i == 1
+        reconcile_input(&s, nodes)
+        let info = describe_input(&s, nodes, a)
+        test_expect(!info.actionable && !info.pressed && !valid_key(s.focus) && !valid_key(s.hover) &&
+            !valid_key(s.capture), "model change clears state")
+        hit(&s, nodes, InputKind.Down, a)
+        test_expect(!valid_key(s.capture) && hit(&s, nodes, InputKind.Invoke, a).kind == IntentKind.None,
+            "disabled or hidden input")
+        rows[0] = command(1)
+        test_expect(hit(&s, nodes, InputKind.Up, a).kind == IntentKind.None, "no revival")
+    }
+    test_expect(hit(&s, nodes, InputKind.Invoke, a).kind == IntentKind.Invoke, "direct action")
+    hit(&s, nodes, InputKind.Down, a)
+    hit(&s, nodes, InputKind.Blur, ControlKey {})
+    test_expect(!valid_key(s.capture) && !valid_key(s.focus) && !valid_key(s.hover) &&
+        hit(&s, nodes, InputKind.Up, a).kind == IntentKind.None, "focus loss")
+    test_expect(!traverse_input(&s, rows[..0], true), "empty traversal")
+}
+
+fn keyboard_sequence() {
+    var s: InputState
+    var rows = [command(1), command(2)]
+    let nodes = rows[..]
+    let a = rows[0].key
+    let b = rows[1].key
+    let down = InputKind.KeyDown
+    let up = InputKind.KeyUp
+    let none = IntentKind.None
+    focus_input(&s, nodes, a)
+    test_expect(key(&s, nodes, down, 0x20, false) == none &&
+        describe_input(&s, nodes, a).pressed, "Space arms")
+    hit(&s, nodes, InputKind.Down, b)
+    test_expect(hit(&s, nodes, InputKind.Up, b).kind == none && same_key(s.focus, a), "keyboard owns")
+    test_expect(key(&s, nodes, down, 0x20, true) == none && key(&s, nodes, up, 0xff0d, false) == none &&
+        key(&s, nodes, up, 0x20, false) == IntentKind.Invoke, "matching release only")
+    rows[0].repeat = true
+    key(&s, nodes, down, 0xff8d, false)
+    test_expect(key(&s, nodes, up, 0xff8d, true) == none &&
+        key(&s, nodes, down, 0xff8d, true) == IntentKind.Invoke &&
+        key(&s, nodes, down, 0xff8d, true) == IntentKind.Invoke &&
+        key(&s, nodes, up, 0xff8d, false) == none, "explicit repeat without trailing invoke")
+    key(&s, nodes, down, 0xff0d, false)
+    focus_input(&s, nodes, b)
+    test_expect(key(&s, nodes, down, 0xff0d, true) == none &&
+        key(&s, nodes, up, 0xff0d, false) == none, "repeat cannot acquire new focus")
+    hit(&s, nodes, InputKind.Down, a)
+    key(&s, nodes, down, 0x20, false)
+    test_expect(key(&s, nodes, up, 0x20, false) == none && same_key(s.capture, a) &&
+        hit(&s, nodes, InputKind.Invoke, b).kind == none, "pointer owns")
+    test_expect(key(&s, nodes, down, 0xff1b, false) == none &&
+        hit(&s, nodes, InputKind.Up, a).kind == none, "Escape cancels drag first")
+    key(&s, nodes, down, 0x20, false)
+    key(&s, nodes, down, 0xff1b, false)
+    test_expect(key(&s, nodes, up, 0x20, false) == none &&
+        key(&s, nodes, down, 0xff1b, false) == IntentKind.Cancel, "Escape cancels key then scope")
+    key(&s, nodes, down, 0xff0d, false)
+    rows[0].key.generation += 1
+    test_expect(key(&s, nodes, up, 0xff0d, false) == none && !valid_key(s.focus), "stale keyboard")
+    rows[1].space = false
+    focus_input(&s, nodes, b)
+    test_expect(!dispatch_input(&s, nodes, InputEvent { kind: down, sym: 0x20 }).handled, "field owns Space")
+}
+
+fn scopes() {
+    var s: InputState
+    var rows = [command(1), command(2), command(3), command(4), command(5), command(6), command(7)]
+    let nodes = rows[..]
+    rows[1].disabled = true
+    rows[2].hidden = true
+    rows[3].skip_tab = true
+    rows[5].scope = 11
+    rows[6].scope = 12
+    let a = rows[0].key
+    let b = rows[4].key
+    let child = rows[5].key
+    key(&s, nodes, InputKind.KeyDown, 0xfe20, false)
+    test_expect(same_key(s.focus, b), "backwards from empty")
+    key(&s, nodes, InputKind.KeyDown, 0xff09, false)
+    test_expect(same_key(s.focus, a) && traverse_input(&s, nodes, false) && same_key(s.focus, b),
+        "wrap and skip")
+    hit(&s, nodes, InputKind.Down, b)
+    test_expect(push_scope(&s, nodes, 11) && !valid_key(s.capture) && !valid_key(s.focus), "open child")
+    test_expect(!focus_input(&s, nodes, a) && hit(&s, nodes, InputKind.Invoke, b).kind == IntentKind.None &&
+        traverse_input(&s, nodes, false) && same_key(s.focus, child), "child confines input")
+    test_expect(push_scope(&s, nodes, 12) && !push_scope(&s, nodes, 11) &&
+        !pop_scope(&s, nodes, 11), "nested order")
+    test_expect(pop_scope(&s, nodes, 12) && same_key(s.focus, child), "restore child")
+    rows[4].key.generation += 1
+    test_expect(pop_scope(&s, nodes, 11) && !valid_key(s.focus), "stale restore")
+    focus_input(&s, nodes, a)
+    for i in 0..SCOPE_LIMIT { test_expect(push_scope(&s, nodes, i+1), "scope capacity") }
+    test_expect(!push_scope(&s, nodes, 100), "scope overflow")
+    hit(&s, nodes, InputKind.Blur, ControlKey {})
+    for i in 0..SCOPE_LIMIT rev { test_expect(pop_scope(&s, nodes, i+1), "unwind") }
+    test_expect(!valid_key(s.focus) && !pop_scope(&s, nodes, 0), "blur invalidates history")
+}
+
+fn capacity() {
+    var s: InputState
+    var rows: [INPUT_LIMIT+1]InputNode
+    let a = command(1)
+    rows[INPUT_LIMIT-1] = a
+    test_expect(focus_input(&s, rows[..INPUT_LIMIT], a.key), "last supported row")
+    hit(&s, rows[..INPUT_LIMIT], InputKind.Down, a.key)
+    test_expect(hit(&s, rows[..], InputKind.Up, a.key).kind == IntentKind.None &&
+        !valid_key(s.capture) && !valid_key(s.focus), "oversized model fails closed")
+}
+
+fn main() -> i64 {
+    capacity()
+    pointer_sequence()
+    validity()
+    keyboard_sequence()
+    scopes()
+    return test_finish()
+}

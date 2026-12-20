@@ -1,0 +1,216 @@
+// Instance tokens and interned names are assigned by the owner. Zero is no hit.
+struct ControlKey {
+    surface: i64, page: i64, object: i64, generation: i64, name: i64, part: i64,
+}
+
+fn valid_key(k: ControlKey) -> bool {
+    return k.surface > 0 && k.page > 0 && k.object > 0 && k.generation > 0 &&
+        k.name > 0 && k.part >= 0
+}
+
+fn same_key(a: ControlKey, b: ControlKey) -> bool {
+    return a.surface == b.surface && a.page == b.page && a.object == b.object &&
+        a.generation == b.generation && a.name == b.name && a.part == b.part
+}
+
+// Caller supplies the current immutable model in traversal order.
+struct InputNode {
+    key: ControlKey, scope: i64,
+    disabled: bool, hidden: bool, skip_tab: bool,
+    selected: bool, checked: bool,
+    space: bool, enter: bool, repeat: bool,
+}
+
+const INPUT_LIMIT = 4096
+const SCOPE_LIMIT = 8
+struct FocusReturn { scope: i64, key: ControlKey }
+struct InputState {
+    scope: i64, depth: i64, parents: [SCOPE_LIMIT]FocusReturn,
+    focus: ControlKey, hover: ControlKey, capture: ControlKey,
+    held: u32, repeated: bool,
+}
+
+enum InputKind { Move, Down, Up, KeyDown, KeyUp, Blur, Invoke }
+struct InputEvent {
+    kind: i64, target: ControlKey, sym: u32, repeat: bool, backwards: bool,
+}
+enum IntentKind { None, Invoke, Cancel }
+struct InputIntent { handled: bool, kind: i64, target: ControlKey, scope: i64 }
+
+struct InputSemantics {
+    visible: bool, enabled: bool, actionable: bool,
+    focused: bool, hovered: bool, pressed: bool, selected: bool, checked: bool,
+}
+
+// Resolve once per lookup. Ambiguous identities fail closed even if one is hidden.
+fn input_index(nodes: []const InputNode, key: ControlKey) -> i64 {
+    if !valid_key(key) || nodes.len > INPUT_LIMIT { return -1 }
+    var found = -1
+    for i, &node in nodes {
+        if same_key(node.key, key) {
+            if found >= 0 { return -1 }
+            found = i
+        }
+    }
+    return found
+}
+
+fn input_target(s: *const InputState, nodes: []const InputNode, key: ControlKey) -> i64 {
+    let i = input_index(nodes, key)
+    if i < 0 || nodes[i].scope != s.scope || nodes[i].disabled || nodes[i].hidden { return -1 }
+    return i
+}
+
+fn describe_input(s: *const InputState, nodes: []const InputNode, key: ControlKey) -> InputSemantics {
+    let i = input_index(nodes, key)
+    if i < 0 { return InputSemantics {} }
+    let n = nodes[i]
+    let active = !n.hidden && !n.disabled && n.scope == s.scope
+    let hover = active && same_key(s.hover, key)
+    let focus = active && same_key(s.focus, key)
+    return InputSemantics { visible: !n.hidden, enabled: !n.disabled, actionable: active,
+        selected: n.selected, checked: n.checked, focused: focus, hovered: hover,
+        pressed: active && same_key(s.capture, key) && ((s.held == 0 && hover) ||
+            (s.held != 0 && focus && accepts_key(n, s.held))) }
+}
+
+fn accepts_key(n: InputNode, sym: u32) -> bool {
+    return (n.space && sym == 0x20) || (n.enter && (sym == 0xff0d || sym == 0xff8d))
+}
+
+fn cancel_input(s: *InputState) {
+    s.capture = ControlKey {}
+    s.held = 0
+    s.repeated = false
+}
+
+// Call on every model publication, including intermediate removal or disable.
+fn reconcile_input(s: *InputState, nodes: []const InputNode) {
+    if input_target(s, nodes, s.focus) < 0 { s.focus = ControlKey {} }
+    if input_target(s, nodes, s.hover) < 0 { s.hover = ControlKey {} }
+    let i = input_target(s, nodes, s.capture)
+    if i < 0 || (s.held != 0 && (!same_key(s.capture, s.focus) || !accepts_key(nodes[i], s.held))) {
+        cancel_input(s)
+    }
+}
+
+fn focus_input(s: *InputState, nodes: []const InputNode, key: ControlKey) -> bool {
+    reconcile_input(s, nodes)
+    if input_target(s, nodes, key) < 0 { return false }
+    if !same_key(key, s.focus) { cancel_input(s); s.focus = key }
+    return true
+}
+
+fn traverse_input(s: *InputState, nodes: []const InputNode, backwards: bool) -> bool {
+    reconcile_input(s, nodes)
+    if nodes.len > INPUT_LIMIT { return false }
+    var i = input_target(s, nodes, s.focus)
+    if i < 0 && backwards { i = 0 }
+    for step in 0..nodes.len {
+        if backwards { i = (i + nodes.len - 1) % nodes.len }
+        else { i = (i + 1) % nodes.len }
+        let n = nodes[i]
+        if n.scope == s.scope && !n.skip_tab && !n.hidden && !n.disabled {
+            return focus_input(s, nodes, n.key)
+        }
+    }
+    return false
+}
+
+fn push_scope(s: *InputState, nodes: []const InputNode, scope: i64) -> bool {
+    if scope <= 0 || scope == s.scope || s.depth >= SCOPE_LIMIT { return false }
+    for i in 0..s.depth {
+        if s.parents[i].scope == scope { return false }
+    }
+    reconcile_input(s, nodes)
+    s.parents[s.depth] = FocusReturn { scope: s.scope, key: s.focus }
+    s.depth += 1
+    s.scope = scope
+    cancel_input(s)
+    s.hover = ControlKey {}
+    s.focus = ControlKey {}
+    return true
+}
+
+fn pop_scope(s: *InputState, nodes: []const InputNode, scope: i64) -> bool {
+    if s.depth == 0 || scope != s.scope { return false }
+    s.depth -= 1
+    let parent = s.parents[s.depth]
+    s.scope = parent.scope
+    s.focus = parent.key
+    s.hover = ControlKey {}
+    cancel_input(s)
+    reconcile_input(s, nodes)
+    return true
+}
+
+fn invoke_input(s: *const InputState, key: ControlKey) -> InputIntent {
+    return InputIntent { handled: true, kind: IntentKind.Invoke, target: key, scope: s.scope }
+}
+
+// Recheck a queued intent before reduction. Scope tokens must be fresh on reopen.
+fn current_input(s: *const InputState, nodes: []const InputNode, intent: InputIntent) -> bool {
+    return intent.kind == IntentKind.Invoke && intent.scope == s.scope &&
+        input_target(s, nodes, intent.target) >= 0
+}
+
+fn dispatch_input(s: *InputState, nodes: []const InputNode, event: InputEvent) -> InputIntent {
+    reconcile_input(s, nodes)
+    let used = InputIntent { handled: true }
+    let busy = valid_key(s.capture)
+    if event.kind == InputKind.Blur {
+        cancel_input(s)
+        s.hover = ControlKey {}
+        s.focus = ControlKey {}
+        for i in 0..s.depth { s.parents[i].key = ControlKey {} }
+        return used
+    }
+    if event.kind == InputKind.Invoke {
+        if busy || input_target(s, nodes, event.target) < 0 { return used }
+        return invoke_input(s, event.target)
+    }
+    if event.kind == InputKind.Move || event.kind == InputKind.Down || event.kind == InputKind.Up {
+        s.hover = ControlKey {}
+        if input_target(s, nodes, event.target) >= 0 { s.hover = event.target }
+        if event.kind == InputKind.Down && !busy && valid_key(s.hover) {
+            s.focus = s.hover
+            s.capture = s.hover
+        }
+        if event.kind == InputKind.Up && busy && s.held == 0 {
+            let inside = same_key(s.capture, s.hover)
+            cancel_input(s)
+            if inside { return invoke_input(s, s.hover) }
+        }
+        return used
+    }
+    let down = event.kind == InputKind.KeyDown
+    if !down && event.kind != InputKind.KeyUp { return InputIntent {} }
+    if event.sym == 0xff1b {
+        if !down || event.repeat { return used }
+        if busy { cancel_input(s); return used }
+        return InputIntent { handled: true, kind: IntentKind.Cancel, scope: s.scope }
+    }
+    if busy {
+        if s.held == 0 || event.sym != s.held { return used }
+        if event.repeat {
+            let i = input_target(s, nodes, s.capture)
+            if down && i >= 0 && nodes[i].repeat {
+                s.repeated = true
+                return invoke_input(s, s.capture)
+            }
+        } else if !down {
+            let fire = !s.repeated
+            cancel_input(s)
+            if fire { return invoke_input(s, s.focus) }
+        }
+        return used
+    }
+    if event.sym == 0xff09 || event.sym == 0xfe20 {
+        if down { traverse_input(s, nodes, event.backwards || event.sym == 0xfe20) }
+        return used
+    }
+    let i = input_target(s, nodes, s.focus)
+    if i < 0 || !accepts_key(nodes[i], event.sym) { return InputIntent {} }
+    if down && !event.repeat { s.capture = s.focus; s.held = event.sym }
+    return used
+}
