@@ -35,11 +35,14 @@ fn key(d: *void,code: u32) {
 const CHANGE = "object:text-changed"
 const CARET = "object:text-caret-moved"
 const SELECT = "object:text-selection-changed"
-struct Events { entry: *void, focus: i64, changes: i64 }
+const ANNOUNCE = "object:announcement"
+struct Events { entry: *void, focus: i64, changes: i64, descriptions: i64, announcements: i64 }
 fn observe(ev: *Event,data: *void) {
     defer g_boxed_free(atspi_event_get_type(),ev)
     let s = data as *Events
     if ev.source != s.entry { return }
+    if str_equal(ev.kind,DESCRIPTION) { s.descriptions += 1 }
+    if str_equal(ev.kind,ANNOUNCE) { s.announcements += 1 }
     if str_equal(ev.kind,FOCUS) { s.focus += 1 }
     if str_equal(ev.kind,"object:text-changed:insert") { s.changes += 1 }
 }
@@ -49,6 +52,84 @@ fn reads(t: *void,a: i32,b: i32,want: *const u8) -> bool {
     defer g_free(s)
     return str_equal(s,want)
 }
+extern "libatspi.so.0" fn atspi_accessible_get_description(o: *void,e: *void) -> *u8
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XQueryTree(d: *void,w: u64,root: *u64,parent: *u64,children: **u64,n: *u32) -> i32
+extern "libX11.so.6" fn XFree(data: *void) -> i32
+extern "libX11.so.6" fn XGetGeometry(d: *void,w: u64,root: *u64,x: *i32,y: *i32,
+    width: *u32,height: *u32,border: *u32,depth: *u32) -> i32
+fn native_bounds(d: *void,m: *Rect) -> bool {
+    var root: u64
+    var parent: u64
+    var children: *u64
+    var n: u32
+    if XQueryTree(d,XDefaultRootWindow(d),&root,&parent,&children,&n) == 0 || children == null { return false }
+    defer XFree(children)
+    for i in 0..n as i64 {
+        var x: i32
+        var y: i32
+        var width: u32
+        var height: u32
+        var border: u32
+        var depth: u32
+        if XGetGeometry(d,children[i],&root,&x,&y,&width,&height,&border,&depth) != 0 &&
+            x == m.x && y == m.y && width as i32 == m.width && height as i32 == m.height { return true }
+    }
+    return false
+}
+
+fn inspect_menu(d: *void,o: *void,t: *void) -> i64 {
+    let start = checkpoint()
+    key(d,135)
+    let menu = atspi_accessible_get_child_at_index(o,1,null)
+    if menu == null { return 51 }
+    defer g_object_unref(menu)
+    if !named(menu,"Edit") || !under(menu,o,1) || atspi_accessible_get_role(menu,null) != 33 ||
+        atspi_accessible_get_child_count(menu,null) != 7 || state(o,12) { return 52 }
+    let cut = atspi_accessible_get_child_at_index(menu,2,null)
+    let select = atspi_accessible_get_child_at_index(menu,5,null)
+    if cut == null || select == null { return 53 }
+    defer g_object_unref(cut)
+    defer g_object_unref(select)
+    let why = atspi_accessible_get_description(cut,null)
+    if why == null { return 54 }
+    defer g_free(why)
+    if !named(cut,"Cut") || state(cut,8) || !str_equal(why,"No selection") ||
+        !named(select,"Select all") || atspi_accessible_get_role(select,null) != 35 { return 55 }
+    let disabled = atspi_accessible_get_action_iface(cut)
+    if disabled != null {
+        defer g_object_unref(disabled)
+        if atspi_action_do_action(disabled,0,null) != 0 { return 56 }
+    }
+    let mc = atspi_accessible_get_component_iface(menu)
+    let sc = atspi_accessible_get_component_iface(select)
+    let act = atspi_accessible_get_action_iface(select)
+    if mc == null || sc == null || act == null { return 57 }
+    defer g_object_unref(mc)
+    defer g_object_unref(sc)
+    defer g_object_unref(act)
+    let m = atspi_component_get_extents(mc,0,null)
+    let row = atspi_component_get_extents(sc,0,null)
+    if m == null || row == null { return 58 }
+    defer g_free(m)
+    defer g_free(row)
+    if !native_bounds(d,m) || m.y < 36 || row.x < m.x || row.y <= m.y || row.width <= 0 || row.height <= 0 ||
+        row.x+row.width > m.x+m.width || row.y+row.height > m.y+m.height { return 59 }
+    if env_has("ENTRY_READER") && (!spoken(start,"Edit menu") || !spoken(start,"Undo")) { return 66 }
+    let next = checkpoint()
+    if atspi_component_grab_focus(sc,null) == 0 || !state(select,12) || !state(select,23) { return 60 }
+    if env_has("ENTRY_READER") && !spoken(next,"Select all") { return 61 }
+    let back = checkpoint()
+    if atspi_action_do_action(act,0,null) == 0 || atspi_action_do_action(act,0,null) != 0 ||
+        !state(o,12) || atspi_accessible_get_child_count(o,null) != 1 { return 62 }
+    let range = atspi_text_get_selection(t,0,null)
+    if range == null { return 63 }
+    defer g_free(range)
+    if range.start != 0 || range.last != 3 { return 64 }
+    if env_has("ENTRY_READER") && !spoken(back,"Search files entry é東京 selected") { return 65 }
+    return 0
+}
+
 fn inspect(f: *void,s: *Events) -> i64 {
     let d = XOpenDisplay(null)
     if d == null { return 10 }
@@ -85,12 +166,19 @@ fn inspect(f: *void,s: *Events) -> i64 {
         key(d,36)
         if !spoken(before,"Wia") || s.focus != 1 { return 19 }
     }
+    io_eprintln("EditableText invalid edit expects one description and no announcement")
+    let edit = checkpoint()
+    let descriptions = s.descriptions
+    let announcements = s.announcements
     if atspi_editable_text_set_text_contents(w,"!",null) == 0 { return 24 }
     tick()
-    if !state(o,36) { return 25 }
+    if !state(o,36) || !feedback(edit) || s.descriptions != descriptions+1 ||
+        s.announcements != announcements || s.focus != 1 { return 25 }
+    io_eprintln("XTEST Enter expects one announcement and no new description")
     let invalid = checkpoint()
     key(d,36)
-    if env_has("ENTRY_READER") && !spoken(invalid,"Invalid search") { return 26 }
+    if !feedback(invalid) || s.descriptions != descriptions+1 || s.announcements != announcements+1 ||
+        !state(o,36) { return 26 }
     if s.focus != 1 || !reads(t,0,-1,"!") { return 27 }
     if atspi_editable_text_set_text_contents(w,"bad\n",null) != 0 ||
         atspi_editable_text_set_text_contents(w,"東京é",null) == 0 ||
@@ -102,6 +190,9 @@ fn inspect(f: *void,s: *Events) -> i64 {
         atspi_editable_text_copy_text(w,0,2,null) == 0 || atspi_editable_text_paste_text(w,3,null) == 0 ||
         !reads(t,0,-1,"東京é東京") || atspi_editable_text_cut_text(w,0,2,null) == 0 ||
         !reads(t,0,-1,"é東京") { return 22 }
+    if state(o,36) { return 31 }
+    let menu = inspect_menu(d,o,t)
+    if menu != 0 { return menu }
     let clear = atspi_accessible_get_child_at_index(o,0,null)
     if clear == null || !named(clear,"Clear") { return 28 }
     defer g_object_unref(clear)
@@ -125,7 +216,7 @@ fn main() -> i64 {
     let listener = atspi_event_listener_new(observe,&s,null)
     if listener == null { return 3 }
     defer g_object_unref(listener)
-    let names = [CHANGE,CARET,SELECT,FOCUS,DESCRIPTION,VALUE]
+    let names = [CHANGE,CARET,SELECT,FOCUS,DESCRIPTION,VALUE,ANNOUNCE]
     for name in names { if atspi_event_listener_register(listener,name,null) == 0 { return 4 } }
     defer { for name in names { atspi_event_listener_deregister(listener,name,null) } }
     var reader: *Process
@@ -190,4 +281,18 @@ fn spoken(before: i64, expected: *const u8) -> bool {
         }
     }
     return false
+}
+
+fn feedback(before: i64) -> bool {
+    if env_has("ENTRY_READER") && !spoken(before,"Invalid search") { return false }
+    for i in 0..50 { tick() }
+    if !env_has("ENTRY_READER") { return true }
+    var data: *u8
+    var size: i64
+    if g_file_get_contents("/output/orca.log",&data,&size,null) == 0 { return false }
+    defer g_free(data)
+    let phrase = " - SPEECH OUTPUT: 'Invalid search'"
+    if size <= before { return false }
+    let p = strstr(data+before,phrase)
+    return p != null && strstr(p+1,phrase) == null
 }

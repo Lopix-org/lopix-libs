@@ -19,8 +19,9 @@ editor editor-reader: $(BUILD)/tests/editor/panel $(BUILD)/tests/editor/observer
 		--ro-bind "$(abspath $(BUILD))/tests/editor" /suite/tests/access \
 		/usr/bin/dbus-run-session -- /suite/tests/private
 
-.PHONY: editor-offline
-editor-offline: $(BUILD)/tests/editor/panel $(BUILD)/tests/private $(BUILD)/tests/contracts/live
+.PHONY: editor-offline editor-owner
+editor-owner: ISOLATE += --setenv EDITOR_OWNER 1
+editor-offline editor-owner: $(BUILD)/tests/editor/panel $(BUILD)/tests/private $(BUILD)/tests/contracts/live
 	mkdir -p $(BUILD)/editor
 	$(ISOLATE) --chdir /tmp/home --setenv LANG C.UTF-8 --setenv PATH /usr/bin --setenv NO_ACCESS 1 \
 		--ro-bind "$(abspath $(SERVER))" /server --bind "$(abspath $(BUILD))/editor" /output \

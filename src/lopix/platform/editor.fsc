@@ -25,8 +25,13 @@ import lopix.x11.events as ev
 struct Editor {
     stream: fi.Stream, transfer: field.Transfer, job: ax.Job,
     stack: PopupStack, grabs: ActiveGrabs, views: [1]MenuView,
-    popup: u32, saved: field.Snapshot,
+    popup: u32, saved: field.Snapshot, surface: i64, lifetime: i64, window: u32, published: ControlKey,
 }
+
+// Turn-local borrows only. The host owns ancestor changes and other families.
+struct Owner { stack: *PopupStack, grabs: *ActiveGrabs }
+
+fn standalone(a: *Editor) -> Owner { return Owner { stack:&a.stack,grabs:&a.grabs } }
 
 fn site(a: *Editor, window: u32, t: field.Target) -> fi.Site {
     return fi.Site { window:window, target:t, transfer:&a.transfer }
@@ -85,25 +90,53 @@ fn clipboard(a: *Editor, s: fi.Site, phase: tx.ClipboardPhase,
     return ax.poll(exchange,&a.job,s.target,r,out)
 }
 
-fn apply(a: *Editor, change: PopupChange) -> bool {
+fn unmap(a: *Editor) {
+    if a.popup != 0 { x.destroy(a.stream.exchange.display,a.popup); a.popup = 0 }
+}
+
+fn apply_owned(a: *Editor, o: Owner, change: PopupChange) -> bool {
     let d = a.stream.exchange.display
-    if change.count > 0 && a.popup != 0 { x.destroy(d,a.popup); a.popup = 0 }
-    if change.release { return release_grabs(d,&a.grabs) }
-    if change.release_keyboard { return release_keyboard(d,&a.grabs) }
+    for i in 0..change.count {
+        if change.closed[i] == a.views[0].request.token { unmap(a) }
+    }
+    if change.release { return release_grabs(d,o.grabs) }
+    if change.release_keyboard { return release_keyboard(d,o.grabs) }
     return true
 }
 
-fn dismiss(a: *Editor, t: field.Target) -> bool {
-    return apply(a,close_popup(&a.stack,t.input,t.nodes,a.stack.family))
+fn owns(a: *const Editor, o: Owner) -> bool {
+    let p = o.stack
+    return a.popup != 0 && p.generation == a.lifetime && p.owner == a.surface &&
+        p.family == a.views[0].request.token && p.count > 0 && p.entries[p.count-1].request.token == p.family
 }
 
-fn retire(a: *Editor, s: fi.Site) {
-    dismiss(a,s.target)
-    release_grabs(a.stream.exchange.display,&a.grabs)
-    a.stack = PopupStack {}
+fn dismiss_owned(a: *Editor, o: Owner, t: field.Target) -> bool {
+    if !owns(a,o) {
+        // The host must close any overlying surface before retiring this leaf.
+        if a.popup != 0 && o.stack.owner == a.surface && o.stack.generation == a.lifetime &&
+            o.stack.family == a.views[0].request.token { return false }
+        unmap(a)
+        return true
+    }
+    return apply_owned(a,o,close_popup(o.stack,t.input,t.nodes,a.views[0].request.token))
+}
+
+fn apply(a: *Editor, change: PopupChange) -> bool { return apply_owned(a,standalone(a),change) }
+
+fn dismiss(a: *Editor, t: field.Target) -> bool { return dismiss_owned(a,standalone(a),t) }
+
+fn retire_owned(a: *Editor, o: Owner, s: fi.Site) -> bool {
+    if !dismiss_owned(a,o,s.target) { return false }
     ax.cancel(a.stream.exchange,&a.job)
     field.retire(a.stream.exchange,&a.transfer)
     fi.blur(&a.stream,s)
+    return true
+}
+
+fn retire(a: *Editor, s: fi.Site) {
+    retire_owned(a,standalone(a),s)
+    release_grabs(a.stream.exchange.display,&a.grabs)
+    a.stack = PopupStack {}
 }
 
 // Append the menu nodes to the owner's arena before each subsequent event.
@@ -126,9 +159,20 @@ fn paint(a: *Editor, theme: *const Theme, input: *const InputState) -> bool {
 // measure.anchor is the context result translated to root pixels.
 fn open(a: *Editor, s: fi.Site, c: *const canvas.Canvas, theme: *const Theme, labels: *const EditLabels,
         measure: PopupMeasure, token: i64, keyboard: bool, arena: []InputNode) -> bool {
+    if a.popup != 0 || a.stack.draining { return false }
+    a.stack.owner = s.target.frame.spec.key.surface
+    a.stack.generation = s.target.generation
+    return open_owned(a,standalone(a),s,c,theme,labels,measure,token,keyboard,arena)
+}
+
+fn open_owned(a: *Editor, o: Owner, s: fi.Site, c: *const canvas.Canvas, theme: *const Theme,
+              labels: *const EditLabels, measure: PopupMeasure, token: i64, keyboard: bool,
+              arena: []InputNode) -> bool {
     let t = s.target
     let f = t.frame
-    if a.popup != 0 || a.stack.draining || !fi.active(&a.stream,s) || t.state.edit.composing ||
+    let p = o.stack
+    if a.popup != 0 || p.draining || p.family != 0 || token == f.spec.key.surface ||
+        !fi.active(&a.stream,s) || t.state.edit.composing ||
         !menu_text(labels.no_history) || !menu_text(labels.no_selection) ||
         !menu_text(labels.no_text) || !menu_text(labels.no_clipboard) { return false }
     let exchange = a.stream.exchange
@@ -139,66 +183,170 @@ fn open(a: *Editor, s: fi.Site, c: *const canvas.Canvas, theme: *const Theme, la
     let req = PopupRequest { token:token, anchor:f.spec.key, measure:measure }
     if !arrange_menu(c,theme,f.view.percent,f.spec.compact,req,items[..],keyboard,v) ||
         arena.len < t.nodes.len+v.node_count { return false }
-    for i, node in t.nodes { arena[i] = node }
+    for i in 0..v.node_count {
+        if input_index(t.nodes,v.nodes[i].key) >= 0 { return false }
+    }
+    if &arena[0] != &t.nodes[0] {
+        for i, node in t.nodes { arena[i] = node }
+    }
     for i in 0..v.node_count { arena[t.nodes.len+i] = v.nodes[i] }
     let nodes = arena[..t.nodes.len+v.node_count]
     a.saved = field.snapshot(t)
-    a.stack.owner = f.spec.key.surface
-    a.stack.generation = t.generation
-    if !open_popup(&a.stack,t.input,nodes,t.generation,v.request).opened { return false }
+    a.surface = p.owner
+    a.lifetime = p.generation
+    a.window = s.window
+    if !open_popup(p,t.input,nodes,p.generation,v.request).opened { return false }
     let b = v.bounds
     a.popup = x.window(d,d.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,
         theme.base,ev.KEYBOARD|ev.POINTER,true)
     let ok = a.popup != 0 && x.map_window(d,a.popup) && paint(a,theme,t.input) &&
-        acquire_grabs(d,&a.grabs,s.window,0)
-    apply(a,popup_acquired(&a.stack,t.input,nodes,token,ok))
+        acquire_grabs(d,o.grabs,s.window,0)
+    apply_owned(a,o,popup_acquired(p,t.input,nodes,token,ok))
     if ok { fi.blur(&a.stream,s); ax.reconcile(exchange,&a.job,t) }
     return ok
 }
 
 fn reconcile(a: *Editor, s: fi.Site, monitor: i64, topology: i64) {
+    reconcile_owned(a,standalone(a),s,monitor,topology)
+}
+
+fn live(a: *const Editor, o: Owner, s: fi.Site) -> bool {
+    let t = s.target
+    return owns(a,o) && s.window == a.window && t.generation == a.saved.generation &&
+        t.input.scope == o.stack.family && field.live_offer(t,&a.saved) &&
+        t.input.depth > 0 && same_key(t.input.parents[t.input.depth-1].key,a.saved.key) &&
+        input_target(t.input,t.nodes,t.input.focus) >= 0
+}
+
+fn reconcile_owned(a: *Editor, o: Owner, s: fi.Site, monitor: i64, topology: i64) {
     let t = s.target
     if a.popup != 0 {
-        apply(a,reconcile_popups(&a.stack,t.input,t.nodes,t.generation,monitor,topology))
-        if a.popup != 0 && !field.same_selection(t,&a.saved) { dismiss(a,t) }
-        if a.popup == 0 && field.focused(t) && same_key(a.saved.key,t.frame.spec.key) &&
-            t.generation == a.saved.generation { fi.bind(&a.stream,s) }
+        let m = a.views[0].request.measure
+        let restore = owns(a,o) && s.window == a.window && t.generation == a.saved.generation
+        if !live(a,o,s) || monitor != m.monitor || topology != m.topology {
+            dismiss_owned(a,o,t)
+            if restore && field.focused(t) && same_key(a.saved.key,t.frame.spec.key) { fi.bind(&a.stream,s) }
+        }
     }
     ax.reconcile(a.stream.exchange,&a.job,t)
     fi.reconcile(&a.stream,s)
 }
 
 fn route(a: *Editor, s: fi.Site, e: *const ev.Event, sym: u32, repeat: bool, now: i64) -> FieldResult {
+    return route_owned(a,standalone(a),s,e,sym,repeat,now)
+}
+
+fn route_owned(a: *Editor, o: Owner, s: fi.Site, e: *const ev.Event, sym: u32, repeat: bool, now: i64) -> FieldResult {
     let t = s.target
     let kinds = [InputKind.KeyDown,InputKind.KeyUp,InputKind.Down,InputKind.Up,InputKind.Move]
     var event = InputEvent { kind:InputKind.Blur }
     if e.kind != 10 { event = InputEvent { kind:kinds[e.kind-2],sym:sym,repeat:repeat } }
-    let r = dispatch_menu(&a.stack,t.input,t.nodes,a.views[..a.stack.count],event,
+    var n: i64
+    if owns(a,o) { n = 1 }
+    else if !draining(a,o,s) { return FieldResult {} }
+    if n == 1 && !live(a,o,s) {
+        dismiss_owned(a,o,t)
+        return FieldResult { handled:true }
+    }
+    let r = dispatch_menu(o.stack,t.input,t.nodes,a.views[..n],event,
         e.state as u32 & 13,e.root_x as i64,e.root_y as i64,e.detail,now)
-    let invoke = r.action == MenuAction.Invoke && current_menu(&a.views[0],t.input,t.nodes,r)
-    if !apply(a,r.change) || (invoke && !dismiss(a,t)) { return field.rejected() }
-    if (invoke || r.change.count > 0) && e.kind != 10 && field.unchanged(t,&a.saved) && fi.bind(&a.stream,s) {
+    return reduce_menu(a,o,s,r,e.kind == 10,e.time,now)
+}
+
+fn reduce_menu(a: *Editor, o: Owner, s: fi.Site, r: MenuResult, blur: bool, time: u32, now: i64) -> FieldResult {
+    let t = s.target
+    let invoke = live(a,o,s) && r.action == MenuAction.Invoke && current_menu(&a.views[0],t.input,t.nodes,r)
+    if !apply_owned(a,o,r.change) || (invoke && !dismiss_owned(a,o,t)) { return field.rejected() }
+    if (invoke || r.change.count > 0) && !blur && s.window == a.window && field.unchanged(t,&a.saved) && fi.bind(&a.stream,s) {
         if invoke {
-            return field.dispatch(a.stream.exchange,&a.transfer,t,edit_command(r.target.part-2),e.time,now)
+            return field.dispatch(a.stream.exchange,&a.transfer,t,edit_command(r.target.part-2),time,now)
         }
     }
     return FieldResult { handled:true }
 }
 
+// Synchronize after publishing the entry, and once more after dismissal.
+// Menu placements use root pixels. The bridge expects frame-relative pixels.
+fn publish_menu(a: *Editor, b: *at.Bridge, t: field.Target, name: *const u8) -> bool {
+    let v = &a.views[0]
+    var key = a.saved.key
+    key.surface = v.request.token
+    if valid_key(a.published) && (a.popup == 0 || !same_key(key,a.published)) {
+        if at.access_find_key(b,a.published) != null && !at.remove_key(b,a.published) { return false }
+        a.published = ControlKey {}
+    }
+    if a.popup == 0 { return true }
+    var box = v.bounds
+    box.x -= b.screen_x
+    box.y -= b.screen_y
+    if !at.publish_key(b,at.Publication { key:key,parent:a.saved.key,role:at.NativeRole.Menu,
+        name:name,device:box,state:InputSemantics { visible:true,enabled:true,
+        focused:same_key(t.input.focus,v.nodes[v.node_count-1].key) && v.node_count > v.count } }) { return false }
+    a.published = key
+    var initial: at.Publication
+    for i in 0..v.count {
+        let info = describe_menu(v,t.input,v.nodes[i].key,ControlKey {})
+        var r = info.bounds
+        r.x += box.x
+        r.y += box.y
+        var state = describe_input(t.input,t.nodes,info.key)
+        state.selected = state.focused
+        var item = at.Publication { key:info.key,parent:key,role:at.NativeRole.MenuItem,
+            name:info.item.name,shortcut:info.item.shortcut,reason:info.item.reason,device:r,state:state }
+        // Insertion alone does not signal focus. Publish the complete subtree first.
+        if state.focused && at.access_find_key(b,info.key) == null {
+            initial = item
+            item.state.focused = false
+            item.state.selected = false
+        }
+        if !at.publish_key(b,item) { return false }
+    }
+    return !valid_key(initial.key) || at.publish_key(b,initial)
+}
+
+fn menu_request(a: *Editor, o: Owner, s: fi.Site, key: ControlKey, request: at.Request, now: i64) -> bool {
+    let t = s.target
+    let v = &a.views[0]
+    if !live(a,o,s) || valid_key(t.input.capture) || v.drag.enabled ||
+        input_target(t.input,v.nodes[..v.count],key) < 0 || input_target(t.input,t.nodes,key) < 0 { return false }
+    if request == at.Request.Focus {
+        v.keyboard = true
+        return focus_input(t.input,t.nodes,key) && menu_reveal(v,key)
+    }
+    if request != at.Request.Activate { return false }
+    let intent = dispatch_input(t.input,t.nodes,InputEvent { kind:InputKind.Invoke,target:key })
+    let r = menu_result(v,t.input,t.nodes,intent)
+    if !current_menu(v,t.input,t.nodes,r) { return false }
+    let result = reduce_menu(a,o,s,r,false,0,now)
+    return result.handled && result.action != FieldAction.Rejected
+}
+
 // Forward every event once. FocusIn and IM callbacks belong to the owner.
 // Ignore NotifyGrab / NotifyUngrab as changes of real keyboard focus.
 fn dispatch(a: *Editor, s: fi.Site, e: *const ev.Event, reserved: bool, repeat: bool, now: i64) -> fi.Turn {
+    return dispatch_owned(a,standalone(a),s,e,reserved,repeat,now)
+}
+
+fn draining(a: *const Editor, o: Owner, s: fi.Site) -> bool {
+    let p = o.stack
+    return p.draining && p.last_token == a.views[0].request.token && p.owner == a.surface &&
+        p.generation == a.lifetime && s.window == a.window
+}
+
+fn dispatch_owned(a: *Editor, o: Owner, s: fi.Site, e: *const ev.Event, reserved: bool, repeat: bool, now: i64) -> fi.Turn {
     let t = s.target
     ax.event(a.stream.exchange,&a.job,e)
     let pointer = e.kind >= 4 && e.kind <= 6
-    let menu = a.popup != 0 || (pointer && a.stack.draining)
+    let stack = o.stack
+    let menu = owns(a,o) || (pointer && draining(a,o,s))
+    let blocked = reserved || stack.family != 0 || (pointer && stack.draining) || a.popup != 0
     var event = *e
     if e.kind == 10 && (e.state == 1 || e.state == 2) { event.window = 0 }
-    var turn = fi.dispatch(&a.stream,s,&event,reserved || menu,repeat,now)
+    var turn = fi.dispatch(&a.stream,s,&event,blocked,repeat,now)
     if event.window != s.window || e.synthetic { return turn }
     if menu && ((e.kind >= 2 && e.kind <= 6) || e.kind == 10) {
-        turn.result = route(a,s,e,turn.key.sym,repeat,now)
-    } else if pointer && !reserved {
+        turn.result = route_owned(a,o,s,e,turn.key.sym,repeat,now)
+    } else if pointer && !blocked {
         var p = FieldEvent { kind:FieldEventKind.Move,x:e.x as i64,y:e.y as i64,shift:(e.state & 1) != 0 }
         if e.kind == 4 && e.detail == 2 {
             turn.result = field.middle(a.stream.exchange,&a.transfer,t,p.x,p.y,e.time,now)

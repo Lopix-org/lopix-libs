@@ -8,6 +8,14 @@ import lopix.ui.layout
 import lopix.ui.state
 import lopix.ui.popup
 import lopix.ui.menu
+import lopix.ui.combo
+import lopix.ui.collection
+import lopix.x11.grabs
+extern "libX11.so.6" fn XGrabKeyboard(d: *void,w: u64,owner: i32,p: i32,k: i32,time: u64) -> i32
+extern "libX11.so.6" fn XUngrabKeyboard(d: *void,time: u64) -> i32
+extern "libX11.so.6" fn XGetInputFocus(d: *void,w: *u64,revert: *i32) -> i32
+extern "libX11.so.6" fn XGetGeometry(d: *void,w: u64,root: *u64,x: *i32,y: *i32,
+    width: *u32,height: *u32,border: *u32,depth: *u32) -> i32
 import lopix.draw.canvas as draw
 import lopix.draw.xcb as render
 import lopix.theme.index
@@ -52,7 +60,18 @@ var model: FieldState
 var input: InputState
 var frame: FieldFrame
 var spec: FieldSpec
-var nodes: [12]InputNode
+var shared: bool
+var stack: PopupStack
+var lease: ActiveGrabs
+var scope: i64 = 1
+fn owner() -> ed.Owner {
+    if shared { return ed.Owner { stack:&stack,grabs:&lease } }
+    return ed.standalone(&a)
+}
+fn identity(name: i64) -> ControlKey {
+    return ControlKey { surface:1,page:1,name:name,object:1,generation:1 }
+}
+var nodes: [16]InputNode
 var count: i64
 var serial: i64 = 10
 var canvas: draw.Canvas
@@ -78,16 +97,24 @@ fn refresh() -> bool {
     var width = 36000/scale
     if rtl { width = 178 }
     if !arrange_field(&canvas,&theme,v,draw.Box { x:16,y:12,w:width,h:48 },spec,&model,&frame) { return false }
-    let base = field_nodes(&frame,1)
+    let base = field_nodes(&frame,scope)
     nodes[0] = base[0]
     nodes[1] = base[1]
     count = 2
+    if shared {
+        nodes[2] = InputNode { key:identity(2),scope:1 }
+        nodes[3] = InputNode { key:identity(3),scope:2 }
+        count = 4
+    }
+    let base_count = count
     for node in ed.menu_nodes(&a) { nodes[count] = node; count += 1 }
-    ed.reconcile(&a,current(),1,1)
+    if shared { ed.reconcile_owned(&a,owner(),current(),1,1) }
+    else { ed.reconcile(&a,current(),1,1) }
+    if a.popup == 0 { count = base_count }
     draw.clear(&canvas,theme.face)
     paint_field(&canvas,&theme,&frame,&model,&input)
     if !render.present(&d,&canvas) || (a.popup != 0 && !ed.paint(&a,&theme,&input)) { return false }
-    return !online || ed.publish(&b,current().target,character,mutate)
+    return !online || (ed.publish(&b,current().target,character,mutate) && ed.publish_menu(&a,&b,current().target,"Edit"))
 }
 fn mutate(ctx: *void,key: ControlKey,r: *const tx.TextRequest) -> bool {
     return ed.mutate(&a,current(),key,r) && refresh()
@@ -100,14 +127,19 @@ fn focus() -> bool {
     return fi.bind(&a.stream,current())
 }
 fn request(ctx: *void,key: ControlKey,r: at.Request) -> bool {
+    if a.popup != 0 { return ed.menu_request(&a,owner(),current(),key,r,now()) && refresh() }
     if r == at.Request.Activate { return ed.clear_action(&a,current(),key) && refresh() }
     return same_key(key,spec.key) && r == at.Request.Focus && !valid_key(input.capture) &&
         input_target(&input,nodes[..count],key) >= 0 && focus() && refresh()
 }
 fn now() -> i64 { return os_clock_ns()/1000000 }
+fn retire() {
+    if shared { test_expect(ed.retire_owned(&a,owner(),current()),"field retirement") }
+    else { ed.retire(&a,current()) }
+}
 fn replace() -> bool {
     if online && !at.remove_key(&b,spec.key) { return false }
-    ed.retire(&a,current())
+    retire()
     spec.key.generation += 1
     model = FieldState {}
     return refresh() && focus() && refresh()
@@ -123,7 +155,9 @@ fn pump() {
             if n == 0 { break }
             test_expect(n > 0 && e.kind != 0,"native event")
             if n < 0 { return }
-            let turn = ed.dispatch(&a,current(),&e,false,false,now())
+            var turn: fi.Turn
+            if shared { turn = ed.dispatch_owned(&a,owner(),current(),&e,false,false,now()) }
+            else { turn = ed.dispatch(&a,current(),&e,false,false,now()) }
             if e.kind == 9 && e.window == id && e.state == 0 { test_expect(focus(),"focus") }
             if e.kind == 2 && !turn.result.handled && turn.resolved {
                 if turn.key.sym == 'f' && (turn.key.mods & 4) != 0 { commands += 1 }
@@ -133,7 +167,8 @@ fn pump() {
                 serial += 1
                 let m = PopupMeasure { monitor:1,topology:1,work:draw.Box { w:600,h:480 },
                     anchor:turn.result.anchor,rtl:rtl }
-                test_expect(ed.open(&a,current(),&canvas,&theme,&labels,m,serial,e.kind == 2,nodes[..]),"open menu")
+                if shared { test_expect(ed.open_owned(&a,owner(),current(),&canvas,&theme,&labels,m,serial,e.kind == 2,nodes[..]),"shared menu") }
+                else { test_expect(ed.open(&a,current(),&canvas,&theme,&labels,m,serial,e.kind == 2,nodes[..]),"open menu") }
             }
             if online && (turn.result.action == FieldAction.Submit || turn.result.action == FieldAction.Invalid) {
                 test_expect(ed.announce(&b,current().target,spec.key,&turn.result),"search feedback")
@@ -206,9 +241,119 @@ fn capture(path: *const u8) -> bool {
     if a.popup == 0 && XGetPixel(image,box.x as i32,box.y as i32) != theme.focus as u64 { return false }
     if a.popup != 0 {
         let m = a.views[0].bounds
+        var root: u64
+        var focus_id: u64
+        var revert: i32
+        var px: i32
+        var py: i32
+        var width: u32
+        var h: u32
+        var border: u32
+        var depth: u32
+        XGetInputFocus(peer,&focus_id,&revert)
+        if focus_id != id as u64 || XGetGeometry(peer,a.popup as u64,&root,&px,&py,&width,&h,&border,&depth) == 0 ||
+            px as i64 != m.x || py as i64 != m.y || width as i64 != m.w || h as i64 != m.h { return false }
         if XGetPixel(image,m.x as i32,m.y as i32) != theme.field_edge as u64 { return false }
     }
     return draw.cairo_surface_write_to_png(surface,path) == 0
+}
+
+fn modal_intact() -> bool {
+    return stack.count == 1 && stack.entries[0].request.token == 2 && stack.generation == 71 &&
+        stack.owner == 1 && input.scope == 2 && input.depth == 1 && same_key(input.parents[0].key,identity(2)) &&
+        stack.family == 0 && !stack.pending && !lease.pointer && !lease.keyboard && a.popup == 0
+}
+
+fn sibling(r: PopupRequest) -> bool {
+    if !focus_input(&input,nodes[..count],r.anchor) ||
+        !open_popup(&stack,&input,nodes[..count],71,r).acquire { return false }
+    let ok = acquire_grabs(&d,&lease,id,0)
+    popup_acquired(&stack,&input,nodes[..count],r.token,ok)
+    if !ok { return false }
+    retire()
+    return stack.count == 2 && stack.family == r.token && stack.generation == 71 &&
+        lease.pointer && lease.keyboard && same_key(input.focus,r.initial)
+}
+
+fn siblings(m: PopupMeasure) {
+    var combo: ComboField
+    let view = Viewport { percent:100,clip:draw.Box { w:480,h:480 } }
+    let items = [CollectionItem { key:identity(5),name:"Graphite",checked:true },
+        CollectionItem { key:identity(6),name:"Silver" }]
+    let choices = ComboModel { key:identity(3),revision:1,name:"Scheme",items:items[..] }
+    var rows: [2]CollectionRow
+    var order: [2]i64
+    var list: ComboList
+    serial += 1
+    test_expect(measure_combo(&canvas,&theme,view,false,2,choices,&combo) &&
+        arrange_combo(&combo,view,draw.Box { w:200,h:48 }) &&
+        arrange_combo_list(&canvas,&theme,&combo,serial,m,0,0,rows[..],nodes[4..],order[..],&list),"combo layout")
+    nodes[3] = combo.node
+    count = 6
+    test_expect(sibling(list.request),"retirement preserves combo lease")
+    let down = InputEvent { kind:InputKind.KeyDown,sym:0xff54 }
+    let esc = InputEvent { kind:InputKind.KeyDown,sym:0xff1b }
+    let move = dispatch_combo(&list,&stack,&input,nodes[..count],down,0,0,0,0,""[..],1)
+    test_expect(move.intent.kind == IntentKind.None && same_key(input.focus,identity(6)),"stage combo only")
+    let cancel = dispatch_combo(&list,&stack,&input,nodes[..count],esc,0,0,0,0,""[..],2)
+    test_expect(cancel.change.release && release_grabs(&d,&lease) && modal_intact() &&
+        same_key(input.focus,identity(3)) && items[0].checked,"cancel restores combo")
+    serial += 1
+    var bar: [1]MenuView
+    let actions = [MenuItem { target:identity(7),name:"Help" }]
+    let request = PopupRequest { token:serial,anchor:identity(3),measure:m }
+    test_expect(arrange_menu(&canvas,&theme,100,false,request,actions[..],true,&bar[0]),"toolbar layout")
+    nodes[4] = bar[0].nodes[0]
+    count = 5
+    test_expect(sibling(bar[0].request),"retirement preserves toolbar lease")
+    let close = dispatch_menu(&stack,&input,nodes[..count],bar[..],esc,0,0,0,0,0)
+    test_expect(close.change.release && release_grabs(&d,&lease) && modal_intact() &&
+        same_key(input.focus,identity(3)) && refresh() && focus(),"toolbar restores invoking control")
+}
+
+fn ownership() {
+    let m = PopupMeasure { monitor:1,topology:1,work:draw.Box { w:600,h:480 },anchor:frame.geo.outer.device }
+    test_expect(modal_intact() && XGrabKeyboard(peer,id as u64,0,1,1,0) == 0,"peer keyboard lease")
+    serial += 1
+    test_expect(!ed.open_owned(&a,owner(),current(),&canvas,&theme,&labels,m,serial,true,nodes[..]) &&
+        modal_intact() && fi.active(&a.stream,current()),"failed keyboard rolls back pointer and focus")
+    XUngrabKeyboard(peer,0)
+    pump()
+    tap(135)
+    let stale = a.views[0].nodes[6].key
+    test_expect(stack.count == 2 && stack.family == serial && lease.keyboard && lease.pointer,"modal then edit")
+    input.focus = ControlKey {}
+    test_expect(!ed.menu_request(&a,owner(),current(),stale,at.Request.Activate,now()) &&
+        refresh() && modal_intact() && value("Wi"),"lost menu focus rejects stale action")
+    tap(135)
+    test_expect(a.popup != 0,"reopen after lost focus")
+    nodes[0].hidden = true
+    ed.reconcile_owned(&a,owner(),current(),1,1)
+    test_expect(modal_intact() && !valid_key(input.focus) && value("Wi") && refresh() && focus(),"removed anchor")
+    tap(135)
+    test_expect(a.popup != 0,"reopen before generation change")
+    var changed = current()
+    changed.target.generation += 1
+    ed.reconcile_owned(&a,owner(),changed,1,1)
+    test_expect(modal_intact() && !fi.active(&a.stream,changed) && value("Wi") && refresh() && focus(),
+        "field revision does not replace owner")
+    tap(135)
+    test_expect(!ed.menu_request(&a,owner(),current(),stale,at.Request.Activate,now()),"old menu key rejected")
+    point(450,90,1,1)
+    retire()
+    test_expect(stack.draining && lease.pointer && !lease.keyboard && a.popup == 0,"retire during drain")
+    point(450,90,1,0)
+    test_expect(modal_intact() && !stack.draining && focus(),"last release drained")
+    siblings(m)
+    tap(135)
+    let removed = reconcile_popups(&stack,&input,nodes[..count],0,1,1)
+    test_expect(removed.count == 2 && removed.closed[0] == serial && removed.closed[1] == 2 &&
+        removed.release && release_grabs(&d,&lease),"owner teardown child first")
+    stack = PopupStack { owner:1,generation:72,last_token:serial }
+    test_expect(acquire_grabs(&d,&lease,id,0),"replacement lease")
+    ed.reconcile_owned(&a,owner(),current(),1,1)
+    test_expect(a.popup == 0 && !valid_key(input.focus) && lease.pointer && lease.keyboard &&
+        stack.generation == 72 && release_grabs(&d,&lease),"old popup cannot release replacement lease")
 }
 
 fn exercise() {
@@ -274,7 +419,7 @@ fn exercise() {
     test_expect(a.popup != 0 && !a.views[0].nodes[1].disabled &&
         capture("/output/graphite-menu.png"),"context and redo available")
     click(clear.x+5,py,1)
-    test_expect(a.popup == 0 && !a.grabs.pointer && value("one two") && model.edit.line.anchor == 0 &&
+    test_expect(a.popup == 0 && !owner().grabs.pointer && value("one two") && model.edit.line.anchor == 0 &&
         model.edit.line.caret == 7 && fi.active(&a.stream,current()),"outside click consumed")
     chord(50,76)
     test_expect(a.popup != 0,"Shift F10")
@@ -297,7 +442,7 @@ fn exercise() {
     ctrl(38)
     let mixed = "ملفات Search 123 مستندات محفوظة"[..]
     test_expect(im(FieldEventKind.Stage,mixed) && im(FieldEventKind.Commit,mixed) &&
-        style(true,false,125,false,true) && capture("/output/rtl.png"),"narrow bidi")
+        style(true,true,125,false,true) && capture("/output/rtl.png"),"narrow bidi")
     var hidden: i64
     var visible: i64
     let clip_box = frame.geo.content.device
@@ -315,9 +460,10 @@ fn exercise() {
     tap(135)
     test_expect(a.views[0].nodes[2].disabled && a.views[0].nodes[3].disabled,"unselected cut and copy disabled")
     test_expect(a.popup != 0 && capture("/output/rtl-menu.png"),"localized menu")
-    test_expect(replace() && a.popup == 0 && !a.grabs.keyboard,"retire menu")
+    test_expect(replace() && a.popup == 0 && !owner().grabs.keyboard,"retire menu")
     test_expect(style(false,false,100,false,false) && im(FieldEventKind.Stage,"Wi"[..]) &&
         im(FieldEventKind.Commit,"Wi"[..]),"initial entry")
+    if env_has("EDITOR_OWNER") { ownership() }
     fi.blur(&a.stream,current())
 }
 fn main() -> i64 {
@@ -346,14 +492,29 @@ fn main() -> i64 {
         no_history:"No history",no_selection:"No selection",no_text:"No text",no_clipboard:"Clipboard empty" }
     input.scope = 1
     if !style(false,false,100,false,false) || !focus() { return 7 }
-    defer ed.retire(&a,current())
+    shared = !env_has("NO_ACCESS") || env_has("EDITOR_OWNER")
+    if shared {
+        stack = PopupStack { owner:1,generation:71 }
+        scope = 2
+        input.focus = identity(2)
+        if !refresh() { return 11 }
+        let modal = PopupRequest { token:2,policy:PopupPolicy.Modal,anchor:identity(2),initial:spec.key,
+            measure:PopupMeasure { monitor:1,topology:1,work:draw.Box { w:600,h:480 },
+            anchor:draw.Box { w:1,h:1 },width:480,height:479 } }
+        if !open_popup(&stack,&input,nodes[..count],71,modal).opened || !focus() { return 12 }
+    }
+    defer retire()
     pump()
     if env_has("ENTRY_READER") {
         if !im(FieldEventKind.Stage,"Wi"[..]) || !im(FieldEventKind.Commit,"Wi"[..]) { return 10 }
         fi.blur(&a.stream,current())
-    } else { exercise() }
+    } else {
+        let original = labels
+        exercise()
+        labels = original
+    }
     if env_has("NO_ACCESS") { return test_finish() }
-    var slots: [3]at.Node
+    var slots: [12]at.Node
     if !at.open_keyed(&b,&address,"Input",slots[..],request,null) { return 8 }
     online = true
     if !at.frame(&b,"Files",480,480,true,true) || !refresh() || !at.enable_clipboard(&b,transfer) { return 9 }
