@@ -1,0 +1,252 @@
+// A held Socket call and two independent D-Bus clients. No display needed.
+import lopix.access.bridge as at
+import lopix.service.bus
+import lopix.access.wire
+import lopix.ui.control
+import std.env
+import std.io
+import std.os
+import std.mem
+import std.process
+
+extern "libsystemd.so.0" fn sd_bus_request_name(b: *void, name: *const u8, flags: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_skip(m: *void, sig: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_call(b: *void, q: *void, us: u64, error: *void, reply: **void) -> i32
+
+const REG = "org.a11y.atspi.Registry"
+const ROOT = "/org/a11y/atspi/accessible/root"
+const FRAME = "/org/a11y/atspi/accessible/frame"
+const ACC = "org.a11y.atspi.Accessible"
+const PROP = "org.freedesktop.DBus.Properties"
+const FIRST = "/org/a11y/atspi/accessible/n0000000000000001"
+const SECOND = "/org/a11y/atspi/accessible/n0000000000000002"
+var address: [512]u8
+
+fn dispatch(ctx: *void, id: i64, request: i64, value: i64) -> bool { return false }
+fn publish(b: *at.Bridge, nodes: []at.Node) -> bool {
+    let a = Control { id: 1, name: "One", role: Role.Button }
+    let c = Control { id: 2, name: "Two", role: Role.Button }
+    return at.open(b, &address, "Registration", nodes, dispatch, null) &&
+        at.frame(b, "Window", 240, 120, false, true) && at.publish(b, &a) && at.publish(b, &c)
+}
+fn ref_is(m: *void, owner: *const u8, path: *const u8) -> bool {
+    var bus: *const u8
+    var object: *const u8
+    return sd_bus_message_enter_container(m, 'r', "so") > 0 && sd_bus_message_read_basic(m, 's', &bus) > 0 &&
+        sd_bus_message_read_basic(m, 'o', &object) > 0 && sd_bus_message_exit_container(m) >= 0 &&
+        str_equal(bus, owner) && str_equal(object, path)
+}
+fn index_is(m: *void, expected: i32) -> bool {
+    var actual: i32
+    return sd_bus_message_read_basic(m, 'i', &actual) > 0 && actual == expected
+}
+fn item(m: *void, app: *const u8, path: *const u8, owner: *const u8, parent: *const u8, index: i32, count: i32) -> bool {
+    return sd_bus_message_enter_container(m, 'r', "(so)(so)(so)iiassusau") > 0 &&
+        ref_is(m, app, path) && ref_is(m, app, ROOT) && ref_is(m, owner, parent) &&
+        index_is(m, index) && index_is(m, count) && sd_bus_message_skip(m, "assusau") >= 0 &&
+        sd_bus_message_exit_container(m) >= 0
+}
+fn cache(m: *void, app: *const u8, desktop: *const u8) -> bool {
+    return sd_bus_message_enter_container(m, 'a', "((so)(so)(so)iiassusau)") > 0 &&
+        item(m, app, ROOT, desktop, ROOT, -1, 1) && item(m, app, FRAME, app, ROOT, 0, 2) &&
+        item(m, app, FIRST, app, FRAME, 0, 0) && item(m, app, SECOND, app, FRAME, 1, 0) &&
+        sd_bus_message_exit_container(m) >= 0
+}
+fn batch(m: *void, desktop: *const u8) -> bool {
+    if sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
+    var found = false
+    for i in 0..5 {
+        var key: *const u8
+        if sd_bus_message_enter_container(m, 'e', "sv") <= 0 || sd_bus_message_read_basic(m, 's', &key) <= 0 { return false }
+        if str_equal(key, "Parent") {
+            if found || sd_bus_message_enter_container(m, 'v', "(so)") <= 0 || !ref_is(m, desktop, ROOT) ||
+                sd_bus_message_exit_container(m) < 0 { return false }
+            found = true
+        } else if sd_bus_message_skip(m, "v") < 0 { return false }
+        if sd_bus_message_exit_container(m) < 0 { return false }
+    }
+    return found && sd_bus_message_exit_container(m) >= 0
+}
+struct Replies { items: [7]*void }
+fn collect(m: *void, data: *void, error: *void) -> i32 {
+    *(data as **void) = sd_bus_message_ref(m)
+    return 1
+}
+fn query(client: *void, app: *const u8, out: **void, path: *const u8, iface: *const u8, member: *const u8) -> bool {
+    var q: *void
+    if sd_bus_message_new_method_call(client, &q, app, path, iface, member) < 0 { return false }
+    defer sd_bus_message_unref(q)
+    if str_equal(iface, PROP) && (!string(q, ACC) || (str_equal(member, "Get") && !string(q, "Parent"))) { return false }
+    return sd_bus_call_async(client, null, q, collect, out, 1000000) >= 0
+}
+fn inspect(b: *at.Bridge, app: *const u8, desktop: *const u8) -> bool {
+    var r: Replies
+    var one: *void
+    var two: *void
+    if sd_bus_open_user(&one) < 0 { return false }
+    defer sd_bus_close_unref(one)
+    if sd_bus_open_user(&two) < 0 { return false }
+    defer sd_bus_close_unref(two)
+    defer { for m in r.items { sd_bus_message_unref(m) } }
+    if !query(one, app, &r.items[0], "/org/a11y/atspi/cache", "org.a11y.atspi.Cache", "GetItems") ||
+       !query(two, app, &r.items[1], ROOT, PROP, "Get") || !query(two, app, &r.items[2], ROOT, PROP, "GetAll") { return false }
+    let paths = [ROOT, FRAME, FIRST, SECOND]
+    for i in 0..4 {
+        if !query(one, app, &r.items[3+i], paths[i], ACC, "GetIndexInParent") { return false }
+    }
+    loop {
+        if at.pump(b) < 0 || sd_bus_process(one, null) < 0 || sd_bus_process(two, null) < 0 { return false }
+        var done = true
+        for m in r.items { if m == null { done = false } }
+        if done { break }
+        os_sleep_ms(1)
+    }
+    var correct = true
+    if !index_is(r.items[3], -1) || !index_is(r.items[4], 0) || !index_is(r.items[5], 0) || !index_is(r.items[6], 1) {
+        io_println("Incorrect direct index")
+        correct = false
+    }
+    if sd_bus_message_enter_container(r.items[1], 'v', "(so)") <= 0 || !ref_is(r.items[1], desktop, ROOT) {
+        io_println("Incorrect Accessible.Parent"); correct = false
+    }
+    if !cache(r.items[0], app, desktop) { io_println("Incorrect cache tree"); correct = false }
+    if !batch(r.items[2], desktop) { io_println("Incorrect Accessible GetAll"); correct = false }
+    return correct
+}
+
+fn settle(b: *at.Bridge, success: bool) -> bool {
+    var watch: at.Interest
+    while !b.ready {
+        let rc = at.pump(b)
+        if rc < 0 { return !success && b.failed && !b.ready && !at.interest(b, &watch) }
+        if rc == 0 { os_sleep_ms(1) }
+    }
+    return success && !b.failed
+}
+enum Outcome { Success, Reject, Malformed, Cancel, Timeout }
+fn held(socket: *void, owner: *const u8, result: Outcome) -> bool {
+    var b: at.Bridge
+    var nodes: [2]at.Node
+    defer at.close(&b)
+    if !publish(&b, nodes[..]) { return false }
+    loop {
+        var q: *void
+        if at.pump(&b) < 0 || sd_bus_process(socket, &q) < 0 { return false }
+        defer sd_bus_message_unref(q)
+        if q == null || sd_bus_message_is_method_call(q, "org.a11y.atspi.Socket", "Embed") <= 0 {
+            os_sleep_ms(1); continue
+        }
+        let app = sd_bus_message_get_sender(q)
+        var watch: at.Interest
+        if !ref_is(q, app, ROOT) || !inspect(&b, app, owner) || b.ready ||
+           !at.interest(&b, &watch) || watch.deadline_us == 0xffffffffffffffffu64 { return false }
+        if result == Outcome.Timeout { return settle(&b, false) }
+        if result == Outcome.Reject { return reject(q, "org.freedesktop.DBus.Error.Failed") && settle(&b, false) }
+        if result == Outcome.Cancel { at.close(&b) }
+        var reply: *void
+        if sd_bus_message_new_method_return(q, &reply) < 0 { return false }
+        defer sd_bus_message_unref(reply)
+        var parent = owner
+        if result == Outcome.Malformed { parent = app }
+        if !reference(reply, parent, ROOT) || sd_bus_send(socket, reply, null) < 0 { return false }
+        if result == Outcome.Cancel { return b.bus == null && !b.ready && at.pump(&b) < 0 }
+        if result == Outcome.Malformed { return settle(&b, false) }
+        return settle(&b, true) && inspect(&b, app, owner)
+    }
+}
+fn controlled() -> bool {
+    var socket: *void
+    if sd_bus_open_user(&socket) < 0 { return false }
+    defer sd_bus_close_unref(socket)
+    var owner: *const u8
+    if sd_bus_request_name(socket, REG, 0) < 0 || sd_bus_get_unique_name(socket, &owner) < 0 { return false }
+    return held(socket, owner, Outcome.Success) && held(socket, owner, Outcome.Reject) &&
+        held(socket, owner, Outcome.Malformed) && held(socket, owner, Outcome.Cancel) && held(socket, owner, Outcome.Timeout)
+}
+// Only the independent observer makes synchronous calls, to registryd.
+fn members(client: *void) -> *void {
+    var q: *void
+    var reply: *void
+    if sd_bus_message_new_method_call(client, &q, REG, ROOT, ACC, "GetChildren") < 0 { return null }
+    defer sd_bus_message_unref(q)
+    if sd_bus_call(client, q, 500000, null, &reply) < 0 { return null }
+    return reply
+}
+fn order(client: *void, first: *at.Bridge, last: *at.Bridge) -> bool {
+    for i in 0..100 {
+        let m = members(client)
+        defer sd_bus_message_unref(m)
+        if m != null && sd_bus_message_enter_container(m, 'a', "(so)") > 0 &&
+           (first == null || ref_is(m, first.unique, ROOT)) && ref_is(m, last.unique, ROOT) &&
+           sd_bus_message_exit_container(m) >= 0 {
+            return inspect(last, last.unique, sd_bus_message_get_sender(m))
+        }
+        os_sleep_ms(5)
+    }
+    return false
+}
+fn dynamic() -> bool {
+    if env_set("AT_SPI_BUS_ADDRESS", &address) != 0 { return false }
+    let args = ["/usr/lib/at-spi2-registryd"]
+    let daemon = proc_spawn(args[..], null)
+    if daemon == null { return false }
+    defer proc_close(daemon)
+    defer proc_kill(daemon)
+    var observer: *void
+    if sd_bus_open_user(&observer) < 0 { return false }
+    defer sd_bus_close_unref(observer)
+    for i in 0..100 {
+        let m = members(observer)
+        if m != null { sd_bus_message_unref(m); break }
+        os_sleep_ms(5)
+    }
+    var a: at.Bridge
+    var b: at.Bridge
+    var left: [2]at.Node
+    var right: [2]at.Node
+    defer at.close(&a)
+    defer at.close(&b)
+    if !publish(&a, left[..]) || !settle(&a, true) || !publish(&b, right[..]) ||
+       !settle(&b, true) || !order(observer, &a, &b) { return false }
+    at.close(&a)
+    return order(observer, null, &b)
+}
+fn cold() -> bool {
+    // Give the bus-activated registryd this exact private bus address.
+    if env_set("AT_SPI_BUS_ADDRESS", &address) != 0 { return false }
+    let args = ["/usr/bin/dbus-update-activation-environment", "AT_SPI_BUS_ADDRESS"]
+    let update = proc_spawn(args[..], null)
+    if update == null { return false }
+    var status: ProcStatus
+    if proc_wait(update, &status) != 0 || !status.exited || status.exit_code != 0 { return false }
+    var b: at.Bridge
+    var nodes: [2]at.Node
+    defer at.close(&b)
+    if !publish(&b, nodes[..]) || !settle(&b, true) { return false }
+    var observer: *void
+    if sd_bus_open_user(&observer) < 0 { return false }
+    defer sd_bus_close_unref(observer)
+    return order(observer, null, &b)
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || env_has("AT_SPI_BUS_ADDRESS") ||
+        env_get("DBUS_SESSION_BUS_ADDRESS", address[..]) <= 0 { return 1 }
+    if env_has("COLD_REGISTRY") {
+        if !cold() { return 5 }
+        io_println("Cold registry activation passed")
+        return 0
+    }
+    var b: at.Bridge
+    var nodes: [2]at.Node
+    defer at.close(&b)
+    if at.open(&b, null, "Offline", nodes[..], dispatch, null) || at.pump(&b) >= 0 { return 2 }
+    if !publish(&b, nodes[..]) || !settle(&b, false) { return 6 }
+    at.close(&b)
+    if !env_has("INDEX_ONLY") {
+        if !controlled() { return 3 }
+        io_println("Held Embed passed with two clients, rejection, wrong owner, close and timeout")
+    }
+    if !dynamic() { return 4 }
+    io_println("Registry child moved 1 to 0, direct and cached indices stayed -1, 0, 0, 1")
+    return 0
+}
