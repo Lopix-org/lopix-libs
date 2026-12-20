@@ -1,0 +1,194 @@
+import lopix.ui.edit
+import lopix.ui.numeric
+import lopix.ui.fields
+import lopix.theme.roles
+import std.env
+import std.testing
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.layout
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.windows as win
+import lopix.draw.icons as icons
+import lopix.ui.state
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+
+fn key(id: i64) -> ControlKey {
+    return ControlKey { surface:1, page:4, object:8, generation:1, name:id }
+}
+
+struct Scene {
+    d: *const x.Display, observer: *void, id: u32, c: Canvas, t: Theme, v: Viewport,
+}
+
+// Exercise the actual editor bounds, including an enabled control for each role.
+fn click(g: *Scene, f: *const FieldFrame, s: *FieldState, disabled: bool) -> bool {
+    let b = f.geo.outer.device
+    let o = g.observer
+    if XTestFakeMotionEvent(o,0,(b.x+b.w/2) as i32,(b.y+b.h/2) as i32,0) == 0 ||
+        XTestFakeButtonEvent(o,1,1,0) == 0 || XTestFakeButtonEvent(o,1,0,0) == 0 { return false }
+    XSync(o,0)
+    var geo: win.Geometry
+    if win.geometry(g.d,g.id,&geo) != 0 { return false }
+    var input: InputState
+    var e: ev.Event
+    var seen: i64
+    while ev.next(g.d,false,&e) == 1 {
+        if e.window != g.id || (e.kind != 4 && e.kind != 5) { continue }
+        if e.kind as i64 != 4+seen { return false }
+        var event = FieldEvent { kind:FieldEventKind.Down,x:e.x as i64,y:e.y as i64 }
+        if seen == 1 { event.kind = FieldEventKind.Up }
+        if valid_key(field_target(f,event.x,event.y)) == disabled { return false }
+        dispatch_field(f,s,&input,event)
+        seen += 1
+    }
+    return seen == 2 && !valid_key(input.capture) && same_key(input.focus,f.spec.key) != disabled
+}
+
+fn inspect(g: *Scene, f: *const FieldFrame, disabled: bool, invalid: bool, search: bool) -> bool {
+    let p = g.v.percent
+    let b = f.geo.outer.device
+    let mark = f.geo.mark
+    let slot = icons.measure_icon(mark.x,mark.y,mark.w,p)
+    let a = slot.device
+    var bg = g.t.deep
+    var ink = g.t.sub
+    if disabled { bg = g.t.control; ink = indicator_ink(bg,g.t.disabled_ink) }
+    // Paint an independent expected symbol beside the field, on the same surface.
+    var ref = slot
+    ref.device.x = snap_edge(280,p)
+    device_fill(&g.c,ref.device,p,bg)
+    if invalid {
+        icons.paint_icon(&g.c,icons.Icon.Warning,ref,indicator_ink(bg,g.t.error),g.v.rtl)
+    } else if search { icons.paint_icon(&g.c,icons.Icon.Search,ref,ink,g.v.rtl) }
+    if !present(g.d,&g.c) { return false }
+    var geo: win.Geometry
+    if win.geometry(g.d,g.id,&geo) != 0 { return false }
+    let im = XGetImage(g.observer,g.id as u64,0,0,geo.width as u32,geo.height as u32,0xffffffff,2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    for y in [b.y,b.y+b.h-1] {
+        var gaps: i64
+        var gap = false
+        for col in b.x..(b.x+b.w) {
+            let pixel = XGetPixel(im,col as i32,y as i32) as u32
+            if pixel == bg && !gap { gaps += 1 }
+            gap = pixel == bg
+            if !gap && contrast(bg,pixel) < 3.0 { return false }
+        }
+        test_expect((disabled && gaps >= 3) || (!disabled && gaps == 0),"broken edges only when unavailable")
+    }
+    if disabled || search || invalid {
+        var mismatch: i64
+        var strong: i64
+        for y in a.y..(a.y+a.h) {
+            for col in 0..a.w {
+                let pixel = XGetPixel(im,(a.x+col) as i32,y as i32)
+                if pixel != XGetPixel(im,(ref.device.x+col) as i32,y as i32) { mismatch += 1 }
+                if contrast(bg,pixel as u32) >= 3.0 { strong += 1 }
+            }
+        }
+        test_expect(mismatch == 0,"exact leading slot matches blank, search or validation symbol")
+        test_expect((strong >= 12) == (search || invalid),"only search and invalid have a visible mark")
+    }
+    return true
+}
+
+fn scene(d: *const x.Display, o: *void, id: u32, light: bool, hc: bool, p: i64, compact: bool, rtl: bool, large: bool, path: *const u8) -> bool {
+    let v = Viewport { clip:Box { w:308,h:384 },percent:p,rtl:rtl }
+    let b = snapped(v.clip,p)
+    var g = Scene { d:d,observer:o,id:id,v:v }
+    if !resolve(Appearance { light:light,high_contrast:hc,scale:p,large_text:large },&g.t) ||
+        win.configure(d,id,12,win.Changes { width:b.w as u16,height:b.h as u16 }) != 0 ||
+        !target(d,id,b.w as i32,b.h as i32,g.t.scale,&g.c) { return false }
+    defer finish(&g.c)
+    clear(&g.c,g.t.base)
+    var origin: i64
+    for i in 0..8 {
+        let disabled = i < 3 || i == 4
+        let invalid = i == 3 || i == 4
+        let search = i == 1 || i == 5
+        let area = Box { x:12,y:i*48+4,w:252,h:40 }
+        var reason: *const u8
+        if disabled { reason = "Follow desktop" }
+        var s: FieldState
+        var input: InputState
+        var spin: SpinFrame
+        let f = &spin.field
+        if i == 2 || invalid || i == 6 {
+            let spec = SpinSpec { key:key(i+1),name:"Size",unit:"px",less:"Decrease",more:"Increase",
+                error:"Maximum 24",minimum:10,maximum:24,step:1,page:5,compact:compact,reason:reason }
+            var n = 14
+            if invalid { n = 99 }
+            if !spin_write(&s,n as i32) || !arrange_spin(&g.c,&g.t,v,PropertyRow { editor:place_box(v,area) },spec,&s,&spin) { return false }
+            let nodes = spin_nodes(&spin,&s,0)
+            let info = describe_spin(&spin,&s,&input,nodes[..])
+            test_expect(info.value.valid != invalid && info.spec.reason == reason &&
+                nodes[1].disabled == (invalid || disabled) && nodes[2].disabled == (invalid || disabled),"range and step state")
+            if i == 2 { origin = f.geo.origin }
+            if i == 6 { test_eq_i64(f.geo.origin,origin,"inherited numeric alignment") }
+            paint_spin(&g.c,&g.t,&spin,&s,&input,nodes[..])
+        } else {
+            var spec = FieldSpec { key:key(i+1),name:"Profile",reason:reason,compact:compact }
+            if search { spec.role = FieldRole.Search }
+            if !edit_paste(&s.edit,"Profile"[..]) || !arrange_field(&g.c,&g.t,v,area,spec,&s,f) { return false }
+            paint_field(&g.c,&g.t,f,&s,&input)
+        }
+        let info = describe_field(f,&s,&input)
+        test_expect(info.enabled != disabled && info.spec.reason == reason && (info.spec.error != null) == invalid &&
+            info.can_clear == (search && !disabled),"independent availability and error semantics")
+        let ok = inspect(&g,f,disabled,invalid,search) && click(&g,f,&s,disabled)
+        close_field(f)
+        if !ok { return false }
+    }
+    return path == null || cairo_surface_write_to_png(g.c.surface,path) == 0
+}
+fn live() -> bool {
+    var d: x.Display
+    if !x.connect(null,&d) { return false }
+    defer x.disconnect(&d)
+    let o = XOpenDisplay(null)
+    if o == null { return false }
+    defer XCloseDisplay(o)
+    let id = x.window(&d,d.screen.root,0,0,360,190,d.screen.black,ev.POINTER|ev.KEYBOARD,false)
+    if id == 0 { return false }
+    defer x.destroy(&d,id)
+    if !x.map_window(&d,id) || win.set_input_focus(&d,id,1,0) != 0 { return false }
+    // Cross the remaining combinations without overwriting the review captures.
+    for bits in 0..64 {
+        var p = 100
+        if (bits & 1) != 0 { p = 125 }
+        let compact = (bits & 2) != 0
+        let rtl = (bits & 4) != 0
+        let large = (bits & 8) != 0
+        if (bits & 15) == 0 || (bits & 15) == 15 { continue }
+        if !scene(&d,o,id,(bits & 16) != 0,(bits & 32) != 0,p,compact,rtl,large,null) { return false }
+    }
+    if !scene(&d,o,id,false,false,100,false,false,false,"/output/graphite-100.png") { return false }
+    if !scene(&d,o,id,false,true,100,false,false,false,"/output/graphite-100-hc.png") { return false }
+    if !scene(&d,o,id,false,false,125,true,true,true,"/output/graphite-125.png") { return false }
+    if !scene(&d,o,id,false,true,125,true,true,true,"/output/graphite-125-hc.png") { return false }
+    if !scene(&d,o,id,true,false,100,false,false,false,"/output/silver-100.png") { return false }
+    if !scene(&d,o,id,true,true,100,false,false,false,"/output/silver-100-hc.png") { return false }
+    if !scene(&d,o,id,true,false,125,true,true,true,"/output/silver-125.png") { return false }
+    if !scene(&d,o,id,true,true,125,true,true,true,"/output/silver-125-hc.png") { return false }
+    return true
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
+    test_expect(live(),"native field states")
+    return test_finish()
+}
