@@ -1,0 +1,407 @@
+import std.env
+import std.mem
+import std.testing
+import lopix.x11.selection as clip
+import lopix.x11.core
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+
+// Independent LP64 Xlib client. Format 32 uses longs on this side.
+struct Request { header: [4]u64, owner: u64, win: u64, name: u64, target: u64, key: u64, time: u64 }
+struct Notice { header: [4]u64, win: u64, name: u64, target: u64, key: u64, time: u64 }
+union XEvent { words: [24]u64, request: Request, notice: Notice }
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, fg: u64, bg: u64) -> u64
+extern "libX11.so.6" fn XInternAtom(d: *void, name: *const u8, only: i32) -> u64
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XCheckTypedEvent(d: *void, kind: i32, e: *XEvent) -> i32
+extern "libX11.so.6" fn XSetSelectionOwner(d: *void, name: u64, win: u64, time: u64) -> i32
+extern "libX11.so.6" fn XConvertSelection(d: *void, name: u64, target: u64, key: u64, w: u64, time: u64) -> i32
+extern "libX11.so.6" fn XSendEvent(d: *void, w: u64, propagate: i32, mask: i64, e: *XEvent) -> i32
+extern "libX11.so.6" fn XChangeProperty(d: *void, w: u64, key: u64, kind: u64, format: i32, mode: i32, src: *const void, count: i32) -> i32
+extern "libX11.so.6" fn XGetWindowProperty(d: *void, w: u64, key: u64, offset: i64, len: i64, remove: i32,
+    want: u64, kind: *u64, format: *i32, count: *u64, remaining: *u64, data: **u8) -> i32
+extern "libX11.so.6" fn XFree(p: *void) -> i32
+var x: clip.Exchange
+var peer: *void
+var win: u64
+var cb: u64
+var utf: u64
+var targets: u64
+var key: u64
+var stamp: u32
+fn request(name: u64, target: u64, dest: u64, expected: u64) -> bool {
+    XConvertSelection(peer, name, target, dest, win, 0)
+    pump()
+    XSync(peer, 0)
+    var e: XEvent
+    return XCheckTypedEvent(peer, 31, &e) != 0 && e.notice.win == win && e.notice.name == name &&
+        e.notice.target == target && e.notice.key == expected
+}
+
+fn read(key_id: u64, expected: u64, format: i32, data: *const void, n: i64) -> bool {
+    var kind: u64
+    var width: i32
+    var count: u64
+    var left: u64
+    var p: *u8
+    if XGetWindowProperty(peer, win, key_id, 0, 16384, 1, 0, &kind, &width, &count, &left, &p) != 0 { return false }
+    defer { if p != null { XFree(p as *void) } }
+    var bytes = n
+    if format == 32 { bytes *= 8 }
+    return kind == expected && width == format && left == 0 && count == n as u64 &&
+        (bytes == 0 || mem_cmp_bytes(p, data as *const u8, bytes) == 0)
+}
+
+fn take(name: u64, target: u64) -> Request {
+    XSync(peer, 0)
+    var e: XEvent
+    test_expect(XCheckTypedEvent(peer, 30, &e) != 0 && e.request.name == name &&
+        e.request.owner == win && e.request.target == target && e.request.time == stamp as u64, "Xlib receives conversion")
+    return e.request
+}
+
+fn reply(q: Request, kind: u64, format: i32, data: *const void, n: i32) {
+    var e: XEvent
+    e.notice = Notice { win:q.win, name:q.name, target:q.target, time:q.time }
+    e.words[0] = 31
+    if kind != 0 {
+        XChangeProperty(peer, q.win, q.key, kind, format, 0, data, n)
+        e.notice.key = q.key
+    }
+    XSendEvent(peer, q.win, 0, 0, &e)
+    XSync(peer, 0)
+}
+
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libX11.so.6" fn XKeycodeToKeysym(d: *void, code: u8, index: i32) -> u64
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u32
+extern "libcairo.so.2" fn cairo_surface_mark_dirty(s: *void)
+
+import lopix.platform.field_selection as bridge
+import lopix.ui.edit
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.state
+import lopix.draw.canvas as draw
+import lopix.draw.xcb as render
+import lopix.theme.index
+import lopix.x11.windows as windows
+
+var id: u32
+var tr: bridge.Transfer
+var editor: FieldState
+var input: InputState
+var spec: FieldSpec
+var frame: FieldFrame
+var nodes: [2]InputNode
+var generation: i64
+var canvas: draw.Canvas
+var theme: Theme
+var last: FieldResult
+const SAMPLE = "Café 東京"
+const W = 320
+const H = 64
+
+fn current() -> bridge.Target {
+    close_field(&frame)
+    let view = Viewport { clip: draw.Box { w: W, h: H }, percent: 100 }
+    test_expect(arrange_field(&canvas,&theme,view,draw.Box { x: 16, w: W-32, h: H },
+        spec,&editor,&frame),"arrange live field")
+    nodes = field_nodes(&frame,1)
+    return bridge.Target { frame: &frame, state: &editor, input: &input, nodes: nodes[..], generation: generation }
+}
+
+fn send(e: FieldEvent) -> FieldResult { return bridge.dispatch(&x,&tr,current(),e,stamp,100) }
+fn action(a: FieldAction) -> FieldResult { return bridge.command(&x,&tr,current(),a,stamp,100) }
+fn done() -> FieldResult { return bridge.complete(&x,&tr,current(),101) }
+fn value(expected: *const u8) -> bool { return str_equal(&editor.edit.line.text.bytes,expected) }
+
+fn pump() {
+    XSync(peer,0)
+    var owner: u32
+    test_expect(prop.owner(x.display,1,&owner),"XCB barrier")
+    var e: ev.Event
+    for i in 0..128 {
+        if ev.next(x.display,false,&e) == 0 { return }
+        test_expect(e.kind != 0,"no X error")
+        clip.dispatch(&x,&e,100)
+        if e.window != id { continue }
+        if e.kind == 2 && (e.state & 4) != 0 {
+            stamp = e.time
+            last = send(FieldEvent { kind: FieldEventKind.Key, ctrl: true, sym: XKeycodeToKeysym(peer,e.detail,0) as u32 })
+        }
+        if e.kind == 4 && e.detail == 2 {
+            stamp = e.time
+            last = bridge.middle(&x,&tr,current(),e.x as i64,e.y as i64,stamp,100)
+        }
+    }
+    test_expect(false,"event budget")
+}
+
+fn shortcut(sym: u64) {
+    let ctrl = XKeysymToKeycode(peer,0xffe3) as u32
+    let code = XKeysymToKeycode(peer,sym) as u32
+    last = FieldResult {}
+    test_expect(ctrl != 0 && code != 0 && XTestFakeKeyEvent(peer,ctrl,1,0) != 0 &&
+        XTestFakeKeyEvent(peer,code,1,0) != 0 && XTestFakeKeyEvent(peer,code,0,0) != 0 &&
+        XTestFakeKeyEvent(peer,ctrl,0,0) != 0,"XTEST chord")
+    pump()
+    test_expect(last.handled,"focused field consumed chord")
+}
+
+fn offer(name: u64) {
+    XSetSelectionOwner(peer,name,win,0)
+    pump()
+}
+
+fn negotiate(name: u64) -> Request {
+    let q = take(name,targets)
+    let list = [targets,utf]
+    reply(q,4,32,&list,2)
+    pump()
+    return take(name,utf)
+}
+
+fn provide(name: u64, bytes: []const u8) {
+    reply(negotiate(name),utf,8,bytes.ptr,bytes.len as i32)
+    pump()
+}
+
+fn capture(light: bool, path: *const u8) -> bool {
+    if !resolve(Appearance { light: light, scale: 100 },&theme) { return false }
+    current()
+    draw.clear(&canvas,theme.face)
+    paint_field(&canvas,&theme,&frame,&editor,&input)
+    var g: windows.Geometry
+    if !render.present(x.display,&canvas) || windows.geometry(x.display,id,&g) != 0 { return false }
+    let im = XGetImage(peer,id as u64,0,0,W as u32,H as u32,0xffffffff,2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    var image: draw.Canvas
+    if !draw.image(W as i32,H as i32,1.0,&image) { return false }
+    defer draw.finish(&image)
+    if !draw.flush(&image) { return false }
+    let pixels = cairo_image_surface_get_data(image.surface)
+    var ink = 0
+    for y in 0..H {
+        for col in 0..W {
+            let rgb = XGetPixel(im,col as i32,y as i32) as u32
+            pixels[y*W+col] = rgb
+            if rgb == theme.ink { ink += 1 }
+        }
+    }
+    cairo_surface_mark_dirty(image.surface)
+    let box = frame.geo.outer.device
+    return pixels[box.y*W+box.x] == theme.focus && ink > 20 && draw.cairo_surface_write_to_png(image.surface,path) == 0
+}
+
+fn normal() {
+    test_expect(send(FieldEvent { kind: FieldEventKind.Insert, bytes: SAMPLE[..] }).changed,"typed draft")
+    shortcut('a')
+    test_expect(request(1,utf,key,key) && read(key,utf,8,SAMPLE,str_len(SAMPLE)),"PRIMARY export")
+    shortcut('c')
+    test_expect(last.action == FieldAction.Copy && request(cb,utf,key,key) &&
+        read(key,utf,8,SAMPLE,str_len(SAMPLE)),"clipboard export")
+    shortcut('x')
+    test_expect(last.changed && value("") && editor.edit.past == 2 && request(cb,utf,key,key) &&
+        read(key,utf,8,SAMPLE,str_len(SAMPLE)),"cut after ownership")
+    shortcut('z')
+    test_expect(value(SAMPLE) && editor.edit.line.anchor == 0,"undo cut")
+    shortcut('y')
+    test_expect(value("") && editor.edit.past == 2,"redo cut")
+    offer(cb)
+    shortcut('v')
+    test_expect(last.action == FieldAction.Paste && !done().handled,"queued paste")
+    provide(cb,SAMPLE[..])
+    test_expect(done().changed && value(SAMPLE) && !done().handled && editor.edit.past == 3,"single paste")
+    shortcut('z')
+    test_expect(value(""),"undo paste")
+    shortcut('y')
+    test_expect(value(SAMPLE),"redo paste")
+    shortcut('a')
+    offer(1)
+    current()
+    last = FieldResult {}
+    test_expect(XTestFakeMotionEvent(peer,0,frame.geo.origin as i32,32,0) != 0 &&
+        XTestFakeButtonEvent(peer,2,1,0) != 0 && XTestFakeButtonEvent(peer,2,0,0) != 0,"middle press")
+    pump()
+    test_expect(last.action == FieldAction.Paste && editor.edit.line.anchor == 0,"deferred pointer insertion")
+    provide(1,"Résumé · "[..])
+    test_expect(done().changed && value("Résumé · Café 東京") && editor.edit.past == 4,"PRIMARY insertion at hit")
+    test_expect(capture(false,"/output/graphite.png"),"Graphite readback")
+    test_expect(capture(true,"/output/silver.png"),"Silver readback")
+    shortcut('z')
+    test_expect(value(SAMPLE) && editor.edit.line.anchor == 0 && editor.edit.line.caret == str_len(SAMPLE),"undo middle restores selection")
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("LOPIX_ISOLATED") || !env_has("XAUTHORITY") { return 1 }
+    var d: Display
+    if !connect(null, &d) { return 2 }
+    defer disconnect(&d)
+    if !clip.open_exchange(&x, &d) { return 3 }
+    defer clip.close_exchange(&x)
+    peer = XOpenDisplay(null)
+    if peer == null { return 4 }
+    defer XCloseDisplay(peer)
+    win = XCreateSimpleWindow(peer, XDefaultRootWindow(peer), 0, 0, 1, 1, 0, 0, 0)
+    cb = XInternAtom(peer, "CLIPBOARD", 0)
+    targets = XInternAtom(peer, "TARGETS", 0)
+    utf = XInternAtom(peer,"UTF8_STRING",0)
+    key = XInternAtom(peer,"_TEST_SELECTION",0)
+    id = window(&d,d.screen.root,0,0,W as u16,H as u16,d.screen.black,ev.POINTER | ev.KEYBOARD,false)
+    if id == 0 { return 5 }
+    defer destroy(&d,id)
+    if !map_window(&d,id) || windows.set_input_focus(&d,id,1,0) != 0 ||
+        !render.target(&d,id,W as i32,H as i32,1.0,&canvas) { return 6 }
+    defer draw.finish(&canvas)
+    defer close_field(&frame)
+    defer bridge.retire(&x,&tr)
+    spec = FieldSpec { key: ControlKey { surface: 1, page: 2, object: 3, generation: 4, name: 5 },
+        role: FieldRole.Search, name: "Search" }
+    input.focus = spec.key
+    input.scope = 1
+    if !resolve(Appearance { scale: 100 },&theme) { return 7 }
+    normal()
+    failures()
+    return test_finish()
+}
+
+fn preserved(before: *const EditModel) -> bool {
+    return mem_cmp_bytes(before as *const u8,&editor.edit as *const u8,sizeof(EditModel)) == 0
+}
+
+fn begin() {
+    test_expect(action(FieldAction.Paste).action == FieldAction.Paste && tr.serial != 0,"explicit paste")
+}
+
+fn reject(bytes: []const u8) {
+    let before = editor.edit
+    begin()
+    provide(cb,bytes)
+    test_expect(done().action == FieldAction.Rejected && preserved(&before) && tr.serial == 0,
+        "invalid transfer preserves entire edit model")
+}
+
+fn ready() {
+    begin()
+    provide(cb,"late"[..])
+    test_expect(x.clipboard.receive.status == clip.Paste.Ready,"ready before editor change")
+}
+
+fn failures() {
+    let before = editor.edit
+    test_expect(before.future == 1,"redo available during failure cases")
+    test_expect(bridge.command(&x,&tr,current(),FieldAction.Copy,0,100).action == FieldAction.Rejected &&
+        bridge.dispatch(&x,&tr,current(),FieldEvent { kind: FieldEventKind.Key, ctrl: true, sym: 'X' },0,100).action ==
+        FieldAction.Rejected && preserved(&before),"missing timestamp cannot commit copy or cut")
+    test_expect(send(FieldEvent { kind: FieldEventKind.Key, ctrl: true, sym: 'x', repeat: true }).handled &&
+        preserved(&before),"repeat cannot cut")
+    test_expect(action(FieldAction.Copy).action == FieldAction.Copy && preserved(&before),"explicit copy")
+    offer(cb)
+    test_expect(bridge.command(&x,&tr,current(),FieldAction.Cut,stamp+60000,100).action == FieldAction.Rejected &&
+        preserved(&before),"server declines future ownership timestamp")
+    offer(1)
+    let target = current()
+    test_expect(bridge.middle(&x,&tr,target,frame.geo.origin,32,stamp,100).action == FieldAction.Paste,"middle request")
+    provide(1,"bad\nline"[..])
+    test_expect(done().action == FieldAction.Rejected && preserved(&before),"failed middle preserves selection and redo")
+    reject(""[..])
+    reject("a\nb"[..])
+    reject("\xc0\x80"[..])
+    reject("a\0b"[..])
+    var large: [65536]u8
+    mem_set_bytes(&large,97,65536)
+    reject(large[..1025])
+    reject(large[..])
+    begin()
+    reply(take(cb,targets),0,0,null,0)
+    pump()
+    test_expect(done().action == FieldAction.Rejected && preserved(&before),"provider refused")
+    ready()
+    XSetSelectionOwner(peer,cb,0,0)
+    pump()
+    test_expect(done().action == FieldAction.Rejected && preserved(&before),"provider gone after ready")
+    begin()
+    test_expect(done().action == FieldAction.Rejected && preserved(&before),"no provider")
+    offer(cb)
+    begin()
+    take(cb,targets)
+    clip.expire(&x,5100)
+    test_expect(done().action == FieldAction.Rejected && preserved(&before),"pending expiry")
+    ready()
+    test_expect(bridge.complete(&x,&tr,current(),5100).action == FieldAction.Rejected &&
+        preserved(&before),"ready expiry")
+
+    begin()
+    let old = negotiate(cb)
+    reply(old,utf,8,"late",4)
+    begin()
+    let next = take(cb,targets)
+    pump()
+    test_expect(old.win != next.win && !done().handled && preserved(&before),"queued response cannot reach replacement")
+    reply(next,0,0,null,0)
+    pump()
+    test_expect(done().action == FieldAction.Rejected,"replacement refused")
+    ready()
+    generation += 1
+    test_expect(done().action == FieldAction.Rejected && preserved(&before),"same text new controller generation")
+    ready()
+    spec.key.generation += 1
+    input.focus = spec.key
+    test_expect(done().action == FieldAction.Rejected && preserved(&before),"recycled focused key")
+    ready()
+    let t = current()
+    var removed = t
+    removed.nodes = nodes[1..]
+    bridge.reconcile(&x,&tr,removed)
+    test_expect(tr.serial == 0 && preserved(&before),"removed node")
+    ready()
+    begin()
+    take(cb,targets)
+    test_expect(!done().handled && preserved(&before),"replacement discards ready data")
+    spec.reason = "Read only"
+    test_expect(done().action == FieldAction.Rejected && preserved(&before),"disabled")
+    spec.reason = null
+    ready()
+    send(FieldEvent { kind: FieldEventKind.Blur })
+    input.focus = spec.key
+    test_expect(tr.serial == 0 && !done().handled && preserved(&before),"blur and refocus")
+    ready()
+    test_expect(send(FieldEvent { kind: FieldEventKind.Stage, bytes: "候"[..], caret: 3 }).composition &&
+        tr.serial == 0 && action(FieldAction.Paste).action == FieldAction.Rejected,"composition cancels delivery")
+    shortcut('x')
+    test_expect(editor.edit.composing && value(SAMPLE),"no cut in preedit")
+    send(FieldEvent { kind: FieldEventKind.Cancel })
+    ready()
+    edit_hit(&editor.edit,0,true)
+    test_expect(done().action == FieldAction.Rejected && editor.edit.line.caret == 0,"caret moved")
+    edit_hit(&editor.edit,str_len(SAMPLE),false)
+    ready()
+    edit_select_all(&editor.edit)
+    test_expect(done().action == FieldAction.Rejected && editor.edit.line.anchor == 0,"anchor moved")
+    ready()
+    test_expect(send(FieldEvent { kind: FieldEventKind.Insert, bytes: "new"[..] }).changed &&
+        tr.serial == 0 && value("new"),"edit cancels pending delivery")
+    reject(large[..1024])
+    shortcut('a')
+    begin()
+    provide(cb,large[..1024])
+    test_expect(done().changed && editor.edit.line.text.len == EDIT_LIMIT,"exact capacity replacement")
+    shortcut('z')
+    test_expect(value("new") && editor.edit.line.anchor == 0,"single undo after maximum paste")
+    test_expect(action(FieldAction.Cut).changed && value(""),"explicit cut")
+    shortcut('z')
+    test_expect(value("new") && tr.primary != 0,"undo reoffers selected text")
+    test_expect(clip.copy_text(&x,1,stamp,"other"[..]),"a successor owns PRIMARY")
+    bridge.retire(&x,&tr)
+    test_expect(request(1,utf,key,key) && read(key,utf,8,"other",5),"retirement keeps newer offer")
+}

@@ -1,0 +1,167 @@
+// One Transfer per editor, one shared Exchange per display. Only Target
+// borrows the current frame, complete input arena and controller state.
+import std.mem
+import lopix.ui.edit
+import lopix.ui.fields
+import lopix.ui.state
+import lopix.draw.caret
+import lopix.x11.selection as clip
+
+struct Target {
+    frame: *const FieldFrame, state: *FieldState, input: *InputState,
+    nodes: []const InputNode, generation: i64,
+}
+struct Snapshot {
+    key: ControlKey, generation: i64, scope: i64, line: EditLine,
+    weak: bool, anchor_weak: bool,
+}
+struct Transfer {
+    primary: u32, offered: Snapshot,
+    name: u32, serial: i64, due: i64, point: i64, requested: Snapshot,
+}
+
+fn snapshot(t: Target) -> Snapshot {
+    return Snapshot { key: t.frame.spec.key, generation: t.generation, scope: t.input.scope,
+        line: t.state.edit.line, weak: t.state.weak, anchor_weak: t.state.anchor_weak }
+}
+
+fn focused(t: Target) -> bool {
+    let key = t.frame.spec.key
+    return key.part == 0 && t.frame.spec.reason == null && same_key(t.input.focus,key) &&
+        input_target(t.input,t.nodes,key) >= 0 && !t.state.edit.composing
+}
+
+fn unchanged(t: Target, saved: *const Snapshot) -> bool {
+    let line = &t.state.edit.line
+    return focused(t) && same_key(t.frame.spec.key,saved.key) && t.generation == saved.generation &&
+        t.input.scope == saved.scope && t.state.weak == saved.weak && t.state.anchor_weak == saved.anchor_weak &&
+        line.anchor == saved.line.anchor && line.caret == saved.line.caret &&
+        line.text.len == saved.line.text.len && mem_cmp_bytes(&line.text.bytes,&saved.line.text.bytes,line.text.len) == 0
+}
+
+fn cancel(x: *clip.Exchange, tr: *Transfer) {
+    if tr.serial == 0 { return }
+    clip.discard(x,tr.name,tr.serial)
+    tr.serial = 0
+    tr.due = 0
+    tr.requested = Snapshot {}
+}
+
+fn release_primary(x: *clip.Exchange, tr: *Transfer) {
+    if tr.primary == 0 { return }
+    if tr.primary == x.primary.offer.id { clip.release_text(x,clip.PRIMARY) }
+    tr.primary = 0
+    tr.offered = Snapshot {}
+}
+
+fn retire(x: *clip.Exchange, tr: *Transfer) {
+    cancel(x,tr)
+    release_primary(x,tr)
+}
+
+// Call on each publication, including intermediate focus and model changes.
+fn reconcile(x: *clip.Exchange, tr: *Transfer, t: Target) {
+    if tr.serial != 0 && (valid_key(t.input.capture) || !unchanged(t,&tr.requested)) { cancel(x,tr) }
+    if tr.primary != 0 && (tr.primary != x.primary.offer.id || !unchanged(t,&tr.offered)) {
+        release_primary(x,tr)
+    }
+}
+
+fn publish_primary(x: *clip.Exchange, tr: *Transfer, t: Target, time: u32) -> bool {
+    reconcile(x,tr,t)
+    var text: EditText
+    if !focused(t) || valid_key(t.input.capture) || !edit_copy(&t.state.edit,&text) ||
+        !clip.copy_text(x,clip.PRIMARY,time,text.bytes[..text.len]) { return false }
+    tr.primary = x.primary.offer.id
+    tr.offered = snapshot(t)
+    return true
+}
+
+fn rejected() -> FieldResult { return FieldResult { handled: true, action: FieldAction.Rejected } }
+
+fn start(x: *clip.Exchange, tr: *Transfer, t: Target, name: u32, point: i64, time: u32, now: i64) -> FieldResult {
+    cancel(x,tr)
+    if !focused(t) || valid_key(t.input.capture) { return rejected() }
+    let serial = clip.paste(x,name,time,now)
+    if serial == 0 { return rejected() }
+    tr.name = name
+    tr.serial = serial
+    tr.due = now + clip.LIFETIME_MS
+    tr.point = point
+    tr.requested = snapshot(t)
+    return FieldResult { handled: true, action: FieldAction.Paste }
+}
+
+// Button 2 press. Keep the original selection for failure and for undo.
+fn middle(x: *clip.Exchange, tr: *Transfer, t: Target, px: i64, py: i64, time: u32, now: i64) -> FieldResult {
+    reconcile(x,tr,t)
+    if !same_key(field_target(t.frame,px,py),t.frame.spec.key) || !focused(t) ||
+        valid_key(t.input.capture) { return FieldResult {} }
+    let text = &t.state.edit.line.text
+    let point = caret_hit(t.frame.layout,text.bytes[..text.len],px-t.frame.geo.origin,t.frame.view.percent)
+    return start(x,tr,t,clip.PRIMARY,point,time,now)
+}
+
+// Explicit commands and decoded shortcuts share the ownership barrier.
+fn command(x: *clip.Exchange, tr: *Transfer, t: Target, action: FieldAction, time: u32, now: i64) -> FieldResult {
+    reconcile(x,tr,t)
+    if !focused(t) || valid_key(t.input.capture) { return rejected() }
+    if action == FieldAction.Paste { return start(x,tr,t,x.clipboard.atom,-1,time,now) }
+    if action != FieldAction.Copy && action != FieldAction.Cut { return FieldResult {} }
+    var text: EditText
+    if !edit_copy(&t.state.edit,&text) ||
+        !clip.copy_text(x,x.clipboard.atom,time,text.bytes[..text.len]) { return rejected() }
+    if action == FieldAction.Copy { return FieldResult { handled: true, action: action, payload: text } }
+    let r = dispatch_field(t.frame,t.state,t.input,FieldEvent { kind: FieldEventKind.Key, ctrl: true, sym: 'x' })
+    reconcile(x,tr,t)
+    return r
+}
+
+fn dispatch(x: *clip.Exchange, tr: *Transfer, t: Target, e: FieldEvent, time: u32, now: i64) -> FieldResult {
+    reconcile(x,tr,t)
+    if e.kind != FieldEventKind.Blur && input_target(t.input,t.nodes,t.frame.spec.key) < 0 { return FieldResult {} }
+    if e.kind == FieldEventKind.Key && e.ctrl && same_key(t.input.focus,t.frame.spec.key) {
+        var action = FieldAction.None
+        match e.sym {
+            'x','X' => { action = FieldAction.Cut }
+            'c','C' => { action = FieldAction.Copy }
+            'v','V' => { action = FieldAction.Paste }
+        }
+        if action != FieldAction.None {
+            if e.repeat || t.state.edit.composing || valid_key(t.input.capture) { return FieldResult { handled: true } }
+            return command(x,tr,t,action,time,now)
+        }
+    }
+    let dragging = same_key(t.input.capture,t.frame.spec.key)
+    let r = dispatch_field(t.frame,t.state,t.input,e)
+    reconcile(x,tr,t)
+    if r.selection || (dragging && e.kind == FieldEventKind.Up) { publish_primary(x,tr,t,time) }
+    return r
+}
+
+// After shared clip.dispatch / clip.expire. Ready data also has a deadline.
+// A terminal result is consumed exactly once, including editor rejection.
+fn complete(x: *clip.Exchange, tr: *Transfer, t: Target, now: i64) -> FieldResult {
+    if tr.serial == 0 { return FieldResult {} }
+    reconcile(x,tr,t)
+    if tr.serial == 0 { return rejected() }
+    var bytes: []const u8
+    let status = clip.result(x,tr.name,tr.serial,&bytes)
+    if now < tr.due && status == clip.Paste.Pending { return FieldResult {} }
+    defer cancel(x,tr)
+    if now >= tr.due || status != clip.Paste.Ready || bytes.len <= 0 || bytes.len > EDIT_LIMIT { return rejected() }
+    var r: FieldResult
+    if tr.name == clip.PRIMARY {
+        let s = t.state
+        if !edit_splice(&s.edit,tr.point,tr.point,bytes) { return rejected() }
+        s.weak = false
+        s.anchor_weak = false
+        let old = &tr.requested
+        r = FieldResult { handled: true, changed: true, selection: old.weak || old.anchor_weak ||
+            old.line.caret != s.edit.line.caret || old.line.anchor != s.edit.line.anchor }
+    } else {
+        r = dispatch_field(t.frame,t.state,t.input,FieldEvent { kind: FieldEventKind.Insert, bytes: bytes })
+    }
+    if r.action != FieldAction.Rejected { release_primary(x,tr) }
+    return r
+}
