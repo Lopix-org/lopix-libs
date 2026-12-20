@@ -1,0 +1,356 @@
+import std.env
+import std.testing
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.layout
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.windows as win
+import lopix.draw.icons as icons
+import lopix.ui.commands
+import lopix.ui.state
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+
+fn key(id: i64) -> ControlKey {
+    return ControlKey { surface:1, page:4, object:8, generation:1, name:id }
+}
+
+fn fixture(items: []Command) {
+    items[0] = Command { key:key(1), part:CommandPart.Navigation, name:"Back", icon:icons.Icon.Back,
+        symbol_only:true, sym:0xff51, modifiers:COMMAND_ALT, shortcut:"Alt+Left" }
+    items[1] = Command { key:key(2), part:CommandPart.Navigation, name:"Forward", icon:icons.Icon.Forward,
+        symbol_only:true, sym:0xff53, modifiers:COMMAND_ALT, shortcut:"Alt+Right", reason:"No later page" }
+    items[2] = Command { key:key(3), part:CommandPart.Title, name:"Component styles" }
+    items[3] = Command { key:key(4), part:CommandPart.Context, name:"Show overrides", icon:icons.Icon.Sliders }
+    items[4] = Command { key:key(5), part:CommandPart.Context, name:"Help", icon:icons.Icon.Help,
+        sym:0xffbe, shortcut:"F1" }
+    items[5] = Command { key:key(6), part:CommandPart.More, name:"More", icon:icons.Icon.Dropdown }
+    let tabs = ["Start menu","Panels","Window titles","Applications"]
+    for i, name in tabs {
+        items[i+6] = Command { key:key(i+7), part:CommandPart.Tab, name:name, selected:i == 1 }
+    }
+    items[10] = Command { key:key(11), part:CommandPart.Leading, name:"Defaults" }
+    items[11] = Command { key:key(12), part:CommandPart.Status, name:"Unsaved changes" }
+    items[12] = Command { key:key(13), part:CommandPart.Trailing, name:"Reset" }
+    items[13] = Command { key:key(14), part:CommandPart.Trailing, name:"Apply", primary:true,
+        sym:0xff0d, modifiers:COMMAND_CTRL, shortcut:"Ctrl+Enter" }
+}
+
+fn matrix(percent: i64, rtl: bool) -> bool {
+    var c: Canvas
+    var t: Theme
+    if !resolve(Appearance { scale:percent, large_text:true, light:rtl },&t) ||
+        !image(400,320,t.scale,&c) { return false }
+    defer finish(&c)
+    let b = Box { x:7,y:9,w:400,h:320 }
+    let v = Viewport { clip:b,percent:percent,rtl:rtl }
+    var items: [14]Command
+    fixture(items[..])
+    items[8].name = "Fensterüberschriften"
+    items[10].name = "Standardeinstellungen"
+    items[11].name = "ملفات المشروع — Ungespeicherte Änderungen"
+    items[12].name = "Zurücksetzen"
+    items[13].name = "Übernehmen"
+    var p: CommandView
+    var s: InputState
+    if !arrange_commands(&c,&t,v,b,rtl,0,items[..],&p) { return false }
+    let nodes = p.nodes[..p.count]
+    test_expect(p.content.logical.h > 0 && p.nodes[3].hidden && p.cells[4].overflow &&
+        !p.nodes[5].hidden && p.footer.logical.h > p.metrics.strip_height, "compact fallback and More")
+    for i, n in nodes {
+        let info = describe_command(&p,&s,n.key)
+        if n.hidden {
+            test_expect(!info.state.actionable && info.bounds.w == 0, "no hidden target")
+            continue
+        }
+        let a = info.bounds
+        for j in 0..i {
+            test_expect(intersect_device(a,p.cells[j].box.device).w == 0, "no overlap")
+        }
+        if command_static(items[i].part) { continue }
+        test_expect(same_key(command_hit(&p,a.x,a.y),n.key) &&
+            same_key(command_hit(&p,a.x+a.w-1,a.y+a.h-1),n.key) &&
+            !same_key(command_hit(&p,a.x+a.w,a.y),n.key) && a.y+a.h <= snap_edge(329,percent), "half-open bounds")
+        if items[i].part == CommandPart.Tab {
+            let r = measure_text(&c,info.name,command_style(&t,items[i]),TextOptions { rtl:rtl })
+            test_expect(r.logical.w <= p.cells[i].box.logical.w-2*p.metrics.inline_gap, "full tab label")
+        }
+    }
+    let disabled = describe_command(&p,&s,key(2))
+    test_expect(!disabled.state.enabled && disabled.reason != null && disabled.shortcut != null &&
+        !focus_input(&s,nodes,key(2)), "unavailable reason")
+    test_expect(!dispatch_command(&p,&s,InputEvent {kind:InputKind.KeyDown,sym:0xffbe},0).handled,
+        "hidden accelerator unavailable")
+    let open = dispatch_command(&p,&s,InputEvent {kind:InputKind.Invoke,target:key(6)},0)
+    test_expect(current_input(&s,nodes,open) && describe_command(&p,&s,open.target).role == CommandRole.MenuButton,
+        "overflow intent")
+    focus_input(&s,nodes,key(7))
+    test_expect(describe_command(&p,&s,key(7)).state.focused && describe_command(&p,&s,key(8)).state.selected,
+        "focus independent from selection")
+    let next = dispatch_command(&p,&s,InputEvent {kind:InputKind.KeyDown,sym:0xff53},0)
+    var expected = 8
+    if rtl { expected = 10 }
+    test_expect(current_input(&s,nodes,next) && next.target.name == expected, "physical direction")
+    let back = dispatch_command(&p,&s,InputEvent {kind:InputKind.KeyDown,sym:0xff09},COMMAND_CTRL|COMMAND_SHIFT)
+    test_expect(current_input(&s,nodes,back) && back.target.name == 7, "reverse cycle follows selection")
+    let down = InputEvent {kind:InputKind.Down,target:key(14)}
+    let up = InputEvent {kind:InputKind.Up,target:key(14)}
+    dispatch_command(&p,&s,down,0)
+    let hot = InputEvent {kind:InputKind.KeyDown,sym:0xff0d}
+    test_expect(dispatch_command(&p,&s,hot,COMMAND_CTRL).kind == IntentKind.None, "capture wins")
+    dispatch_command(&p,&s,InputEvent {kind:InputKind.Move},0)
+    test_expect(!describe_command(&p,&s,key(14)).state.pressed,"leave")
+    dispatch_command(&p,&s,InputEvent {kind:InputKind.Move,target:key(14)},0)
+    test_expect(describe_command(&p,&s,key(14)).state.pressed,"reentry")
+    dispatch_command(&p,&s,InputEvent {kind:InputKind.Blur},0)
+    test_expect(dispatch_command(&p,&s,up,0).kind == IntentKind.None, "blur cancels")
+    let apply = dispatch_command(&p,&s,hot,COMMAND_CTRL)
+    test_expect(current_input(&s,nodes,apply) && apply.target.name == 14 &&
+        dispatch_command(&p,&s,InputEvent {kind:InputKind.KeyDown,sym:0xff0d,repeat:true},COMMAND_CTRL).kind ==
+        IntentKind.None, "single shortcut")
+    dispatch_command(&p,&s,down,0)
+    items[13].key.generation += 1
+    if !arrange_commands(&c,&t,v,b,rtl,0,items[..],&p) { return false }
+    reconcile_input(&s,p.nodes[..p.count])
+    test_expect(!current_input(&s,p.nodes[..p.count],apply) && !valid_key(s.capture) &&
+        dispatch_command(&p,&s,InputEvent {kind:InputKind.Up,target:items[13].key},0).kind == IntentKind.None,
+        "replacement cancels")
+    items[13].key = items[1].key
+    test_expect(!arrange_commands(&c,&t,v,b,rtl,0,items[..],&p) && p.count == 0, "ambiguous model")
+    fixture(items[..])
+    items[8].name = "Benachrichtigungen für angeschlossene Bildschirme"
+    items[7].reason = "Unavailable"
+    if !arrange_commands(&c,&t,v,b,rtl,0,items[6..10],&p) { return false }
+    test_expect(p.cells[2].wrap && p.cells[2].box.logical.h > p.metrics.form_pitch,
+        "oversized tab gets a measured multiline row")
+    s = InputState {}
+    let forward = dispatch_command(&p,&s,InputEvent {kind:InputKind.KeyDown,sym:0xff09},COMMAND_CTRL)
+    test_expect(forward.target.name == 9 && same_key(s.focus,forward.target),"cycle reveals next enabled peer")
+    dispatch_command(&p,&s,InputEvent {kind:InputKind.KeyDown,sym:0xff0d},0)
+    dispatch_command(&p,&s,InputEvent {kind:InputKind.KeyDown,sym:0xff1b},0)
+    test_expect(dispatch_command(&p,&s,InputEvent {kind:InputKind.KeyUp,sym:0xff0d},0).kind == IntentKind.None,
+        "escape cancels held enter")
+    focus_input(&s,p.nodes[..p.count],key(7))
+    let skip = dispatch_command(&p,&s,InputEvent {kind:InputKind.KeyDown,sym:0xff53},0)
+    test_expect(skip.target.name != 8 && current_input(&s,p.nodes[..p.count],skip),"skip disabled tab")
+    dispatch_command(&p,&s,InputEvent {kind:InputKind.KeyDown,sym:0xff09},0)
+    test_expect(s.focus.name == 7,"one tab stop with disabled selection")
+    if !arrange_commands(&c,&t,v,b,rtl,0,items[..0],&p) { return false }
+    test_expect(p.count == 0 && p.content.logical.h == b.h,"empty group")
+    fixture(items[..])
+    items[11].name = "Ungespeicherte Änderungen im aktuellen Dokument"
+    if !arrange_commands(&c,&t,v,b,rtl,0,items[10..],&p) { return false }
+    test_expect(p.cells[1].wrap && p.cells[1].box.logical.h > p.metrics.field_height,
+        "status uses spare space")
+    items[12].sym = 0xff0d
+    items[12].modifiers = COMMAND_CTRL
+    if !arrange_commands(&c,&t,v,b,rtl,0,items[10..],&p) { return false }
+    test_expect(dispatch_command(&p,&s,hot,COMMAND_CTRL).target.name == 13,"first matching shortcut wins")
+    dispatch_command(&p,&s,down,0)
+    items[13].reason = "Saving"
+    if !arrange_commands(&c,&t,v,b,rtl,0,items[10..],&p) { return false }
+    reconcile_input(&s,p.nodes[..p.count])
+    test_expect(!valid_key(s.focus) && !valid_key(s.capture) &&
+        dispatch_command(&p,&s,up,0).kind == IntentKind.None,"disable cancels capture and focus")
+    return true
+}
+
+struct Gallery {
+    d: *const x.Display, observer: *void, id: u32,
+    t: Theme, c: Canvas, p: CommandView, s: InputState, items: [14]Command, compact: bool,
+}
+
+fn publish_commands(g: *Gallery, v: Viewport) -> bool {
+    if !arrange_commands(&g.c,&g.t,v,v.clip,g.compact,0,g.items[..],&g.p) { return false }
+    reconcile_input(&g.s,g.p.nodes[..g.p.count])
+    return true
+}
+
+fn capture(g: *Gallery, path: *const u8) -> bool {
+    let v = g.p.view
+    let c = &g.c
+    let t = &g.t
+    clear(c,t.base)
+    paint_commands(c,t,&g.p,&g.s)
+    let area = inset(g.p.content.logical,g.p.metrics.small_inset)
+    let rows = [Property { label:"Color scheme",value:"Follow desktop",editor_min:150 },
+        Property { label:"Accent",value:"Amber",editor_min:150 },
+        Property { label:"Typeface",value:"Adwaita Sans",editor_min:150 },
+        Property { label:"Text size",value:"Follow desktop",editor_min:150 }]
+    var out: [4]PropertyRow
+    var body = v
+    body.clip = area
+    let form = arrange_form(c,t,body,area,g.compact,rows[..],out[..])
+    if !form.ok { return false }
+    for i,a in rows { paint_property(c,t,body,form,a,out[i],false) }
+    let b = snapped(v.clip,v.percent)
+    var geo: win.Geometry
+    if !present(g.d,c) || win.geometry(g.d,g.id,&geo) != 0 || geo.width as i64 != b.w ||
+        geo.height as i64 != b.h || cairo_surface_write_to_png(c.surface,path) != 0 { return false }
+    let im = XGetImage(g.observer,g.id as u64,0,0,b.w as u32,b.h as u32,0xffffffff,2)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    for i in 0..g.p.count {
+        let info = describe_command(&g.p,&g.s,g.items[i].key)
+        if !info.state.visible { continue }
+        let a = info.bounds
+        var ink: i64
+        let x0 = (a.x+a.w/2) as i32
+        let y0 = (a.y+a.h/2) as i32
+        let surface = XGetPixel(im,(a.x+6) as i32,y0)
+        for y in (a.y+5)..(a.y+a.h-5) {
+            for x1 in (a.x+5)..(a.x+a.w-5) {
+                if XGetPixel(im,x1 as i32,y as i32) != surface { ink += 1 }
+            }
+        }
+        test_expect(ink > 8,"server glyphs in semantic bounds")
+        if info.state.selected {
+            test_expect(XGetPixel(im,x0,(a.y+a.h-2) as i32) == t.action as u64,"selected marker")
+        }
+        if info.primary && info.state.enabled { test_expect(surface == t.action as u64,"default action") }
+        if i == 12 && v.percent == 100 {
+            if info.state.pressed { test_expect(surface == t.deep as u64,"pressed surface") }
+            else if info.state.hovered { test_expect(surface == t.hover as u64,"hover surface") }
+            if info.state.focused { test_expect(XGetPixel(im,x0,(a.y+1) as i32) == t.focus as u64,"focus stroke") }
+        }
+    }
+    return true
+}
+
+fn inject(g: *Gallery, kind: i64, x1: i64, y: i64, sym: u32, want: i64) -> bool {
+    let d = g.observer
+    var code: u8
+    if kind == 6 {
+        if XTestFakeMotionEvent(d,0,x1 as i32,y as i32,0) == 0 { return false }
+    } else if kind == 4 || kind == 5 {
+        var press: i32
+        if kind == 4 { press = 1 }
+        if XTestFakeButtonEvent(d,1,press,0) == 0 { return false }
+    } else {
+        code = XKeysymToKeycode(d,sym as u64)
+        let ctrl = XKeysymToKeycode(d,0xffe3) as u32
+        if sym == 0xff09 && (ctrl == 0 || XTestFakeKeyEvent(d,ctrl,1,0) == 0) { return false }
+        if code == 0 || XTestFakeKeyEvent(d,code as u32,1,0) == 0 ||
+            XTestFakeKeyEvent(d,code as u32,0,0) == 0 { return false }
+        if sym == 0xff09 && XTestFakeKeyEvent(d,ctrl,0,0) == 0 { return false }
+    }
+    XSync(d,0)
+    var e: ev.Event
+    var found = false
+    var count: i64
+    while ev.next(g.d,false,&e) == 1 {
+        if e.window != g.id { continue }
+        var event: InputEvent
+        if e.kind == 2 || e.kind == 3 {
+            if e.detail != code { continue }
+            event.kind = InputKind.KeyDown
+            if e.kind == 3 { event.kind = InputKind.KeyUp }
+            event.sym = sym
+        } else if e.kind >= 4 && e.kind <= 6 {
+            event.target = command_hit(&g.p,e.x as i64,e.y as i64)
+            if e.kind == 4 { event.kind = InputKind.Down }
+            if e.kind == 5 { event.kind = InputKind.Up }
+        } else { continue }
+        if e.kind as i64 == kind { found = true }
+        let intent = dispatch_command(&g.p,&g.s,event,e.state as u32 & COMMAND_CTRL)
+        if current_input(&g.s,g.p.nodes[..g.p.count],intent) {
+            if intent.target.name != want { return false }
+            count += 1
+            if describe_command(&g.p,&g.s,intent.target).role == CommandRole.PageTab {
+                for &a in g.items { a.selected = same_key(a.key,intent.target) }
+                if !publish_commands(g,g.p.view) { return false }
+            }
+        }
+    }
+    return found && ((want == 0 && count == 0) || (want != 0 && count == 1))
+}
+
+fn scene(d: *const x.Display, observer: *void, id: u32, w: i64, h: i64, percent: i64,
+         light: bool, compact: bool, rtl: bool, path: *const u8) -> bool {
+    var g = Gallery { d:d,observer:observer,id:id,compact:compact }
+    let v = Viewport { clip:Box { w:w,h:h },percent:percent,rtl:rtl }
+    let b = snapped(v.clip,percent)
+    if !resolve(Appearance { light:light,scale:percent,large_text:w == 400 },&g.t) ||
+        win.configure(d,id,12,win.Changes { width:b.w as u16,height:b.h as u16 }) != 0 ||
+        !target(d,id,b.w as i32,b.h as i32,g.t.scale,&g.c) { return false }
+    defer finish(&g.c)
+    fixture(g.items[..])
+    if rtl {
+        g.items[2].name = "أنماط المكونات"
+        g.items[6].name = "قائمة البدء"
+        g.items[7].name = "اللوحات"
+        g.items[8].name = "عناوين النوافذ"
+        g.items[9].name = "التطبيقات"
+    }
+    if light {
+        g.items[11].name = "No changes"
+        g.items[12].reason = "No changes"
+        g.items[13].reason = "No changes"
+    }
+    if w == 490 {
+        g.items[8].name = "Benachrichtigungen für angeschlossene Bildschirme und zusätzliche Geräte"
+        g.items[10].name = "Standardeinstellungen"
+        g.items[11].name = "Ungespeicherte Änderungen im aktuellen Dokument und in den zugehörigen Ansichten"
+        g.items[12].name = "Zurücksetzen"
+        g.items[13].name = "Übernehmen"
+    }
+    if !publish_commands(&g,v) || !capture(&g,path) { return false }
+    if w == 400 && !light {
+        return win.set_input_focus(d,id,1,0) == 0 && inject(&g,2,0,0,0xff09,9) &&
+            inject(&g,2,0,0,0xff09,10) && capture(&g,"/output/reveal.png")
+    }
+    if w != 748 || light { return true }
+    let reset = g.p.cells[12].box.device
+    let x1 = reset.x+reset.w/2
+    let y = reset.y+reset.h/2
+    let tab = g.p.cells[7].box.device
+    return win.set_input_focus(d,id,1,0) == 0 &&
+        inject(&g,6,x1,y,0,0) && capture(&g,"/output/hover.png") &&
+        inject(&g,4,0,0,0,0) && capture(&g,"/output/pressed.png") &&
+        inject(&g,6,2,2,0,0) && inject(&g,5,0,0,0,0) &&
+        capture(&g,"/output/focus.png") && inject(&g,2,0,0,0x20,13) &&
+        inject(&g,6,tab.x+8,tab.y+8,0,0) && inject(&g,4,0,0,0,0) &&
+        inject(&g,5,0,0,0,8) && inject(&g,2,0,0,0xff53,9) &&
+        capture(&g,"/output/selected.png")
+}
+
+fn live() -> bool {
+    var d: x.Display
+    if !x.connect(null,&d) { return false }
+    defer x.disconnect(&d)
+    let observer = XOpenDisplay(null)
+    if observer == null { return false }
+    defer XCloseDisplay(observer)
+    let id = x.window(&d,d.screen.root,0,0,748,320,d.screen.black,ev.POINTER|ev.KEYBOARD,false)
+    if id == 0 { return false }
+    defer x.destroy(&d,id)
+    return x.map_window(&d,id) &&
+        scene(&d,observer,id,748,320,100,false,false,false,"/output/graphite.png") &&
+        scene(&d,observer,id,748,320,125,true,true,false,"/output/silver.png") &&
+        scene(&d,observer,id,490,460,125,false,true,false,"/output/long.png") &&
+        scene(&d,observer,id,400,320,100,false,false,false,"/output/narrow.png") &&
+        scene(&d,observer,id,400,320,150,true,true,true,"/output/rtl.png")
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
+    for percent in [75,100,125,150,200,400] {
+        test_expect(matrix(percent,false) && matrix(percent,true),"layout and routing matrix")
+    }
+    test_expect(live(),"mapped gallery")
+    return test_finish()
+}

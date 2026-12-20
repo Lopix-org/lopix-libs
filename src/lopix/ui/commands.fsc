@@ -1,0 +1,432 @@
+import std.math
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.state
+
+// Source order is traversal order. Context commands may collapse into More.
+enum CommandPart { Navigation, Title, Context, More, Tab, Leading, Status, Trailing }
+enum CommandRole { Button, Heading, MenuButton, PageTab, Status }
+const COMMAND_LIMIT = 64
+struct Command {
+    key: ControlKey, part: i64, name: *const u8, reason: *const u8,
+    shortcut: *const u8, sym: u32, modifiers: u32,
+    icon: i64, symbol_only: bool, primary: bool, selected: bool,
+}
+struct CommandCell {
+    item: Command, box: Placement, width: i64, overflow: bool, wrap: bool,
+}
+struct CommandView {
+    view: Viewport, metrics: NativeMetrics, count: i64,
+    cells: [COMMAND_LIMIT]CommandCell, nodes: [COMMAND_LIMIT]InputNode,
+    toolbar: Placement, footer: Placement, content: Placement,
+}
+struct CommandInfo {
+    key: ControlKey, role: i64, name: *const u8, reason: *const u8, shortcut: *const u8,
+    bounds: Box, state: InputSemantics, primary: bool, overflow: bool,
+}
+
+fn command_static(part: i64) -> bool {
+    return part == CommandPart.Title || part == CommandPart.Status
+}
+
+fn command_style(t: *const Theme, a: Command) -> TextStyle {
+    if a.part == CommandPart.Title { return text_style(t, TypeRole.Module) }
+    if a.part == CommandPart.Status { return text_style(t, TypeRole.Auxiliary) }
+    if a.selected || a.primary { return text_style(t, TypeRole.Emphasis) }
+    return text_style(t, TypeRole.Body)
+}
+
+fn command_place(p: *CommandView, i: i64, area: Box, offset: i64, y: i64, w: i64, h: i64) {
+    let b = leading_part(p.view, area, offset, y, w, h)
+    p.cells[i].box = b
+    p.nodes[i].hidden = b.device.w == 0 || b.device.h == 0
+}
+
+fn command_header(p: *CommandView, area: Box, end: i64) -> i64 {
+    if end == 0 { return area.y }
+    let m = p.metrics
+    let y = area.y+(m.toolbar_height-m.field_height)/2
+    var start = m.inline_gap
+    var right = area.w-m.inline_gap
+    var title = -1
+    var more = -1
+    var wanted: i64
+    for i in 0..end {
+        let a = p.cells[i]
+        match a.item.part {
+            CommandPart.Navigation => {
+                command_place(p,i,area,start,y,a.width,m.field_height)
+                start += a.width+m.mark_gap
+            }
+            CommandPart.Title => { title = i; wanted += a.width+m.inline_gap }
+            CommandPart.Context => { wanted += a.width+m.mark_gap }
+            CommandPart.More => { more = i }
+        }
+    }
+    let collapse = wanted > right-start && more >= 0
+    var folded = false
+    for i in 0..end {
+        if p.cells[i].item.part == CommandPart.Context && collapse {
+            p.cells[i].overflow = true
+            folded = true
+        }
+    }
+    for i in 0..end rev {
+        let a = p.cells[i]
+        if (a.item.part == CommandPart.Context && !folded) || (a.item.part == CommandPart.More && folded) {
+            right -= a.width
+            command_place(p,i,area,right,y,a.width,m.field_height)
+            right -= m.mark_gap
+        }
+    }
+    if right < start { return area.y-1 }
+    if title >= 0 {
+        if right-start < m.min_target { return area.y-1 }
+        command_place(p,title,area,start,y,right-start,m.field_height)
+    }
+    p.toolbar = place_box(p.view, Box { x: area.x, y: area.y, w: area.w, h: m.toolbar_height })
+    return area.y+m.toolbar_height
+}
+
+// Keep the trailing group together. Status gets its own line before reducing
+// button widths. A long leading command shares that line when necessary.
+fn command_footer(p: *CommandView, area: Box, first: i64, pad: i64) -> i64 {
+    let bottom = area.y+area.h
+    if first == p.count { return bottom }
+    let m = p.metrics
+    let gap = m.inline_gap
+    let room = area.w-2*pad
+    var status = -1
+    var lead = -1
+    var trailing: i64
+    var demand: i64
+    for i in first..p.count {
+        let a = p.cells[i]
+        if a.item.part == CommandPart.Status { status = i }
+        else if a.item.part == CommandPart.Leading { lead = i }
+        else { demand += a.width; trailing += 1 }
+    }
+    let space = room-max_i64(0,trailing-1)*gap
+    if space < trailing*m.min_target { return area.y-1 }
+    let right = min_i64(demand,space)+max_i64(0,trailing-1)*gap
+    var left: i64
+    if lead >= 0 { left = min_i64(room,p.cells[lead].width) }
+    let split = left+gap+right > room && lead >= 0 && trailing > 0
+    var stacked = split
+    if status >= 0 && left+2*gap+p.cells[status].width+right > room { stacked = true }
+    var height = m.strip_height
+    if stacked { height += m.field_height+gap }
+    let y = bottom-(m.strip_height+m.field_height)/2
+    let upper = y-m.field_height-gap
+    var cursor = area.w-pad
+    var remaining = space
+    var count = trailing
+    // Distribute scarce width without starving a short label.
+    for i in first..p.count rev {
+        if p.cells[i].item.part != CommandPart.Trailing { continue }
+        var w = p.cells[i].width
+        if demand > remaining { w = min_i64(w, remaining/count) }
+        cursor -= w
+        command_place(p,i,area,cursor,y,w,m.field_height)
+        cursor -= gap
+        remaining -= w
+        demand -= p.cells[i].width
+        count -= 1
+    }
+    if lead >= 0 {
+        var line = y
+        if split { line = upper }
+        command_place(p,lead,area,pad,line,left,m.field_height)
+    }
+    if status >= 0 {
+        var x = pad
+        var limit = area.w-pad
+        var line = y
+        if stacked { line = upper }
+        else if trailing > 0 { limit = cursor }
+        if lead >= 0 && (!stacked || split) { x += left+gap }
+        if limit-x < m.min_target {
+            line = upper-m.field_height-gap
+            height += m.field_height+gap
+            x = pad
+            limit = area.w-pad
+        }
+        command_place(p,status,area,x,line,limit-x,m.field_height)
+    }
+    p.footer = place_box(p.view, Box { x: area.x, y: bottom-height, w: area.w, h: height })
+    return bottom-height
+}
+
+fn arrange_commands(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, compact: bool,
+                    scope: i64, items: []const Command, out: *CommandView) -> bool {
+    *out = CommandView {}
+    if !valid_view(v) || !layout_box(area) || area.w > 2097151 || items.len > COMMAND_LIMIT ||
+        area.x < v.clip.x || area.y < v.clip.y || area.x+area.w > v.clip.x+v.clip.w ||
+        area.y+area.h > v.clip.y+v.clip.h { return false }
+    var p = CommandView { view: v, count: items.len }
+    var line: i64
+    var entry = -1
+    var selected = -1
+    var primary = false
+    var header: i64
+    var footer = items.len
+    var prev = -1
+    for i, a in items {
+        if !valid_key(a.key) || a.name == null || a.name[0] == 0 ||
+            a.part < 0 || a.part > CommandPart.Trailing || (a.reason != null && a.reason[0] == 0) ||
+            (a.symbol_only && (command_static(a.part) || a.part > CommandPart.More)) ||
+            (a.primary && (primary || a.part != CommandPart.Trailing)) ||
+            (a.part == CommandPart.More && a.reason != null) ||
+            (a.selected && (a.part != CommandPart.Tab || selected >= 0)) { return false }
+        if i > 0 {
+            if prev > a.part || (prev == a.part && (command_static(prev) ||
+                prev == CommandPart.More || prev == CommandPart.Leading)) { return false }
+        }
+        prev = a.part
+        if input_index(p.nodes[..i],a.key) >= 0 { return false }
+        if a.primary { primary = true }
+        if a.part < CommandPart.Tab { header += 1 }
+        if a.part > CommandPart.Tab { footer = min_i64(footer,i) }
+        if a.selected { selected = i }
+        if a.part == CommandPart.Tab && a.reason == null && (entry < 0 || a.selected) { entry = i }
+        let passive = command_static(a.part)
+        p.nodes[i] = InputNode { key:a.key, scope:scope, hidden:true, disabled:a.reason != null || passive,
+            skip_tab:a.part == CommandPart.Tab, selected:a.selected, space:!passive, enter:!passive }
+        var style = command_style(t,a)
+        if a.part == CommandPart.Tab {
+            let regular = measure_text(c,a.name,text_style(t,TypeRole.Body),TextOptions { rtl:v.rtl })
+            line = max_i64(line,ascent_of(regular)+descent_of(regular))
+            p.cells[i].width = regular.logical.w
+            style = text_style(t,TypeRole.Emphasis)
+        }
+        let r = measure_text(c,a.name,style,TextOptions { rtl:v.rtl })
+        if r.lines != 1 { return false }
+        line = max_i64(line,ascent_of(r)+descent_of(r))
+        p.cells[i] = CommandCell { item:a, width:max_i64(r.logical.w,p.cells[i].width) }
+    }
+    if entry >= 0 { p.nodes[entry].skip_tab = false }
+    let m = native_metrics(t,line,compact)
+    p.metrics = m
+    var pad = m.page_inset
+    if area.w < 480 { pad = m.small_inset }
+    let room = area.w-2*pad
+    if room < m.min_target { return false }
+    for i, a in items {
+        var w = p.cells[i].width
+        if a.symbol_only { w = m.field_height }
+        else if !command_static(a.part) {
+            if a.icon != 0 { w += m.toolbar_icon+m.inline_gap }
+            if a.part < CommandPart.Tab { w += 2*m.inline_gap }
+            else { w += 2*m.small_inset }
+            if a.part > CommandPart.Tab { w = max_i64(w,2*m.caption_width-m.mark_gap) }
+        }
+        p.cells[i].width = max_i64(w,m.min_target)
+    }
+    var top = command_header(&p,area,header)
+    var bottom = command_footer(&p,area,footer,pad)
+    if top < area.y || bottom < top { return false }
+    if header < footer {
+        top += m.inline_gap
+        var x = pad
+        var pitch = m.form_pitch
+        for i in header..footer {
+            let w = min_i64(room,p.cells[i].width)
+            if x+w > area.w-pad { x = pad; top += pitch; pitch = m.form_pitch }
+            if p.cells[i].width > room {
+                var available = room-2*m.inline_gap
+                if items[i].icon != 0 { available -= m.toolbar_icon+m.inline_gap }
+                if available < m.min_target { return false }
+                p.cells[i].wrap = true
+                let opts = TextOptions { width:available,rtl:v.rtl,wrap:true,align:TextAlign.Center }
+                for role in [TypeRole.Body,TypeRole.Emphasis] {
+                    let r = measure_text(c,items[i].name,text_style(t,role),opts)
+                    pitch = max_i64(pitch,ascent_of(r)+descent_of(r)+2*m.inline_gap)
+                }
+            }
+            command_place(&p,i,area,x,top,w,pitch)
+            x += w
+        }
+        top += pitch
+    }
+    if top > bottom { return false }
+    // Wrap status only into spare space. Leave a usable row in the document
+    // and never move the action targets below the bottom edge.
+    for i in footer..items.len {
+        if items[i].part != CommandPart.Status { continue }
+        var b = p.cells[i].box.logical
+        if p.cells[i].width <= b.w { continue }
+        let r = measure_text(c,items[i].name,command_style(t,items[i]),
+            TextOptions { width:b.w,rtl:v.rtl,wrap:true })
+        let extra = max_i64(0,ascent_of(r)+descent_of(r)+2*m.mark_gap-b.h)
+        if extra+m.form_pitch > bottom-top { continue }
+        bottom -= extra
+        b.y -= extra
+        b.h += extra
+        p.cells[i].wrap = true
+        p.cells[i].box = place_box(v,b)
+        p.footer = place_box(v,Box { x:area.x,y:bottom,w:area.w,h:area.y+area.h-bottom })
+    }
+    p.content = place_box(v,Box { x:area.x, y:top, w:area.w, h:bottom-top })
+    *out = p
+    return true
+}
+
+fn describe_command(p: *const CommandView, s: *const InputState, key: ControlKey) -> CommandInfo {
+    let i = input_index(p.nodes[..p.count],key)
+    if i < 0 { return CommandInfo {} }
+    let cell = p.cells[i]
+    let a = cell.item
+    var role = CommandRole.Button
+    match a.part {
+        CommandPart.Title => { role = CommandRole.Heading }
+        CommandPart.Status => { role = CommandRole.Status }
+        CommandPart.Tab => { role = CommandRole.PageTab }
+        CommandPart.More => { role = CommandRole.MenuButton }
+    }
+    var state = describe_input(s,p.nodes[..p.count],key)
+    if command_static(a.part) { state.enabled = true }
+    return CommandInfo { key:key, role:role, name:a.name, reason:a.reason, shortcut:a.shortcut,
+        primary:a.primary, bounds:cell.box.device, state:state, overflow:cell.overflow }
+}
+
+fn command_hit(p: *const CommandView, x: i64, y: i64) -> ControlKey {
+    for i in 0..p.count {
+        if !p.nodes[i].hidden && !command_static(p.cells[i].item.part) &&
+            contains(p.cells[i].box.device,x,y) { return p.nodes[i].key }
+    }
+    return ControlKey {}
+}
+
+const COMMAND_SHIFT = 1u32
+const COMMAND_CTRL = 4u32
+const COMMAND_ALT = 8u32
+
+fn dispatch_command(p: *const CommandView, s: *InputState, event: InputEvent, mods: u32) -> InputIntent {
+    let nodes = p.nodes[..p.count]
+    reconcile_input(s,nodes)
+    if valid_key(s.capture) || (event.kind != InputKind.KeyDown && event.kind != InputKind.KeyUp) {
+        return dispatch_input(s,nodes,event)
+    }
+    let used = InputIntent { handled:true }
+    let tab = event.sym == 0xff09 || event.sym == 0xfe20
+    let cycle = tab && (mods & ~COMMAND_SHIFT) == COMMAND_CTRL
+    let arrow = mods == 0 && (event.sym == 0xff51 || event.sym == 0xff53)
+    var start = input_target(s,nodes,s.focus)
+    if cycle || (arrow && start >= 0 && p.cells[start].item.part == CommandPart.Tab) {
+        var reverse = event.sym == 0xff51
+        if cycle {
+            reverse = (mods & COMMAND_SHIFT) != 0 || event.sym == 0xfe20 || event.backwards
+            start = -1
+            for i, n in nodes {
+                if n.selected && n.scope == s.scope { start = i }
+            }
+        } else if p.view.rtl { reverse = !reverse }
+        if start < 0 && reverse { start = 0 }
+        for step in 0..p.count {
+            if reverse { start = (start+p.count-1)%p.count }
+            else { start = (start+1)%p.count }
+            let n = nodes[start]
+            if p.cells[start].item.part != CommandPart.Tab || input_target(s,nodes,n.key) < 0 { continue }
+            if event.kind == InputKind.KeyUp || event.repeat { return used }
+            focus_input(s,nodes,n.key)
+            return dispatch_input(s,nodes,InputEvent { kind:InputKind.Invoke, target:n.key })
+        }
+        return InputIntent {}
+    }
+    if mods == 0 || (tab && mods == COMMAND_SHIFT) {
+        var local = event
+        if mods == COMMAND_SHIFT { local.backwards = true }
+        let result = dispatch_input(s,nodes,local)
+        if result.handled { return result }
+    }
+    if event.kind == InputKind.KeyDown && event.sym != 0 {
+        for i, n in nodes {
+            let a = p.cells[i].item
+            if a.sym == event.sym && a.modifiers == mods && input_target(s,nodes,n.key) >= 0 {
+                if event.repeat { return used }
+                return dispatch_input(s,nodes,InputEvent { kind:InputKind.Invoke, target:n.key })
+            }
+        }
+    }
+    return InputIntent {}
+}
+
+fn paint_commands(c: *const Canvas, t: *const Theme, p: *const CommandView, s: *const InputState) {
+    let m = p.metrics
+    let v = p.view
+    for band in [p.toolbar.device,p.footer.device] {
+        if band.h == 0 { continue }
+        device_fill(c,band,v.percent,t.base)
+        var edge = band
+        if band.y == p.toolbar.device.y && p.toolbar.device.h > 0 { edge.y += band.h-1 }
+        edge.h = 1
+        device_fill(c,edge,v.percent,t.separator)
+    }
+    for i in 0..p.count {
+        let cell = p.cells[i]
+        let a = cell.item
+        let info = describe_command(p,s,a.key)
+        let state = info.state
+        if !state.visible { continue }
+        let b = cell.box.logical
+        device_clip(c,info.bounds,v.percent)
+        defer restore(c)
+        let button = a.part > CommandPart.Tab && !command_static(a.part)
+        var bg = t.base
+        var fg = t.ink
+        if a.part == CommandPart.Status { fg = t.sub }
+        if button { bg = t.control }
+        if a.selected { bg = t.selection; fg = t.on_selection }
+        if state.hovered { bg = t.hover }
+        if a.primary && state.enabled {
+            bg = t.action
+            fg = t.on_action
+            if state.hovered { bg = tint(bg,fg,18) }
+        }
+        if state.pressed { bg = t.deep; fg = t.ink }
+        if !state.enabled { fg = t.disabled_ink }
+        var radius = m.field_radius
+        if a.part == CommandPart.Tab { radius = 0 }
+        var border: i64
+        if button && (!a.primary || !state.enabled) { border = m.border }
+        if state.pressed { border = max_i64(1,border) }
+        if border > 0 { fill(c,b,radius,t.field_edge) }
+        fill(c,inset(b,border),radius,bg)
+        if state.focused {
+            var ring = b
+            if a.selected { ring.h -= m.mark_gap }
+            fill(c,inset(ring,1),radius,indicator_ink(bg,t.focus))
+            fill(c,inset(ring,1+m.focus),radius,bg)
+        }
+        if a.selected {
+            fill(c,Box { x:b.x+m.inline_gap,y:b.y+b.h-3,w:b.w-2*m.inline_gap,h:3 },0,
+                indicator_ink(bg,t.action))
+        }
+        fg = readable_ink(bg,fg)
+        var label_box = b
+        if !command_static(a.part) { label_box.x += m.inline_gap; label_box.w -= 2*m.inline_gap }
+        if a.icon != 0 || a.symbol_only {
+            let size = m.toolbar_icon
+            var x = label_box.x
+            if v.rtl { x += label_box.w-size }
+            if a.symbol_only { x = b.x+(b.w-size)/2 }
+            icons.paint_icon(c,a.icon,icons.measure_icon(x,b.y+(b.h-size)/2,size,v.percent),fg,v.rtl)
+            if a.symbol_only { continue }
+            if !v.rtl { label_box.x += size+m.inline_gap }
+            label_box.w -= size+m.inline_gap
+        }
+        if label_box.w <= 0 { continue }
+        var opts = TextOptions { width:label_box.w, rtl:v.rtl, align:TextAlign.Center, wrap:cell.wrap }
+        if command_static(a.part) { opts.align = TextAlign.Leading }
+        let style = command_style(t,a)
+        let r = measure_text(c,a.name,style,opts)
+        let baseline = b.y+(b.h-ascent_of(r)-descent_of(r))/2+ascent_of(r)
+        paint_text(c,label_box,label_box.x,baseline,a.name,style,opts,fg)
+    }
+}
