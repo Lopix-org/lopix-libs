@@ -1,4 +1,5 @@
 import std.env
+import gallery_runner.frame
 import std.testing
 import lopix.draw.canvas
 import lopix.draw.text
@@ -14,19 +15,13 @@ import lopix.ui.state
 
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
 extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
-extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
 extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
-extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
 extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
 extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
 extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
 
 extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
 extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8, format: i32, w: i32, h: i32, stride: i32) -> *void
-struct ImageHeader {
-    w: i32, h: i32, offset: i32, format: i32, data: *u8, order: i32, unit: i32,
-    bit_order: i32, pad: i32, depth: i32, stride: i32, bits: i32,
-}
 import std.mem
 import lopix.ui.dialog
 import lopix.ui.commands
@@ -390,12 +385,14 @@ fn capture(f: *Fixture, path: *const u8) -> bool {
     }
     var focus: win.Focus
     if win.input_focus(&f.d,&focus) != 0 || !observed(f,f.windows[2]) { return false }
-    let im = XGetImage(f.o,f.d.screen.root as u64,0,0,780,560,0xffffffff,2)
+    var layers: [33]u32
+    layers[0] = f.owner
+    for i in 0..f.p.count { layers[i+1] = f.windows[f.p.entries[i].request.token] }
+    let im = wait_opaque(&f.d,f.o,layers[..f.p.count+1],path)
     if im == null { return false }
     defer XDestroyImage(im)
-    let header = im as *ImageHeader
-    if header.bits != 32 || header.order != 0 || header.depth != 24 { return false }
-    let surface = cairo_image_surface_create_for_data(header.data,1,780,560,header.stride)
+    if im.w != 780 || im.h != 560 { return false }
+    let surface = cairo_image_surface_create_for_data(im.data,1,780,560,im.stride)
     defer cairo_surface_destroy(surface)
     if cairo_surface_write_to_png(surface,path) != 0 { return false }
     // Read a text-only region, independent of the border and dropdown icon.
@@ -482,7 +479,7 @@ fn exercise(f: *Fixture) -> bool {
     test_expect(alt_down(f) && tap(f,0xff52) && tap(f,0xff0d) && f.commits == 2 &&
         str_equal(f.field.value,"Graphite") && f.p.count == 1,"Enter commits once")
     XSelectInput(f.o,f.outside as u64,12)
-    test_expect(alt_down(f) && point(f,Box { x:900,y:650 }) && button(f,true,1) && f.p.draining &&
+    test_expect(alt_down(f) && point(f,outside_box()) && button(f,true,1) && f.p.draining &&
         button(f,false,1) && !f.p.draining && outside_events(f) == 0 && grabs_free(f),"outside release drained")
     XTestFakeButtonEvent(f.o,1,1,0)
     XTestFakeButtonEvent(f.o,1,0,0)
@@ -504,6 +501,9 @@ fn exercise(f: *Fixture) -> bool {
     return tap(f,0xff1b) && f.p.count == 0 && f.commands == 0
 }
 
+// Below the owner and popup work area, even on the smallest root.
+fn outside_box() -> Box { return Box { x:620,y:564,w:160,h:32 } }
+
 fn live(display: x.Display, light: bool, compact: bool, rtl: bool, percent: i64) -> bool {
     var f: Fixture
     f.d = display
@@ -513,7 +513,8 @@ fn live(display: x.Display, light: bool, compact: bool, rtl: bool, percent: i64)
     if f.o == null { return false }
     defer XCloseDisplay(f.o)
     f.owner = x.window(&f.d,f.d.screen.root,0,0,780,560,0,ev.KEYBOARD|ev.POINTER,false)
-    f.outside = x.window(&f.d,f.d.screen.root,800,600,160,120,0,0,false)
+    let b = outside_box()
+    f.outside = x.window(&f.d,f.d.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,0,0,false)
     if f.owner == 0 || f.outside == 0 || !x.map_window(&f.d,f.owner) ||
         !x.map_window(&f.d,f.outside) || win.set_input_focus(&f.d,f.owner,1,0) != 0 { return false }
     defer x.destroy(&f.d,f.owner)
@@ -540,6 +541,7 @@ fn live(display: x.Display, light: bool, compact: bool, rtl: bool, percent: i64)
 fn main() -> i64 {
     if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
     matrix()
+    test_expect(rejects_partial(),"one unfinished pixel rejects the root frame")
     var display: x.Display
     if !x.connect(null,&display) { return 1 }
     defer x.disconnect(&display)

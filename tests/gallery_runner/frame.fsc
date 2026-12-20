@@ -1,0 +1,102 @@
+// Independent Xlib readback for quiescent, opaque, borderless gallery scenes.
+import std.io
+import std.mem
+import std.os
+import lopix.x11.core as x
+import lopix.x11.windows as win
+
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, width: u32, height: u32, mask: u64, format: i32) -> *void
+extern "libX11.so.6" fn XDestroyImage(im: *void) -> i32
+
+struct ImageHeader {
+    w: i32, h: i32, offset: i32, format: i32, data: *u8, order: i32, unit: i32,
+    bit_order: i32, pad: i32, depth: i32, stride: i32, bits: i32,
+}
+
+fn read_image(o: *void, id: u32, left: i32, top: i32, w: i32, h: i32) -> *ImageHeader {
+    let im = XGetImage(o,id as u64,left,top,w as u32,h as u32,0xffffffff,2) as *ImageHeader
+    if im == null { return null }
+    if im.w == w && im.h == h && im.offset == 0 && im.data != null && im.stride >= w*4 &&
+        im.bits == 32 && im.order == 0 && im.depth == 24 { return im }
+    XDestroyImage(im)
+    return null
+}
+
+struct Difference { col: i64, row: i64, expected: u32, actual: u32 }
+
+// Depth 24 leaves the fourth byte undefined.
+fn matches(a: *ImageHeader, b: *ImageHeader, diff: *Difference) -> bool {
+    for row in 0..a.h as i64 {
+        let left = (a.data+row*a.stride as i64) as *u32
+        let right = (b.data+row*b.stride as i64) as *u32
+        for col in 0..a.w as i64 {
+            let expected = left[col] & 0xffffff
+            let actual = right[col] & 0xffffff
+            if expected != actual {
+                *diff = Difference { col:col,row:row,expected:expected,actual:actual }
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn rejects_partial() -> bool {
+    var complete = [1u32,2u32,3u32,4u32]
+    var partial = [1u32,2u32,3u32,0u32]
+    var a = ImageHeader { w:2,h:2,stride:8,data:&complete as *u8 }
+    var b = ImageHeader { w:2,h:2,stride:8,data:&partial as *u8 }
+    var diff: Difference
+    return !matches(&a,&b,&diff) && diff.col == 1 && diff.row == 1 && diff.expected == 4 && diff.actual == 0
+}
+
+// QueryTree fences drawing on the producer connection. Require the caller's
+// bottom-to-top order and fully contained popups. Only the comparison buffer
+// is overlaid. The returned image belongs to the caller (XDestroyImage).
+fn wait_opaque(d: *const x.Display, o: *void, ids: []const u32, path: *const u8) -> *ImageHeader {
+    var children: [128]u32
+    var tree: win.Tree
+    let root = d.screen.root
+    if ids.len == 0 || win.query_tree(d,root,children[..],&tree) != 0 { return null }
+    var next: i64
+    var base: win.Geometry
+    var expected: *ImageHeader
+    defer { if expected != null { XDestroyImage(expected) } }
+    for i, id in ids {
+        while next < tree.count && children[next] != id { next += 1 }
+        var attr: win.Attributes
+        var g: win.Geometry
+        if next == tree.count || win.attributes(d,id,&attr) != 0 || attr.map_state != 2 ||
+            win.geometry(d,id,&g) != 0 || g.border != 0 || g.depth != 24 {
+            io_print("Invalid layer or stacking for "); io_println(path)
+            return null
+        }
+        next += 1
+        if i == 0 { base = g }
+        let dx = g.x as i64-base.x as i64
+        let dy = g.y as i64-base.y as i64
+        if dx < 0 || dy < 0 || dx+g.width as i64 > base.width as i64 || dy+g.height as i64 > base.height as i64 { return null }
+        let layer = read_image(o,id,0,0,g.width as i32,g.height as i32)
+        if layer == null { return null }
+        if i == 0 { expected = layer; continue }
+        for row in 0..g.height as i64 {
+            mem_copy_bytes(expected.data+(dy+row)*expected.stride as i64+dx*4,
+                layer.data+row*layer.stride as i64,g.width as i64*4)
+        }
+        XDestroyImage(layer)
+    }
+    var diff: Difference
+    let deadline = os_clock_ns()+2000000000
+    while true {
+        let actual = read_image(o,root,base.x as i32,base.y as i32,base.width as i32,base.height as i32)
+        if actual == null { return null }
+        if matches(expected,actual,&diff) { return actual }
+        XDestroyImage(actual)
+        if os_clock_ns() >= deadline { break }
+        os_sleep_ms(2)
+    }
+    io_print("Root frame timeout "); io_print(path)
+    io_print(" at "); io_print_i64(base.x as i64+diff.col); io_print(","); io_print_i64(base.y as i64+diff.row)
+    io_print(" expected "); io_print_hex(diff.expected as u64); io_print(" actual "); io_print_hex(diff.actual as u64); io_println("")
+    return null
+}

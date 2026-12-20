@@ -1,5 +1,8 @@
 include Makefile
 
+$(BUILD)/tests/combo/live: COMPILE += -I tests
+$(BUILD)/tests/combo/live: tests/gallery_runner/frame.fsc
+
 .PHONY: combo
 combo: $(BUILD)/tests/combo/live $(BUILD)/tests/private $(BUILD)/tests/contracts/live
 	mkdir -p $(BUILD)/combo

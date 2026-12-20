@@ -1,8 +1,11 @@
 include Makefile
 
+$(BUILD)/tests/combo/live: COMPILE += -I tests
+$(BUILD)/tests/combo/live: tests/gallery_runner/frame.fsc
+
 # Only an existing library test module, never a command line or host path.
 GALLERY_CLIENT ?= tests/choice/gallery
-gallery_clients := $(filter-out tests/gallery_runner/run,$(basename $(wildcard tests/*/*.fsc)))
+gallery_clients := $(filter-out tests/gallery_runner/run tests/gallery_runner/frame,$(basename $(wildcard tests/*/*.fsc)))
 ifneq ($(words $(value GALLERY_CLIENT)),1)
 $(error expected one GALLERY_CLIENT)
 endif
