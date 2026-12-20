@@ -2,6 +2,7 @@
 import lopix.access.wire
 import lopix.service.bus
 import lopix.ui.control
+import lopix.ui.state
 import lopix.ui.settings
 import lopix.draw.canvas
 import std.mem
@@ -20,11 +21,24 @@ const CACHE_PATH = "/org/a11y/atspi/cache"
 const PROPS = "org.freedesktop.DBus.Properties"
 const EVENT = "org.a11y.atspi.Event.Object"
 
-enum Request { Activate, Focus, SetValue, Select }
+enum Request { Activate, Focus, SetValue, Select, Reveal }
 type Dispatch = fn(*void, i64, i64, i64) -> bool
-enum Kind { Application, Frame, Widget, Option }
+type KeyDispatch = fn(*void, ControlKey, Request) -> bool
+enum Kind { Application, Frame, Widget, Option, Keyed }
+// AT-SPI role numbers from atspi-constants.h.
+enum NativeRole {
+    Check = 7, Combo = 11, Dialog = 16, Label = 29, Item = 32, Menu = 33,
+    MenuItem = 35, Tab = 37, Tabs = 38, Command = 43, Radio = 44,
+    Tree = 65, TreeItem = 91, List = 98, Group = 99,
+}
+struct Publication {
+    key: ControlKey, parent: ControlKey, labelled_by: ControlKey,
+    role: NativeRole, name: *const u8, value: *const u8, reason: *const u8, error: *const u8,
+    state: InputSemantics, device: Box, expandable: bool, expanded: bool, modal: bool,
+}
 struct Node {
     kind: i64,
+    native: Publication,
     info: SettingInfo, parent: *Node, index: i64, count: i64,
     storage: [64]u8, path: *const u8,
 }
@@ -33,6 +47,7 @@ struct Bridge {
     bus: *void, unique: *const u8, registration: *void, ready: bool, failed: bool,
     root: Node, nodes: []Node, serial: i64, app_id: i32,
     window: Node, active: bool, showing: bool,
+    keyed: KeyDispatch,
     context: *void, dispatch: Dispatch, screen_x: i64, screen_y: i64, scale: f64,
 }
 fn close(b: *Bridge) {
@@ -41,8 +56,14 @@ fn close(b: *Bridge) {
     *b = Bridge {}
 }
 fn open(b: *Bridge, address: *const u8, name: *const u8, slots: []Node, handler: Dispatch, context: *void) -> bool {
-    if address == null || name == null || b.bus != null || handler == null { return false }
-    *b = Bridge { nodes: slots, dispatch: handler, context: context, scale: 1.0 }
+    return handler != null && access_connect_bridge(b, address, name, slots, handler, null, context)
+}
+fn open_keyed(b: *Bridge, address: *const u8, name: *const u8, slots: []Node, handler: KeyDispatch, context: *void) -> bool {
+    return handler != null && access_connect_bridge(b, address, name, slots, null, handler, context)
+}
+fn access_connect_bridge(b: *Bridge, address: *const u8, name: *const u8, slots: []Node, handler: Dispatch, keyed: KeyDispatch, context: *void) -> bool {
+    if address == null || name == null || b.bus != null { return false }
+    *b = Bridge { nodes: slots, dispatch: handler, keyed: keyed, context: context, scale: 1.0 }
     b.root.path = ROOT
     b.root.info.state.name = name
     for &slot in slots { slot.path = null }
@@ -102,9 +123,11 @@ fn group(n: *Node) -> bool {
 }
 fn range(n: *Node) -> bool { return n.info.state.role == Role.Slider || n.info.state.role == Role.Numeric }
 fn action(n: *Node) -> bool {
+    if n.kind == Kind.Keyed { return access_native_action(n.native.role) }
     return n.kind == Kind.Option || (n.kind == Kind.Widget && !group(n) && !range(n) && n.info.state.role != Role.Title)
 }
 fn role(n: *Node) -> u32 {
+    if n.kind == Kind.Keyed { return n.native.role as u32 }
     if n.parent == null { return 75 }
     if n.kind == Kind.Frame { return 23 }
     if n.kind == Kind.Option { return 32 }
@@ -117,6 +140,7 @@ fn role(n: *Node) -> u32 {
     return 43
 }
 fn role_name(n: *Node) -> *const u8 {
+    if n.kind == Kind.Keyed { return access_native_name(n.native.role) }
     match role(n) {
         75 => { return "application" }
         23 => { return "frame" }
@@ -129,10 +153,13 @@ fn role_name(n: *Node) -> *const u8 {
         _ => { return "button" }
     }
 }
+fn access_in_view(n: *Node) -> bool {
+    return n.kind != Kind.Keyed || (n.info.state.bounds.w > 0 && n.info.state.bounds.h > 0)
+}
 fn states(b: *Bridge, m: *void, n: *Node) -> bool {
     let s = n.info.state
     var bits = 1u32 << 30
-    if b.window.path == null || b.showing || n.parent == null { bits |= 1u32 << 25 }
+    if (b.window.path == null || b.showing || n.parent == null) && access_in_view(n) { bits |= 1u32 << 25 }
     if n.kind == Kind.Frame && b.active { bits |= 1u32 << 1 }
     if s.enabled || n.parent == null { bits |= (1u32 << 8) | (1u32 << 24) }
     if s.actionable { bits |= 1u32 << 11 }
@@ -141,7 +168,19 @@ fn states(b: *Bridge, m: *void, n: *Node) -> bool {
     if s.selected || role(n) == 32 || role(n) == 62 { bits |= 1u32 << 22 }
     if s.selected { bits |= 1u32 << 23 }
     if s.selected && role(n) == 62 { bits |= 1u32 << 4 }
-    return container(m, 'a', "u") && word(m, bits) && word(m, 0) && end(m)
+    var high: u32
+    if n.kind == Kind.Keyed {
+        let p = n.native
+        if p.state.checked { bits |= 1u32 << 4 }
+        if p.expandable { bits |= 1u32 << 9 }
+        if p.expanded { bits |= 1u32 << 10 }
+        if p.expandable && !p.expanded { bits |= 1u32 << 5 }
+        if p.modal { bits |= 1u32 << 16 }
+        if p.role == NativeRole.TreeItem || p.role == NativeRole.Tab { bits |= 1u32 << 22 }
+        if p.error != null { high |= 1u32 << 4 }
+        if p.role == NativeRole.Radio || p.role == NativeRole.Check { high |= 1u32 << 9 }
+    }
+    return container(m, 'a', "u") && word(m, bits) && word(m, high) && end(m)
 }
 fn interfaces(m: *void, n: *Node) -> bool {
     return container(m, 'a', "s") && string(m, ACCESS) &&
@@ -194,7 +233,16 @@ fn lookup(b: *Bridge, id: i64) -> *Node {
 fn geometry(b: *Bridge, x: i64, y: i64, scale: f64) -> bool {
     if !(scale >= 0.75 && scale <= 4.0) { return false }
     if b.screen_x == x && b.screen_y == y && b.scale == scale { return true }
+    if b.keyed != null {
+        if x < -2147483648 || y < -2147483648 || x > 2147483647 || y > 2147483647 { return false }
+        for &n in b.nodes {
+            if n.path != null && !access_device_box(n.native.device, x, y) { return false }
+        }
+    }
+    let moved = b.screen_x != x || b.screen_y != y
     b.screen_x = x; b.screen_y = y; b.scale = scale
+    // Keyed scale changes take effect on publication of the new layout.
+    if !moved && b.keyed != null { return true }
     if b.window.path != null && !emit(b, &b.window, "BoundsChanged", "", 0, null) { return false }
     for &n in b.nodes {
         if n.path != null && !emit(b, n, "BoundsChanged", "", 0, null) { return false }
@@ -203,9 +251,15 @@ fn geometry(b: *Bridge, x: i64, y: i64, scale: f64) -> bool {
 }
 fn rect(b: *Bridge, n: *Node, coords: u32) -> Box {
     let a = n.info.state.bounds
-    var r = Box { x: (a.x as f64*b.scale) as i64, y: (a.y as f64*b.scale) as i64,
-        w: (a.w as f64*b.scale) as i64, h: (a.h as f64*b.scale) as i64 }
-    if n.kind == Kind.Frame { r = a }
+    var r = a
+    if n.kind == Kind.Widget || n.kind == Kind.Option {
+        r = Box { x: (a.x as f64*b.scale) as i64, y: (a.y as f64*b.scale) as i64,
+            w: (a.w as f64*b.scale) as i64, h: (a.h as f64*b.scale) as i64 }
+    }
+    if coords == 2 && n.kind == Kind.Keyed && n.parent.kind == Kind.Keyed {
+        r.x -= n.parent.info.state.bounds.x
+        r.y -= n.parent.info.state.bounds.y
+    }
     if coords == 0 || (coords == 2 && n.kind == Kind.Frame) { r.x += b.screen_x; r.y += b.screen_y }
     if coords == 2 && n.kind == Kind.Option {
         r.x -= (n.parent.info.state.bounds.x as f64*b.scale) as i64
@@ -227,6 +281,8 @@ fn signal_event(b: *Bridge, n: *Node, iface: *const u8, member: *const u8, detai
     if !string(m, detail) || !integer(m, first) || !integer(m, 0) { return false }
     if target != null {
         if !container(m, 'v', "(so)") || !reference(m, b.unique, target.path) { return false }
+    } else if str_equal(detail, "accessible-value") && n.kind == Kind.Keyed {
+        if !container(m, 'v', "s") || !string(m, access_optional_text(n.native.value)) { return false }
     } else if str_equal(detail, "accessible-value") {
         if !container(m, 'v', "d") || !number(m, n.info.value as f64) { return false }
     } else if str_equal(detail, "accessible-description") {
@@ -291,7 +347,7 @@ fn frame(b: *Bridge, name: *const u8, width: i64, height: i64, active: bool, sho
     if was_showing != showing || was_active != active {
         for &slot in b.nodes {
             if slot.path == null { continue }
-            if !changed(b, slot, "showing", was_showing, showing) ||
+            if (access_in_view(slot) && !changed(b, slot, "showing", was_showing, showing)) ||
                (slot.info.state.focused && !changed(b, slot, "focused", was_active, active)) { return false }
         }
     }
@@ -302,11 +358,16 @@ fn content(b: *Bridge) -> *Node {
     return &b.root
 }
 fn insert(b: *Bridge, parent: *Node, info: SettingInfo) -> *Node {
-    if info.state.name == null { return null }
+    if b.dispatch == null { return null }
+    return access_insert_node(b, parent, info, null)
+}
+fn access_insert_node(b: *Bridge, parent: *Node, info: SettingInfo, native: *const Publication) -> *Node {
+    if info.state.name == null || b.serial == 9223372036854775807 { return null }
     for &n in b.nodes {
         if n.path != null { continue }
         *n = Node { kind: Kind.Widget, info: info, parent: parent, index: parent.count }
         if group(parent) { n.kind = Kind.Option }
+        if native != null { n.kind = Kind.Keyed; n.native = *native }
         b.serial += 1
         let prefix = "/org/a11y/atspi/accessible/n"
         let length = str_len(prefix)
@@ -370,6 +431,10 @@ fn publish_setting(b: *Bridge, s: *const Setting) -> bool {
 
 fn invoke(b: *Bridge, n: *Node, request: i64, value: i64) -> bool {
     if !n.info.state.actionable { return false }
+    if n.kind == Kind.Keyed {
+        if !n.info.state.enabled || (b.window.path != null && !b.showing) { return false }
+        return b.keyed(b.context, n.native.key, request)
+    }
     if n.kind == Kind.Option && request == Request.Activate {
         return b.dispatch(b.context, n.info.state.id, Request.Select, n.index)
     }
@@ -435,8 +500,8 @@ fn respond(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
         if str_equal(method, "GetState") { return states(b, m, n) }
         if str_equal(method, "GetApplication") { return reference(m, b.unique, ROOT) }
         if str_equal(method, "GetIndexInParent") { return integer(m, n.index) }
-        if str_equal(method, "GetAttributes") { return container(m, 'a', "{ss}") && end(m) }
-        if str_equal(method, "GetRelationSet") { return container(m, 'a', "(ua(so))") && end(m) }
+        if str_equal(method, "GetAttributes") { return access_attributes(m, n) }
+        if str_equal(method, "GetRelationSet") { return access_relations(b, m, n) }
         if str_equal(method, "GetChildAtIndex") && sd_bus_message_read_basic(q, 'i', &index) > 0 {
             return object_ref(b, m, child(b, n, index as i64))
         }
@@ -449,6 +514,14 @@ fn respond(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
     if action(n) && sd_bus_message_is_method_call(q, ACTION, null) > 0 {
         var label = "click"
         if n.kind == Kind.Option { label = "select" }
+        if n.kind == Kind.Keyed {
+            match n.native.role {
+                NativeRole.Check => { label = "toggle" }
+                NativeRole.Item, NativeRole.Radio, NativeRole.Tab => { label = "select" }
+                NativeRole.Combo => { label = "open" }
+                NativeRole.TreeItem => { label = "activate" }
+            }
+        }
         if str_equal(method, "GetActions") {
             return container(m, 'a', "(sss)") && container(m, 'r', "sss") && string(m, label) &&
                 string(m, "") && string(m, "") && end(m) && end(m)
@@ -469,6 +542,10 @@ fn respond(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
     if n.parent != null && sd_bus_message_is_method_call(q, COMPONENT, null) > 0 {
         if str_equal(method, "GrabFocus") { return boolean(m, sd_bus_message_has_signature(q, "") > 0 && invoke(b, n, Request.Focus, 0)) }
         var coords: u32
+        if n.kind == Kind.Keyed && str_equal(method, "ScrollTo") {
+            return boolean(m, sd_bus_message_has_signature(q, "u") > 0 &&
+                sd_bus_message_read_basic(q, 'u', &coords) > 0 && coords <= 6 && invoke(b, n, Request.Reveal, 0))
+        }
         if !str_equal(method, "GetSize") && (sd_bus_message_read_basic(q, 'u', &coords) <= 0 || coords > 2) { return false }
         let r = rect(b, n, coords)
         if str_equal(method, "GetExtents") { return rectangle(m, r) }
@@ -501,4 +578,123 @@ fn serve(b: *Bridge, q: *void) -> bool {
     if node == null { return reject(q, "org.freedesktop.DBus.Error.UnknownObject") }
     if !respond(b, node, q, m) { return reject(q, "org.freedesktop.DBus.Error.UnknownMethod") }
     return sd_bus_send(b.bus, m, null) >= 0
+}
+
+// Keyed publications use the layout's final clipped, window-relative device box.
+fn access_native_name(r: NativeRole) -> *const u8 {
+    match r {
+        NativeRole.Check => { return "check box" }
+        NativeRole.Combo => { return "combo box" }
+        NativeRole.Dialog => { return "dialog" }
+        NativeRole.Label => { return "label" }
+        NativeRole.Item => { return "list item" }
+        NativeRole.Menu => { return "menu" }
+        NativeRole.MenuItem => { return "menu item" }
+        NativeRole.Tab => { return "page tab" }
+        NativeRole.Tabs => { return "page tab list" }
+        NativeRole.Command => { return "button" }
+        NativeRole.Radio => { return "radio button" }
+        NativeRole.Tree => { return "tree" }
+        NativeRole.TreeItem => { return "tree item" }
+        NativeRole.List => { return "list box" }
+        NativeRole.Group => { return "grouping" }
+        _ => { return null }
+    }
+}
+fn access_native_action(r: NativeRole) -> bool {
+    return r == NativeRole.Check || r == NativeRole.Combo || r == NativeRole.Item ||
+        r == NativeRole.MenuItem || r == NativeRole.Tab || r == NativeRole.Command ||
+        r == NativeRole.Radio || r == NativeRole.TreeItem
+}
+fn access_optional_text(s: *const u8) -> *const u8 {
+    if s == null { return "" }
+    return s
+}
+fn access_attribute(m: *void, name: *const u8, text: *const u8) -> bool {
+    return text == null || (container(m, 'e', "ss") && string(m, name) && string(m, text) && end(m))
+}
+fn access_attributes(m: *void, n: *Node) -> bool {
+    return container(m, 'a', "{ss}") && access_attribute(m, "value", n.native.value) &&
+        access_attribute(m, "reason", n.native.reason) && access_attribute(m, "error", n.native.error) && end(m)
+}
+fn access_find_key(b: *Bridge, key: ControlKey) -> *Node {
+    if !valid_key(key) { return null }
+    for &n in b.nodes {
+        if n.path != null && n.kind == Kind.Keyed && same_key(n.native.key, key) { return n }
+    }
+    return null
+}
+fn access_relations(b: *Bridge, m: *void, n: *Node) -> bool {
+    if !container(m, 'a', "(ua(so))") { return false }
+    if n.kind == Kind.Keyed {
+        let label = access_find_key(b, n.native.labelled_by)
+        if label != null && (!container(m, 'r', "ua(so)") || !word(m, 2) ||
+            !container(m, 'a', "(so)") || !object_ref(b, m, label) || !end(m) || !end(m)) { return false }
+        if n.native.role == NativeRole.Label {
+            var started = false
+            for &slot in b.nodes {
+                if slot.path == null || !same_key(slot.native.labelled_by, n.native.key) { continue }
+                if !started && (!container(m, 'r', "ua(so)") || !word(m, 1) || !container(m, 'a', "(so)")) { return false }
+                started = true
+                if !object_ref(b, m, slot) { return false }
+            }
+            if started && (!end(m) || !end(m)) { return false }
+        }
+    }
+    return end(m)
+}
+fn remove_key(b: *Bridge, key: ControlKey) -> bool {
+    let root = access_find_key(b, key)
+    if root == null { return false }
+    var n = root
+    loop {
+        if n.count > 0 { n = child(b, n, n.count-1); continue }
+        let parent = n.parent
+        if !erase(b, n) { return false }
+        if n == root { return true }
+        n = parent
+    }
+}
+fn access_device_box(r: Box, x: i64, y: i64) -> bool {
+    return r.w >= 0 && r.h >= 0 && r.w <= 2147483647 && r.h <= 2147483647 &&
+        r.x >= 0 && r.y >= 0 && r.x <= 2147483647-r.w && r.y <= 2147483647-r.h &&
+        r.x+x <= 2147483647 && r.y+y <= 2147483647
+}
+fn publish_key(b: *Bridge, p: Publication) -> bool {
+    let s = p.state
+    let r = p.device
+    if b.keyed == null || !valid_key(p.key) || access_native_name(p.role) == null ||
+       p.name == null || p.name[0] == 0 || !s.visible || (p.expanded && !p.expandable) ||
+       !access_device_box(r, b.screen_x, b.screen_y) { return false }
+    var parent = content(b)
+    if !same_key(p.parent, ControlKey {}) {
+        parent = access_find_key(b, p.parent)
+        if parent == null { return false }
+    }
+    if !same_key(p.labelled_by, ControlKey {}) {
+        let label = access_find_key(b, p.labelled_by)
+        if label == null || label.native.role != NativeRole.Label || same_key(p.key, p.labelled_by) { return false }
+    }
+    var text = p.value
+    if p.reason != null { text = p.reason }
+    if p.error != null { text = p.error }
+    let info = SettingInfo { text: text, state: Semantics { name: p.name, bounds: r,
+        enabled: s.enabled, focused: s.focused, pressed: s.pressed, selected: s.selected,
+        actionable: s.enabled && s.actionable && access_native_action(p.role) } }
+    let n = access_find_key(b, p.key)
+    if n == null { return access_insert_node(b, parent, info, &p) != null }
+    let old = n.native
+    if n.parent != parent || old.role != p.role { return false }
+    let showing = access_in_view(n)
+    n.native = p
+    return update(b, n, info) &&
+        ((b.window.path != null && !b.showing) || changed(b, n, "showing", showing, access_in_view(n))) &&
+        changed(b, n, "checked", old.state.checked, s.checked) &&
+        changed(b, n, "expandable", old.expandable, p.expandable) &&
+        changed(b, n, "expanded", old.expanded, p.expanded) &&
+        changed(b, n, "collapsed", old.expandable && !old.expanded, p.expandable && !p.expanded) &&
+        changed(b, n, "modal", old.modal, p.modal) &&
+        changed(b, n, "invalid-entry", old.error != null, p.error != null) &&
+        (str_equal(access_optional_text(old.value), access_optional_text(p.value)) || emit(b, n, "PropertyChange", "accessible-value", 0, null)) &&
+        (old.state.selected == s.selected || emit(b, parent, "SelectionChanged", "", 0, null))
 }

@@ -1,0 +1,127 @@
+// Semantic fixture only. The private runner terminates the bus after observation.
+import lopix.access.bridge as at
+import lopix.ui.state
+import lopix.ui.layout
+import lopix.draw.canvas
+import std.env
+import std.os
+
+struct Model {
+    bridge: at.Bridge, input: InputState, nodes: [11]InputNode,
+    revealed: bool, changed: bool, calls: i64, rejected: bool,
+}
+fn local(m: *Model, key: ControlKey) -> bool {
+    let intent = dispatch_input(&m.input, m.nodes[..], InputEvent { kind: InputKind.Invoke, target: key })
+    return current_input(&m.input, m.nodes[..], intent)
+}
+fn refresh(m: *Model) -> bool {
+    let b = &m.bridge
+    let roles = [at.NativeRole.Tree, at.NativeRole.TreeItem, at.NativeRole.Radio,
+        at.NativeRole.Radio, at.NativeRole.Check, at.NativeRole.Tabs, at.NativeRole.Tab,
+        at.NativeRole.Label, at.NativeRole.Combo, at.NativeRole.Dialog, at.NativeRole.Command]
+    let names = ["Pages", "Appearance", "Amber", "Sky", "Motion", "Surfaces", "Panels",
+        "Scheme", "Colors", "Confirm", "Apply"]
+    var v = Viewport { percent: 125, clip: Box { x: 11, y: 0, w: 151, h: 300 } }
+    if m.changed {
+        v.percent = 150
+        if !at.geometry(b, 40, 50, 1.5) { return false }
+    }
+    for i, &node in m.nodes {
+        var box = Box { x: 7, y: 20*i, w: 107, h: 19 }
+        var p = at.Publication { key: node.key, role: roles[i], name: names[i],
+            state: describe_input(&m.input, m.nodes[..], node.key) }
+        match i {
+            0 => { box.h = 40 }
+            1 => {
+                p.parent = m.nodes[0].key
+                p.expandable = true
+                p.expanded = !m.changed
+                if !m.revealed { box.y = 400 }
+            }
+            4 => { p.reason = "Service unavailable" }
+            5 => { box.h = 40 }
+            6 => {
+                p.parent = m.nodes[5].key
+                if m.changed { p.error = "Invalid height" }
+            }
+            8 => {
+                p.labelled_by = m.nodes[7].key
+                p.value = "Follow desktop, Graphite"
+                if m.changed { p.value = "Silver" }
+            }
+            9 => { p.modal = true; box.h = 40 }
+            10 => {
+                p.parent = m.nodes[9].key
+                if m.changed { p.name = "Retry"; p.error = "Save failed" }
+            }
+        }
+        p.device = place_box(v, box).device
+        if !at.publish_key(b, p) { return false }
+    }
+    return true
+}
+fn dispatch(context: *void, key: ControlKey, request: at.Request) -> bool {
+    let m = context as *Model
+    m.calls += 1
+    let i = input_target(&m.input, m.nodes[..], key)
+    if i < 0 { m.rejected = true; return false }
+    if request == at.Request.Focus {
+        if !focus_input(&m.input, m.nodes[..], key) { return false }
+        if i == 1 { m.revealed = true }
+    } else if request == at.Request.Reveal && i == 1 {
+        m.revealed = true
+    } else if request == at.Request.Activate && local(m, key) {
+        if i == 3 {
+            m.nodes[2].checked = false
+            m.nodes[3].checked = true
+        } else if i == 8 && !m.changed {
+            let stale = m.nodes[10].key
+            if !at.remove_key(&m.bridge, stale) { return false }
+            m.nodes[10].key.generation += 1
+            if local(m, stale) { return false }
+            m.changed = true
+        } else { return false }
+    } else { return false }
+    if !refresh(m) { return false }
+    // Model advances before the next publication. The callback must revalidate.
+    if m.changed { m.nodes[10].disabled = true }
+    return true
+}
+fn main() -> i64 {
+    var address: [256]u8
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") ||
+        env_get("AT_SPI_BUS_ADDRESS", address[..]) <= 0 { return 1 }
+    var m: Model
+    for i, &node in m.nodes {
+        node.key = ControlKey { surface: 1, page: 2, object: 3, generation: 1, name: i+1 }
+    }
+    m.nodes[3].key.name = 3
+    m.nodes[3].key.part = 1
+    m.nodes[2].checked = true
+    m.nodes[1].selected = true
+    m.nodes[4].disabled = true
+    m.nodes[6].selected = true
+    m.input.focus = m.nodes[3].key
+    var slots: [11]at.Node
+    let b = &m.bridge
+    if at.open_keyed(b, "unix:path=/tmp/home/missing", "Native", slots[..], dispatch, &m) {
+        let failed = at.pump(b) < 0
+        at.close(b)
+        if !failed { return 2 }
+    }
+    if !local(&m, m.input.focus) { return 2 }
+    if !at.open_keyed(b, &address, "Native", slots[..], dispatch, &m) { return 3 }
+    if !at.geometry(b, 10, 20, 1.25) || !at.frame(b, "Controls", 500, 480, true, true) || !refresh(&m) {
+        at.close(b)
+        return 4
+    }
+    loop {
+        let result = at.pump(b)
+        if result < 0 { break }
+        if result == 0 { os_sleep_ms(1) }
+    }
+    at.close(b)
+    if !m.changed || !m.revealed || !m.rejected || m.calls != 5 || !same_key(m.input.focus, m.nodes[1].key) ||
+        !local(&m, m.input.focus) { return 5 }
+    return 0
+}
