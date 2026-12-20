@@ -1,0 +1,55 @@
+// Independent reader. Public GObject, AtspiObject and AtspiApplication
+// prefixes on x86-64 give the destination for the uncached Properties.Get.
+import keyed_access.reader
+import std.env
+import std.io
+import std.mem
+import std.process
+
+struct Object { klass: *void, refs: u32, data: *void }
+struct Application { parent: Object, table: *void, bus_name: *const u8 }
+struct Accessible { parent: Object, app: *Application, path: *const u8 }
+extern "libatspi.so.0" fn atspi_accessible_get_toolkit_version(o: *void, e: *void) -> *u8
+
+fn properties(root: *Accessible) -> bool {
+    let argv = ["/usr/bin/busctl", "--address=unix:path=/tmp/home/accessible", "get-property",
+        root.app.bus_name, root.path, "org.a11y.atspi.Application",
+        "ToolkitName", "ToolkitVersion", "Version", "AtspiVersion", "InterfaceVersion"]
+    let pipe = ProcOpts { stdout_mode: PROC_STDIO_PIPE }
+    let child = proc_spawn(argv[..], &pipe)
+    if child == null { return false }
+    var reply: [256]u8
+    var used: i64
+    while used < 255 {
+        let n = proc_read_stdout(child, &reply[used], 255-used)
+        if n < 0 { proc_close(child); return false }
+        if n == 0 { break }
+        used += n
+    }
+    var status: ProcStatus
+    if proc_wait(child, &status) != 0 || !status.exited || status.exit_code != 0 { return false }
+    io_eprintln(&reply)
+    return str_equal(&reply, "s \"lopix.ui\"\ns \"0.1.10-dev\"\ns \"0.1.10-dev\"\ns \"2.1\"\nu 1\n")
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") ||
+        !env_has("AT_SPI_BUS_ADDRESS") || atspi_init() != 0 { return 1 }
+    defer atspi_exit()
+    let desktop = atspi_get_desktop(0)
+    if desktop == null { return 2 }
+    defer g_object_unref(desktop)
+    if !count(desktop, 0) { return 3 }
+    io_print("R")
+    if !count(desktop, 1) { return 4 }
+    let app = atspi_accessible_get_child_at_index(desktop, 0, null)
+    if app == null { return 5 }
+    defer g_object_unref(app)
+    if !named(app, "Package client") || !properties(app as *Accessible) { return 6 }
+    let version = atspi_accessible_get_toolkit_version(app, null)
+    if version == null { return 7 }
+    defer g_free(version)
+    if !str_equal(version, "0.1.10-dev") { return 8 }
+    io_eprintln("Private libatspi toolkit version matches both string properties")
+    return 0
+}

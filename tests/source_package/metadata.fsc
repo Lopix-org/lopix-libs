@@ -1,0 +1,57 @@
+// Check the candidate's canonical single-line manifest format, not general TOML.
+import std.io
+import std.mem
+import lopix.config.file
+
+const VERSION = @embed_bytes("../../VERSION")
+const README = @embed_bytes("../../README.md")
+const MANIFEST = @embed_bytes("../../manifest.toml")
+var source: [2097152]u8
+
+fn begins(data: []const u8, prefix: []const u8) -> bool {
+    return data.len >= prefix.len && mem_cmp_bytes(data.ptr, prefix.ptr, prefix.len) == 0
+}
+fn find(data: []const u8, needle: []const u8) -> i64 {
+    for i, b in data {
+        if b == needle[0] && begins(data[i..], needle) { return i }
+    }
+    return -1
+}
+fn main() -> i64 {
+    if VERSION.len != "0.1.10-dev\n"[..].len || !begins(VERSION, "0.1.10-dev\n"[..]) ||
+        !begins(README, "# Lopix Libraries 0.1.10-dev\n"[..]) { io_eprintln("VERSION or README drift"); return 1 }
+    if !begins(MANIFEST, "name = \"lopix-libs\"\nversion = \"0.1.10-dev\"\nkind = \"source\"\ninclude = \"src\"\nplatform = \"x86_64-linux-gnu\"\ncompiler = \"ficshc 26.3.3.1\"\nbuild = \"GNU Make\"\n\n[runtime]\n"[..]) {
+        io_eprintln("Source package header drift")
+        return 2
+    }
+    let start = find(MANIFEST, "[runtime]\n"[..])
+    let stop = find(MANIFEST, "\n[tests]\n"[..])
+    if start < 0 || stop <= start { return 3 }
+    let runtime = MANIFEST[start..stop]
+    // GLib is needed independently on both paths.
+    if find(runtime, "\nservice = [\"libsystemd.so.0\"]\n"[..]) < 0 ||
+        find(runtime, "\nconfig = [\"libc.so.6\"]\n"[..]) < 0 ||
+        find(runtime, "\nx11 = [\"libc.so.6\""[..]) < 0 { return 4 }
+    if find(runtime, "\naccess = [\"libsystemd.so.0\", \"libglib-2.0.so.0\"]\n"[..]) < 0 ||
+        find(runtime, "\ntext = [\"libpangocairo-1.0.so.0\", \"libpango-1.0.so.0\", \"libgobject-2.0.so.0\", \"libglib-2.0.so.0\"]\n"[..]) < 0 ||
+        find(runtime, "\ntheme = [\"libm.so.6\"]\n"[..]) < 0 { io_eprintln("Runtime boundary drift"); return 4 }
+    // Includes dynamic libc lookup as well as direct extern declarations.
+    let n = read_file("/suite/source-package/sources", source[..])
+    if n <= 0 { return 5 }
+    var rest = source[..n]
+    loop {
+        let p = find(rest, "\"lib"[..])
+        if p < 0 { break }
+        let end = find(rest[p+1..], "\""[..])
+        if end < 0 { return 6 }
+        let literal = rest[p..p+end+2]
+        if find(literal, ".so"[..]) >= 0 && find(runtime, literal) < 0 {
+            io_write_all(2, literal.ptr, literal.len)
+            io_eprintln(" missing from runtime")
+            return 7
+        }
+        rest = rest[p+end+2..]
+    }
+    io_println("Source identity, import boundary and runtime sonames passed")
+    return 0
+}
