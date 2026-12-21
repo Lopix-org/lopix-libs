@@ -81,16 +81,20 @@ fn publish(b: *Backing,t: *const Theme,v: Viewport,compact: bool,m: *Store,
         m.nodes[..],m.order[..],old,a)
 }
 
-fn shot(b: *Backing,o: *void,t: *const Theme,a: *Table,s: *InputState,path: *const u8) -> bool {
+fn capture_table(b: *Backing,o: *void,t: *const Theme,a: *Table,s: *InputState,path: *const u8) -> *void {
     let size = Box { w:b.width,h:b.height }
-    if !backing_damage(b,size,size) { return false }
+    if !backing_damage(b,size,size) { return null }
     let c = backing_begin(b)
-    if c == null { return false }
+    if c == null { return null }
     clear(c,t.face)
     paint_table(c,t,a,s)
     if backing_submit(b) != Submission.Copied || !fence(b.display,o) ||
-        cairo_surface_write_to_png(b.canvas.surface,path) != 0 { return false }
-    let im = XGetImage(o,b.window as u64,0,0,b.width as u32,b.height as u32,0xffffffff,2)
+        cairo_surface_write_to_png(b.canvas.surface,path) != 0 { return null }
+    return XGetImage(o,b.window as u64,0,0,b.width as u32,b.height as u32,0xffffffff,2)
+}
+
+fn shot(b: *Backing,o: *void,t: *const Theme,a: *Table,s: *InputState,path: *const u8) -> bool {
+    let im = capture_table(b,o,t,a,s,path)
     if im == null { return false }
     defer XDestroyImage(im)
     for i in 0..4 {
@@ -237,6 +241,91 @@ fn scene(d: *const x.Display,o: *void,id: u32,percent: i64,light: bool,compact: 
         table_intent(&a,&s,a.nodes,obsolete,2).revision == 0,"retired geometry and obsolete query")
     return !valid_key(a.list.selected) && a.list.count == 0
 }
+// Compare the visible portion of the original perimeter, without moving
+// clipped edges onto the viewport. Also check the entire leading separator.
+fn perimeter(im: *void,t: *const Theme,a: *const Table,p: Placement,bg: u32,selected: bool) -> bool {
+    let v = a.list.view
+    let b = p.logical
+    let full = snapped(b,v.percent)
+    let w = snap_edge(t.ring,v.percent)
+    let gap = t.ring+a.list.metrics.divider
+    let mark = leading_part(v,b,gap,b.y+gap,a.list.metrics.mark_gap,b.h-2*gap).device
+    let r = p.device
+    if r.w <= 0 || r.h <= 0 { return false }
+    var ink = 0
+    for y in r.y..(r.y+r.h) {
+        for x0 in r.x..(r.x+r.w) {
+            var expected = bg
+            if x0 < full.x+w || x0 >= full.x+full.w-w || y < full.y+w || y >= full.y+full.h-w {
+                expected = indicator_ink(bg,t.focus)
+            } else if selected && contains(mark,x0,y) {
+                expected = indicator_ink(bg,t.action)
+            } else if !selected || (!v.rtl && x0 >= mark.x+mark.w) || (v.rtl && x0 < mark.x) {
+                if XGetPixel(im,x0 as i32,y as i32) != bg as u64 { ink += 1 }
+                continue
+            }
+            if XGetPixel(im,x0 as i32,y as i32) != expected as u64 {
+                io_print("Chrome mismatch at "); io_print_i64(x0); io_print(","); io_print_i64(y); io_println("")
+                return false
+            }
+        }
+    }
+    return ink > 10
+}
+
+fn edges(d: *const x.Display,o: *void,id: u32,percent: i64,light: bool,rtl: bool,
+         paths: []const *const u8) -> bool {
+    var t: Theme
+    if !resolve(Appearance { light:light,scale:percent,large_text:rtl,high_contrast:rtl },&t) { return false }
+    let area = Box { x:3,y:3,w:295,h:169 }
+    let v = Viewport { clip:area,percent:percent,rtl:rtl }
+    let size = snapped(Box { w:301,h:175 },percent)
+    if win.configure(d,id,12,win.Changes { width:size.w as u16,height:size.h as u16 }) != 0 { return false }
+    var b: Backing
+    if backing_configure(&b,d,id,size.w,size.h,percent) != 0 { return false }
+    defer backing_close(&b)
+    var m: Store
+    var a: Table
+    var s: InputState
+    let text = "MMMMMMMMMMMMMMMMMMMMMMMMMM"
+    m.cols[0] = Column { key:key(1),title:"Document",width:201 }
+    m.cols[1] = Column { key:key(2),title:"Last modification",width:175,ltr:true }
+    m.cols[2] = Column { key:key(3),title:"Size",width:103 }
+    for i in 0..8 {
+        m.items[i] = CollectionItem { key:key(i+10),name:text,icon:icons.Icon.Files }
+        m.cells[2*i] = text
+        m.cells[2*i+1] = "64 KB"
+    }
+    m.items[2].reason = "Drive disconnected"
+    if !arrange_table(&b.canvas,&t,v,area,false,0,1,m.cols[..3],SortOrder { key:key(2) },
+        m.items[..8],m.cells[..16],m.rows[..],m.nodes[..],m.order[..],null,&a) ||
+        !collection_focus(&a.list,&s,1,false) { return false }
+    collection_window(&a.list,7)
+    for i, offset in [0,15,43] {
+        table_pan(&a,offset)
+        if a.offset != offset { return false }
+        let selected = offset == 43
+        if selected && !collection_select(&a.list,key(11)) { return false }
+        let im = capture_table(&b,o,&t,&a,&s,paths[i])
+        if im == null { return false }
+        var bg = t.face
+        if selected { bg = t.selection }
+        test_expect(perimeter(im,&t,&a,collection_place(&a.list,1),bg,selected),"panned row focus and marker")
+        XDestroyImage(im)
+    }
+    if !focus_input(&s,a.nodes,key(2)) { return false }
+    for i, offset in [43,113] {
+        table_pan(&a,offset)
+        let h = describe_header(&a,&s,1)
+        if !h.sorted || !h.state.focused || a.offset != offset { return false }
+        let im = capture_table(&b,o,&t,&a,&s,paths[3+i])
+        if im == null { return false }
+        test_expect(perimeter(im,&t,&a,h.placement,t.base,false),"sorted header focus")
+        XDestroyImage(im)
+    }
+    return true
+}
+
 fn main() -> i64 {
     if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("DISPLAY") || !env_has("XAUTHORITY") { return 1 }
     var d: x.Display
@@ -256,6 +345,14 @@ fn main() -> i64 {
     test_expect(scene(&d,o,id,150,false,false,false,"/output/graphite150.png"),"narrow standard")
     test_expect(scene(&d,o,id,150,true,true,false,"/output/silver150.png"),"narrow compact")
     test_expect(scene(&d,o,id,150,true,true,true,"/output/rtl.png"),"large contrast")
+    let dark = ["/output/end.png","/output/icon.png","/output/row.png","/output/partial.png","/output/header.png"]
+    let light = ["/output/end-rtl.png","/output/icon-rtl.png","/output/row-rtl.png","/output/partial-rtl.png","/output/header-rtl.png"]
+    let mixed = ["/output/end125.png","/output/icon125.png","/output/row125.png","/output/partial125.png","/output/header125.png"]
+    let scaled = ["/output/end150.png","/output/icon150.png","/output/row150.png","/output/partial150.png","/output/header150.png"]
+    test_expect(edges(&d,o,id,100,false,false,dark[..]),"Graphite edges")
+    test_expect(edges(&d,o,id,100,true,true,light[..]),"Silver RTL edges")
+    test_expect(edges(&d,o,id,125,false,true,mixed[..]),"Graphite RTL edges")
+    test_expect(edges(&d,o,id,150,true,false,scaled[..]),"Silver edges")
     return test_finish()
 }
 
