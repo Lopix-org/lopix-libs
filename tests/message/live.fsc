@@ -5,6 +5,7 @@ import std.env
 import std.mem
 import std.os
 import std.testing
+import lopix.access.bridge as at
 import lopix.draw.canvas
 import lopix.draw.xcb
 import lopix.platform.message
@@ -211,6 +212,7 @@ fn replace(f: *Fixture) {
     drain(f,300)
     test_expect(f.count == 0 && message_shown(&f.m),"a press on the old one does not undo the new one")
     test_expect(!message_time(&f.m,30000),"still pointed at")
+    os_sleep_ms(450)
     click(f)
     drain(f,30100)
     test_expect(f.count == 1 && f.undone[0] == b,"only the new one can be undone")
@@ -250,6 +252,7 @@ fn keyboard(f: *Fixture) {
     key(f,SPACE,false)
     drain(f,80300)
     test_expect(f.count == 0 && message_shown(&f.m) && !message_time(&f.m,99000),"a key held on the old one does nothing")
+    os_sleep_ms(450)
     tap(f,SPACE)
     drain(f,99000)
     test_expect(f.count == 1 && f.undone[0] == c && focused(f) == f.app,"Space undoes the new one")
@@ -277,6 +280,92 @@ fn keyboard(f: *Fixture) {
     show_message(&f.m,MessageRequest { text: "Copied the address.", work: f.work, theme: &f.t, visual: f.visual },130000)
     test_expect(!focus_message(&f.m,130000) && focused(f) == f.app,"without Undo there is nothing to focus")
     close_message(&f.m)
+}
+
+// Presses meant for a message that a new one has just replaced.
+fn guard(f: *Fixture) {
+    show(f,0)
+    over_undo(f)
+    drain(f,100)
+    let b = show(f,1000)
+    click(f)
+    drain(f,1010)
+    test_expect(f.count == 0 && message_shown(&f.m),"a click right after the replacement does nothing")
+    // The caller was busy. By its clock the time is up, by the server's it is not.
+    show(f,2000)
+    click(f)
+    XSync(f.o,0)
+    os_sleep_ms(450)
+    drain(f,3000)
+    test_expect(f.count == 0 && message_shown(&f.m),"nor when a busy caller reads it late")
+    // Now the server's time is up and the caller's is not.
+    let c = show(f,4000)
+    os_sleep_ms(450)
+    press(f,true)
+    drain(f,4399)
+    press(f,false)
+    drain(f,4500)
+    test_expect(f.count == 0 && message_shown(&f.m),"a press too early does not finish later")
+    click(f)
+    drain(f,4500)
+    test_expect(b != c && f.count == 1 && f.undone[0] == c,"after that it works")
+    // Undo closed the last one. The next one can take the second click.
+    show(f,4600)
+    click(f)
+    drain(f,4610)
+    test_expect(f.count == 0 && message_shown(&f.m),"the second half of a double click does nothing")
+    close_message(&f.m)
+    let first = show(f,10000)
+    click(f)
+    drain(f,10000)
+    test_expect(f.count == 1 && f.undone[0] == first,"a first message has no delay")
+    away(f)
+    drain(f,10100)
+
+    // The new one inherits the keyboard.
+    for sym in [ENTER,SPACE] {
+        show(f,20000)
+        focus_message(&f.m,20000)
+        drain(f,20000)
+        let next = show(f,21000)
+        tap(f,sym)
+        drain(f,21010)
+        test_expect(f.count == 0 && focused(f) == f.m.window,"a key right after the replacement does nothing")
+        os_sleep_ms(450)
+        tap(f,sym)
+        drain(f,21500)
+        test_expect(f.count == 1 && f.undone[0] == next && focused(f) == f.app,"after that it undoes")
+    }
+    // Held through the replacement and repeating, as the server sends it.
+    show(f,30000)
+    focus_message(&f.m,30000)
+    key(f,SPACE,true)
+    drain(f,30000)
+    show(f,31000)
+    drain(f,31000)
+    let code = XKeysymToKeycode(f.o,SPACE as u64)
+    for i in 0..3 {
+        let time = ((f.m.born as i64+1000+i*30) & 0xffffffff) as u32
+        for kind in [3u8,2u8] {
+            var e = ev.Event { kind: kind, detail: code, window: f.m.window, time: time }
+            let r = message_event(&f.m,&f.keys,&e,32000+i*30)
+            test_expect(r.undone == 0,"a key held on the old one never undoes, however long")
+        }
+    }
+    key(f,SPACE,false)
+    drain(f,32100)
+    test_expect(f.count == 0 && message_shown(&f.m),"nor when it is released")
+    show(f,33000)
+    tap(f,ESCAPE)
+    drain(f,33010)
+    test_expect(f.count == 0 && f.closed == 1 && focused(f) == f.app,"Escape works at once")
+    // A reader names the message it means.
+    let old = toast_action_key(f.m.frame.spec.key)
+    show(f,40000)
+    let now = show(f,40100)
+    test_expect(message_request(&f.m,old,at.Request.Activate,40100).undone == 0 &&
+        message_request(&f.m,toast_action_key(f.m.frame.spec.key),at.Request.Activate,40100).undone == now,
+        "a reader request needs no delay and an old one is refused")
 }
 
 fn overlap(a: Box, b: Box) -> bool { return intersect_device(a,b).w > 0 }
@@ -403,6 +492,7 @@ fn main() -> i64 {
     undo(&f)
     replace(&f)
     keyboard(&f)
+    guard(&f)
     edges(&f)
     picture(&f,false,100,"/output/graphite-100.png")
     picture(&f,true,100,"/output/silver-100.png")

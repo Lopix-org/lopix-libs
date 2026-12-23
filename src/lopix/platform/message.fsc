@@ -24,8 +24,8 @@ extern "libcairo.so.2" fn cairo_set_operator(cr: *void, op: i32)
 
 const MESSAGE_TEXT = 512
 const MESSAGE_LABEL = 64
-// KEYBOARD, POINTER, EXPOSURE and FocusChange.
-const MESSAGE_EVENTS = 0x20807fu32
+// KEYBOARD, POINTER, EXPOSURE, FocusChange and PropertyChange.
+const MESSAGE_EVENTS = 0x60807fu32
 
 struct MessageHost {
     display: *const x.Display, surface: i64, shapes: bool, kind: u32, notification: u32,
@@ -35,6 +35,9 @@ struct MessageHost {
     // The visible surface on the root, without its shadow.
     window: u32, bounds: Box, width: i64, height: i64, inside: bool, back: win.Focus,
     published: ControlKey, announced: i64,
+    // Server time when the window was made. The key that is down, and the last
+    // one released with its time, tell a repeated key from a new press.
+    born: u32, timed: bool, down: u8, up: u8, up_time: u32,
 }
 
 // Work is the usable part of the chosen monitor in root pixels, without the
@@ -123,6 +126,7 @@ fn show_message(m: *MessageHost, r: MessageRequest, now: i64) -> i64 {
     if !blank { token = message_show(&m.state,now,m.undo[0] != 0) }
     m.input = InputState { scope: 1 }
     m.inside = false
+    m.timed = false
     m.theme = *r.theme
     m.visual = r.visual
     m.composited = r.visual.colormap != 0 && m.shapes
@@ -134,7 +138,11 @@ fn show_message(m: *MessageHost, r: MessageRequest, now: i64) -> i64 {
         m.window = id
         if !x.map_window(d,id) || !message_paint(m) { x.destroy(d,id); id = 0; m.window = old }
     }
-    if id == 0 { message_hide(m); return 0 }
+    if id == 0 {
+        message_hide(m)
+        m.state.gone_ms = now
+        return 0
+    }
     if keep && (!message_take(m,now) || !message_paint(m)) { message_return(m,old) }
     if old != 0 { x.destroy(d,old) }
     return token
@@ -177,6 +185,7 @@ fn message_hide(m: *MessageHost) {
     message_dismiss(&m.state)
     let id = m.window
     m.window = 0
+    m.down = 0
     m.input = InputState { scope: 1 }
     if id == 0 { return }
     message_return(m,id)
@@ -194,7 +203,7 @@ fn focus_message(m: *MessageHost, now: i64) -> bool {
     if m.window == 0 { return false }
     var held: win.Focus
     if win.input_focus(m.display,&held) != 0 { return false }
-    if held.window != m.window { m.back = held }
+    if held.window != m.window { m.back = held; m.down = 0 }
     if !message_take(m,now) { return false }
     // The user got here with a key.
     cue_key(0xff09)
@@ -216,32 +225,59 @@ fn message_route(m: *MessageHost, event: InputEvent, focused: bool, now: i64) ->
         out.undone = intent.target.generation
         out.closed = true
     }
-    if out.closed { message_hide(m); return out }
+    if out.closed { message_hide(m); m.state.gone_ms = now; return out }
     message_hold(&m.state,now,m.inside || valid_key(m.input.capture),focused)
     let after = message_look(m)
     if before.hovered != after.hovered || before.pressed != after.pressed || before.ring != after.ring { message_paint(m) }
     return out
 }
 
+// A press counts once the user has had time to see what it would undo. The
+// server's time also counts, so a caller that was busy meanwhile changes nothing.
+fn message_ready(m: *const MessageHost, now: i64, time: u32) -> bool {
+    if !message_open(&m.state,now) { return false }
+    if !m.state.guarded { return true }
+    return m.timed && ((time as i64-m.born as i64) & 0xffffffff) >= MESSAGE_GUARD_MS
+}
+
+// Follows the keys of every message window, the replaced one too. True for a
+// press that only repeats a key still held.
+fn message_repeat(m: *MessageHost, e: *const ev.Event) -> bool {
+    if e.kind == 3 {
+        if e.detail == m.down { m.down = 0 }
+        m.up = e.detail
+        m.up_time = e.time
+        return false
+    }
+    // The server sends a repeat as a release and a press at the same time.
+    let again = e.detail == m.down || (e.detail == m.up && e.time == m.up_time)
+    m.down = e.detail
+    return again
+}
+
 // Pass every event, after kb.observe. Events of a message already gone do
 // nothing, so a click that comes too late can never undo.
 fn message_event(m: *MessageHost, keys: *kb.Keyboard, e: *const ev.Event, now: i64) -> MessageResult {
+    var again: bool
+    if e.kind == 2 || e.kind == 3 { again = message_repeat(m,e) }
     if m.window == 0 || e.window != m.window { return MessageResult {} }
     let focused = m.state.focused
     match e.kind {
         2,3 => {
             var key: kb.Key
             if !kb.resolve(keys,e,&key) { return MessageResult { handled: true } }
-            var event = InputEvent { kind: InputKind.KeyDown, sym: key.sym }
+            var event = InputEvent { kind: InputKind.KeyDown, sym: key.sym, repeat: again }
             if e.kind == 3 { event.kind = InputKind.KeyUp }
             // Control, Alt and Super belong to shortcuts.
             else if (key.mods & 0x4c) != 0 { return MessageResult { handled: true } }
+            // Escape undoes nothing and always works.
+            else if key.sym != 0xff1b && !message_ready(m,now,e.time) { return MessageResult { handled: true } }
             return message_route(m,event,focused,now)
         }
         4,5,6,7,8 => {
             if (e.kind == 4 || e.kind == 5) && e.detail != 1 { return MessageResult { handled: true } }
             var event = InputEvent { kind: InputKind.Move, target: message_hit(&m.frame,e.x as i64,e.y as i64) }
-            if e.kind == 4 { event.kind = InputKind.Down }
+            if e.kind == 4 && message_ready(m,now,e.time) { event.kind = InputKind.Down }
             if e.kind == 5 { event.kind = InputKind.Up }
             if e.kind == 7 { m.inside = true }
             if e.kind == 8 { m.inside = false; event.target = ControlKey {} }
@@ -254,8 +290,13 @@ fn message_event(m: *MessageHost, keys: *kb.Keyboard, e: *const ev.Event, now: i
             message_hold(&m.state,now,m.state.pointed,true)
             message_paint(m)
         }
-        10 => { if e.detail < 5 { return message_route(m,InputEvent { kind: InputKind.Blur },false,now) } }
+        10 => {
+            if e.detail >= 5 { return MessageResult { handled: true } }
+            m.down = 0
+            return message_route(m,InputEvent { kind: InputKind.Blur },false,now)
+        }
         12 => { message_paint(m) }
+        28 => { if !m.timed { m.born = e.time; m.timed = true } }
     }
     return MessageResult { handled: true }
 }
