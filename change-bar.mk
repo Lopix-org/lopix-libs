@@ -21,10 +21,12 @@ change-bar-access change-bar-speech: $(addprefix $(BUILD)/tests/,change_bar/pane
 
 change-bar: change-bar-gallery change-bar-unit change-bar-access
 
-# The same with a real Orca from ORCA_ROOT. It is not part of change-bar.
+# The same with a real Orca from ORCA_ROOT. It is not part of change-bar. No sound
+# plugins: with an empty home Orca would search all of them at each start.
 change-bar-speech: BAR_ORCA = --ro-bind "$(ORCA_ROOT)" /reader --setenv BAR_READER 1 --bind "$(abspath $(BUILD))/change-bar" /output \
 	--setenv PATH /reader/usr/bin:/usr/bin --setenv LD_LIBRARY_PATH /reader/usr/lib \
 	--setenv PYTHONPATH /reader/usr/lib/python3.14/site-packages \
 	--setenv GI_TYPELIB_PATH /reader/usr/lib/girepository-1.0 --symlink usr/bin /bin \
 	--setenv XDG_DATA_DIRS /reader/usr/share:/usr/share --setenv GSETTINGS_BACKEND memory \
+	--setenv GST_PLUGIN_SYSTEM_PATH_1_0 /none \
 	--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime
