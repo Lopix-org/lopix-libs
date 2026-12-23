@@ -30,6 +30,7 @@ toolkit-core:
 	$(MAKE) -j1 -f dialog.mk dialog
 	$(MAKE) -j1 -f combo.mk combo
 	$(MAKE) -j1 -f setting-rows.mk setting-rows
+	$(MAKE) -j1 -f change-bar.mk change-bar
 	$(MAKE) -j1 -f backing.mk gallery-plain-1024x768 GALLERY_CLIENT=tests/backing/live
 	$(MAKE) -j1 -f sheet.mk sheet
 	$(MAKE) -j1 -f access.mk access

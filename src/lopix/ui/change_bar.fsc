@@ -1,0 +1,177 @@
+// The bottom bar of a settings window: Restore defaults, the number of changes,
+// Discard and Apply. Nothing on a page takes effect before Apply.
+import std.mem
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.theme.index
+import lopix.ui.commands
+import lopix.ui.control as controls
+import lopix.ui.layout
+import lopix.ui.phrase
+import lopix.ui.setting_row
+import lopix.ui.state
+
+enum ChangeCommand { None, Restore, Discard, Apply }
+// Parts of the bar's key.
+enum ChangePart { Status = 4 }
+const CHANGE_KEYPAD_ENTER = 0xff8du32
+const CHANGE_ENTER = 0xff0du32
+
+// Words the caller may translate. {n} is the number, {p} the page or pages.
+// An empty word keeps the English one.
+struct ChangeWords {
+    restore: *const u8, discard: *const u8, apply: *const u8,
+    one: *const u8, many: *const u8, one_brief: *const u8, many_brief: *const u8,
+    // Two pages, where {q} is the second, and more than two pages.
+    both: *const u8, pages: *const u8,
+    // Why a button does nothing now. Only a screen reader says it.
+    no_changes: *const u8, no_defaults: *const u8,
+}
+struct ChangeTexts { full: [256]u8, brief: [96]u8 }
+
+// The caller keeps it while the bar is on screen. The view and the accessibility
+// bridge borrow its texts, so do not copy or move it.
+struct ChangeBar {
+    key: ControlKey, words: ChangeWords,
+    // Shown while there are no changes, for a page whose rows act at once.
+    idle: *const u8,
+    // While this is set no button works, for instance until Apply has finished.
+    busy: *const u8,
+    // The list of pages in a narrow window has nothing to restore.
+    no_restore: bool,
+    // Read these. change_bar_rows and change_bar_end write them.
+    count: i64, pages: i64, restorable: bool, names: [2]*const u8,
+    texts: [2]ChangeTexts, bank: i64, items: [4]Command, item_count: i64,
+}
+
+fn change_word(word: *const u8, fallback: *const u8) -> *const u8 {
+    if word != null && word[0] != 0 { return word }
+    return fallback
+}
+fn change_key(b: *const ChangeBar, part: i64) -> ControlKey {
+    var k = b.key
+    k.part = part
+    return k
+}
+
+// Count again after every change: begin, one call for each page, end.
+fn change_bar_begin(b: *ChangeBar) { b.count = 0; b.pages = 0; b.restorable = false }
+
+// Shown is the page on screen. It is named first and Restore defaults is about it.
+fn change_bar_rows(b: *ChangeBar, page: *const u8, rows: []const SettingRow, shown: bool) {
+    change_bar_page(b, page, setting_rows_changed(rows), setting_rows_restorable(rows), shown)
+}
+// The same for a page that is not made of setting rows.
+fn change_bar_page(b: *ChangeBar, page: *const u8, changes: i64, restorable: bool, shown: bool) {
+    if shown && restorable { b.restorable = true }
+    if changes <= 0 { return }
+    b.count += changes
+    b.pages += 1
+    if shown { b.names[1] = b.names[0]; b.names[0] = page }
+    else if b.pages <= 2 { b.names[b.pages-1] = page }
+}
+
+fn change_bar_end(b: *ChangeBar) -> bool {
+    if !valid_key(b.key) || b.key.part != 0 { return false }
+    let w = &b.words
+    let next = 1-b.bank
+    let t = &b.texts[next]
+    *t = ChangeTexts {}
+    if b.count > 0 {
+        var place: [160]u8
+        if b.pages > 2 { phrase_fill(place[..], change_word(w.pages, "{n} pages"), PhraseParts { number: b.pages }) }
+        else {
+            phrase_append(place[..], 0, b.names[0])
+            if b.pages == 2 {
+                phrase_fill(place[..], change_word(w.both, "{p} and {q}"), PhraseParts { name: b.names[0], other: b.names[1] })
+            }
+        }
+        var full = change_word(w.many, "{n} changes in {p}")
+        var brief = change_word(w.many_brief, "{n} changes")
+        if b.count == 1 {
+            full = change_word(w.one, "{n} change in {p}")
+            brief = change_word(w.one_brief, "{n} change")
+        }
+        phrase_fill(t.full[..], full, PhraseParts { number: b.count, name: &place })
+        phrase_fill(t.brief[..], brief, PhraseParts { number: b.count })
+    } else { phrase_append(t.full[..], 0, b.idle) }
+    // An equal text keeps its address, so nothing is announced twice.
+    if !str_equal(&t.full, &b.texts[b.bank].full) || !str_equal(&t.brief, &b.texts[b.bank].brief) { b.bank = next }
+    let shown = &b.texts[b.bank]
+
+    var nothing = b.busy
+    var same = b.busy
+    if nothing == null && b.count == 0 { nothing = change_word(w.no_changes, "There are no changes.") }
+    if same == null && !b.restorable { same = change_word(w.no_defaults, "This page has its default values.") }
+    b.item_count = 0
+    if !b.no_restore {
+        change_item(b, Command { key: change_key(b, ChangeCommand.Restore), part: CommandPart.Leading,
+            name: change_word(w.restore, "Restore defaults"), reason: same, icon: icons.Icon.Reset })
+    }
+    if shown.full[0] != 0 {
+        change_item(b, Command { key: change_key(b, ChangePart.Status), part: CommandPart.Status, name: &shown.full, brief: &shown.brief })
+    }
+    change_item(b, Command { key: change_key(b, ChangeCommand.Discard), part: CommandPart.Trailing,
+        name: change_word(w.discard, "Discard"), reason: nothing })
+    change_item(b, Command { key: change_key(b, ChangeCommand.Apply), part: CommandPart.Trailing,
+        name: change_word(w.apply, "Apply"), reason: nothing, primary: true, shortcut: "Ctrl+Enter",
+        sym: CHANGE_ENTER, modifiers: COMMAND_CTRL })
+    return true
+}
+fn change_item(b: *ChangeBar, a: Command) { b.items[b.item_count] = a; b.item_count += 1 }
+
+// Area is the whole page. The view's content is the room above the bar.
+fn arrange_change_bar(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, narrow: bool, scope: i64,
+                      b: *const ChangeBar, out: *CommandView) -> bool {
+    if b.item_count == 0 { return false }
+    return arrange_command_bar(c, t, v, area, narrow, scope, b.items[..b.item_count], out)
+}
+
+struct ChangeEvent { command: ChangeCommand, row: SettingRowEvent }
+
+// Send every event of a settings page here once: the pointer in device pixels and
+// one list of nodes for the rows, the bar and other controls. Ctrl+Enter applies
+// from every control. Enter alone belongs to the control that has the focus. When
+// a text field composes a letter it gets the key first.
+fn dispatch_change_page(b: *const ChangeBar, view: *const CommandView, rows: []SettingRow,
+                        frames: []const SettingRowFrame, s: *InputState, nodes: []const InputNode,
+                        event: InputEvent, x: i64, y: i64, mods: u32) -> ChangeEvent {
+    var e = event
+    let enter = e.sym == CHANGE_ENTER || e.sym == CHANGE_KEYPAD_ENTER
+    if e.kind == InputKind.KeyDown && enter && mods == COMMAND_CTRL {
+        let r = ChangeEvent { row: SettingRowEvent { handled: true } }
+        let apply = change_key(b, ChangeCommand.Apply)
+        // Not in the middle of a drag, and not for the owner of an open dialog.
+        if e.repeat || valid_key(s.capture) || input_target(s, nodes, apply) < 0 { return r }
+        return ChangeEvent { command: ChangeCommand.Apply, row: r.row }
+    }
+    var px = x
+    var py = y
+    let pointer = e.kind == InputKind.Move || e.kind == InputKind.Down || e.kind == InputKind.Up
+    if pointer && controls.contains(view.footer.device, x, y) {
+        var dragging = false
+        for &r in rows { if r.drag.active { dragging = true } }
+        // Rows may be scrolled below the bar.
+        if !dragging { e.target = command_hit(view, x, y); px = -1; py = -1 }
+    }
+    let row = dispatch_setting_rows(rows, frames, s, nodes, e, px, py, mods)
+    return ChangeEvent { command: change_command(b, s, nodes, row.input), row: row }
+}
+
+// The command of an intent that came back from any dispatcher.
+fn change_command(b: *const ChangeBar, s: *const InputState, nodes: []const InputNode, q: InputIntent) -> ChangeCommand {
+    if !current_input(s, nodes, q) { return ChangeCommand.None }
+    for command in [ChangeCommand.Restore, ChangeCommand.Discard, ChangeCommand.Apply] {
+        if same_key(q.target, change_key(b, command)) { return command }
+    }
+    return ChangeCommand.None
+}
+
+// Apply and Discard turn themselves off. Call this after publishing the new nodes,
+// so that the keyboard stays in the window: first at the bar, then at the page.
+fn change_bar_focus(b: *const ChangeBar, rows: []const SettingRow, s: *InputState, nodes: []const InputNode) {
+    reconcile_input(s, nodes)
+    if valid_key(s.focus) || focus_input(s, nodes, change_key(b, ChangeCommand.Restore)) { return }
+    for &r in rows { if focus_input(s, nodes, setting_focus_key(r)) { return } }
+    traverse_input(s, nodes, false)
+}
