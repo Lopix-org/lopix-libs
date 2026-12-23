@@ -1,4 +1,5 @@
 import std.env
+import std.math
 import std.io
 import gallery_runner.frame
 import std.testing
@@ -79,6 +80,7 @@ fn semantic_request(ctx: *void, k: ControlKey, r: at.Request) -> bool { return f
 import lopix.ui.combo
 import lopix.ui.collection
 import lopix.ui.control
+import lopix.ui.cue
 import lopix.ui.menu
 import lopix.ui.scroll
 import lopix.x11.grabs
@@ -405,30 +407,31 @@ fn capture(f: *Fixture, path: *const u8) -> bool {
     if cairo_surface_write_to_png(surface,path) != 0 { return false }
     // Read a text-only region, independent of the border and dropdown icon.
     let field_box = offset(f.field.box.device,area)
-    let gap = snap_edge(f.field.metrics.inline_gap,f.view.percent)
-    let arrow = snap_edge(f.field.metrics.toolbar_icon,f.view.percent)
-    var left = field_box.x+gap
-    if f.view.rtl { left += arrow+gap }
+    let gap = snap_edge(8,f.view.percent)
+    let logical = f.field.box.logical
+    let span = combo_span(&f.field)
+    let words = offset(leading_part(f.field.view,logical,span.start,logical.y,span.width,logical.h).device,area)
     var ink: i64
-    let base = XGetPixel(im,left as i32,(field_box.y+gap) as i32)
+    let base = XGetPixel(im,words.x as i32,(field_box.y+gap) as i32)
     for y in field_box.y+gap..field_box.y+field_box.h-gap {
-        for x0 in left..left+field_box.w-3*gap-arrow {
+        for x0 in words.x..words.x+words.w {
             if XGetPixel(im,x0 as i32,y as i32) != base { ink += 1 }
         }
     }
     if ink < 20 { return false }
     if expanded {
         let b = f.v.bounds
-        if XGetPixel(im,b.x as i32,b.y as i32) != f.t.field_edge as u64 { return false }
+        let p = f.view.percent
+        if XGetPixel(im,b.x as i32,b.y as i32) != wash(&f.t,f.t.base,Wash.Frame) as u64 { return false }
         let i = input_index(f.v.list.nodes,f.s.focus)
         let a = row(f,i)
         if a.h > 0 {
-            var bg = wash(&f.t,f.t.face,Wash.Tint)
-            let state = describe_input(&f.s,f.nodes[..f.count],f.s.focus)
-            if state.pressed { bg = state_fill(&f.t,bg,false,true) }
-            let ring = XGetPixel(im,a.x as i32,(a.y+a.h/2) as i32)
-            if !state.ring { return ring == bg as u64 || ring == indicator_ink(bg,f.t.action) as u64 }
-            if ring != indicator_ink(bg,f.t.key) as u64 || contrast(bg,ring as u32) < 3.0 { return false }
+            // Highlighted like a menu row, with an outline from the keyboard.
+            var bg = f.t.base
+            if same_key(combo_hot(&f.v,&f.s),f.s.focus) { bg = wash(&f.t,bg,Wash.Press) }
+            if XGetPixel(im,(a.x+snap_edge(4,p)) as i32,(a.y+a.h/2) as i32) != bg as u64 { return false }
+            let ring = XGetPixel(im,(a.x+a.w/2) as i32,(a.y-1-max_i64(1,snap_edge(1,p))) as i32)
+            if (ring == f.t.key as u64) != (f.v.keyboard && focus_shown()) { return false }
         }
     }
     return true
@@ -468,20 +471,22 @@ fn exercise(f: *Fixture) -> bool {
         f.p.count == 1 && same_key(f.s.focus,k) && grabs_free(f),"menu cascade shares editor stack")
     if !alt_down(f) || f.p.count != 2 { return false }
     test_expect(tap(f,115) && tap(f,105) && same_key(f.s.focus,f.items[2].key) && f.items[0].checked &&
-        point(f,row(f,1)) && f.commits == 0 && capture(f,"/output/graphite-hover.png"),"prefix, hover, checked and pending")
+        capture(f,"/output/keyboard-row.png") && point(f,row(f,1)) && same_key(f.s.focus,f.items[1].key) && f.commits == 0 && capture(f,"/output/graphite-hover.png"),"prefix, hover, checked and pending")
     test_expect(point(f,row(f,3)) && button(f,true,1) && button(f,false,1) && f.commits == 0 &&
-        same_key(f.s.focus,f.items[2].key),"disabled choice has no effect")
+        same_key(f.s.focus,f.items[1].key),"disabled choice has no effect")
     let thumb = offset(f.v.list.scroll.thumb,f.v.bounds)
     test_expect(point(f,thumb) && button(f,true,1) && f.v.drag.enabled &&
         send(f,6,0,0,thumb.x+2,thumb.y+thumb.h/2+f.v.drag.travel) && button(f,false,1) &&
         f.v.list.scroll.offset == f.v.list.scroll.limit && button(f,true,4) && button(f,false,4) &&
         f.v.list.scroll.offset < f.v.list.scroll.limit && f.commits == 0,"thumb and wheel scroll without committing")
-    test_expect(tap(f,0xff54) && same_key(f.s.focus,f.items[4].key) && tap(f,0xff52) &&
+    test_expect(tap(f,0xff54) && same_key(f.s.focus,f.items[2].key) && tap(f,0xff54) && same_key(f.s.focus,f.items[4].key) && tap(f,0xff52) &&
         tap(f,0xff56) && f.v.list.scroll.offset > 0 && tap(f,0xff55) && tap(f,0xff57) &&
         same_key(f.s.focus,f.items[15].key) && tap(f,0xff50) && f.v.list.scroll.offset == 0,"arrows skip disabled and page reveal")
     test_expect(tap(f,0xff1b) && f.p.count == 1 && same_key(f.s.focus,k) && f.commits == 0 &&
         capture(f,"/output/cancel.png") && grabs_free(f),"Escape restores editor")
-    test_expect(point(f,b) && button(f,true,1) && capture(f,"/output/pressed.png") && button(f,false,1) &&
+    test_expect(point(f,b) && button(f,true,4) && button(f,false,4) && button(f,true,5) && button(f,false,5) &&
+        f.p.count == 1 && f.commits == 0 && str_equal(f.field.value,"Follow desktop, Graphite"),"wheel leaves a closed value alone")
+    test_expect(button(f,true,1) && capture(f,"/output/pressed.png") && button(f,false,1) &&
         f.p.count == 2 && point(f,row(f,1)) && button(f,true,1) && capture(f,"/output/row-pressed.png") &&
         point(f,row(f,2)) && button(f,false,1) && f.commits == 0,"drag off armed choice")
     test_expect(button(f,true,1) && button(f,false,1) && f.commits == 1 &&
@@ -603,7 +608,8 @@ fn matrix() {
             let a = list.request.measure.anchor
             test_expect(b.x >= work.x && b.x+b.w <= work.x+work.w && b.y >= work.y && b.y+b.h <= work.y+work.h &&
                 ((rtl && b.x+b.w == a.x+a.w) || (!rtl && b.x == a.x)) &&
-                ((b.y == a.y+a.h) || (b.y+b.h == a.y)),"mirrored placement on invoking monitor")
+                ((b.y == a.y+a.h+snap_edge(4,percent)) || (b.y+b.h == a.y-snap_edge(4,percent))) &&
+                b.w >= a.w,"mirrored placement on invoking monitor")
             for i in 0..3 {
                 let r = collection_place(&list.list,i).device
                 test_expect(r.h > 0 && same_key(collection_hit(&list.list,r.x,r.y+r.h-1),items[i].key) &&

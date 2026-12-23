@@ -1,0 +1,384 @@
+// Pixels of the dropdown page, and every way to use the list.
+import combo.page
+import gallery_runner.app
+import std.testing
+import std.io
+import std.math
+import std.mem
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.collection
+import lopix.ui.combo
+import lopix.ui.commands
+import lopix.ui.control
+import lopix.ui.cue
+import lopix.ui.layout
+import lopix.ui.popup
+import lopix.ui.state
+import lopix.ui.tooltip
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+
+var site: Site
+
+fn pixel(c: *const Canvas, x: i64, y: i64) -> u32 {
+    let stride = cairo_image_surface_get_stride(c.surface) as i64/4
+    return cairo_image_surface_get_data(c.surface)[stride*y+x] & 0xffffff
+}
+// Pixels in a box that differ from the ground.
+fn inked(c: *const Canvas, b: Box, ground: u32) -> i64 {
+    var n: i64
+    for y in 0..b.h { for x in 0..b.w { if pixel(c,b.x+x,b.y+y) != ground { n += 1 } } }
+    return n
+}
+
+fn draw_page(c: *const Canvas, t: *const Theme, p: i64, composited: bool) -> bool {
+    clear(c,t.base)
+    let app = app_icon(20*p/100)
+    if app == null { return false }
+    defer cairo_surface_destroy(app)
+    for scene in 0..SCENES {
+        if !build(c,t,p,scene,app,&site) { return false }
+        let b = scene_box(scene)
+        if scene_name(scene)[0] != 0 {
+            var y = b.y-26
+            if scene > Scene.Browser && scene < Scene.Many { y = b.y+7 }
+            if scene >= Scene.Hover && scene < Scene.Many { label(c,Box { x:920,y:y,w:300,h:20 },scene_name(scene),t.font,13,400,t.sub) }
+            else { label(c,Box { x:b.x,y:y,w:280,h:20 },scene_name(scene),t.font,13,400,t.sub) }
+        }
+        if !paint_site(c,t,&site,scene,composited) { return false }
+    }
+    return flush(c)
+}
+
+// The shadow of an open list falls on its control. The pages without a shadow
+// show those controls at every scale.
+fn inspect_field(c: *const Canvas, t: *const Theme, p: i64, scene: i64, composited: bool) {
+    if composited && t.shadow_alpha > 0 && site.open { return }
+    let f = &site.field
+    let b = f.box.device
+    let unit = max_i64(1,snap_edge(f.parts.popup.border,p))
+    let mid = b.y+b.h/2
+    if f.plain {
+        test_expect(scene == Scene.Files || scene == Scene.Terminal,"plain only with one choice")
+        test_expect(pixel(c,b.x,mid) == t.base && pixel(c,b.x+b.w/2,b.y) == t.base &&
+            inked(c,Box { x:b.x+b.w-snap_edge(40,p),y:b.y,w:snap_edge(40,p),h:b.h },t.base) == 0,"no box and no arrow")
+        test_expect(inked(c,b,t.base) > 60,"icon and name")
+        return
+    }
+    let high = t.frame == t.ink
+    var edge = wash(t,t.control,Wash.Frame)
+    if scene == Scene.Hover || scene == Scene.Press { edge = t.sub }
+    if scene == Scene.Open || scene_open(scene) { edge = t.key }
+    if high { edge = t.ink }
+    for d in 0..unit {
+        test_expect(pixel(c,b.x+d,mid) == edge && pixel(c,b.x+b.w-1-d,mid) == edge,"control edge")
+        if scene != Scene.Disabled {
+            test_expect(pixel(c,b.x+b.w/2,b.y+d) == edge && pixel(c,b.x+b.w/2,b.y+b.h-1-d) == edge,"control edge above and below")
+        }
+    }
+    var bg = t.control
+    if scene == Scene.Press { bg = wash(t,t.control,Wash.Press) }
+    if scene == Scene.Disabled { bg = disabled_fill(t,t.base) }
+    test_expect(pixel(c,b.x+snap_edge(6,p),mid) == bg && pixel(c,b.x+b.w-snap_edge(6,p),mid) == bg,"control fill")
+    test_expect(contrast(bg,t.ink) >= 4.5,"value contrast")
+    // The arrow ends 11 units from the edge. The other end holds the value.
+    let box = f.box.logical
+    let arrow = leading_part(f.view,box,box.w-26,box.y+8,15,18).device
+    test_expect(inked(c,arrow,bg) > 10,"arrow")
+    let span = combo_span(f)
+    let gap = leading_part(f.view,box,box.w-35,box.y+4,8,26).device
+    test_expect(inked(c,gap,bg) == 0,"room before the arrow")
+    test_expect(inked(c,leading_part(f.view,box,span.start,box.y+4,span.width,26).device,bg) > 40,"value")
+    var start = 13
+    if f.picture != null { start = 43 }
+    if f.icon != 0 { start = 39 }
+    test_expect(span.start == start+f.parts.popup.border-1,"value starts where the picture has it")
+    let gap_ring = max_i64(1,snap_edge(1,p))
+    test_expect((pixel(c,b.x+b.w/2,b.y-1-gap_ring) == t.key) == (scene == Scene.Focus),"outline only with the keyboard")
+    test_expect(f.shortened == (scene == Scene.Short || scene == Scene.Long),"shortened")
+}
+
+fn inspect_list(c: *const Canvas, t: *const Theme, p: i64, scene: i64, composited: bool) {
+    let v = &site.list
+    let b = v.bounds
+    let f = site.field.box.device
+    if scene == Scene.Resolution || scene == Scene.Many {
+        var h = 216
+        if scene == Scene.Many { h = 330 }
+        // Below 330 units when the theme's border is wider.
+        test_expect(b.w == snap_edge(250,p) && (b.h == snap_edge(h,p) || site.field.parts.popup.border > 1),"picture size")
+        test_expect(b.x == f.x && b.y == f.y+f.h+snap_edge(4,p),"four units below the control")
+    }
+    test_expect(b.w >= f.w && ((!site.view.rtl && b.x <= f.x) || b.x+b.w == f.x+f.w),"at least as wide as the control")
+    let unit = max_i64(1,snap_edge(v.parts.popup.border,p))
+    let frame = wash(t,t.base,Wash.Frame)
+    for d in 0..unit {
+        test_expect(pixel(c,b.x+b.w/2,b.y+d) == frame && pixel(c,b.x+b.w/3,b.y+b.h-1-d) == frame &&
+            pixel(c,b.x+d,b.y+b.h/2) == frame,"list frame")
+    }
+    test_expect((pixel(c,b.x,b.y+b.h-1) == frame) == !composited,"round corners only with a compositor")
+    let below = pixel(c,b.x+b.w/3,b.y+b.h+2)
+    test_expect((below != t.base) == (composited && t.shadow_alpha > 0),"shadow only with a compositor")
+    let hot = combo_hot(v,&site.state)
+    for i in 0..site.count {
+        let place = collection_place(&v.list,i)
+        var r = place.device
+        let whole = snapped(place.logical,p).h == r.h
+        test_expect(!site.items[i].checked || (r.h > 0 && whole),"the current value is in view")
+        if r.h == 0 || !whole { continue }
+        if v.list.scroll.offset == 0 {
+            let y = r.y-snap_edge(v.parts.popup.border+5+34*i,p)
+            test_expect(y >= -1 && y <= 1 && place.logical.h == 34,"picture row")
+        }
+        r.x += b.x; r.y += b.y
+        let on = same_key(hot,site.items[i].key)
+        var bg = t.base
+        if on { bg = wash(t,t.base,Wash.Press) }
+        test_expect(pixel(c,r.x+snap_edge(4,p),r.y+r.h/2) == bg && pixel(c,r.x+r.w-1-snap_edge(4,p),r.y+r.h/2) == bg,"row fill")
+        var row = collection_place(&v.list,i).logical
+        let offset = Viewport { clip:Box { w:4000,h:4000 },percent:p,rtl:site.view.rtl }
+        var mark = leading_part(offset,row,8,row.y+9,16,16).device
+        mark.x += b.x; mark.y += b.y
+        test_expect((inked(c,mark,bg) > 8) == site.items[i].checked,"a check at the current value only")
+        let span = combo_row_span(v,i)
+        var name = leading_part(offset,row,34,row.y+5,span.name,24).device
+        name.x += b.x; name.y += b.y
+        test_expect(inked(c,name,bg) > 30,"name")
+        if span.note > 0 {
+            var note = leading_part(offset,row,row.w-10-span.note,row.y+5,span.note,24).device
+            note.x += b.x; note.y += b.y
+            test_expect(inked(c,note,bg) > 20,"note at the end")
+        }
+    }
+    test_expect(v.list.scroll.enabled == (scene == Scene.Many),"sixty choices scroll")
+    if scene == Scene.Many {
+        let thumb = v.list.scroll.thumb
+        test_expect(pixel(c,b.x+thumb.x+thumb.w/2,b.y+thumb.y+thumb.h/2) == frame &&
+            pixel(c,b.x+thumb.x+thumb.w/2,b.y+snap_edge(10,p)) == t.base,"thumb without a track")
+    }
+    test_expect(valid_key(hot) == (scene != Scene.Many && scene != Scene.Long),"highlight only from pointer or keyboard")
+}
+
+// Everything below works on sixty choices, at one scale.
+struct Bench { c: Canvas, t: Theme, chosen: i64, now: u32 }
+var w: Bench
+
+fn row_at(i: i64) -> Box {
+    var b = collection_place(&site.list.list,i).device
+    b.x += site.list.bounds.x; b.y += site.list.bounds.y
+    return b
+}
+fn send(kind: InputKind, sym: u32, mods: u32, x: i64, y: i64, button: u8, text: []const u8) -> ComboResult {
+    let nodes = site_nodes(&site)
+    let r = dispatch_combo(&site.list,&site.stack,&site.state,nodes,InputEvent { kind:kind,sym:sym },mods,x,y,button,text,w.now)
+    settle_site(&site,r.change)
+    if r.intent.kind == IntentKind.Invoke && current_combo(&site.list,&site.state,nodes,site.field.model,r) {
+        w.chosen += 1
+        settle_site(&site,close_popup(&site.stack,&site.state,nodes,site.list.request.token))
+        for i in 0..site.count { site.items[i].checked = same_key(site.items[i].key,r.intent.target) }
+        site.field.model.revision += 1
+    }
+    return r
+}
+fn tap(sym: u32) { send(InputKind.KeyDown,sym,0,0,0,0,""[..]); if site.open { send(InputKind.KeyUp,sym,0,0,0,0,""[..]) } }
+fn letters(text: []const u8) { send(InputKind.KeyDown,text[0] as u32,0,0,0,0,text) }
+fn mouse(kind: InputKind, b: Box, button: u8) { send(kind,0,0,b.x+b.w/2,b.y+b.h/2,button,""[..]) }
+fn focused(i: i64) -> bool {
+    let r = collection_place(&site.list.list,i)
+    return same_key(site.state.focus,site.items[i].key) && r.device.h == snapped(r.logical,site.view.percent).h && r.device.h > 0
+}
+fn current() -> i64 {
+    var found = -1
+    for i in 0..site.count { if site.items[i].checked { if found >= 0 { return -2 }; found = i } }
+    return found
+}
+// The closed control's own events, as an application passes them on.
+fn control_event(e: InputEvent, mods: u32) -> InputIntent {
+    let nodes = site_nodes(&site)
+    return dispatch_input(&site.state,nodes,combo_shortcut(&site.field,&site.state,nodes,e,mods,true))
+}
+fn start(keyboard: bool) -> bool {
+    if !layout_site(&w.c,&w.t,&site,scene_box(Scene.Many),false) { return false }
+    site.state = InputState { focus:page_key(1) }
+    return open_site(&w.c,&w.t,&site,scene_work(Scene.Many,site.view.percent),keyboard)
+}
+
+fn points(p: i64) {
+    w = Bench { now:1000 }
+    test_expect(resolve(Appearance { scale:p },&w.t) && image(64,64,w.t.scale,&w.c),"bench")
+    defer finish(&w.c)
+    test_expect(build(&w.c,&w.t,p,Scene.Many,null,&site),"sixty choices")
+    settle_site(&site,close_popup(&site.stack,&site.state,site_nodes(&site),site.stack.family))
+    let k = page_key(1)
+    let b = site.field.box.device
+
+    // A click opens. It never changes the value.
+    for n in 0..3 {
+        let hit = combo_hit(&site.field,b.x+b.w/2,b.y+b.h/2)
+        test_expect(same_key(hit,k) && control_event(InputEvent { kind:InputKind.Down,target:hit },0).kind == IntentKind.None,"press")
+        let up = control_event(InputEvent { kind:InputKind.Up,target:hit },0)
+        test_expect(up.kind == IntentKind.Invoke && start(false) && current() == 45 && focused(45),"a click opens at the value")
+        test_expect(!valid_key(combo_hot(&site.list,&site.state)),"nothing is highlighted yet")
+        tap(0xff1b)
+        test_expect(!site.open && current() == 45 && w.chosen == 0 && same_key(site.state.focus,k),"Escape keeps the value")
+    }
+    test_expect(control_event(InputEvent { kind:InputKind.KeyDown,sym:0xff54 },0).kind == IntentKind.None &&
+        control_event(InputEvent { kind:InputKind.KeyDown,sym:0xff52 },0).kind == IntentKind.None && current() == 45,"arrows on the closed control")
+    test_expect(control_event(InputEvent { kind:InputKind.KeyDown,sym:0xff54 },COMMAND_ALT).kind == IntentKind.Invoke,"Alt and Down open")
+
+    // Outside
+    test_expect(start(false),"open")
+    let outside = Box { x:site.list.bounds.x-20,y:site.list.bounds.y+40,w:2,h:2 }
+    mouse(InputKind.Down,outside,1)
+    test_expect(!site.open && current() == 45 && w.chosen == 0,"a click outside keeps the value")
+    route_popup(&site.stack,&site.state,site_nodes(&site),InputEvent { kind:InputKind.Up },outside.x,outside.y,1)
+
+    // Keys
+    test_expect(start(true) && same_key(combo_hot(&site.list,&site.state),site.items[45].key),"the keyboard starts at the value")
+    tap(0xff54); test_expect(focused(46) && current() == 45,"Down")
+    tap(0xff52); tap(0xff52); test_expect(focused(44),"Up")
+    tap(0xff50); test_expect(focused(0) && site.list.list.scroll.offset == 0,"Home")
+    tap(0xff52); test_expect(focused(0),"no way above the first")
+    tap(0xff57); test_expect(focused(59) && site.list.list.scroll.offset == site.list.list.scroll.limit,"End")
+    tap(0xff55); test_expect(!same_key(site.state.focus,site.items[59].key) && input_index(site.list.list.nodes,site.state.focus) >= 48,"Page Up")
+    tap(0xff50)
+    letters("m"[..]); test_expect(focused(46),"a letter jumps")
+    w.now += 100; letters("o"[..]); test_expect(focused(48),"a second letter narrows")
+    w.now += 2000; letters("s"[..]); test_expect(focused(54),"later a new word begins")
+    w.now += 100; letters("a"[..]); w.now += 100; letters("n"[..]); w.now += 100
+    letters(" "[..]); test_expect(focused(54) && site.open,"a space belongs to the word")
+    w.now += 100; letters("j"[..]); test_expect(focused(54) && w.chosen == 0 && current() == 45,"San Juan")
+    w.now += 2000
+    tap(0xff0d); test_expect(!site.open && w.chosen == 1 && current() == 54,"Enter chooses once")
+    test_expect(start(true),"open"); tap(0xff52)
+    send(InputKind.KeyDown,0x20,0,0,0,0," "[..]); send(InputKind.KeyUp,0x20,0,0,0,0,""[..])
+    test_expect(!site.open && w.chosen == 2 && current() == 53,"Space chooses once")
+
+    // Pointer, wheel and thumb
+    test_expect(start(false),"open")
+    tap(0xff0d)
+    test_expect(site.open && w.chosen == 2 && same_key(combo_hot(&site.list,&site.state),site.items[53].key),"Enter first shows the position")
+    let first = max_i64(site.list.list.first,site.list.list.first+2)
+    mouse(InputKind.Move,row_at(first),0)
+    test_expect(same_key(combo_hot(&site.list,&site.state),site.items[first].key) && w.chosen == 2 && current() == 53,"one highlighted row")
+    let before = site.list.list.scroll.offset
+    let at = row_at(first)
+    mouse(InputKind.Down,at,4); mouse(InputKind.Up,at,4)
+    test_expect(site.open && site.list.list.scroll.offset == before-34 && w.chosen == 2 && current() == 53,"the wheel scrolls the list by a row")
+    let under = combo_hot(&site.list,&site.state)
+    test_expect(valid_key(under) && !same_key(under,site.items[first].key),"the row now below the pointer")
+    mouse(InputKind.Down,at,1)
+    mouse(InputKind.Move,row_at(site.list.list.first+4),0)
+    mouse(InputKind.Up,row_at(site.list.list.first+4),1)
+    test_expect(site.open && w.chosen == 2,"a press taken off its row chooses nothing")
+    mouse(InputKind.Move,at,0)
+    let want = input_index(site.list.list.nodes,combo_hot(&site.list,&site.state))
+    mouse(InputKind.Down,at,1); mouse(InputKind.Up,at,1)
+    test_expect(!site.open && w.chosen == 3 && current() == want,"a click chooses once")
+    // A screen reader goes to a row before it presses it.
+    test_expect(start(false) && combo_focus(&site.list,&site.state,site_nodes(&site),site.items[3].key) && focused(3) &&
+        same_key(combo_hot(&site.list,&site.state),site.items[3].key),"focus from a reader")
+    tap(0xff1b)
+
+    // One possible value
+    site.count = 1
+    site.items[0].checked = true
+    site.state = InputState {}
+    test_expect(layout_site(&w.c,&w.t,&site,scene_box(Scene.Many),false) && site.field.plain,"one value is plain")
+    var nodes = [site.field.node,InputNode { key:page_key(2) }]
+    test_expect(!valid_key(combo_hit(&site.field,b.x+20,b.y+10)) && traverse_input(&site.state,nodes[..],false) &&
+        same_key(site.state.focus,page_key(2)),"no hit and no Tab stop")
+    let info = describe_combo(&site.field,&site.state,nodes[..],&site.stack,&site.list)
+    test_expect(info.plain && info.state.enabled && info.state.visible && !info.state.actionable && !info.expanded &&
+        str_equal(info.value,"Accra"),"a label for a reader")
+    test_expect(!open_site(&w.c,&w.t,&site,scene_work(Scene.Many,p),false) && !site.open,"no list")
+}
+
+fn tips(p: i64) {
+    w = Bench {}
+    test_expect(resolve(Appearance { scale:p },&w.t) && image(64,64,w.t.scale,&w.c),"bench")
+    defer finish(&w.c)
+    let timing = default_tooltip_timing()
+    var tip: TooltipState
+    test_expect(build(&w.c,&w.t,p,Scene.Short,null,&site),"short control")
+    var b = site.field.box.device
+    test_expect(!combo_tip(&site.field,&site.state,b.x+5,b.y+5,&tip,1000,timing) && tooltip_tick(&tip,1500) &&
+        str_equal(tip.content.body,LONG_NAME),"the whole value")
+    test_expect(!combo_tip(&site.field,&site.state,b.x-5,b.y,&tip,1600,timing) && tooltip_tick(&tip,1700),"gone")
+    test_expect(build(&w.c,&w.t,p,Scene.Resolution,null,&site),"room enough")
+    b = site.field.box.device
+    combo_tip(&site.field,&site.state,b.x+5,b.y+5,&tip,3000,timing)
+    test_expect(!tooltip_tick(&tip,4000) && !tip.visible,"nothing to add")
+
+    test_expect(build(&w.c,&w.t,p,Scene.Long,null,&site),"narrow list")
+    let whole = [true,false,true,true]
+    for i in 0..4 { test_expect(combo_row_span(&site.list,i).shortened == whole[i],"which rows are shortened") }
+    // The note gives way before the name does.
+    test_expect(combo_row_span(&site.list,2).name > combo_row_span(&site.list,1).name,"room for a long name")
+    var r = row_at(0)
+    combo_list_tip(&site.list,&site.state,r.x+20,r.y+5,&tip,6000,timing)
+    test_expect(tooltip_tick(&tip,6500) && str_equal(tip.content.body,LONG_NAME),"the whole name")
+    r = row_at(3)
+    combo_list_tip(&site.list,&site.state,r.x+20,r.y+5,&tip,6600,timing)
+    test_expect(tip.visible && str_equal(tip.content.title,"Bluetooth headphones") &&
+        str_equal(tip.content.body,site.items[3].reason),"the reason of an unavailable row")
+    r = row_at(1)
+    combo_list_tip(&site.list,&site.state,r.x+20,r.y+5,&tip,6700,timing)
+    test_expect(tooltip_tick(&tip,6800) && !tip.visible,"gone at a short name")
+}
+
+// Rounding never makes the list narrower than its control or moves it away.
+fn widths() {
+    for p in [75,100,110,125,133,150,175,200,250,300,400] {
+        w = Bench {}
+        if !resolve(Appearance { scale:p,large_text:p == 150 },&w.t) || !image(64,64,w.t.scale,&w.c) { test_expect(false,"bench"); return }
+        defer finish(&w.c)
+        for x in 0..9 {
+            site = Site { view:Viewport { clip:Box { w:PAGE_WIDTH,h:PAGE_HEIGHT },percent:p } }
+            fill_site(&site,Scene.Resolution,null)
+            let box = Box { x:40+x,y:60+x,w:250+3*x,h:44 }
+            test_expect(layout_site(&w.c,&w.t,&site,box,false) && open_site(&w.c,&w.t,&site,scene_work(0,p),false),"open")
+            let f = site.field.box.device
+            let b = site.list.bounds
+            test_expect(b.x == f.x && b.w >= f.w && b.w-f.w <= (p+99)/100+snap_edge(60,p)*(p == 150) as i64 &&
+                b.y == f.y+f.h+snap_edge(4,p),"list width")
+        }
+    }
+}
+
+fn main() -> i64 {
+    let files = ["graphite-100.png","silver-100.png","contrast-graphite-100.png","contrast-silver-100.png",
+        "graphite-125.png","silver-125.png","contrast-graphite-125.png","contrast-silver-125.png",
+        "graphite-200.png","silver-200.png","contrast-graphite-200.png","contrast-silver-200.png",
+        "graphite-plain-100.png","silver-plain-100.png","contrast-graphite-plain-100.png","contrast-silver-plain-100.png"]
+    let scales = [100,125,200,100]
+    let app = app_icon(20)
+    defer cairo_surface_destroy(app)
+    for k in 0..4 {
+        let p = scales[k]
+        for mode in 0..4 {
+            var t: Theme
+            if !resolve(Appearance { scale:p,light:mode%2 == 1,high_contrast:mode >= 2 },&t) { return 1 }
+            var c: Canvas
+            if !image((PAGE_WIDTH*p/100) as i32,(PAGE_HEIGHT*p/100) as i32,t.scale,&c) { return 2 }
+            defer finish(&c)
+            if !draw_page(&c,&t,p,k < 3) { return 3 }
+            io_println(files[k*4+mode])
+            for scene in 0..SCENES {
+                test_expect(build(&c,&t,p,scene,app,&site),"arrange again")
+                if scene == Scene.Resolution { site.state.hover = site.items[2].key }
+                inspect_field(&c,&t,p,scene,k < 3)
+                if site.open { inspect_list(&c,&t,p,scene,k < 3) }
+            }
+            if cairo_surface_write_to_png(c.surface,files[k*4+mode]) != 0 { return 4 }
+        }
+    }
+    for p in [100,200] { points(p); tips(p) }
+    widths()
+    return test_finish()
+}
