@@ -2,7 +2,10 @@
 import keyed_access.reader
 import std.env
 import std.io
+import std.fs
 import std.mem
+import std.os
+import std.process
 
 extern "libatspi.so.0" fn atspi_accessible_get_description(o: *void, e: *void) -> *u8
 
@@ -10,6 +13,7 @@ const MODAL = 16i32
 const ENABLED = 8i32
 const FOCUSED = 12i32
 const DIALOG = 16i32
+const APPLICATION = 75i32
 const COMMAND = 43i32
 const STATUS = 54i32
 const SWITCH = 130i32
@@ -28,6 +32,39 @@ fn listen(event: *Event, data: *void) {
     if q.text == null { return }
     if str_equal(q.text, "10 seconds left") { heard.ten += 1 }
     if str_equal(q.text, "5 seconds left") { heard.five += 1 }
+}
+
+// With a real Orca the test also reads what it said since the last look. Orca
+// writes each phrase to its log before the speech service gets it.
+extern "libglib-2.0.so.0" fn g_file_get_contents(path: *const u8, data: **u8, length: *i64, error: *void) -> i32
+extern "libc.so.6" fn strstr(s: *u8, pattern: *const u8) -> *u8
+extern "libc.so.6" fn strchr(s: *u8, ch: i32) -> *u8
+const LOG = "/output/orca-debug"
+const PHRASE = " - SPEECH OUTPUT: '"
+var log_at: i64
+fn spoken(want: *const u8) -> bool {
+    if !env_has("BAR_READER") { return true }
+    for attempt in 0..300 {
+        tick()
+        os_sleep_ms(15)
+        var data: *u8
+        var size: i64
+        if g_file_get_contents(LOG, &data, &size, null) == 0 { continue }
+        defer g_free(data)
+        var at = log_at
+        while at < size {
+            let p = strstr(data+at, PHRASE)
+            if p == null { break }
+            let end = strchr(p, 10)
+            if end == null { break }
+            end[0] = 0
+            at = end-data+1
+            if strstr(p, want) != null { log_at = at; io_eprintln(p); return true }
+        }
+    }
+    io_eprint("Not spoken: ")
+    io_eprintln(want)
+    return false
 }
 
 // The caller frees the result. Null when no child has the role and the name.
@@ -116,15 +153,22 @@ fn asked(f: *void) -> i64 {
     if !act(f, "Apply") { return 30 }
     let d = child(f, "Keep these display settings?", DIALOG)
     if d == null || !state(d, MODAL) || !described(d, FULL) || !count(d, 2) || !focused(d, "Go back") { return 31 }
+    if !spoken("Keep these display settings?") { g_object_unref(d); return 46 }
+    log_at = 0
+    if !spoken("come back in 15 seconds.") { g_object_unref(d); return 47 }
     if act(f, "Discard") { g_object_unref(d); return 32 }
     for i in 1..15 {
+        // Orca drops an announcement that follows another within 0.1 seconds.
+        if i == 10 && env_has("BAR_READER") { os_sleep_ms(200) }
         if !second(d) { g_object_unref(d); return 33 }
         var want: i64
         if i >= 5 { want = 1 }
         if i >= 10 { want = 2 }
         for wait in 0..100 { if heard.count >= want { break }; tick() }
         if heard.count != want { g_object_unref(d); return 34 }
+        if (i == 5 && !spoken("10 seconds left")) || (i == 10 && !spoken("5 seconds left")) { g_object_unref(d); return 48 }
     }
+    if !described(d, FULL) { g_object_unref(d); return 49 }
     if heard.ten != 1 || heard.five != 1 || heard.urgent != 2 { g_object_unref(d); return 35 }
     second(d)
     g_object_unref(d)
@@ -163,10 +207,24 @@ fn main() -> i64 {
     if ear == null || atspi_event_listener_register(ear, ANNOUNCE, null) == 0 { return 9 }
     defer g_object_unref(ear)
     if !count(desktop, 0) { return 3 }
+    var orca: *Process
+    defer { if orca != null { proc_kill(orca); proc_close(orca) } }
+    if env_has("BAR_READER") {
+        if fs_exists(LOG) && fs_unlink(LOG) != 0 { return 10 }
+        let cmd = ["/reader/usr/bin/orca", "--debug-file", LOG]
+        let quiet = ProcOpts { stdout_mode: PROC_STDIO_NULL }
+        orca = proc_spawn(cmd[..], &quiet)
+        if orca == null || !spoken("Screen reader on.") { return 11 }
+    }
     io_print("R")
-    if !count(desktop, 1) { return 4 }
-    let app = atspi_accessible_get_child_at_index(desktop, 0, null)
-    if app == null || !named(app, "Bar") { return 5 }
+    // A screen reader is an application too.
+    var app: *void
+    for attempt in 0..300 {
+        tick()
+        app = child(desktop, "Bar", APPLICATION)
+        if app != null { break }
+    }
+    if app == null { return 5 }
     defer g_object_unref(app)
     let f = atspi_accessible_get_child_at_index(app, 0, null)
     if f == null { return 6 }
