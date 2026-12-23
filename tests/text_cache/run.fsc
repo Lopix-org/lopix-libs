@@ -1,0 +1,175 @@
+import std.io
+import std.testing
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.state
+import lopix.ui.collection
+import lopix.ui.table
+
+fn key(id: i64) -> ControlKey {
+    return ControlKey { surface: 1, page: 1, object: id, generation: 1, name: 1 }
+}
+
+fn same_measure(a: TextMeasure, b: TextMeasure) -> bool {
+    return a.logical.x == b.logical.x && a.logical.y == b.logical.y &&
+           a.logical.w == b.logical.w && a.logical.h == b.logical.h &&
+           a.ink.x == b.ink.x && a.ink.y == b.ink.y &&
+           a.ink.w == b.ink.w && a.ink.h == b.ink.h &&
+           a.baseline == b.baseline && a.lines == b.lines && a.ellipsized == b.ellipsized
+}
+
+fn main() -> i64 {
+    var c: Canvas
+    var c2: Canvas
+    if !image(640, 480, 1.0, &c) { return 1 }
+    defer finish(&c)
+    if !image(640, 480, 2.0, &c2) { return 1 }
+    defer finish(&c2)
+    defer font_cache_clear()
+
+    var t: Theme
+    if !resolve(Appearance { light: true, scale: 100 }, &t) { return 2 }
+    let body = text_style(&t, TypeRole.Body)
+    let emph = text_style(&t, TypeRole.Emphasis)
+    let num = text_style(&t, TypeRole.Numeric)
+
+    // 1. PangoFontDescription reuse across repeated layouts.
+    reset_text_counters()
+    for i in 0..20 {
+        let _ = measure_text(&c, "Alpha Beta", body, TextOptions {})
+    }
+    test_expect(pango_layout_creates == 20, "20 uncached measure layouts")
+    test_expect(pango_font_desc_creates == 1, "font desc created once for 20 identical styles")
+    let _ = measure_text(&c, "Alpha Beta", emph, TextOptions {})
+    test_expect(pango_font_desc_creates == 2, "distinct weight creates second font desc")
+
+    // 2. Caller-owned TextCache key dimensions: bytes, font, width, wrap, rtl, align, scale.
+    var storage: [64]TextCacheEntry
+    var cache: TextCache
+    text_cache_init(&cache, storage[..])
+    reset_text_counters()
+
+    let base_opt = TextOptions { width: 120, wrap: false, rtl: false, align: TextAlign.Leading }
+    let m0 = measure_text_cached(&cache, &c, "Cache Sample", body, base_opt)
+    test_expect(cache.misses == 1 && cache.hits == 0 && pango_layout_creates == 1, "first lookup misses")
+    let m1 = measure_text_cached(&cache, &c, "Cache Sample", body, base_opt)
+    test_expect(cache.hits == 1 && pango_layout_creates == 1 && same_measure(m0, m1), "identical key hits")
+
+    // Vary every single key dimension and assert each misses.
+    let _ = measure_text_cached(&cache, &c, "Cache Other!", body, base_opt)
+    test_expect(cache.misses == 2, "different bytes miss")
+    let _ = measure_text_cached(&cache, &c, "Cache Sample", emph, base_opt)
+    test_expect(cache.misses == 3, "different weight miss")
+    let mut_size = TextStyle { family: body.family, size: body.size + 2, weight: body.weight }
+    let _ = measure_text_cached(&cache, &c, "Cache Sample", mut_size, base_opt)
+    test_expect(cache.misses == 4, "different size miss")
+    let _ = measure_text_cached(&cache, &c, "Cache Sample", num, base_opt)
+    test_expect(cache.misses == 5, "different tabular flag miss")
+    let _ = measure_text_cached(&cache, &c, "Cache Sample", body, TextOptions { width: 80, wrap: false, rtl: false, align: TextAlign.Leading })
+    test_expect(cache.misses == 6, "different width miss")
+    let _ = measure_text_cached(&cache, &c, "Cache Sample", body, TextOptions { width: 120, wrap: true, rtl: false, align: TextAlign.Leading })
+    test_expect(cache.misses == 7, "different wrap miss")
+    let _ = measure_text_cached(&cache, &c, "Cache Sample", body, TextOptions { width: 120, wrap: false, rtl: true, align: TextAlign.Leading })
+    test_expect(cache.misses == 8, "different rtl miss")
+    let _ = measure_text_cached(&cache, &c, "Cache Sample", body, TextOptions { width: 120, wrap: false, rtl: false, align: TextAlign.Trailing })
+    test_expect(cache.misses == 9, "different align miss")
+    let _ = measure_text_cached(&cache, &c2, "Cache Sample", body, base_opt)
+    test_expect(cache.misses == 10, "different cairo scale miss")
+    let fam_alt = TextStyle { family: "Monospace", size: body.size, weight: body.weight }
+    let _ = measure_text_cached(&cache, &c, "Cache Sample", fam_alt, base_opt)
+    test_expect(cache.misses == 11, "different font family miss")
+
+    // Long string (>127 bytes) bypasses cache safely without false hit.
+    let long_a = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let long_b = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB"
+    let before_long = pango_layout_creates
+    let _ = measure_text_cached(&cache, &c, long_a, body, base_opt)
+    let _ = measure_text_cached(&cache, &c, long_b, body, base_opt)
+    test_expect(pango_layout_creates == before_long + 2 && cache.misses == 11, "long keys bypass cache")
+
+    text_cache_clear(&cache)
+    test_expect(cache.hits == 0 && cache.misses == 0 && cache.evictions == 0, "cache clear resets stats")
+
+    // 3. Single-layout collection_label vs old 2-layout baseline.
+    let box = Box { x: 10, y: 10, w: 200, h: 32 }
+    reset_text_counters()
+    collection_label(&c, box, false, "Single Pass Label", body, t.ink)
+    test_expect(pango_layout_creates == 1, "collection_label uses 1 layout (was 2)")
+    let ref_m = measure_text(&c, "Single Pass Label", body, TextOptions { width: 200, rtl: false })
+    let ref_base = box.y + (box.h + ascent_of(ref_m) - descent_of(ref_m)) / 2
+    reset_text_counters()
+    let got_m = paint_text_centered(&c, box, box.x, "Single Pass Label", body, TextOptions { width: 200, rtl: false }, t.ink)
+    let got_base = box.y + (box.h + ascent_of(got_m) - descent_of(got_m)) / 2
+    test_expect(pango_layout_creates == 1 && same_measure(ref_m, got_m) && got_base == ref_base, "centered paint matches measure baseline")
+
+    // 4. Table col-0 reuse + TextCache across arrange_table calls.
+    var cols: [2]Column
+    cols[0] = Column { key: key(1), title: "Name", width: 200 }
+    cols[1] = Column { key: key(2), title: "Size", width: 120 }
+    var items: [8]CollectionItem
+    var cells: [8]*const u8
+    var rows: [8]CollectionRow
+    var nodes: [10]InputNode
+    var order: [8]i64
+    for i in 0..8 {
+        items[i] = CollectionItem { key: key(10 + i), name: "Item Name" }
+        cells[i] = "42 KB"
+    }
+    let vp = Viewport { clip: Box { x: 0, y: 0, w: 400, h: 360 }, percent: 100 }
+    var tbl: Table
+    reset_text_counters()
+    test_expect(arrange_table(&c, &t, vp, vp.clip, false, 0, 1, cols[..], SortOrder {},
+        items[..], cells[..], rows[..], nodes[..], order[..], null, &tbl), "arrange_table succeeds")
+    let uncached_layouts = pango_layout_creates
+    // 2 headers + 8 col-0 * 2 roles + 8 col-1 * 2 roles = 34 (previously 34 + 16 = 50).
+    test_expect(uncached_layouts == 34, "arrange_table reuses col-0 measurements (34 layouts vs 50 before)")
+    reset_text_counters()
+    var tbl_cached: Table
+    test_expect(arrange_table_cached(&c, &t, vp, vp.clip, false, 0, 2, cols[..], SortOrder {},
+        items[..], cells[..], rows[..], nodes[..], order[..], &tbl, &cache, &tbl_cached), "arrange_table_cached cold")
+    let cold_layouts = pango_layout_creates
+    test_expect(cold_layouts < uncached_layouts, "cached cold arrange reuses duplicate cell text")
+    reset_text_counters()
+    var tbl_warm: Table
+    test_expect(arrange_table_cached(&c, &t, vp, vp.clip, false, 0, 3, cols[..], SortOrder {},
+        items[..], cells[..], rows[..], nodes[..], order[..], &tbl_cached, &cache, &tbl_warm), "arrange_table_cached warm")
+    test_expect(pango_layout_creates == 0 && cache.hits > 0, "warm arrange_table_cached creates 0 layouts")
+
+    // 5. Open-addressed duplicate index in arrange_collection at INPUT_LIMIT (4096).
+    var big_items: [INPUT_LIMIT]CollectionItem
+    var big_rows: [INPUT_LIMIT]CollectionRow
+    var big_nodes: [INPUT_LIMIT]InputNode
+    var big_order: [INPUT_LIMIT]i64
+    for i in 0..INPUT_LIMIT {
+        big_items[i] = CollectionItem { key: key(100 + i), name: "Row" }
+    }
+    var empty_pre: [1]ItemMeasure
+    var col_out: Collection
+    reset_text_counters()
+    test_expect(arrange_collection_measured(&c, &t, vp, Box { x: 0, y: 0, w: 400, h: 360 },
+        false, 0, big_items[..], big_rows[..], big_nodes[..], big_order[..], null,
+        empty_pre[..0], &cache, &col_out), "4096 unique items succeed")
+    test_expect(pango_layout_creates == 2, "4096 cached items create only 2 layouts (Body+Emphasis for Row)")
+    big_items[INPUT_LIMIT - 1].key = big_items[0].key
+    test_expect(!arrange_collection_measured(&c, &t, vp, Box { x: 0, y: 0, w: 400, h: 360 },
+        false, 0, big_items[..], big_rows[..], big_nodes[..], big_order[..], null,
+        empty_pre[..0], &cache, &col_out), "duplicate at index 4095 rejected")
+
+    io_print(" layout counts: uncached_table=")
+    io_print_i64(uncached_layouts)
+    io_print(" cold_cached_table=")
+    io_print_i64(cold_layouts)
+    io_print(" warm_cached_table=0 cache_hits=")
+    io_print_i64(cache.hits)
+    io_println("")
+    io_print("Tests passed: ")
+    io_print_i64(g_test_pass)
+    io_print(", failed: ")
+    io_print_i64(g_test_fail)
+    io_println("")
+    return g_test_fail
+}

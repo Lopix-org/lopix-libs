@@ -113,17 +113,83 @@ fn collection_refresh(a: *Collection, old: *const Collection) {
     collection_window(a, preferred)
 }
 
+struct ItemMeasure { bold: TextMeasure, regular: TextMeasure }
+const KEY_HASH_CAP = 8192
+
+fn control_key_hash(k: ControlKey) -> u64 {
+    var h = 14695981039346656037u64
+    h = fnv_u64(h, k.surface as u64)
+    h = fnv_u64(h, k.page as u64)
+    h = fnv_u64(h, k.object as u64)
+    h = fnv_u64(h, k.generation as u64)
+    h = fnv_u64(h, k.name as u64)
+    h = fnv_u64(h, k.part as u64)
+    return h
+}
+
+// Open-addressed index for O(1) duplicate detection and old-row lookup.
+fn key_table_insert(slots: []i64, nodes: []const InputNode, key: ControlKey, idx: i64) -> bool {
+    let mask = KEY_HASH_CAP - 1
+    var pos = (control_key_hash(key) as i64) & mask
+    for step in 0..KEY_HASH_CAP {
+        let cur = slots[pos]
+        if cur == 0 {
+            slots[pos] = idx + 1
+            return true
+        }
+        if cur > 0 && same_key(nodes[cur - 1].key, key) { return false }
+        pos = (pos + 1) & mask
+    }
+    return false
+}
+
+fn key_table_find(slots: []const i64, nodes: []const InputNode, key: ControlKey) -> i64 {
+    if !valid_key(key) { return -1 }
+    let mask = KEY_HASH_CAP - 1
+    var pos = (control_key_hash(key) as i64) & mask
+    for step in 0..KEY_HASH_CAP {
+        let cur = slots[pos]
+        if cur == 0 { return -1 }
+        if cur > 0 && same_key(nodes[cur - 1].key, key) { return cur - 1 }
+        pos = (pos + 1) & mask
+    }
+    return -1
+}
+
 // Measure once on publication, never during motion or scrolling. The host
 // supplies a subslice of its traversal arena for nodes and reconciles the
 // complete arena after publication, including intermediate removals.
-fn arrange_collection(c: *const Canvas, t: *const Theme, v: Viewport, area: Box,
+fn arrange_collection_measured(c: *const Canvas, t: *const Theme, v: Viewport, area: Box,
     compact: bool, scope: i64, items: []const CollectionItem, rows: []CollectionRow,
-    nodes: []InputNode, order: []i64, old: *const Collection, out: *Collection) -> bool {
+    nodes: []InputNode, order: []i64, old: *const Collection,
+    premeasured: []const ItemMeasure, cache: *TextCache, out: *Collection) -> bool {
     let n = items.len
     let metrics = native_metrics(t, 0, compact)
     if n > INPUT_LIMIT || rows.len < n || nodes.len < n || order.len < n ||
         !valid_view(v) || !layout_box(area) || area.h == 0 || area.w < metrics.min_target ||
         area.w > 2097151 || scope < 0 { return false }
+    var seen: [KEY_HASH_CAP]i64
+    var old_seen: [KEY_HASH_CAP]i64
+    var has_old_idx = false
+    if old != null && old.nodes.len <= INPUT_LIMIT {
+        has_old_idx = true
+        for j, &on in old.nodes {
+            if valid_key(on.key) {
+                let mask = KEY_HASH_CAP - 1
+                var pos = (control_key_hash(on.key) as i64) & mask
+                for step in 0..KEY_HASH_CAP {
+                    let cur = old_seen[pos]
+                    if cur == 0 { old_seen[pos] = j + 1; break }
+                    if cur > 0 && same_key(old.nodes[cur - 1].key, on.key) {
+                        old_seen[pos] = -1
+                        break
+                    }
+                    pos = (pos + 1) & mask
+                }
+            }
+        }
+    }
+    let use_pre = premeasured.len == n
     var a = Collection { view: v, area: area, rows: rows[..n], nodes: nodes[..n],
         order: order[..n], scope: scope, metrics: metrics }
     var parents: [16]i64
@@ -131,7 +197,7 @@ fn arrange_collection(c: *const Canvas, t: *const Theme, v: Viewport, area: Box,
     for i, item in items {
         if !valid_key(item.key) || item.name == null || item.name[0] == 0 ||
             (item.reason != null && item.reason[0] == 0) || item.depth < 0 || item.depth >= 16 ||
-            (!item.group && item.collapsed) || input_index(nodes[..i], item.key) >= 0 { return false }
+            (!item.group && item.collapsed) || !key_table_insert(seen[..], nodes[..], item.key, i) { return false }
         var parent = -1
         if item.depth > 0 {
             if i == 0 || item.depth > items[i-1].depth+1 { return false }
@@ -141,19 +207,26 @@ fn arrange_collection(c: *const Canvas, t: *const Theme, v: Viewport, area: Box,
         parents[item.depth] = i
         if item.group { a.tree = true }
         let opt = TextOptions { rtl: v.rtl }
-        let bold = measure_text(c, item.name, text_style(t, TypeRole.Emphasis), opt)
-        let regular = measure_text(c, item.name, text_style(t, TypeRole.Body), opt)
+        var bold: TextMeasure
+        var regular: TextMeasure
+        if use_pre {
+            bold = premeasured[i].bold
+            regular = premeasured[i].regular
+        } else {
+            bold = measure_text_cached(cache, c, item.name, text_style(t, TypeRole.Emphasis), opt)
+            regular = measure_text_cached(cache, c, item.name, text_style(t, TypeRole.Body), opt)
+        }
         let line = max_i64(ascent_of(bold)+descent_of(bold), ascent_of(regular)+descent_of(regular))
         var h = native_metrics(t, line, compact).list_pitch
         if item.group { h += metrics.inline_gap }
         if item.reason != null {
-            let note = measure_text(c, item.reason, text_style(t, TypeRole.Auxiliary), opt)
+            let note = measure_text_cached(cache, c, item.reason, text_style(t, TypeRole.Auxiliary), opt)
             h += ascent_of(note)+descent_of(note)
         }
         total += h
         rows[i] = CollectionRow { item: item, parent: parent, height: h }
-        if old != null && item.group {
-            let previous = input_index(old.nodes, item.key)
+        if has_old_idx && item.group {
+            let previous = key_table_find(old_seen[..], old.nodes, item.key)
             if previous >= 0 && old.rows[previous].item.group {
                 rows[i].item.collapsed = old.rows[previous].item.collapsed
             }
@@ -170,6 +243,14 @@ fn arrange_collection(c: *const Canvas, t: *const Theme, v: Viewport, area: Box,
     if old != null { collection_refresh(&a, old) } else { collection_window(&a, 0) }
     out[0] = a
     return true
+}
+
+fn arrange_collection(c: *const Canvas, t: *const Theme, v: Viewport, area: Box,
+    compact: bool, scope: i64, items: []const CollectionItem, rows: []CollectionRow,
+    nodes: []InputNode, order: []i64, old: *const Collection, out: *Collection) -> bool {
+    var empty: [1]ItemMeasure
+    return arrange_collection_measured(c, t, v, area, compact, scope, items, rows,
+        nodes, order, old, empty[..0], null, out)
 }
 
 fn collection_place(a: *const Collection, i: i64) -> Placement {
@@ -352,9 +433,7 @@ fn collection_symbol(c: *const Canvas, v: Viewport, b: Box, offset: i64, size: i
 fn collection_label(c: *const Canvas, b: Box, rtl: bool, name: *const u8, style: TextStyle, ink: u32) {
     if b.w <= 0 { return }
     let opt = TextOptions { width: b.w, rtl: rtl }
-    let r = measure_text(c, name, style, opt)
-    let baseline = b.y+(b.h+ascent_of(r)-descent_of(r))/2
-    paint_text(c, b, b.x, baseline, name, style, opt, ink)
+    paint_text_centered(c, b, b.x, name, style, opt, ink)
 }
 
 // Caller clips to the visible row or header before painting.

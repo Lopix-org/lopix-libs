@@ -39,18 +39,23 @@ fn table_cell(a: *const Table, row: i64, column: i64) -> *const u8 {
     if column == 0 { return a.list.rows[row].item.name }
     return a.cells[row*(a.columns.len-1)+column-1]
 }
+fn table_line_cached(cache: *TextCache, c: *const Canvas, t: *const Theme, rtl: bool,
+                     text: *const u8, role: i64, width: *i64, out: *TextMeasure) -> i64 {
+    let r = measure_text_cached(cache,c,text,text_style(t,role),TextOptions { rtl:rtl })
+    width[0] = max_i64(width[0],r.logical.w)
+    if out != null { *out = r }
+    return ascent_of(r)+descent_of(r)
+}
 fn table_line(c: *const Canvas, t: *const Theme, rtl: bool, text: *const u8,
               role: i64, width: *i64) -> i64 {
-    let r = measure_text(c,text,text_style(t,role),TextOptions { rtl:rtl })
-    width[0] = max_i64(width[0],r.logical.w)
-    return ascent_of(r)+descent_of(r)
+    return table_line_cached(null,c,t,rtl,text,role,width,null)
 }
 
 // Columns are mutable scratch copied by the owner. Zero width means measure.
-fn arrange_table(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, compact: bool,
+fn arrange_table_cached(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, compact: bool,
     scope: i64, revision: i64, columns: []Column, sorted: SortOrder,
     items: []const CollectionItem, cells: []const *const u8, rows: []CollectionRow,
-    nodes: []InputNode, order: []i64, old: *const Table, out: *Table) -> bool {
+    nodes: []InputNode, order: []i64, old: *const Table, cache: *TextCache, out: *Table) -> bool {
     let n = columns.len
     if n == 0 || n > TABLE_LIMIT || items.len+n > INPUT_LIMIT || nodes.len < n+items.len ||
         cells.len != items.len*(n-1) || !valid_view(v) || !layout_box(area) ||
@@ -59,6 +64,8 @@ fn arrange_table(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, comp
     var line = 0
     var entry = 0
     var found = same_key(sorted.key,ControlKey {}) && !sorted.descending
+    var col0: [INPUT_LIMIT]ItemMeasure
+    let share_col0 = !v.rtl || !columns[0].ltr
     for i, &col in columns {
         if !valid_key(col.key) || input_index(nodes[..i],col.key) >= 0 ||
             col.title == null || col.title[0] == 0 || (col.reason != null && col.reason[0] == 0) ||
@@ -72,14 +79,19 @@ fn arrange_table(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, comp
             if j >= 0 && !old.nodes[j].skip_tab { entry = i }
         }
         var title = 0
-        line = max_i64(line,table_line(c,t,v.rtl,col.title,TypeRole.Emphasis,&title))
+        line = max_i64(line,table_line_cached(cache,c,t,v.rtl,col.title,TypeRole.Emphasis,&title,null))
         var natural = 0
         for j, item in items {
             var text = item.name
             if i > 0 { text = cells[j*(n-1)+i-1] }
             if text == null { return false }
-            for role in [TypeRole.Body,TypeRole.Emphasis] {
-                line = max_i64(line,table_line(c,t,v.rtl && !col.ltr,text,role,&natural))
+            if i == 0 && share_col0 {
+                line = max_i64(line,table_line_cached(cache,c,t,v.rtl && !col.ltr,text,TypeRole.Body,&natural,&col0[j].regular))
+                line = max_i64(line,table_line_cached(cache,c,t,v.rtl && !col.ltr,text,TypeRole.Emphasis,&natural,&col0[j].bold))
+            } else {
+                for role in [TypeRole.Body,TypeRole.Emphasis] {
+                    line = max_i64(line,table_line_cached(cache,c,t,v.rtl && !col.ltr,text,role,&natural,null))
+                }
             }
         }
         if i == 0 { natural += m.category_icon+m.inline_gap }
@@ -108,14 +120,16 @@ fn arrange_table(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, comp
     var a = Table { area:area, columns:columns, cells:cells, nodes:nodes[..n+items.len], sorted:sorted, revision:revision }
     var previous: *const Collection
     if old != null { previous = &old.list }
-    if !arrange_collection(c,t,v,body,compact,scope,items,rows,nodes[n..],order,previous,&a.list) { return false }
+    var pre_count: i64
+    if share_col0 { pre_count = items.len }
+    if !arrange_collection_measured(c,t,v,body,compact,scope,items,rows,nodes[n..],order,previous,col0[..pre_count],cache,&a.list) { return false }
     // Fallback fonts in secondary cells can require a taller pitch.
     var total = 0
     for &row in a.list.rows {
         var pitch = metrics.list_pitch
         if row.item.reason != null {
             var unused = 0
-            pitch += table_line(c,t,v.rtl,row.item.reason,TypeRole.Auxiliary,&unused)
+            pitch += table_line_cached(cache,c,t,v.rtl,row.item.reason,TypeRole.Auxiliary,&unused,null)
         }
         row.height = max_i64(row.height,pitch)
         total += row.height
@@ -130,6 +144,13 @@ fn arrange_table(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, comp
     table_pan(&a,a.offset)
     out[0] = a
     return true
+}
+
+fn arrange_table(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, compact: bool,
+    scope: i64, revision: i64, columns: []Column, sorted: SortOrder,
+    items: []const CollectionItem, cells: []const *const u8, rows: []CollectionRow,
+    nodes: []InputNode, order: []i64, old: *const Table, out: *Table) -> bool {
+    return arrange_table_cached(c,t,v,area,compact,scope,revision,columns,sorted,items,cells,rows,nodes,order,old,null,out)
 }
 
 fn table_place(a: *const Table, band: Box, i: i64) -> Placement {
@@ -247,8 +268,7 @@ fn table_text(c: *const Canvas, v: Viewport, b: Box, text: *const u8, style: Tex
               align: i64, ink: u32) {
     if b.w <= 0 || b.h <= 0 { return }
     let opt = TextOptions { width:b.w, rtl:v.rtl, align:align }
-    let r = measure_text(c,text,style,opt)
-    paint_text(c,b,b.x,b.y+(b.h+ascent_of(r)-descent_of(r))/2,text,style,opt,ink)
+    paint_text_centered(c,b,b.x,text,style,opt,ink)
 }
 // Match collection_chrome in device pixels. Inset the original allocation
 // before viewport clipping so a partially visible edge never moves inward.

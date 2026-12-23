@@ -1,5 +1,6 @@
 import lopix.draw.canvas
 import lopix.theme.metrics
+import std.mem
 
 extern "libpangocairo-1.0.so.0" fn pango_cairo_create_layout(cr: *void) -> *void
 extern "libpangocairo-1.0.so.0" fn pango_cairo_show_layout(cr: *void, layout: *void)
@@ -16,6 +17,9 @@ extern "libpango-1.0.so.0" fn pango_layout_set_single_paragraph_mode(layout: *vo
 extern "libpango-1.0.so.0" fn pango_layout_get_pixel_size(layout: *void, w: *i32, h: *i32)
 extern "libgobject-2.0.so.0" fn g_object_unref(obj: *void)
 
+extern "libcairo.so.2" fn cairo_get_matrix(cr: *void, matrix: *CairoMatrix)
+
+struct CairoMatrix { xx: f64, yx: f64, xy: f64, yy: f64, x0: f64, y0: f64 }
 struct PangoRect { x: i32, y: i32, w: i32, h: i32 }
 extern "libpango-1.0.so.0" fn pango_layout_get_pixel_extents(layout: *void, ink: *PangoRect, logical: *PangoRect)
 extern "libpango-1.0.so.0" fn pango_layout_get_baseline(layout: *void) -> i32
@@ -36,17 +40,151 @@ enum TextAlign { Leading, Center, Trailing }
 struct TextOptions { width: i64, wrap: bool, rtl: bool, align: i64 }
 struct TextMeasure { logical: Box, ink: Box, baseline: i64, lines: i64, ellipsized: bool }
 
+const FONT_CACHE_CAP = 16
+const FONT_FAMILY_MAX = 63
+struct FontSlot {
+    valid: bool, family: [64]u8, family_len: i64, size: i64, weight: i32, desc: *void,
+}
+var font_slots: [FONT_CACHE_CAP]FontSlot
+var font_next: i64
+
+var pango_layout_creates: i64
+var pango_font_desc_creates: i64
+var text_cache_hits: i64
+var text_cache_misses: i64
+
+fn reset_text_counters() {
+    pango_layout_creates = 0
+    pango_font_desc_creates = 0
+    text_cache_hits = 0
+    text_cache_misses = 0
+}
+
+fn font_cache_clear() {
+    for i in 0..FONT_CACHE_CAP {
+        if font_slots[i].valid && font_slots[i].desc != null {
+            pango_font_description_free(font_slots[i].desc)
+        }
+        font_slots[i] = FontSlot {}
+    }
+    font_next = 0
+}
+
+const TEXT_CACHE_KEY_MAX = 127
+struct TextCacheEntry {
+    valid: bool, hash: u64,
+    text: [128]u8, text_len: i64,
+    family: [64]u8, family_len: i64,
+    size: i64, weight: i32, tabular: bool,
+    width: i64, wrap: bool, rtl: bool, align: i64,
+    scale_x: f64, scale_y: f64,
+    measure: TextMeasure,
+}
+struct TextCache {
+    entries: []TextCacheEntry, hits: i64, misses: i64, evictions: i64,
+}
+
+fn text_cache_clear(cache: *TextCache) {
+    if cache == null { return }
+    for &e in cache.entries { *e = TextCacheEntry {} }
+    cache.hits = 0
+    cache.misses = 0
+    cache.evictions = 0
+}
+
+fn text_cache_init(cache: *TextCache, storage: []TextCacheEntry) {
+    if cache == null { return }
+    cache.entries = storage
+    text_cache_clear(cache)
+}
+
+fn bounded_len(s: *const u8, limit: i64) -> i64 {
+    var n: i64 = 0
+    while n <= limit && s[n] != 0 { n += 1 }
+    return n
+}
+
+fn fnv_bytes(h: u64, data: *const u8, len: i64) -> u64 {
+    var acc = h
+    for i in 0..len {
+        acc = (acc ^ data[i] as u64) * 1099511628211u64
+    }
+    return acc
+}
+
+fn fnv_u64(h: u64, v: u64) -> u64 {
+    var x = v
+    var acc = h
+    for i in 0..8 {
+        acc = (acc ^ (x & 255u64)) * 1099511628211u64
+        x >>= 8
+    }
+    return acc
+}
+
+fn f64_bits(v: f64) -> u64 {
+    var out: u64
+    mem_copy_bytes(&out as *u8, &v as *const u8, 8)
+    return out
+}
+
+fn bytes_eq(a: *const u8, b: *const u8, len: i64) -> bool {
+    for i in 0..len { if a[i] != b[i] { return false } }
+    return true
+}
+
+fn text_min_i64(a: i64, b: i64) -> i64 {
+    if a < b { return a }
+    return b
+}
+
+fn text_max_i64(a: i64, b: i64) -> i64 {
+    if a > b { return a }
+    return b
+}
+
 fn text_box(r: PangoRect) -> Box {
     return Box { x: r.x as i64, y: r.y as i64, w: r.w as i64, h: r.h as i64 }
 }
 
+fn cached_font_desc(s: TextStyle) -> *void {
+    let flen = bounded_len(s.family, FONT_FAMILY_MAX)
+    if flen > FONT_FAMILY_MAX { return null }
+    for i in 0..FONT_CACHE_CAP {
+        let slot = &font_slots[i]
+        if slot.valid && slot.size == s.size && slot.weight == s.weight &&
+           slot.family_len == flen && bytes_eq(&slot.family[0], s.family, flen) {
+            return slot.desc
+        }
+    }
+    let desc = pango_font_description_new()
+    if desc == null { return null }
+    pango_font_desc_creates += 1
+    pango_font_description_set_family(desc, s.family)
+    pango_font_description_set_absolute_size(desc, s.size as f64 * 1024.0)
+    pango_font_description_set_weight(desc, s.weight)
+    let slot = &font_slots[font_next]
+    if slot.valid && slot.desc != null { pango_font_description_free(slot.desc) }
+    *slot = FontSlot { valid: true, family_len: flen, size: s.size, weight: s.weight, desc: desc }
+    mem_copy_bytes(&slot.family[0], s.family, flen)
+    slot.family[flen] = 0
+    font_next = (font_next + 1) % FONT_CACHE_CAP
+    return desc
+}
+
 fn set_text_font(layout: *void, s: TextStyle) {
-    let font = pango_font_description_new()
-    defer pango_font_description_free(font)
-    pango_font_description_set_family(font, s.family)
-    pango_font_description_set_absolute_size(font, s.size as f64 * 1024.0)
-    pango_font_description_set_weight(font, s.weight)
-    pango_layout_set_font_description(layout, font)
+    let cached = cached_font_desc(s)
+    if cached != null {
+        pango_layout_set_font_description(layout, cached)
+    } else {
+        let font = pango_font_description_new()
+        defer pango_font_description_free(font)
+        pango_font_desc_creates += 1
+        pango_font_description_set_family(font, s.family)
+        pango_font_description_set_absolute_size(font, s.size as f64 * 1024.0)
+        pango_font_description_set_weight(font, s.weight)
+        pango_layout_set_font_description(layout, font)
+    }
     if s.tabular {
         let attrs = pango_attr_list_new()
         defer pango_attr_list_unref(attrs)
@@ -58,13 +196,14 @@ fn set_text_font(layout: *void, s: TextStyle) {
 // Width zero requests natural size. Both passes use the canvas transform and
 // the same paragraph direction, independent of the first strong character.
 fn draw_pango_text(c: *const Canvas, name: *const u8, s: TextStyle, o: TextOptions,
-                   bounds: *const Box, x: i64, baseline: i64, rgb: u32) -> TextMeasure {
+                   bounds: *const Box, x: i64, baseline: i64, center_in_box: bool, rgb: u32) -> TextMeasure {
     if name == null || s.family == null || s.size <= 0 || s.size > 2097151 ||
         o.width < 0 || o.width > 2097151 || o.align < 0 || o.align > TextAlign.Trailing {
         return TextMeasure {}
     }
     let layout = pango_cairo_create_layout(c.cr)
     defer g_object_unref(layout)
+    pango_layout_creates += 1
     set_text_font(layout, s)
     pango_layout_set_auto_dir(layout, 0)
     var align = o.align
@@ -90,10 +229,16 @@ fn draw_pango_text(c: *const Canvas, name: *const u8, s: TextStyle, o: TextOptio
         baseline: (first + 512) / 1024, lines: pango_layout_get_line_count(layout) as i64,
         ellipsized: pango_layout_is_ellipsized(layout) != 0 }
     if bounds != null && bounds.w > 0 && bounds.h > 0 {
+        var draw_baseline = baseline
+        if center_in_box {
+            let asc = result.baseline - text_min_i64(result.logical.y, result.ink.y)
+            let desc = text_max_i64(result.logical.y + result.logical.h, result.ink.y + result.ink.h) - result.baseline
+            draw_baseline = bounds.y + (bounds.h + asc - desc) / 2
+        }
         clip(c, *bounds)
         defer restore(c)
         color(c, rgb)
-        cairo_move_to(c.cr, x as f64, baseline as f64 - first as f64 / 1024.0)
+        cairo_move_to(c.cr, x as f64, draw_baseline as f64 - first as f64 / 1024.0)
         pango_cairo_show_layout(c.cr, layout)
         cairo_new_path(c.cr)
     }
@@ -101,12 +246,71 @@ fn draw_pango_text(c: *const Canvas, name: *const u8, s: TextStyle, o: TextOptio
 }
 
 fn measure_text(c: *const Canvas, name: *const u8, s: TextStyle, o: TextOptions) -> TextMeasure {
-    return draw_pango_text(c, name, s, o, null, 0, 0, 0)
+    return draw_pango_text(c, name, s, o, null, 0, 0, false, 0)
+}
+
+fn measure_text_cached(cache: *TextCache, c: *const Canvas, name: *const u8, s: TextStyle, o: TextOptions) -> TextMeasure {
+    if cache == null || cache.entries.len == 0 || name == null || s.family == null ||
+       s.size <= 0 || s.size > 2097151 || o.width < 0 || o.width > 2097151 ||
+       o.align < 0 || o.align > TextAlign.Trailing {
+        return measure_text(c, name, s, o)
+    }
+    let tlen = bounded_len(name, TEXT_CACHE_KEY_MAX)
+    let flen = bounded_len(s.family, FONT_FAMILY_MAX)
+    if tlen > TEXT_CACHE_KEY_MAX || flen > FONT_FAMILY_MAX {
+        return measure_text(c, name, s, o)
+    }
+    var mat: CairoMatrix
+    cairo_get_matrix(c.cr, &mat)
+    var h = 14695981039346656037u64
+    h = fnv_bytes(h, name, tlen)
+    h = fnv_u64(h, tlen as u64)
+    h = fnv_bytes(h, s.family, flen)
+    h = fnv_u64(h, s.size as u64)
+    h = fnv_u64(h, s.weight as u64)
+    h = fnv_u64(h, s.tabular as u64)
+    h = fnv_u64(h, o.width as u64)
+    h = fnv_u64(h, o.wrap as u64)
+    h = fnv_u64(h, o.rtl as u64)
+    h = fnv_u64(h, o.align as u64)
+    h = fnv_u64(h, f64_bits(mat.xx))
+    h = fnv_u64(h, f64_bits(mat.yy))
+    let idx = (h % (cache.entries.len as u64)) as i64
+    let e = &cache.entries[idx]
+    if e.valid && e.hash == h && e.text_len == tlen && e.family_len == flen &&
+       e.size == s.size && e.weight == s.weight && e.tabular == s.tabular &&
+       e.width == o.width && e.wrap == o.wrap && e.rtl == o.rtl && e.align == o.align &&
+       e.scale_x == mat.xx && e.scale_y == mat.yy &&
+       bytes_eq(&e.text[0], name, tlen) && bytes_eq(&e.family[0], s.family, flen) {
+        cache.hits += 1
+        text_cache_hits += 1
+        return e.measure
+    }
+    cache.misses += 1
+    text_cache_misses += 1
+    let res = measure_text(c, name, s, o)
+    if e.valid { cache.evictions += 1 }
+    *e = TextCacheEntry {
+        valid: true, hash: h, text_len: tlen, family_len: flen,
+        size: s.size, weight: s.weight, tabular: s.tabular,
+        width: o.width, wrap: o.wrap, rtl: o.rtl, align: o.align,
+        scale_x: mat.xx, scale_y: mat.yy, measure: res,
+    }
+    mem_copy_bytes(&e.text[0], name, tlen)
+    e.text[tlen] = 0
+    mem_copy_bytes(&e.family[0], s.family, flen)
+    e.family[flen] = 0
+    return res
 }
 
 fn paint_text(c: *const Canvas, b: Box, x: i64, baseline: i64, name: *const u8,
               s: TextStyle, o: TextOptions, rgb: u32) -> TextMeasure {
-    return draw_pango_text(c, name, s, o, &b, x, baseline, rgb)
+    return draw_pango_text(c, name, s, o, &b, x, baseline, false, rgb)
+}
+
+fn paint_text_centered(c: *const Canvas, b: Box, x: i64, name: *const u8,
+                       s: TextStyle, o: TextOptions, rgb: u32) -> TextMeasure {
+    return draw_pango_text(c, name, s, o, &b, x, 0, true, rgb)
 }
 
 // Preserve automatic paragraph direction and half-unit centering for legacy callers.
@@ -117,6 +321,7 @@ fn label(c: *const Canvas, b: Box, name: *const u8, family: *const u8,
     defer restore(c)
     let layout = pango_cairo_create_layout(c.cr)
     defer g_object_unref(layout)
+    pango_layout_creates += 1
     set_text_font(layout, TextStyle { family: family, size: size, weight: weight })
     pango_layout_set_single_paragraph_mode(layout, 1)
     pango_layout_set_width(layout, (b.w * 1024) as i32)
