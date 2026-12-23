@@ -1,0 +1,127 @@
+// The seconds a dialog waits before it takes the safe choice by itself. The caller
+// supplies a clock in milliseconds that never runs backwards.
+import std.math
+import std.mem
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.metrics
+import lopix.ui.phrase
+
+const COUNTDOWN_LIMIT = 120
+const COUNTDOWN_TEXT = 512
+const COUNTDOWN_BREAKS = 16
+// A screen reader reads the sentence when the dialog opens. At these seconds it
+// says the short phrase, because the sentence takes longer than the time left.
+const COUNTDOWN_MARKS: [2]i64 = [10,5]
+
+// Do not copy or move it while its dialog is open. The dialog borrows the texts.
+struct Countdown {
+    total: i64, started: i64, left: i64,
+    many: *const u8, one: *const u8, brief: *const u8,
+    // Shown has the line ends of the last layout. Spoken changes at a mark only.
+    shown: [COUNTDOWN_TEXT]u8, said: [COUNTDOWN_TEXT]u8, spoken: [2][COUNTDOWN_TEXT]u8, bank: i64,
+    breaks: [COUNTDOWN_BREAKS]i64, break_count: i64,
+}
+// Changed asks for a repaint, say for an announcement of countdown_said. Up means
+// that no time is left. Wait is the time to the next tick.
+struct CountdownTick { changed: bool, say: bool, up: bool, wait_ms: i64 }
+
+fn countdown_phrase(k: *const Countdown, seconds: i64) -> *const u8 {
+    if seconds == 1 && k.one != null { return k.one }
+    return k.many
+}
+fn countdown_words(k: *const Countdown) -> *const u8 { return &k.spoken[k.bank] }
+fn countdown_said(k: *const Countdown) -> *const u8 { return &k.said }
+
+fn countdown_show(k: *Countdown) {
+    phrase_fill(k.shown[..], countdown_phrase(k, k.left), PhraseParts { number: k.left })
+    countdown_break(k, k.shown[..])
+}
+fn countdown_break(k: *const Countdown, text: []u8) {
+    var word: i64
+    var next: i64
+    for i in 0..text.len {
+        if text[i] == 0 { return }
+        if text[i] != ' ' { continue }
+        word += 1
+        if next < k.break_count && k.breaks[next] == word { text[i] = 10; next += 1 }
+    }
+}
+
+// Many and one are sentences with {n} for the seconds. One is for the last second.
+// Brief is the short phrase. Null means the many sentence for one, and English for brief.
+fn open_countdown(k: *Countdown, now_ms: i64, seconds: i64, many: *const u8, one: *const u8, brief: *const u8) -> bool {
+    if seconds < 1 || seconds > COUNTDOWN_LIMIT || many == null || !phrase_has(many, 'n') ||
+        str_len(many) > COUNTDOWN_TEXT-8 || (one != null && (one[0] == 0 || str_len(one) > COUNTDOWN_TEXT-8)) ||
+        (brief != null && !phrase_has(brief, 'n')) { return false }
+    *k = Countdown { total: seconds, started: now_ms, left: seconds, many: many, one: one, brief: brief }
+    if brief == null { k.brief = "{n} seconds left" }
+    phrase_fill(k.spoken[0][..], countdown_phrase(k, seconds), PhraseParts { number: seconds })
+    countdown_show(k)
+    return true
+}
+
+fn countdown_tick(k: *Countdown, now_ms: i64) -> CountdownTick {
+    if k.total < 1 { return CountdownTick {} }
+    let gone = max_i64(0, now_ms-k.started)
+    let left = max_i64(0, k.total-gone/1000)
+    var r = CountdownTick { up: left == 0 }
+    if left > 0 { r.wait_ms = 1000-gone%1000 }
+    // The number never grows again.
+    if left >= k.left { return r }
+    for mark in COUNTDOWN_MARKS { if k.left > mark && left <= mark && left > 0 { r.say = true } }
+    k.left = left
+    r.changed = true
+    countdown_show(k)
+    if r.say {
+        k.bank = 1-k.bank
+        phrase_fill(k.spoken[k.bank][..], countdown_phrase(k, left), PhraseParts { number: left })
+        phrase_fill(k.said[..], k.brief, PhraseParts { number: left })
+    }
+    return r
+}
+
+// Fix the line ends once, for the widest number. A shorter number then moves
+// neither a word to another line nor the buttons. Returns the lines to reserve.
+fn countdown_wrap(c: *const Canvas, k: *Countdown, style: TextStyle, width: i64, rtl: bool) -> i64 {
+    var wide: i64
+    var number = k.total
+    for i in 1..k.total+1 {
+        var digits: [24]u8
+        phrase_number(digits[..], 0, i)
+        let w = measure_text(c, &digits, style, TextOptions { rtl: rtl }).logical.w
+        if w > wide { wide = w; number = i }
+    }
+    var text: [COUNTDOWN_TEXT]u8
+    phrase_fill(text[..], k.many, PhraseParts { number: number })
+    k.break_count = 0
+    var start: i64
+    var last = -1
+    var word: i64
+    var i: i64
+    loop {
+        if text[i] == ' ' || text[i] == 0 {
+            let end = text[i]
+            text[i] = 0
+            let fits = measure_text(c, &text[start], style, TextOptions { rtl: rtl }).logical.w <= width
+            text[i] = end
+            if !fits && last >= 0 && k.break_count < COUNTDOWN_BREAKS {
+                k.breaks[k.break_count] = word
+                k.break_count += 1
+                start = last+1
+            }
+            if end == 0 { break }
+            last = i
+            word += 1
+        }
+        i += 1
+    }
+    countdown_show(k)
+    var lines = 1
+    for n in 1..k.total+1 {
+        phrase_fill(text[..], countdown_phrase(k, n), PhraseParts { number: n })
+        countdown_break(k, text[..])
+        lines = max_i64(lines, measure_text(c, &text, style, TextOptions { width: width, wrap: true, rtl: rtl }).lines)
+    }
+    return lines
+}

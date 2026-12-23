@@ -1,102 +1,134 @@
+import std.math
 import lopix.draw.canvas
 import lopix.draw.text
 import lopix.theme.index
 import lopix.theme.metrics
-import lopix.ui.layout
+import lopix.theme.roles
 import lopix.ui.commands
+import lopix.ui.countdown
+import lopix.ui.layout
+import lopix.ui.paint
 import lopix.ui.popup
 import lopix.ui.state
 
 // Borrowed presentation. Only Cancel is eligible for initial focus.
 enum DialogKind { Decision, Editor }
 enum DialogAction { None, Cancel, Choose, Stage }
-struct DialogButton { key: ControlKey, name: *const u8, reason: *const u8, action: DialogAction }
+// The primary button is orange and comes last. A plain first button stands alone
+// at the leading edge without a surface.
+const DIALOG_BUTTONS = 3
+const DIALOG_WIDTH = 460
+struct DialogButton { key: ControlKey, name: *const u8, reason: *const u8, action: DialogAction, primary: bool, plain: bool }
 struct DialogSpec {
     key: ControlKey, token: i64, kind: DialogKind,
     title: *const u8, body: *const u8, failure: *const u8,
     editor_height: i64,
+    // An open countdown supplies the body and a bar below it.
+    countdown: *Countdown,
 }
-struct DialogText { box: Placement, baseline: i64, style: TextStyle, text: *const u8 }
+struct DialogText { box: Placement, baseline: i64, style: TextStyle, text: *const u8, spacing: i64 }
 struct DialogView {
     spec: DialogSpec, bounds: Box, editor: Placement, preferred_height: i64,
-    lines: [COMMAND_LIMIT+3]DialogText,
-    strip: CommandView, actions: [COMMAND_LIMIT]DialogAction, safe: ControlKey,
+    lines: [DIALOG_BUTTONS+3]DialogText,
+    strip: CommandView, actions: [DIALOG_BUTTONS]DialogAction, safe: ControlKey,
+    progress: Placement,
 }
 struct DialogInfo {
     key: ControlKey, name: *const u8, description: *const u8, error: *const u8,
     modal: bool, bounds: Box, count: i64,
 }
 
+fn dialog_style(t: *const Theme, line: i64) -> TextStyle {
+    if line == 0 { return TextStyle { family:t.font,size:t.text_size*18/14,weight:700 } }
+    return text_style(t,TypeRole.Body)
+}
+// Place one paragraph in lines of the given height. Zero lines means as many as it needs.
+fn dialog_text(c: *const Canvas, t: *const Theme, v: Viewport, b: Box, i: i64, text: *const u8, reserve: i64) -> DialogText {
+    let style = dialog_style(t,i)
+    let one = measure_text(c,text,style,TextOptions { rtl:v.rtl })
+    var line = style.size*3/2
+    if i == 0 { line = style.size*135/100 }
+    line = max_i64(line,one.logical.h)
+    let spacing = line-one.logical.h
+    let r = measure_text(c,text,style,TextOptions { width:b.w,wrap:true,rtl:v.rtl,spacing:spacing })
+    if r.lines < 1 { return DialogText {} }
+    let h = max_i64(r.logical.h+spacing,reserve*line)
+    return DialogText { box:place_box(v,Box { x:b.x,y:b.y,w:b.w,h:h }),baseline:b.y+(spacing+1)/2+r.baseline,
+        style:style,text:text,spacing:spacing }
+}
+
 fn arrange_dialog(c: *const Canvas, t: *const Theme, v: Viewport, compact: bool,
                   spec: DialogSpec, buttons: []const DialogButton, out: *DialogView) -> bool {
     *out = DialogView {}
+    var body = spec.body
+    if spec.countdown != null {
+        if spec.countdown.total < 1 || spec.countdown.left < 1 { return false }
+        body = &spec.countdown.shown
+    }
     if t.scale != v.percent as f64/100.0 || !valid_key(spec.key) || spec.token <= 0 || v.clip.x != 0 || v.clip.y != 0 ||
-        buttons.len > COMMAND_LIMIT || spec.title == null || spec.title[0] == 0 ||
-        spec.body == null || spec.body[0] == 0 || (spec.failure != null && spec.failure[0] == 0) ||
+        buttons.len > DIALOG_BUTTONS || spec.title == null || spec.title[0] == 0 ||
+        body == null || body[0] == 0 || (spec.failure != null && spec.failure[0] == 0) ||
         (spec.kind != DialogKind.Decision && spec.kind != DialogKind.Editor) { return false }
     var p = DialogView { spec:spec }
-    var commands: [COMMAND_LIMIT]Command
+    var commands: [DIALOG_BUTTONS]Command
     for i, a in buttons {
-        if same_key(a.key,spec.key) { return false }
+        if same_key(a.key,spec.key) || (a.primary && (a.plain || i != buttons.len-1)) { return false }
         if a.action == DialogAction.Cancel {
             if valid_key(p.safe) || a.reason != null { return false }
             p.safe = a.key
         } else if (spec.kind == DialogKind.Editor && a.action != DialogAction.Stage) ||
                   (spec.kind == DialogKind.Decision && a.action != DialogAction.Choose) { return false }
         p.actions[i] = a.action
-        commands[i] = Command { key:a.key,name:a.name,reason:a.reason,part:CommandPart.Trailing }
+        commands[i] = Command { key:a.key,name:a.name,reason:a.reason,part:CommandPart.Trailing,
+            primary:a.primary,plain:a.plain }
+        if a.plain && i == 0 && buttons.len > 1 { commands[i].part = CommandPart.Leading }
     }
-    if !valid_key(p.safe) || !arrange_commands(c,t,v,v.clip,compact,spec.token,commands[..buttons.len],&p.strip) {
-        return false
-    }
-    // Let the shared footer move the first action above the others before
-    // resorting to ellipsis. Preserve source order for traversal and speech.
-    for i in 0..buttons.len {
-        if p.strip.cells[i].box.logical.w < p.strip.cells[i].width && buttons.len > 1 {
-            commands[0].part = CommandPart.Leading
-            if !arrange_commands(c,t,v,v.clip,compact,spec.token,commands[..buttons.len],&p.strip) { return false }
-            break
-        }
-    }
+    // The edge takes one unit of each side.
+    var side = 25
+    if v.clip.w < 360 { side = 17 }
+    let top = 23
+    let foot = 19
+    let above = 22
+    let width = v.clip.w-2*side
+    if !valid_key(p.safe) || !extent_ok(spec.editor_height) || width <= 0 || v.clip.h <= top+foot { return false }
+    if !arrange_dialog_commands(c,t,v,Box { x:side,y:top,w:width,h:v.clip.h-top-foot },compact,spec.token,
+        commands[..buttons.len],&p.strip) { return false }
     p.bounds = snapped(v.clip,v.percent)
-    let m = p.strip.metrics
-    var pad = m.page_inset
-    if v.clip.w < 480 { pad = m.small_inset }
-    var y = pad
-    let width = v.clip.w-2*pad
-    let bottom = p.strip.content.logical.h-pad
-    if !extent_ok(spec.editor_height) || width <= 0 { return false }
+    let bottom = p.strip.footer.logical.y-above
+    var y = top
     // Keep failure at index 2 and associate each reason with its command.
     for i in 0..buttons.len+3 {
         var name = spec.title
-        if i == 1 { name = spec.body }
+        if i == 1 { name = body }
         if i == 2 { name = spec.failure }
         if i >= 3 { name = buttons[i-3].reason }
         if name == null { continue }
-        var role = TypeRole.Body
-        if i == 0 { role = TypeRole.Module }
-        let style = text_style(t,role)
-        let r = measure_text(c,name,style,TextOptions { width:width,wrap:true,rtl:v.rtl })
-        let h = ascent_of(r)+descent_of(r)
-        if r.lines < 1 || h <= 0 || h > bottom-y { return false }
-        let b = Box { x:pad,y:y,w:width,h:h }
-        p.lines[i] = DialogText { box:place_box(v,b),baseline:y+ascent_of(r),style:style,text:name }
-        y += h+m.inline_gap
+        if i > 0 { y += 8 }
+        var lines: i64
+        if i == 1 && spec.countdown != null { lines = countdown_wrap(c,spec.countdown,dialog_style(t,i),width,v.rtl) }
+        p.lines[i] = dialog_text(c,t,v,Box { x:side,y:y,w:width },i,name,lines)
+        y += p.lines[i].box.logical.h
+        if p.lines[i].text == null || y > bottom { return false }
+    }
+    if spec.countdown != null {
+        p.progress = place_box(v,Box { x:side,y:y+18,w:width,h:4 })
+        y += 22
     }
     if spec.kind == DialogKind.Editor {
-        var height = m.field_height
-        if spec.editor_height > height { height = spec.editor_height }
+        y += 18
+        let height = max_i64(p.strip.metrics.field_height,spec.editor_height)
         if bottom-y < height { return false }
-        p.editor = place_box(v,Box { x:pad,y:y,w:width,h:bottom-y })
-        y += height+m.inline_gap
+        p.editor = place_box(v,Box { x:side,y:y,w:width,h:bottom-y })
+        y += height
     }
-    p.preferred_height = y-m.inline_gap+pad+p.strip.footer.logical.h
+    if y > bottom { return false }
+    p.preferred_height = y+above+p.strip.footer.logical.h+foot
     *out = p
     return true
 }
 
 // The supplied height is a ceiling. Rebuild snapped edges and hit targets
-// at the measured height, including any second row in the shared strip.
+// at the measured height, including buttons that stand below each other.
 fn preferred_dialog(c: *const Canvas, t: *const Theme, limit: Viewport, compact: bool,
                     spec: DialogSpec, buttons: []const DialogButton, out: *DialogView) -> bool {
     if !arrange_dialog(c,t,limit,compact,spec,buttons,out) { return false }
@@ -105,28 +137,54 @@ fn preferred_dialog(c: *const Canvas, t: *const Theme, limit: Viewport, compact:
     return arrange_dialog(c,t,v,compact,spec,buttons,out)
 }
 
+// For a window without transparency: a square edge and no shadow.
 fn paint_dialog(c: *const Canvas, t: *const Theme, p: *const DialogView, s: *const InputState) {
-    fill(c,p.strip.view.clip,0,t.face)
+    paint_dialog_on(c,t,p,s,false)
+}
+// Round corners and the shadow, which needs POPUP_MARGIN on every side. Move the
+// canvas to the dialog's corner first. Darken what lies behind with paint_scrim.
+fn paint_raised_dialog(c: *const Canvas, t: *const Theme, p: *const DialogView, s: *const InputState) {
+    paint_dialog_on(c,t,p,s,true)
+}
+fn paint_dialog_on(c: *const Canvas, t: *const Theme, p: *const DialogView, s: *const InputState, raised: bool) {
+    let v = p.strip.view
+    raised_surface(c,t,v.clip,t.base,raised)
     for i, &line in p.lines {
         if line.text == null { continue }
         let b = line.box.logical
-        var ink = t.ink
+        var ink = t.sub
+        if i == 0 { ink = t.ink }
         if i == 2 { ink = t.error }
-        paint_text(c,b,b.x,line.baseline,line.text,line.style,
-            TextOptions { width:b.w,wrap:true,rtl:p.strip.view.rtl },ink)
+        paint_text(c,inset(b,-2),b.x,line.baseline,line.text,line.style,
+            TextOptions { width:b.w,wrap:true,rtl:v.rtl,spacing:line.spacing },readable_ink(t.base,ink))
     }
+    if p.spec.countdown != null { paint_countdown(c,t,p) }
     paint_commands(c,t,&p.strip,s)
+}
+fn paint_countdown(c: *const Canvas, t: *const Theme, p: *const DialogView) {
+    let v = p.strip.view
+    let b = p.progress.logical
+    let k = p.spec.countdown
+    var edge: i64
+    var bg = wash(t,t.base,Wash.Frame)
+    if t.frame == t.ink { edge = 1; bg = t.base }
+    edge_fill(c,b,v.percent,2,edge,t.frame,bg)
+    let done = leading_part(v,b,0,b.y,b.w*k.left/k.total,b.h)
+    if done.device.w > 0 { device_round(c,done.device,v.percent,2,indicator_ink(t.base,t.action)) }
 }
 
 fn describe_dialog(p: *const DialogView) -> DialogInfo {
-    return DialogInfo { key:p.spec.key,name:p.spec.title,description:p.spec.body,error:p.spec.failure,
+    var body = p.spec.body
+    if p.spec.countdown != null { body = countdown_words(p.spec.countdown) }
+    return DialogInfo { key:p.spec.key,name:p.spec.title,description:body,error:p.spec.failure,
         modal:true,bounds:p.bounds,count:p.strip.count }
 }
 
 // A ticket is valid only while its original dialog, action and attempt are live.
 struct DialogTicket { token: i64, serial: i64, dialog: ControlKey, target: ControlKey, action: DialogAction }
 struct DialogState { serial: i64, pending: DialogTicket }
-struct DialogResult { change: PopupChange, action: DialogAction, request: DialogTicket, editor: InputIntent }
+// Expired marks a Cancel that nobody chose: the time ran out.
+struct DialogResult { change: PopupChange, action: DialogAction, request: DialogTicket, editor: InputIntent, expired: bool }
 
 fn open_dialog(p: *const DialogView, stack: *PopupStack, s: *InputState, nodes: []const InputNode,
                generation: i64, anchor: ControlKey, measure: PopupMeasure) -> PopupChange {
@@ -254,4 +312,18 @@ fn finish_dialog(p: *const DialogView, d: *DialogState, stack: *PopupStack, s: *
         return DialogResult {}
     }
     return DialogResult { action:q.action,request:q,change:close_popup(stack,s,nodes,p.spec.token) }
+}
+
+// Run the countdown. Call it when its wait is over and after each failed attempt.
+// Without an answer the dialog takes the safe choice, also below an open popup. An
+// attempt that is still running may finish first.
+struct DialogTick { time: CountdownTick, result: DialogResult }
+fn tick_dialog(p: *const DialogView, d: *const DialogState, stack: *PopupStack, s: *InputState,
+               nodes: []const InputNode, now_ms: i64) -> DialogTick {
+    if p.spec.countdown == null { return DialogTick {} }
+    var r = DialogTick { time:countdown_tick(p.spec.countdown,now_ms) }
+    if !r.time.up || current_dialog(p,d,stack,s,nodes,d.pending) { return r }
+    let change = close_popup(stack,s,nodes,p.spec.token)
+    if change.count > 0 { r.result = DialogResult { action:DialogAction.Cancel,change:change,expired:true } }
+    return r
 }

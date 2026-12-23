@@ -14,6 +14,8 @@ import lopix.ui.control as controls
 import lopix.ui.cue
 import lopix.ui.image_view
 import lopix.ui.layout
+import lopix.ui.phrase
+import lopix.ui.push_button
 import lopix.ui.slider
 import lopix.ui.state
 import lopix.ui.tooltip
@@ -52,8 +54,10 @@ struct SettingRow {
     // Slider
     low: i64, high: i64, step: i64, page: i64, unit: *const u8, format: SettingText,
     words: SettingWords,
+    // The value of Restore defaults. Without has_preset the row keeps its value.
+    preset: i64, has_preset: bool,
     // Read these. Write them only through the functions below.
-    saved: i64, current: i64, revision: i64, drag: SliderDrag,
+    saved: i64, current: i64, before: i64, revision: i64, drag: SliderDrag,
     texts: [2]SettingTexts, shown: i64,
 }
 
@@ -117,20 +121,7 @@ fn setting_high(r: *const SettingRow) -> i64 {
     return r.options.len-1
 }
 
-// Append whole code points only, and always leave a terminator.
-fn setting_append(out: []u8, at: i64, text: *const u8) -> i64 {
-    var n = at
-    if text == null { return n }
-    var i: i64
-    while text[i] != 0 {
-        var end = i+1
-        while (text[end] & 0xc0) == 0x80 { end += 1 }
-        if n+end-i >= out.len { break }
-        while i < end { out[n] = text[i]; n += 1; i += 1 }
-    }
-    out[n] = 0
-    return n
-}
+fn setting_append(out: []u8, at: i64, text: *const u8) -> i64 { return phrase_append(out, at, text) }
 fn setting_word(word: *const u8, fallback: *const u8) -> *const u8 {
     if word != null && word[0] != 0 { return word }
     return fallback
@@ -188,6 +179,7 @@ fn setting_row_valid(r: *const SettingRow) -> bool {
     }
     let low = setting_low(r)
     let high = setting_high(r)
+    if r.has_preset && (r.preset < low || r.preset > high) { return false }
     return r.saved >= low && r.saved <= high && r.current >= low && r.current <= high
 }
 
@@ -196,6 +188,7 @@ fn setting_row_valid(r: *const SettingRow) -> bool {
 fn open_setting_row(r: *SettingRow, saved: i64, current: i64) -> bool {
     r.saved = saved
     r.current = current
+    r.before = saved
     r.drag = SliderDrag {}
     if !setting_row_valid(r) { return false }
     setting_refresh(r)
@@ -210,6 +203,10 @@ fn setting_row_write(r: *SettingRow, value: i64, change: SettingChange) -> Setti
     }
     if r.kind != SettingRowKind.Slider && r.kind != SettingRowKind.Switch && value != r.saved &&
         r.options[value].reason != null { return e }
+    return setting_put(r, value, change)
+}
+fn setting_put(r: *SettingRow, value: i64, change: SettingChange) -> SettingRowEvent {
+    var e = SettingRowEvent { handled: true, key: r.key }
     let moved = value != r.current
     if moved { r.current = value; setting_refresh(r) }
     // The end of a drag reports even when the last live value stays.
@@ -223,6 +220,7 @@ fn setting_row_undo(r: *SettingRow) -> SettingRowEvent { return setting_row_writ
 
 // The page was applied. The current value is now the saved one.
 fn setting_row_save(r: *SettingRow) {
+    r.before = r.saved
     if r.saved != r.current { r.saved = r.current; setting_refresh(r) }
 }
 // Another program changed the setting. Keep a value the user is still changing.
@@ -233,6 +231,42 @@ fn setting_row_load(r: *SettingRow, saved: i64) -> bool {
     r.saved = saved
     setting_refresh(r)
     return true
+}
+
+// ---- The page ----
+
+fn setting_changed(r: *const SettingRow) -> bool { return r.kind != SettingRowKind.Action && r.current != r.saved }
+fn setting_rows_changed(rows: []const SettingRow) -> i64 {
+    var n: i64
+    for &r in rows { if setting_changed(r) { n += 1 } }
+    return n
+}
+fn setting_restorable(r: *const SettingRow) -> bool {
+    if !r.has_preset || r.reason != null || r.kind == SettingRowKind.Action || r.current == r.preset { return false }
+    return r.kind == SettingRowKind.Slider || r.kind == SettingRowKind.Switch || r.preset == r.saved ||
+        r.options[r.preset].reason == null
+}
+fn setting_rows_restorable(rows: []const SettingRow) -> bool {
+    for &r in rows { if setting_restorable(r) { return true } }
+    return false
+}
+// Restore defaults changes the values on the page. They still wait for Apply.
+fn setting_rows_restore(rows: []SettingRow) {
+    for &r in rows { if setting_restorable(r) { setting_row_write(r, r.preset, SettingChange.Final) } }
+}
+// Discard reaches a row that became unavailable after its change too.
+fn setting_rows_discard(rows: []SettingRow) {
+    for &r in rows { if setting_changed(r) { setting_put(r, r.saved, SettingChange.Final) } }
+}
+fn setting_rows_save(rows: []SettingRow) { for &r in rows { setting_row_save(r) } }
+// Back to the values before the last save, for a change nobody wanted to keep.
+fn setting_rows_revert(rows: []SettingRow) {
+    for &r in rows {
+        if r.kind == SettingRowKind.Action || (r.saved == r.before && r.current == r.before) { continue }
+        r.saved = r.before
+        if r.current == r.before { setting_refresh(r) }
+        else { setting_put(r, r.before, SettingChange.Final) }
+    }
 }
 
 // ---- Layout ----
@@ -293,8 +327,7 @@ fn setting_control_size(c: *const Canvas, t: *const Theme, v: Viewport, r: *cons
     let m = &f.metrics
     match r.kind {
         SettingRowKind.Action => {
-            var w = setting_width(c, t, v.rtl, r.action, TypeRole.Emphasis)+2*m.button_pad
-            if r.icon != 0 { w += m.icon+m.icon_gap }
+            let w = push_button_width(c, t, v.rtl, PushButton { name: r.action, icon: r.icon })
             return SettingSize { w: min_i64(w, room), h: m.control, least: w }
         }
         SettingRowKind.Switch => { return SettingSize { w: m.switch_w, h: m.switch_h, least: m.switch_w } }

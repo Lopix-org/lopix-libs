@@ -8,6 +8,7 @@ import lopix.theme.metrics
 import lopix.theme.roles
 import lopix.ui.control
 import lopix.ui.layout
+import lopix.ui.push_button
 import lopix.ui.state
 
 // Source order is traversal order. Context commands may collapse into More.
@@ -18,14 +19,22 @@ struct Command {
     key: ControlKey, part: i64, name: *const u8, reason: *const u8,
     shortcut: *const u8, sym: u32, modifiers: u32,
     icon: i64, symbol_only: bool, primary: bool, selected: bool,
+    // Text without a surface, for a bar or a dialog. Brief is the shorter status
+    // of a bar without room for the whole one.
+    plain: bool, brief: *const u8,
 }
+// Strip is a toolbar or footer of the older windows. Bar and Dialog have the
+// push buttons of the concept.
+enum CommandLook { Strip, Bar, Dialog }
+// Symbol shows the icon instead of the name. Text is what the cell shows.
 struct CommandCell {
     item: Command, box: Placement, width: i64, overflow: bool, wrap: bool,
+    symbol: bool, text: *const u8,
 }
 struct CommandView {
     view: Viewport, metrics: NativeMetrics, count: i64,
     cells: [COMMAND_LIMIT]CommandCell, nodes: [COMMAND_LIMIT]InputNode,
-    toolbar: Placement, footer: Placement, content: Placement,
+    toolbar: Placement, footer: Placement, content: Placement, look: CommandLook,
 }
 struct CommandInfo {
     key: ControlKey, role: i64, name: *const u8, reason: *const u8, shortcut: *const u8,
@@ -36,6 +45,13 @@ fn command_static(part: i64) -> bool {
     return part == CommandPart.Title || part == CommandPart.Status
 }
 
+fn command_type(t: *const Theme, a: Command, look: CommandLook) -> TextStyle {
+    if look != CommandLook.Strip {
+        if a.part == CommandPart.Status { return text_style(t, TypeRole.Body) }
+        return text_style(t, TypeRole.Emphasis)
+    }
+    return command_style(t, a)
+}
 fn command_style(t: *const Theme, a: Command) -> TextStyle {
     if a.part == CommandPart.Title { return text_style(t, TypeRole.Module) }
     if a.part == CommandPart.Status { return text_style(t, TypeRole.Auxiliary) }
@@ -164,13 +180,14 @@ fn command_footer(p: *CommandView, area: Box, first: i64, pad: i64) -> i64 {
     return bottom-height
 }
 
-fn arrange_commands(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, compact: bool,
-                    scope: i64, items: []const Command, out: *CommandView) -> bool {
-    *out = CommandView {}
+struct CommandGroups { ok: bool, header: i64, footer: i64 }
+// Check the model, make its nodes and measure every name.
+fn measure_commands(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, compact: bool, look: CommandLook,
+                    scope: i64, items: []const Command, p: *CommandView) -> CommandGroups {
     if !valid_view(v) || !layout_box(area) || area.w > 2097151 || items.len > COMMAND_LIMIT ||
         area.x < v.clip.x || area.y < v.clip.y || area.x+area.w > v.clip.x+v.clip.w ||
-        area.y+area.h > v.clip.y+v.clip.h { return false }
-    var p = CommandView { view: v, count: items.len }
+        area.y+area.h > v.clip.y+v.clip.h { return CommandGroups {} }
+    *p = CommandView { view: v, count: items.len, look: look }
     var line: i64
     var entry = -1
     var selected = -1
@@ -184,13 +201,14 @@ fn arrange_commands(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, c
             (a.symbol_only && (command_static(a.part) || a.part > CommandPart.More)) ||
             (a.primary && (primary || a.part != CommandPart.Trailing)) ||
             (a.part == CommandPart.More && a.reason != null) ||
-            (a.selected && (a.part != CommandPart.Tab || selected >= 0)) { return false }
+            (a.selected && (a.part != CommandPart.Tab || selected >= 0)) { return CommandGroups {} }
         if i > 0 {
             if prev > a.part || (prev == a.part && (command_static(prev) ||
-                prev == CommandPart.More || prev == CommandPart.Leading)) { return false }
+                prev == CommandPart.More || prev == CommandPart.Leading)) { return CommandGroups {} }
         }
         prev = a.part
-        if input_index(p.nodes[..i],a.key) >= 0 { return false }
+        if look != CommandLook.Strip && (a.part <= CommandPart.Tab || a.part > CommandPart.Trailing) { return CommandGroups {} }
+        if input_index(p.nodes[..i],a.key) >= 0 { return CommandGroups {} }
         if a.primary { primary = true }
         if a.part < CommandPart.Tab { header += 1 }
         if a.part > CommandPart.Tab { footer = min_i64(footer,i) }
@@ -199,7 +217,7 @@ fn arrange_commands(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, c
         let passive = command_static(a.part)
         p.nodes[i] = InputNode { key:a.key, scope:scope, hidden:true, disabled:a.reason != null || passive,
             skip_tab:a.part == CommandPart.Tab, selected:a.selected, space:!passive, enter:!passive }
-        var style = command_style(t,a)
+        var style = command_type(t,a,look)
         if a.part == CommandPart.Tab {
             let regular = measure_text(c,a.name,text_style(t,TypeRole.Body),TextOptions { rtl:v.rtl })
             line = max_i64(line,ascent_of(regular)+descent_of(regular))
@@ -207,13 +225,24 @@ fn arrange_commands(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, c
             style = text_style(t,TypeRole.Emphasis)
         }
         let r = measure_text(c,a.name,style,TextOptions { rtl:v.rtl })
-        if r.lines != 1 { return false }
+        if r.lines != 1 { return CommandGroups {} }
         line = max_i64(line,ascent_of(r)+descent_of(r))
-        p.cells[i] = CommandCell { item:a, width:max_i64(r.logical.w,p.cells[i].width) }
+        p.cells[i] = CommandCell { item:a, text:a.name, width:max_i64(r.logical.w,p.cells[i].width) }
     }
     if entry >= 0 { p.nodes[entry].skip_tab = false }
-    let m = native_metrics(t,line,compact)
-    p.metrics = m
+    p.metrics = native_metrics(t,line,compact)
+    return CommandGroups { ok:true,header:header,footer:footer }
+}
+
+fn arrange_commands(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, compact: bool,
+                    scope: i64, items: []const Command, out: *CommandView) -> bool {
+    *out = CommandView {}
+    var p: CommandView
+    let groups = measure_commands(c,t,v,area,compact,CommandLook.Strip,scope,items,&p)
+    if !groups.ok { return false }
+    let header = groups.header
+    let footer = groups.footer
+    let m = p.metrics
     var pad = m.page_inset
     if area.w < 480 { pad = m.small_inset }
     let room = area.w-2*pad
@@ -276,6 +305,168 @@ fn arrange_commands(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, c
     p.content = place_box(v,Box { x:area.x, y:top, w:area.w, h:bottom-top })
     *out = p
     return true
+}
+
+// ---- The concept's bar and dialog buttons ----
+
+const BAR_HEIGHT = 62
+const BAR_NARROW = 58
+const BUTTON_GAP = 10
+const STATUS_GAP = 8
+
+// The leading button of a bar keeps its icon for a row that is too short.
+fn push_of(p: *const CommandView, i: i64) -> PushButton {
+    let a = p.cells[i].item
+    var b = PushButton { name:a.name,icon:a.icon,primary:a.primary,plain:a.plain,symbol:p.cells[i].symbol }
+    if p.look == CommandLook.Bar && a.part == CommandPart.Leading && !b.symbol { b.icon = 0 }
+    return b
+}
+struct ButtonRow { trailing: i64, lead: i64, status: i64, count: i64 }
+fn button_row(c: *const Canvas, t: *const Theme, p: *CommandView) -> ButtonRow {
+    var r = ButtonRow { lead:-1,status:-1 }
+    for i in 0..p.count {
+        let a = p.cells[i].item
+        if a.part == CommandPart.Status { r.status = i; continue }
+        p.cells[i].width = max_i64(p.metrics.min_target,push_button_width(c,t,p.view.rtl,push_of(p,i)))
+        if a.part == CommandPart.Leading { r.lead = i; continue }
+        r.trailing += p.cells[i].width
+        r.count += 1
+    }
+    r.trailing += max_i64(0,r.count-1)*BUTTON_GAP
+    return r
+}
+// Put the trailing buttons at the end of the row. Returns where they begin.
+fn place_buttons(p: *CommandView, area: Box) -> i64 {
+    var x = area.w
+    for i in 0..p.count rev {
+        if p.cells[i].item.part != CommandPart.Trailing { continue }
+        x -= p.cells[i].width
+        command_place(p,i,area,x,area.y,p.cells[i].width,area.h)
+        x -= BUTTON_GAP
+    }
+    return x+BUTTON_GAP
+}
+
+// The bar at the bottom of a window: one Leading button, a Status and the Trailing
+// buttons. Its height never depends on the items or the width. Without room the
+// status gets shorter and then goes, the leading button shows its icon only, and
+// at last the names end in dots. Narrow is the pane without a sidebar.
+fn arrange_command_bar(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, narrow: bool,
+                       scope: i64, items: []const Command, out: *CommandView) -> bool {
+    *out = CommandView {}
+    var p: CommandView
+    if !measure_commands(c,t,v,area,false,CommandLook.Bar,scope,items,&p).ok { return false }
+    let field = p.metrics.field_height
+    var pad = 20
+    var height = max_i64(BAR_HEIGHT,field+28)
+    if narrow { pad = 16; height = max_i64(BAR_NARROW,field+24) }
+    if height > area.h || area.w <= 2*pad { return false }
+    let top = area.y+area.h-height
+    // The line on top belongs to the height.
+    let row = Box { x:area.x+pad,y:top+1+(height-field)/2,w:area.w-2*pad,h:field }
+    var r = button_row(c,t,&p)
+    var left: i64
+    if r.lead >= 0 {
+        let icon = items[r.lead].icon
+        left = p.cells[r.lead].width+BUTTON_GAP
+        if left+r.trailing > row.w && icon != 0 {
+            p.cells[r.lead].width = field
+            p.cells[r.lead].symbol = true
+            left = field+BUTTON_GAP
+        }
+    }
+    let over = left+r.trailing-row.w
+    if over > 0 {
+        // Take from the widest first, so that short names stay whole.
+        var rest = row.w-max_i64(0,r.count-1)*BUTTON_GAP
+        var many = r.count
+        if r.lead >= 0 { rest -= BUTTON_GAP; many += 1 }
+        if rest < many*p.metrics.min_target { return false }
+        var share = rest/many
+        for step in 0..many {
+            var used: i64
+            var wide: i64
+            for i in 0..p.count {
+                if i == r.status { continue }
+                if p.cells[i].width <= share { used += p.cells[i].width } else { wide += 1 }
+            }
+            if wide > 0 { share = (rest-used)/wide }
+        }
+        for i in 0..p.count { p.cells[i].width = min_i64(p.cells[i].width,share) }
+        if r.lead >= 0 { left = p.cells[r.lead].width+BUTTON_GAP }
+    }
+    if r.lead >= 0 { command_place(&p,r.lead,row,0,row.y,p.cells[r.lead].width,field) }
+    let start = place_buttons(&p,row)
+    if r.status >= 0 {
+        let a = items[r.status]
+        let end = start-BUTTON_GAP-STATUS_GAP
+        for step in 0..2 {
+            var text = a.name
+            if step == 1 || (narrow && a.brief != null) { text = a.brief }
+            if text == null || text[0] == 0 { continue }
+            let w = measure_text(c,text,command_type(t,a,p.look),TextOptions { rtl:v.rtl }).logical.w
+            if w > end-left { continue }
+            p.cells[r.status].text = text
+            command_place(&p,r.status,row,end-w,row.y,w,field)
+            break
+        }
+    }
+    p.footer = place_box(v,Box { x:area.x,y:top,w:area.w,h:height })
+    p.content = place_box(v,Box { x:area.x,y:area.y,w:area.w,h:area.h-height })
+    *out = p
+    return true
+}
+
+// The buttons at the foot of a dialog. Area is the room inside its padding. When
+// one row is too short each button gets its own line, in the same order.
+fn arrange_dialog_commands(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, compact: bool,
+                           scope: i64, items: []const Command, out: *CommandView) -> bool {
+    *out = CommandView {}
+    var p: CommandView
+    if !measure_commands(c,t,v,area,compact,CommandLook.Dialog,scope,items,&p).ok { return false }
+    let field = p.metrics.field_height
+    let r = button_row(c,t,&p)
+    var need = r.trailing
+    if r.lead >= 0 { need += p.cells[r.lead].width+BUTTON_GAP }
+    var height = field
+    let stacked = need > area.w
+    if stacked { height = p.count*(field+BUTTON_GAP)-BUTTON_GAP }
+    if height > area.h || area.w < p.metrics.min_target { return false }
+    let row = Box { x:area.x,y:area.y+area.h-height,w:area.w,h:field }
+    if stacked {
+        for i in 0..p.count { command_place(&p,i,row,0,row.y+i*(field+BUTTON_GAP),area.w,field) }
+    } else {
+        place_buttons(&p,row)
+        if r.lead >= 0 { command_place(&p,r.lead,row,0,row.y,p.cells[r.lead].width,field) }
+    }
+    p.footer = place_box(v,Box { x:area.x,y:row.y,w:area.w,h:height })
+    p.content = place_box(v,Box { x:area.x,y:area.y,w:area.w,h:area.h-height })
+    *out = p
+    return true
+}
+
+// Surface is the color behind the buttons.
+fn paint_push_commands(c: *const Canvas, t: *const Theme, p: *const CommandView, s: *const InputState, surface: u32) {
+    let v = p.view
+    if p.look == CommandLook.Bar {
+        device_fill(c,p.footer.device,v.percent,surface)
+        var edge = p.footer.device
+        edge.h = max_i64(1,snap_edge(1,v.percent))
+        device_fill(c,edge,v.percent,wash(t,surface,Wash.Line))
+    }
+    for i in 0..p.count {
+        let cell = p.cells[i]
+        let a = cell.item
+        let state = describe_input(s,p.nodes[..p.count],a.key)
+        if !state.visible { continue }
+        if a.part == CommandPart.Status {
+            let b = cell.box.logical
+            paint_text_centered(c,Box { x:b.x-1,y:b.y,w:b.w+2,h:b.h },b.x,cell.text,command_type(t,a,p.look),
+                TextOptions { rtl:v.rtl },readable_ink(surface,t.sub))
+            continue
+        }
+        paint_push_button(c,t,v,cell.box,push_of(p,i),state,surface)
+    }
 }
 
 fn describe_command(p: *const CommandView, s: *const InputState, key: ControlKey) -> CommandInfo {
@@ -371,6 +562,8 @@ fn dispatch_surface_command(p: *const CommandView, s: *InputState, nodes: []cons
 }
 
 fn paint_commands(c: *const Canvas, t: *const Theme, p: *const CommandView, s: *const InputState) {
+    if p.look == CommandLook.Bar { paint_push_commands(c,t,p,s,t.face); return }
+    if p.look == CommandLook.Dialog { paint_push_commands(c,t,p,s,t.base); return }
     let m = p.metrics
     let v = p.view
     for band in [p.toolbar.device,p.footer.device] {
@@ -441,7 +634,7 @@ fn paint_commands(c: *const Canvas, t: *const Theme, p: *const CommandView, s: *
         if label_box.w <= 0 { continue }
         var opts = TextOptions { width:label_box.w, rtl:v.rtl, align:TextAlign.Center, wrap:cell.wrap }
         if command_static(a.part) { opts.align = TextAlign.Leading }
-        let style = command_style(t,a)
+        let style = command_type(t,a,p.look)
         let r = measure_text(c,a.name,style,opts)
         let baseline = b.y+(b.h-ascent_of(r)-descent_of(r))/2+ascent_of(r)
         paint_text(c,label_box,label_box.x,baseline,a.name,style,opts,fg)

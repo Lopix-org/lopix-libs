@@ -1,0 +1,183 @@
+// The bottom bar below the Taskbar page, the two dialogs of the concept over it,
+// and every state. Page sizes are those of the concept's pictures.
+import std.io
+import std.math
+import lopix.draw.canvas
+import lopix.draw.paths
+import lopix.draw.text
+import lopix.theme.index
+import lopix.ui.change_bar
+import lopix.ui.commands
+import lopix.ui.countdown
+import lopix.ui.cue
+import lopix.ui.dialog
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.state
+import setting_pages
+import change_pages
+
+enum Sheet { Page, Unsaved, Confirm }
+struct Shot { file: *const u8, sheet: Sheet, look: Appearance, w: i64, h: i64, x: i64, y: i64, narrow: bool, rtl: bool, elsewhere: i64 }
+var p: ChangePage
+var k: Countdown
+var d: DialogView
+
+fn open_canvas(w: i64, h: i64, look: Appearance, t: *Theme, c: *Canvas) -> bool {
+    return resolve(look, t) && image((w*look.scale/100) as i32, (h*look.scale/100) as i32, t.scale, c)
+}
+fn save(c: *const Canvas, file: *const u8) -> bool { return flush(c) && cairo_surface_write_to_png(c.surface, file) == 0 }
+
+// X and y are the dialog's middle, because the concept centers it on the screen.
+fn paint_over(c: *const Canvas, t: *const Theme, x: i64, y: i64, s: *const InputState) {
+    let b = d.strip.view.clip
+    cairo_save(c.cr)
+    let percent = d.strip.view.percent
+    let left = snap_edge(x-b.w/2, percent) as f64*100.0/percent as f64
+    let top = snap_edge(y-b.h/2, percent) as f64*100.0/percent as f64
+    cairo_translate(c.cr, left, top)
+    paint_raised_dialog(c, t, &d, s)
+    cairo_restore(c.cr)
+}
+
+fn shoot(q: Shot) -> bool {
+    var t: Theme
+    var c: Canvas
+    if !open_canvas(q.w, q.h, q.look, &t, &c) { return false }
+    defer finish(&c)
+    let v = Viewport { clip: Box { w: q.w, h: q.h }, percent: q.look.scale, rtl: q.rtl }
+    if !open_change_page(&p) || !arrange_change_page(&c, &t, v, q.narrow, q.elsewhere, &p) { return false }
+    paint_page(&c, &t, &p.page)
+    paint_commands(&c, &t, &p.view, &p.page.input)
+    if q.sheet != Sheet.Page {
+        let room = Viewport { clip: Box { w: min_i64(DIALOG_WIDTH, q.w-32), h: q.h }, percent: v.percent, rtl: v.rtl }
+        if q.sheet == Sheet.Unsaved { if !leave_dialog(&c, &t, room, "Apply 2 changes before closing?", &d) { return false } }
+        else {
+            if !open_countdown(&k, 0, 15, KEEP_BODY, KEEP_LAST, null) { return false }
+            countdown_tick(&k, 4000)
+            if !keep_dialog(&c, &t, room, &k, null, &d) { return false }
+        }
+        paint_scrim(&c, &t, v.clip)
+        let idle = InputState { scope: DIALOG_TOKEN }
+        paint_over(&c, &t, q.x, q.y, &idle)
+    }
+    return save(&c, q.file)
+}
+
+enum Bar { None, Idle, Two, Many, Hover, Press, Focus, Busy, German, Short, Tight, Tiny }
+fn bar_state(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, state: Bar) -> bool {
+    var b = ChangeBar { key: bar_key() }
+    var s = InputState { scope: 1 }
+    var changes = 2
+    var others = 1
+    var narrow = false
+    var w = area.w
+    match state {
+        Bar.None => { changes = 0; others = 0 }
+        Bar.Idle => { changes = 0; others = 0; b.idle = "Changes on this page happen at once." }
+        Bar.Many => { others = 5 }
+        Bar.Hover => { s.hover = change_key(&b, ChangeCommand.Discard) }
+        Bar.Press => { s.hover = change_key(&b, ChangeCommand.Apply); s.capture = s.hover }
+        Bar.Focus => { s.focus = change_key(&b, ChangeCommand.Apply) }
+        Bar.Busy => { b.busy = "Applying the changes." }
+        Bar.German => {
+            b.words = ChangeWords { restore: "Standardwerte wiederherstellen", discard: "Verwerfen", apply: "Änderungen übernehmen",
+                many: "{n} Änderungen in {p}", many_brief: "{n} Änderungen", both: "{p} und {q}" }
+        }
+        Bar.Short => { narrow = true; w = min_i64(w, 480) }
+        Bar.Tight => { narrow = true; w = 360 }
+        Bar.Tiny => { narrow = true; w = 230 }
+        _ => {}
+    }
+    change_bar_begin(&b)
+    change_bar_page(&b, "Displays", changes, changes > 0, true)
+    change_bar_page(&b, "Taskbar", others, false, false)
+    if state == Bar.Many { change_bar_page(&b, "Sound", 1, false, false) }
+    var view: CommandView
+    let part = Box { x: area.x, y: area.y, w: w, h: area.h }
+    if !change_bar_end(&b) || !arrange_change_bar(c, t, v, part, narrow, 1, &b, &view) { return false }
+    paint_commands(c, t, &view, &s)
+    return true
+}
+fn bar_states(file: *const u8, look: Appearance, w: i64, rtl: bool) -> bool {
+    var t: Theme
+    var c: Canvas
+    let step = 90
+    if !open_canvas(w, 12*step, look, &t, &c) { return false }
+    defer finish(&c)
+    clear(&c, t.base)
+    cue_key(0xff09)
+    let v = Viewport { clip: Box { w: w, h: 12*step }, percent: look.scale, rtl: rtl }
+    for i in 0..12 { if !bar_state(&c, &t, v, Box { y: i*step, w: w, h: step-8 }, i as Bar) { return false } }
+    return save(&c, file)
+}
+
+// The dialogs beside each other: focus, a failed attempt, a hidden pointer state,
+// long words in a narrow window, and a window without transparency.
+fn dialog_states(file: *const u8, look: Appearance, rtl: bool) -> bool {
+    var t: Theme
+    var c: Canvas
+    if !open_canvas(1040, 860, look, &t, &c) { return false }
+    defer finish(&c)
+    clear(&c, t.base)
+    cue_key(0xff09)
+    let v = Viewport { clip: Box { w: DIALOG_WIDTH, h: 600 }, percent: look.scale, rtl: rtl }
+    var s = InputState { scope: DIALOG_TOKEN, focus: dialog_key(2) }
+    if !leave_dialog(&c, &t, v, "Apply 2 changes before closing?", &d) { return false }
+    paint_over(&c, &t, 270, 130, &s)
+    if !open_countdown(&k, 0, 15, KEEP_BODY, KEEP_LAST, null) || !keep_dialog(&c, &t, v, &k, null, &d) { return false }
+    s = InputState { scope: DIALOG_TOKEN, hover: dialog_key(4) }
+    paint_over(&c, &t, 770, 150, &s)
+    countdown_tick(&k, 11000)
+    if !keep_dialog(&c, &t, v, &k, "The settings could not be stored. Try again.", &d) { return false }
+    s = InputState { scope: DIALOG_TOKEN, focus: dialog_key(4) }
+    paint_over(&c, &t, 270, 400, &s)
+    let small = Viewport { clip: Box { w: 300, h: 600 }, percent: look.scale, rtl: rtl }
+    let buttons = [
+        DialogButton { key: dialog_key(2), name: "Weiter bearbeiten", action: DialogAction.Cancel, plain: true },
+        DialogButton { key: dialog_key(3), name: "Verwerfen", action: DialogAction.Choose, reason: "Sie können Änderungen erst verwerfen, wenn die Vorschau geschlossen ist." },
+        DialogButton { key: dialog_key(4), name: "Änderungen übernehmen", action: DialogAction.Choose, primary: true }]
+    if !preferred_dialog(&c, &t, small, false, DialogSpec { key: dialog_key(1), token: DIALOG_TOKEN,
+        title: "Änderungen an den Fensterdekorationen übernehmen?", body: "Nicht übernommene Änderungen gehen verloren." }, buttons[..], &d) { return false }
+    s = InputState { scope: DIALOG_TOKEN, hover: dialog_key(2) }
+    paint_over(&c, &t, 700, 470, &s)
+    if !leave_dialog(&c, &t, v, "Apply 1 change before closing?", &d) { return false }
+    cairo_save(c.cr)
+    cairo_translate(c.cr, 40.0, 640.0)
+    paint_dialog(&c, &t, &d, &s)
+    cairo_restore(c.cr)
+    return save(&c, file)
+}
+
+fn main() -> i64 {
+    let dark = Appearance { scale: 100 }
+    let light = Appearance { scale: 100, light: true }
+    let dark2 = Appearance { scale: 200 }
+    let light2 = Appearance { scale: 200, light: true }
+    let shots = [
+        Shot { file: "bar-graphite-100.png", look: dark, w: 826, h: 690 },
+        Shot { file: "bar-silver-100.png", look: light, w: 826, h: 690 },
+        Shot { file: "bar-graphite-200.png", look: dark2, w: 826, h: 690, elsewhere: 1 },
+        Shot { file: "bar-silver-200.png", look: light2, w: 826, h: 690, elsewhere: 1 },
+        Shot { file: "bar-narrow-graphite-200.png", look: dark2, w: 558, h: 440, narrow: true },
+        Shot { file: "bar-narrow-silver-200.png", look: light2, w: 558, h: 440, narrow: true },
+        Shot { file: "bar-rtl-graphite-100.png", look: dark, w: 826, h: 690, rtl: true },
+        Shot { file: "unsaved-graphite-100.png", sheet: Sheet.Unsaved, look: dark, w: 826, h: 690, x: 297, y: 381 },
+        Shot { file: "unsaved-silver-100.png", sheet: Sheet.Unsaved, look: light, w: 826, h: 690, x: 297, y: 381 },
+        Shot { file: "unsaved-graphite-200.png", sheet: Sheet.Unsaved, look: dark2, w: 826, h: 690, x: 413, y: 345 },
+        Shot { file: "confirm-graphite-100.png", sheet: Sheet.Confirm, look: dark, w: 826, h: 690, x: 297, y: 381 },
+        Shot { file: "confirm-silver-100.png", sheet: Sheet.Confirm, look: light, w: 826, h: 690, x: 297, y: 381 },
+        Shot { file: "confirm-graphite-200.png", sheet: Sheet.Confirm, look: dark2, w: 826, h: 690, x: 413, y: 345 },
+        Shot { file: "confirm-silver-200.png", sheet: Sheet.Confirm, look: light2, w: 826, h: 690, x: 413, y: 345 },
+        Shot { file: "confirm-narrow-graphite-200.png", sheet: Sheet.Confirm, look: dark2, w: 400, h: 440, x: 200, y: 220, narrow: true },
+        Shot { file: "unsaved-narrow-silver-200.png", sheet: Sheet.Unsaved, look: light2, w: 320, h: 440, x: 160, y: 220, narrow: true },
+    ]
+    for q in shots { if !shoot(q) { io_eprintln(q.file); return 2 } }
+    if !bar_states("bar-states-graphite-100.png", dark, 826, false) || !bar_states("bar-states-silver-100.png", light, 826, false) ||
+        !bar_states("bar-states-contrast-150.png", Appearance { scale: 150, high_contrast: true }, 826, false) ||
+        !bar_states("bar-states-large-text-125.png", Appearance { scale: 125, large_text: true }, 826, true) { return 3 }
+    if !dialog_states("dialog-states-graphite-100.png", dark, false) || !dialog_states("dialog-states-silver-100.png", light, false) ||
+        !dialog_states("dialog-states-contrast-150.png", Appearance { scale: 150, high_contrast: true }, false) ||
+        !dialog_states("dialog-states-rtl-large-text-125.png", Appearance { scale: 125, light: true, large_text: true }, true) { return 4 }
+    return 0
+}
