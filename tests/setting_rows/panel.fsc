@@ -1,0 +1,89 @@
+// Real setting rows behind the accessibility bridge. The observer is another process.
+import std.env
+import std.os
+import lopix.access.bridge as at
+import lopix.access.setting_rows
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.combo
+import lopix.ui.layout
+import lopix.ui.setting_row
+import lopix.ui.state
+import setting_pages
+
+struct Model {
+    bridge: at.Bridge, p: SettingPage, c: Canvas, t: Theme, view: Viewport,
+    undo: [PAGE_ROWS]bool, finals: i64, lives: i64, refused: i64, opened: i64,
+}
+var m: Model
+
+fn refresh() -> bool {
+    let p = &m.p
+    if !arrange_page(&m.c, &m.t, m.view, 826, false, p) { return false }
+    let nodes = page_nodes(p)
+    for i in 0..p.count {
+        let r = &p.rows[i]
+        let undo = setting_undo_shown(r)
+        if m.undo[i] && !undo && !at.remove_key(&m.bridge, setting_part_key(r.key, SETTING_UNDO)) { return false }
+        m.undo[i] = undo
+        for j in 0..setting_info_count(r) {
+            let info = describe_setting_row(r, &p.frames[i], &p.input, nodes, j)
+            if !at.publish_key(&m.bridge, setting_publication(r, info, false, write_value)) { return false }
+        }
+    }
+    return true
+}
+fn note(e: SettingRowEvent) {
+    if e.change == SettingChange.Final { m.finals += 1 }
+    if e.change == SettingChange.Live { m.lives += 1 }
+}
+fn write_value(ctx: *void, key: ControlKey, revision: i64, value: i64) -> bool {
+    for i in 0..m.p.count {
+        let r = &m.p.rows[i]
+        if !same_key(r.key, key) { continue }
+        let e = setting_row_set(r, &m.p.input, page_nodes(&m.p), key, revision, value)
+        note(e)
+        if !e.handled { m.refused += 1; return false }
+        return refresh()
+    }
+    return false
+}
+fn dispatch(ctx: *void, key: ControlKey, request: at.Request) -> bool {
+    let p = &m.p
+    if request == at.Request.Focus { return focus_input(&p.input, page_nodes(p), key) && refresh() }
+    if request != at.Request.Activate { return false }
+    let e = dispatch_setting_rows(p.rows[..p.count], p.frames[..p.count], &p.input, page_nodes(p),
+        InputEvent { kind: InputKind.Invoke, target: key }, 0, 0, 0)
+    note(e)
+    if !e.handled { return false }
+    if e.open {
+        // Stand in for the combo's list: answer with the first choice.
+        m.opened += 1
+        for i in 0..p.count {
+            let r = &p.rows[i]
+            if same_key(r.key, e.key) { note(setting_row_choose(r, setting_combo_model(r).items[0].key, e.revision)) }
+        }
+    }
+    return refresh()
+}
+fn main() -> i64 {
+    var address: [256]u8
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") || env_get("AT_SPI_BUS_ADDRESS", address[..]) <= 0 { return 1 }
+    m.view = Viewport { clip: Box { w: 826, h: 1200 }, percent: 100 }
+    if !resolve(Appearance { scale: 100 }, &m.t) || !image(826, 1200, 1.0, &m.c) || !parts_page(&m.p) { return 2 }
+    defer finish(&m.c)
+    m.p.rows[1].reason = "Managed"
+    var slots: [64]at.Node
+    let b = &m.bridge
+    if !at.open_keyed(b, &address, "Rows", slots[..], dispatch, &m) { return 3 }
+    defer at.close(b)
+    if !at.frame(b, "Settings", 826, 1200, true, true) || !refresh() { return 4 }
+    loop {
+        let rc = at.pump(b)
+        if rc < 0 { break }
+        if rc == 0 { os_sleep_ms(1) }
+    }
+    // Volume twice, switch, color, dropdown and one undo.
+    if m.finals != 6 || m.lives != 0 || m.refused != 0 || m.opened != 1 { return 5 }
+    return 0
+}

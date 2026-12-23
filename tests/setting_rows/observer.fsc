@@ -1,0 +1,143 @@
+// Public libatspi client. It sees only what a screen reader sees.
+import keyed_access.reader
+import std.env
+import std.io
+import std.mem
+
+extern "libatspi.so.0" fn atspi_accessible_get_value_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_value_get_minimum_value(v: *void, e: *void) -> f64
+extern "libatspi.so.0" fn atspi_value_get_maximum_value(v: *void, e: *void) -> f64
+extern "libatspi.so.0" fn atspi_value_get_current_value(v: *void, e: *void) -> f64
+extern "libatspi.so.0" fn atspi_value_get_minimum_increment(v: *void, e: *void) -> f64
+extern "libatspi.so.0" fn atspi_value_get_text(v: *void, e: *void) -> *u8
+extern "libatspi.so.0" fn atspi_value_set_current_value(v: *void, n: f64, e: **void) -> i32
+extern "libatspi.so.0" fn atspi_accessible_get_description(o: *void, e: *void) -> *u8
+
+const CHECKED = 4i32
+const ENABLED = 8i32
+const FOCUSED = 12i32
+const SLIDER = 51i32
+const SWITCH = 130i32
+const COMBO = 11i32
+const COMMAND = 43i32
+const RADIO = 44i32
+
+// The caller frees the result. Null when no child has the role and the name.
+fn child(o: *void, name: *const u8, role: i32) -> *void {
+    for i in 0..atspi_accessible_get_child_count(o, null) as i64 {
+        let c = atspi_accessible_get_child_at_index(o, i as i32, null)
+        if c == null { continue }
+        if atspi_accessible_get_role(c, null) == role && named(c, name) { return c }
+        g_object_unref(c)
+    }
+    return null
+}
+fn has(o: *void, name: *const u8, role: i32) -> bool {
+    let c = child(o, name, role)
+    if c == null { return false }
+    g_object_unref(c)
+    return true
+}
+fn act(o: *void) -> bool {
+    let a = atspi_accessible_get_action_iface(o)
+    if a == null { return false }
+    defer g_object_unref(a)
+    return atspi_action_do_action(a, 0, null) != 0
+}
+fn equals(s: *u8, want: *const u8) -> bool {
+    if s == null { return false }
+    defer g_free(s)
+    if !str_equal(s, want) { io_eprintln(s); return false }
+    return true
+}
+fn described(o: *void, want: *const u8) -> bool { return equals(atspi_accessible_get_description(o, null), want) }
+fn volume(o: *void, n: f64, text: *const u8) -> bool {
+    let v = atspi_accessible_get_value_iface(o)
+    if v == null { return false }
+    defer g_object_unref(v)
+    return atspi_value_get_current_value(v, null) == n && equals(atspi_value_get_text(v, null), text)
+}
+fn write(o: *void, n: f64) -> bool {
+    let v = atspi_accessible_get_value_iface(o)
+    if v == null { return false }
+    defer g_object_unref(v)
+    return atspi_value_set_current_value(v, n, null) != 0
+}
+fn slider(f: *void) -> i64 {
+    let o = child(f, "Volume", SLIDER)
+    if o == null { return 20 }
+    defer g_object_unref(o)
+    let v = atspi_accessible_get_value_iface(o)
+    if v == null { return 21 }
+    defer g_object_unref(v)
+    if atspi_value_get_minimum_value(v, null) != 0.0 || atspi_value_get_maximum_value(v, null) != 100.0 ||
+       atspi_value_get_minimum_increment(v, null) != 5.0 || !volume(o, 62.0, "62%") { return 22 }
+    if !write(o, 33.0) || !volume(o, 33.0, "33%") { return 23 }
+    if !has(f, "Put back 40%", COMMAND) { return 24 }
+    // The saved value needs no undo, whoever sets it.
+    if !write(o, 40.0) || !volume(o, 40.0, "40%") || has(f, "Put back 40%", COMMAND) { return 25 }
+    let other = child(f, "Animation time", SLIDER)
+    if other == null { return 26 }
+    defer g_object_unref(other)
+    if state(other, ENABLED) || !described(other, "Managed") { return 27 }
+    return 0
+}
+fn others(f: *void) -> i64 {
+    let light = child(f, "Night light", SWITCH)
+    if light == null || !state(light, CHECKED) { return 30 }
+    defer g_object_unref(light)
+    let undo = child(f, "Put back off", COMMAND)
+    if undo == null || !described(undo, "Night light") { return 31 }
+    defer g_object_unref(undo)
+    if !act(undo) { return 32 }
+    tick()
+    if state(light, CHECKED) || !state(light, FOCUSED) || has(f, "Put back off", COMMAND) { return 33 }
+    if !act(light) { return 34 }
+    tick()
+    if !state(light, CHECKED) || !has(f, "Put back off", COMMAND) { return 35 }
+
+    let list = child(f, "Group windows", COMBO)
+    if list == null || !described(list, "Never") { return 36 }
+    defer g_object_unref(list)
+    if !act(list) { return 37 }
+    tick()
+    if !described(list, "By app") || has(f, "Put back By app", COMMAND) { return 38 }
+
+    let group = child(f, "Accent color", 99)
+    if group == null || atspi_accessible_get_child_count(group, null) != 7 || !described(group, "Sky") { return 40 }
+    defer g_object_unref(group)
+    let sky = child(group, "Sky", RADIO)
+    let leaf = child(group, "Leaf", RADIO)
+    if sky == null || leaf == null { return 41 }
+    defer { g_object_unref(sky); g_object_unref(leaf) }
+    if !state(sky, CHECKED) || state(leaf, CHECKED) || !act(leaf) { return 42 }
+    tick()
+    if state(sky, CHECKED) || !state(leaf, CHECKED) || !described(group, "Leaf") || !has(f, "Put back Amber", COMMAND) { return 43 }
+    let c = atspi_accessible_get_component_iface(sky)
+    if c == null { return 44 }
+    defer g_object_unref(c)
+    if atspi_component_grab_focus(c, null) == 0 || !state(sky, FOCUSED) || state(sky, CHECKED) { return 45 }
+    return 0
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("AT_SPI_BUS_ADDRESS") || atspi_init() != 0 { return 1 }
+    defer atspi_exit()
+    let desktop = atspi_get_desktop(0)
+    if desktop == null { return 2 }
+    defer g_object_unref(desktop)
+    if !count(desktop, 0) { return 3 }
+    io_print("R")
+    if !count(desktop, 1) { return 4 }
+    let app = atspi_accessible_get_child_at_index(desktop, 0, null)
+    if app == null || !named(app, "Rows") { return 5 }
+    defer g_object_unref(app)
+    let f = atspi_accessible_get_child_at_index(app, 0, null)
+    if f == null { return 6 }
+    defer g_object_unref(f)
+    // Eight rows and the undo arrow of six.
+    if !count(f, 14) { return 7 }
+    var rc = slider(f)
+    if rc == 0 { rc = others(f) }
+    if rc == 0 { io_eprintln("Setting rows: names, values, states, undo and SetValue passed") }
+    return rc
+}

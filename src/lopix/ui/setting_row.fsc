@@ -1,0 +1,835 @@
+// One settings row: label, note below, control at the trailing edge and an undo
+// arrow while the value differs from the saved one. Every change goes through
+// setting_row_write. Paint, undo, the dropdown and accessibility read its result.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.collection
+import lopix.ui.combo
+import lopix.ui.commands
+import lopix.ui.control as controls
+import lopix.ui.cue
+import lopix.ui.image_view
+import lopix.ui.layout
+import lopix.ui.slider
+import lopix.ui.state
+import lopix.ui.tooltip
+
+enum SettingRowKind { Action, Switch, Dropdown, Slider, Segments, Swatches, Cards }
+const SETTING_OPTION_LIMIT = 24
+// Parts of the row's key. Options follow the undo arrow.
+const SETTING_CONTROL = 0
+const SETTING_UNDO = 1
+const SETTING_OPTION = 2
+
+// Name is the visible text, and the tooltip of a swatch. A card shows the theme
+// it stands for over the picture. Without one it shows a plain surface.
+struct SettingOption {
+    name: *const u8, reason: *const u8, icon: i64, color: u32,
+    theme: *const Theme, picture: *const ImageBuffer,
+}
+// Words the caller may translate. {} stands for the saved value.
+struct SettingWords { on: *const u8, off: *const u8, put_back: *const u8 }
+type SettingText = fn(i64, []u8) -> i64
+struct SettingTexts { value: [96]u8, undo: [192]u8 }
+
+// The caller keeps this between events and owns all strings and slices. Fill it,
+// then call open_setting_row once.
+struct SettingRow {
+    key: ControlKey, kind: SettingRowKind, name: *const u8, note: *const u8, reason: *const u8,
+    // Show the chosen option's name as the note.
+    note_value: bool,
+    // No rule below the last row of a page. No space above cards that come first.
+    last: bool, first: bool,
+    // Action
+    action: *const u8, icon: i64,
+    // Dropdown, segments, swatches and cards. Items holds the dropdown's list,
+    // one entry per option.
+    options: []const SettingOption, items: []CollectionItem,
+    // Slider
+    low: i64, high: i64, step: i64, page: i64, unit: *const u8, format: SettingText,
+    words: SettingWords,
+    // Read these. Write them only through the functions below.
+    saved: i64, current: i64, revision: i64, drag: SliderDrag,
+    texts: [2]SettingTexts, shown: i64,
+}
+
+// Live values arrive while a slider is dragged. Each drag ends with one Final.
+enum SettingChange { None, Live, Final }
+struct SettingRowEvent {
+    handled: bool, change: SettingChange, key: ControlKey, value: i64, revision: i64,
+    // The dropdown asks for its list. The action button was pressed.
+    open: bool, run: bool,
+    // The dispatcher's answer, for controls that are not in a row.
+    input: InputIntent,
+}
+
+struct SettingPart {
+    box: Placement, text: Box, icon: Box,
+}
+struct SettingRowFrame {
+    view: Viewport, metrics: SettingMetrics, native: NativeMetrics, box: Placement, height: i64, stacked: bool,
+    text: Placement, name: Box, name_baseline: i64, note: Box, note_baseline: i64,
+    control: Placement, undo: Placement, rule: Box,
+    count: i64, parts: [SETTING_OPTION_LIMIT]SettingPart,
+    combo: ComboField, slider: SliderFrame, amount: Box, amount_baseline: i64,
+}
+struct SettingHeadFrame { view: Viewport, box: Placement, text: Box, baseline: i64, height: i64 }
+struct SettingHit { index: i64, key: ControlKey, label: bool }
+
+fn setting_part_key(key: ControlKey, part: i64) -> ControlKey {
+    var k = key
+    k.part = part
+    return k
+}
+fn setting_same_row(a: ControlKey, b: ControlKey) -> bool {
+    return same_key(setting_part_key(a, 0), setting_part_key(b, 0))
+}
+fn setting_has_options(kind: SettingRowKind) -> bool {
+    return kind == SettingRowKind.Segments || kind == SettingRowKind.Swatches || kind == SettingRowKind.Cards
+}
+fn setting_chosen(r: *const SettingRow, value: i64) -> *const u8 {
+    if value >= 0 && value < r.options.len { return r.options[value].name }
+    return null
+}
+fn setting_row_note(r: *const SettingRow) -> *const u8 {
+    if r.reason != null { return r.reason }
+    if r.note_value { return setting_chosen(r, r.current) }
+    return r.note
+}
+fn setting_undo_shown(r: *const SettingRow) -> bool {
+    return r.kind != SettingRowKind.Action && r.reason == null && r.current != r.saved
+}
+
+// ---- The value ----
+
+fn setting_low(r: *const SettingRow) -> i64 {
+    if r.kind == SettingRowKind.Slider { return r.low }
+    return 0
+}
+fn setting_high(r: *const SettingRow) -> i64 {
+    if r.kind == SettingRowKind.Slider { return r.high }
+    if r.kind == SettingRowKind.Switch { return 1 }
+    if r.kind == SettingRowKind.Action { return 0 }
+    return r.options.len-1
+}
+
+// Append whole code points only, and always leave a terminator.
+fn setting_append(out: []u8, at: i64, text: *const u8) -> i64 {
+    var n = at
+    if text == null { return n }
+    var i: i64
+    while text[i] != 0 {
+        var end = i+1
+        while (text[end] & 0xc0) == 0x80 { end += 1 }
+        if n+end-i >= out.len { break }
+        while i < end { out[n] = text[i]; n += 1; i += 1 }
+    }
+    out[n] = 0
+    return n
+}
+fn setting_word(word: *const u8, fallback: *const u8) -> *const u8 {
+    if word != null && word[0] != 0 { return word }
+    return fallback
+}
+fn setting_value_text(r: *const SettingRow, value: i64, out: []u8) {
+    out[0] = 0
+    if r.kind == SettingRowKind.Slider {
+        if r.format != null { r.format(value, out); out[out.len-1] = 0 }
+        else { slider_format_value(value, r.unit, out) }
+    } else if r.kind == SettingRowKind.Switch {
+        if value != 0 { setting_append(out, 0, setting_word(r.words.on, "on")) }
+        else { setting_append(out, 0, setting_word(r.words.off, "off")) }
+    } else { setting_append(out, 0, setting_chosen(r, value)) }
+}
+
+// Two sets of texts take turns, so the bridge can compare a new text with the old.
+fn setting_refresh(r: *SettingRow) {
+    r.revision += 1
+    r.shown = 1-r.shown
+    let t = &r.texts[r.shown]
+    setting_value_text(r, r.current, t.value[..])
+    var old: [96]u8
+    setting_value_text(r, r.saved, old[..])
+    let phrase = setting_word(r.words.put_back, "Put back {}")
+    var at: i64
+    var i: i64
+    var head: [128]u8
+    var n: i64
+    t.undo[0] = 0
+    while phrase[i] != 0 && !(phrase[i] == '{' && phrase[i+1] == '}') {
+        if n+1 < 128 { head[n] = phrase[i]; n += 1 }
+        i += 1
+    }
+    head[n] = 0
+    at = setting_append(t.undo[..], 0, &head)
+    at = setting_append(t.undo[..], at, &old)
+    if phrase[i] != 0 { setting_append(t.undo[..], at, &phrase[i+2]) }
+}
+fn setting_row_value(r: *const SettingRow) -> *const u8 { return &r.texts[r.shown].value }
+fn setting_undo_text(r: *const SettingRow) -> *const u8 { return &r.texts[r.shown].undo }
+
+fn setting_row_valid(r: *const SettingRow) -> bool {
+    if !valid_key(r.key) || r.key.part != 0 || r.name == null || r.name[0] == 0 ||
+        (r.reason != null && r.reason[0] == 0) { return false }
+    if r.kind == SettingRowKind.Action { return r.action != null && r.action[0] != 0 }
+    if r.kind == SettingRowKind.Slider {
+        if r.low >= r.high || r.step <= 0 || r.page < r.step ||
+            r.low < -LAYOUT_LIMIT || r.high > LAYOUT_LIMIT { return false }
+    } else if r.kind != SettingRowKind.Switch {
+        if r.options.len < 1 { return false }
+        if r.kind == SettingRowKind.Dropdown {
+            if r.items.len < r.options.len { return false }
+        } else if r.options.len > SETTING_OPTION_LIMIT { return false }
+        for &o in r.options { if o.name == null || o.name[0] == 0 { return false } }
+    }
+    let low = setting_low(r)
+    let high = setting_high(r)
+    return r.saved >= low && r.saved <= high && r.current >= low && r.current <= high
+}
+
+// Start with a saved and a current value. They differ when a page reopens with
+// changes that were not applied.
+fn open_setting_row(r: *SettingRow, saved: i64, current: i64) -> bool {
+    r.saved = saved
+    r.current = current
+    r.drag = SliderDrag {}
+    if !setting_row_valid(r) { return false }
+    setting_refresh(r)
+    return true
+}
+
+// The only way to a new value. Reject what the control cannot show.
+fn setting_row_write(r: *SettingRow, value: i64, change: SettingChange) -> SettingRowEvent {
+    var e = SettingRowEvent { handled: true, key: r.key, value: r.current, revision: r.revision }
+    if r.reason != null || r.kind == SettingRowKind.Action || value < setting_low(r) || value > setting_high(r) {
+        return e
+    }
+    if r.kind != SettingRowKind.Slider && r.kind != SettingRowKind.Switch && value != r.saved &&
+        r.options[value].reason != null { return e }
+    let moved = value != r.current
+    if moved { r.current = value; setting_refresh(r) }
+    // The end of a drag reports even when the last live value stays.
+    if moved || (r.drag.active && change == SettingChange.Final) { e.change = change }
+    if change == SettingChange.Final { r.drag = SliderDrag {} }
+    e.value = r.current
+    e.revision = r.revision
+    return e
+}
+fn setting_row_undo(r: *SettingRow) -> SettingRowEvent { return setting_row_write(r, r.saved, SettingChange.Final) }
+
+// The page was applied. The current value is now the saved one.
+fn setting_row_save(r: *SettingRow) {
+    if r.saved != r.current { r.saved = r.current; setting_refresh(r) }
+}
+// Another program changed the setting. Keep a value the user is still changing.
+fn setting_row_load(r: *SettingRow, saved: i64) -> bool {
+    if saved < setting_low(r) || saved > setting_high(r) { return false }
+    if saved == r.saved { return true }
+    if r.current == r.saved && !r.drag.active { r.current = saved }
+    r.saved = saved
+    setting_refresh(r)
+    return true
+}
+
+// ---- Layout ----
+
+struct SettingLine { full: TextMeasure, height: i64, baseline: i64 }
+// Heights are in hundredths, because the concept's lines are 1.35 of the text.
+fn setting_line(c: *const Canvas, t: *const Theme, m: *const SettingMetrics, rtl: bool, text: *const u8,
+                role: i64, width: i64) -> SettingLine {
+    let style = text_style(t, role)
+    let one = measure_text(c, text, style, TextOptions { rtl: rtl })
+    let full = measure_text(c, text, style, TextOptions { width: width, wrap: true, rtl: rtl })
+    let line = max_i64(style.size*m.line_percent, one.logical.h*100)
+    return SettingLine { full: full, height: line+(full.logical.h-one.logical.h)*100,
+        baseline: (line-one.logical.h*100)/2+one.baseline*100 }
+}
+fn setting_width(c: *const Canvas, t: *const Theme, rtl: bool, text: *const u8, role: i64) -> i64 {
+    return measure_text(c, text, text_style(t, role), TextOptions { rtl: rtl }).logical.w
+}
+fn setting_line_height(c: *const Canvas, t: *const Theme) -> i64 {
+    let one = measure_text(c, "Ag", text_style(t, TypeRole.Body), TextOptions {})
+    return ascent_of(one)+descent_of(one)
+}
+
+fn arrange_setting_head(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, name: *const u8,
+                        first: bool, out: *SettingHeadFrame) -> bool {
+    *out = SettingHeadFrame {}
+    if !valid_view(v) || !layout_box(area) || area.w < 1 || name == null || name[0] == 0 { return false }
+    let m = setting_metrics(t, 0, false)
+    var above = m.head_above
+    if first { above = 0 }
+    let line = setting_line(c, t, &m, v.rtl, name, TypeRole.Emphasis, area.w)
+    let h = (line.height+50)/100
+    out.view = v
+    out.height = above+h+m.head_below
+    out.box = place_box(v, Box { x: area.x, y: area.y, w: area.w, h: out.height })
+    out.text = Box { x: area.x, y: area.y+above, w: area.w, h: h }
+    out.baseline = out.text.y+(line.baseline+50)/100
+    return true
+}
+
+// Segments carry the width of their bold name, so choosing one moves nothing.
+fn setting_segment_width(c: *const Canvas, t: *const Theme, m: *const SettingMetrics, rtl: bool,
+                         o: *const SettingOption) -> i64 {
+    var w = setting_width(c, t, rtl, o.name, TypeRole.Emphasis)+2*m.segment_pad
+    if o.icon != 0 { w += m.icon+m.segment_gap }
+    return w
+}
+
+// Below least the control goes under the label.
+struct SettingSize { w: i64, h: i64, least: i64 }
+fn setting_grid(count: i64, room: i64, w: i64, h: i64, gap: i64) -> SettingSize {
+    let across = layout_clamp((room+gap)/(w+gap), 1, count)
+    let down = (count+across-1)/across
+    return SettingSize { w: across*(w+gap)-gap, h: down*(h+gap)-gap, least: count*(w+gap)-gap }
+}
+fn setting_control_size(c: *const Canvas, t: *const Theme, v: Viewport, r: *const SettingRow,
+                        f: *SettingRowFrame, room: i64) -> SettingSize {
+    let m = &f.metrics
+    match r.kind {
+        SettingRowKind.Action => {
+            var w = setting_width(c, t, v.rtl, r.action, TypeRole.Emphasis)+2*m.button_pad
+            if r.icon != 0 { w += m.icon+m.icon_gap }
+            return SettingSize { w: min_i64(w, room), h: m.control, least: w }
+        }
+        SettingRowKind.Switch => { return SettingSize { w: m.switch_w, h: m.switch_h, least: m.switch_w } }
+        SettingRowKind.Dropdown => {
+            let w = max_i64(m.field, f.combo.preferred)
+            return SettingSize { w: min_i64(w, room), h: m.control, least: m.field }
+        }
+        SettingRowKind.Slider => {
+            // The rail must not move while the text changes.
+            var text = m.amount
+            for value in [r.low, r.high, r.current] {
+                var buffer: [96]u8
+                setting_value_text(r, value, buffer[..])
+                text = max_i64(text, setting_width(c, t, v.rtl, &buffer, TypeRole.Numeric))
+            }
+            f.amount.w = text
+            let w = m.field-m.amount+text
+            return SettingSize { w: min_i64(w, room), h: m.control, least: w }
+        }
+        SettingRowKind.Segments => {
+            var w = 2*(m.divider+m.segment_edge-1)
+            for &o in r.options { w += setting_segment_width(c, t, m, v.rtl, o) }
+            if w <= room { return SettingSize { w: w, h: m.control, least: w } }
+            // Too wide for one line. Then every option gets its own.
+            var widest: i64
+            for &o in r.options { widest = max_i64(widest, setting_segment_width(c, t, m, v.rtl, o)) }
+            let edge = 2*(m.divider+m.segment_edge-1)
+            return SettingSize { w: min_i64(widest+edge, room), h: r.options.len*m.segment+edge, least: w }
+        }
+        SettingRowKind.Swatches => { return setting_grid(r.options.len, room, m.swatch, m.swatch, m.swatch_gap) }
+        SettingRowKind.Cards => {}
+    }
+    return SettingSize {}
+}
+
+fn setting_place_parts(c: *const Canvas, t: *const Theme, v: Viewport, r: *const SettingRow, f: *SettingRowFrame) {
+    let m = &f.metrics
+    let b = f.control.logical
+    if r.kind == SettingRowKind.Segments {
+        let edge = m.divider+m.segment_edge-1
+        f.count = r.options.len
+        let down = b.h > m.control
+        var x = edge
+        var y = b.y+edge
+        for i, &o in r.options {
+            var w = setting_segment_width(c, t, m, v.rtl, o)
+            if down { w = b.w-2*edge }
+            let p = &f.parts[i]
+            p.box = leading_part(v, b, x, y, w, m.segment)
+            var start = m.segment_pad
+            if o.icon != 0 {
+                p.icon = leading_part(v, p.box.logical, start, y+(m.segment-m.icon)/2, m.icon, m.icon).logical
+                start += m.icon+m.segment_gap
+            }
+            p.text = leading_part(v, p.box.logical, start, y, w-start-m.segment_pad, m.segment).logical
+            if down { y += m.segment } else { x += w }
+        }
+    } else if r.kind == SettingRowKind.Swatches {
+        f.count = r.options.len
+        let pitch = m.swatch+m.swatch_gap
+        let across = max_i64(1, (b.w+m.swatch_gap)/pitch)
+        for i in 0..f.count {
+            let p = &f.parts[i]
+            p.box = leading_part(v, b, i%across*pitch, b.y+i/across*pitch, m.swatch, m.swatch)
+            let q = p.box.logical
+            let pad = (m.swatch-m.icon)/2
+            p.icon = Box { x: q.x+pad, y: q.y+pad, w: m.icon, h: m.icon }
+        }
+    }
+}
+
+// Cards take the whole width below their heading.
+fn setting_place_cards(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, r: *const SettingRow, f: *SettingRowFrame) -> bool {
+    let m = &f.metrics
+    let keep = m.head_undo+m.icon_gap
+    let head = setting_line(c, t, m, v.rtl, r.name, TypeRole.Emphasis, max_i64(1, area.w-keep))
+    var y = area.y
+    if !r.first { y += m.head_above }
+    let h = (head.height+50)/100
+    let w = min_i64(head.full.logical.w, area.w-keep)
+    f.name = leading_part(v, area, 0, y, w, h).logical
+    f.name_baseline = y+(head.baseline+50)/100
+    f.text = place_box(v, f.name)
+    f.undo = leading_part(v, area, w+m.icon_gap, y+(h-20)/2, m.head_undo, 20)
+    y += h+m.head_below
+    let note = setting_row_note(r)
+    if note != null && note[0] != 0 {
+        let line = setting_line(c, t, m, v.rtl, note, TypeRole.Auxiliary, area.w)
+        f.note = Box { x: area.x, y: y, w: area.w, h: (line.height+50)/100 }
+        f.note_baseline = y+(line.baseline+50)/100
+        y += f.note.h
+    }
+    y += m.card_pad
+    let card = min_i64(m.card_w, area.w)
+    let across = layout_clamp((area.w+m.card_gap)/(card+m.card_gap), 1, r.options.len)
+    f.count = r.options.len
+    let top = y
+    var tallest: i64
+    for i, &o in r.options {
+        if i > 0 && i%across == 0 { y += tallest+m.card_pad; tallest = 0 }
+        let text_w = card-2*m.caption_inset
+        let line = setting_line(c, t, m, v.rtl, o.name, TypeRole.Emphasis, text_w)
+        let caption = 2*m.caption_pad+(line.height+50)/100
+        tallest = max_i64(tallest, m.card_h+caption)
+        let p = &f.parts[i]
+        p.box = leading_part(v, area, i%across*(card+m.card_gap), y, card, m.card_h+caption)
+        let b = p.box.logical
+        p.icon = Box { x: b.x, y: b.y, w: card, h: m.card_h }
+        p.text = Box { x: b.x+m.caption_inset, y: b.y+m.card_h+m.caption_pad, w: text_w, h: caption-2*m.caption_pad }
+    }
+    y += tallest
+    f.control = place_box(v, Box { x: area.x, y: top, w: area.w, h: y-top })
+    f.height = y+m.card_below-area.y
+    return true
+}
+
+// Fill the dropdown's list from the options. The checked entry is the current value.
+fn setting_combo_model(r: *SettingRow) -> ComboModel {
+    for i, &o in r.options {
+        r.items[i] = CollectionItem { key: setting_part_key(r.key, SETTING_OPTION+i), name: o.name,
+            icon: o.icon, reason: o.reason, checked: i == r.current }
+    }
+    return ComboModel { key: r.key, revision: r.revision, name: r.name, reason: r.reason,
+        items: r.items[..r.options.len] }
+}
+
+// Area gives the position and width. Its height is not used: add frame.height for
+// the next row. Lay out again after every change.
+fn arrange_setting_row(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, scope: i64, narrow: bool,
+                       r: *SettingRow, out: *SettingRowFrame) -> bool {
+    *out = SettingRowFrame {}
+    let f = out
+    if !valid_view(v) || !layout_box(area) || t.scale != v.percent as f64/100.0 || scope < 0 ||
+        r.revision < 1 || !setting_row_valid(r) { return false }
+    let line_height = setting_line_height(c, t)
+    f.view = v
+    f.metrics = setting_metrics(t, line_height, narrow)
+    f.native = native_metrics(t, line_height, false)
+    let m = &f.metrics
+    if area.w < m.field { return false }
+    if r.kind == SettingRowKind.Cards {
+        if !setting_place_cards(c, t, v, area, r, f) { return false }
+        f.box = place_box(v, Box { x: area.x, y: area.y, w: area.w, h: f.height })
+        return f.box.logical.w > 0
+    }
+    if r.kind == SettingRowKind.Dropdown &&
+        !measure_combo(c, t, v, false, scope, setting_combo_model(r), &f.combo) { return false }
+    // Keep the arrow's place free, so the label does not wrap when it appears.
+    var keep = m.undo+m.gap
+    if r.kind == SettingRowKind.Action { keep = 0 }
+    let natural = setting_width(c, t, v.rtl, r.name, TypeRole.Body)
+    let least = min_i64(natural, m.label_min)
+    let room = area.w-least-keep-m.gap
+    var size = setting_control_size(c, t, v, r, f, max_i64(1, room))
+    f.stacked = room < size.least
+    if f.stacked { size = setting_control_size(c, t, v, r, f, area.w) }
+    var width = area.w-keep-m.gap-size.w
+    if f.stacked { width = area.w-keep }
+    let name = setting_line(c, t, m, v.rtl, r.name, TypeRole.Body, width)
+    var text_h = name.height
+    let note = setting_row_note(r)
+    var small: SettingLine
+    if note != null && note[0] != 0 {
+        small = setting_line(c, t, m, v.rtl, note, TypeRole.Auxiliary, width)
+        text_h += small.height+m.note_gap*100
+    }
+    text_h = (text_h+99)/100
+    var rule = m.divider
+    if r.last { rule = 0 }
+    var inner = max_i64(text_h, size.h)
+    if f.stacked { inner = text_h+m.pad+size.h }
+    f.height = max_i64(m.height, inner+2*m.pad+rule)
+    let space = f.height-rule
+    let b = Box { x: area.x, y: area.y, w: area.w, h: f.height }
+    f.box = place_box(v, b)
+    if f.box.logical.w == 0 { return false }
+    if rule > 0 { f.rule = Box { x: b.x, y: b.y+space, w: b.w, h: rule } }
+    var y = b.y+(space-text_h)/2
+    var control_y = b.y+(space-size.h)/2
+    var x = b.w-size.w
+    var undo_x = x-m.gap-m.undo
+    var undo_y = b.y+(space-m.undo)/2
+    if f.stacked {
+        y = b.y+(space-inner)/2
+        control_y = y+text_h+m.pad
+        x = 0
+        undo_x = b.w-m.undo
+        undo_y = y+(text_h-m.undo)/2
+    }
+    f.text = leading_part(v, b, 0, y, width, text_h)
+    f.name = leading_part(v, b, 0, y, width, (name.height+50)/100).logical
+    f.name_baseline = y+(name.baseline+50)/100
+    if small.height > 0 {
+        let top = name.height+m.note_gap*100
+        f.note = leading_part(v, b, 0, y+top/100, width, (small.height+99)/100).logical
+        f.note_baseline = y+(top+small.baseline+50)/100
+    }
+    f.control = leading_part(v, b, x, control_y, size.w, size.h)
+    f.undo = leading_part(v, b, undo_x, undo_y, m.undo, m.undo)
+    if r.kind == SettingRowKind.Dropdown { return arrange_combo(&f.combo, v, f.control.logical) }
+    if r.kind == SettingRowKind.Slider {
+        let q = f.control.logical
+        let rail = max_i64(1, q.w-m.amount_gap-f.amount.w)
+        let track = leading_part(v, q, 0, q.y+(q.h-m.rail)/2, rail, m.rail).logical
+        let half = m.thumb/2
+        let spec = SliderSpec { key: r.key, name: r.name, unit: r.unit, reason: r.reason, minimum: r.low,
+            maximum: r.high, step: r.step, page: r.page, value: r.current }
+        f.slider = SliderFrame { spec: spec, view: v, metrics: f.native, track: track, thumb_r: half,
+            thumb_x: slider_thumb_pos(spec, track, v.rtl),
+            outer: place_box(v, Box { x: track.x-half, y: q.y, w: track.w+2*half, h: q.h }) }
+        let one = measure_text(c, setting_row_value(r), text_style(t, TypeRole.Numeric), TextOptions { rtl: v.rtl })
+        f.amount = leading_part(v, q, q.w-f.amount.w, q.y, f.amount.w, q.h).logical
+        f.amount_baseline = q.y+(q.h-one.logical.h+1)/2+one.baseline
+        return true
+    }
+    setting_place_parts(c, t, v, r, f)
+    return true
+}
+
+// ---- Input ----
+
+// Where the label's click, the undo arrow and Tab put the focus.
+fn setting_focus_key(r: *const SettingRow) -> ControlKey {
+    if !setting_has_options(r.kind) { return r.key }
+    var at = r.current
+    if r.options[at].reason != null {
+        for i, &o in r.options { if o.reason == null { at = i; break } }
+    }
+    return setting_part_key(r.key, SETTING_OPTION+at)
+}
+
+// Append the row's nodes in Tab order: undo, then the control. A group of options
+// is one stop. Pass the current focus so that the stop follows it.
+fn setting_row_nodes(r: *const SettingRow, f: *const SettingRowFrame, focus: ControlKey, scope: i64,
+                     out: []InputNode) -> i64 {
+    var n: i64
+    if setting_undo_shown(r) {
+        if out.len < 1 { return 0 }
+        out[0] = InputNode { key: setting_part_key(r.key, SETTING_UNDO), scope: scope,
+            hidden: f.undo.device.w == 0, space: true, enter: true }
+        n = 1
+    }
+    if !setting_has_options(r.kind) {
+        if out.len <= n { return 0 }
+        let plain = r.kind != SettingRowKind.Slider
+        var hidden = f.control.device.w == 0
+        if r.kind == SettingRowKind.Slider { hidden = f.slider.outer.device.w == 0 }
+        out[n] = InputNode { key: r.key, scope: scope, disabled: r.reason != null, hidden: hidden,
+            checked: r.kind == SettingRowKind.Switch && r.current != 0, space: plain, enter: plain }
+        return n+1
+    }
+    if out.len < n+f.count { return 0 }
+    var stop = setting_focus_key(r)
+    if setting_same_row(focus, r.key) && focus.part >= SETTING_OPTION && focus.part < SETTING_OPTION+f.count &&
+        r.options[focus.part-SETTING_OPTION].reason == null { stop = focus }
+    for i in 0..f.count {
+        let key = setting_part_key(r.key, SETTING_OPTION+i)
+        out[n] = InputNode { key: key, scope: scope, disabled: r.reason != null || r.options[i].reason != null,
+            hidden: f.parts[i].box.device.w == 0, checked: i == r.current, selected: i == r.current,
+            space: true, enter: true, skip_tab: !same_key(key, stop) }
+        n += 1
+    }
+    return n
+}
+
+fn setting_row_hit(r: *const SettingRow, f: *const SettingRowFrame, x: i64, y: i64) -> SettingHit {
+    if setting_undo_shown(r) && controls.contains(f.undo.device, x, y) {
+        return SettingHit { key: setting_part_key(r.key, SETTING_UNDO) }
+    }
+    for i in 0..f.count {
+        if controls.contains(f.parts[i].box.device, x, y) {
+            return SettingHit { key: setting_part_key(r.key, SETTING_OPTION+i) }
+        }
+    }
+    if f.count == 0 {
+        var b = f.control.device
+        if r.kind == SettingRowKind.Slider { b = f.slider.outer.device }
+        if controls.contains(b, x, y) { return SettingHit { key: r.key } }
+    }
+    if controls.contains(f.text.device, x, y) { return SettingHit { key: setting_focus_key(r), label: true } }
+    return SettingHit {}
+}
+fn setting_rows_hit(rows: []const SettingRow, frames: []const SettingRowFrame, x: i64, y: i64) -> SettingHit {
+    for i, &r in rows {
+        if i >= frames.len { break }
+        var hit = setting_row_hit(r, &frames[i], x, y)
+        if valid_key(hit.key) { hit.index = i; return hit }
+    }
+    return SettingHit { index: -1 }
+}
+
+fn setting_find(rows: []const SettingRow, key: ControlKey) -> i64 {
+    if !valid_key(key) { return -1 }
+    for i, &r in rows { if setting_same_row(r.key, key) { return i } }
+    return -1
+}
+
+// Call after publishing new nodes. A drag that lost its control ends with the
+// value it had reached.
+fn reconcile_setting_rows(rows: []SettingRow, s: *InputState, nodes: []const InputNode) -> SettingRowEvent {
+    reconcile_input(s, nodes)
+    for &r in rows {
+        if r.drag.active && !same_key(s.capture, r.key) { return setting_settle(r) }
+    }
+    return SettingRowEvent {}
+}
+fn setting_settle(r: *SettingRow) -> SettingRowEvent {
+    if r.reason == null { return setting_row_write(r, r.current, SettingChange.Final) }
+    // A disabled row takes no new value but still reports the last one.
+    r.drag = SliderDrag {}
+    return SettingRowEvent { handled: true, change: SettingChange.Final, key: r.key, value: r.current, revision: r.revision }
+}
+
+fn setting_reduce(rows: []SettingRow, s: *InputState, nodes: []const InputNode, q: InputIntent) -> SettingRowEvent {
+    var e = SettingRowEvent { handled: q.handled, input: q }
+    if !current_input(s, nodes, q) { return e }
+    let i = setting_find(rows, q.target)
+    if i < 0 { return e }
+    let r = &rows[i]
+    let part = q.target.part
+    if part == SETTING_UNDO {
+        // A press can outlive the arrow. Then there is nothing to put back.
+        if !setting_undo_shown(r) { return e }
+        e = setting_row_undo(r)
+        focus_input(s, nodes, setting_focus_key(r))
+    } else if part >= SETTING_OPTION {
+        if part-SETTING_OPTION < r.options.len { e = setting_row_write(r, part-SETTING_OPTION, SettingChange.Final) }
+    } else if r.kind == SettingRowKind.Switch { e = setting_row_write(r, 1-r.current, SettingChange.Final) }
+    else if r.reason == null {
+        e.key = r.key
+        e.value = r.current
+        e.revision = r.revision
+        e.open = r.kind == SettingRowKind.Dropdown
+        e.run = r.kind == SettingRowKind.Action
+    }
+    e.input = q
+    return e
+}
+
+// The undo arrow's tooltip names the old value. Call it after every event and before
+// tooltip_tick. True when a visible tooltip came or went. Another control's tooltip
+// in the same state stays untouched.
+fn setting_rows_tip(rows: []const SettingRow, frames: []const SettingRowFrame, s: *const InputState,
+                    tip: *TooltipState, now_ms: i64, timing: TooltipTiming) -> bool {
+    var key = s.hover
+    if (!valid_key(key) || key.part != SETTING_UNDO) && focus_shown() { key = s.focus }
+    let i = setting_find(rows, key)
+    if key.part == SETTING_UNDO && i >= 0 && i < frames.len && setting_undo_shown(&rows[i]) && !valid_key(s.capture) {
+        return tooltip_hover(tip, now_ms, key, frames[i].undo.logical,
+            TooltipContent { body: setting_undo_text(&rows[i]) }, timing)
+    }
+    let old = setting_find(rows, tip.target)
+    if old < 0 || tip.target.part != SETTING_UNDO { return false }
+    if !setting_undo_shown(&rows[old]) || valid_key(s.capture) { return tooltip_dismiss(tip, now_ms) }
+    return !tip.hiding && tooltip_leave(tip, now_ms, timing)
+}
+
+// The option an arrow key moves to. Arrows wrap and skip unavailable options.
+fn setting_arrow(r: *const SettingRow, from: i64, sym: u32, rtl: bool) -> i64 {
+    let n = r.options.len
+    var at = from
+    var by = 1
+    match sym {
+        0xff51 => { if !rtl { by = -1 } }
+        0xff53 => { if rtl { by = -1 } }
+        0xff52 => { by = -1 }
+        0xff54 => {}
+        0xff50 => { at = n-1 }
+        0xff57 => { at = 0; by = -1 }
+        _ => { return -1 }
+    }
+    for step in 0..n {
+        at = (at+by+n)%n
+        if r.options[at].reason == null { return at }
+    }
+    return -1
+}
+
+fn setting_drag_event(r: *SettingRow, f: *const SettingRowFrame, s: *InputState, nodes: []const InputNode,
+                      e: InputEvent, x: i64, y: i64) -> SettingRowEvent {
+    if !same_key(s.capture, r.key) || input_target(s, nodes, r.key) < 0 { return setting_settle(r) }
+    if e.kind == InputKind.Blur {
+        dispatch_input(s, nodes, e)
+        return setting_settle(r)
+    }
+    if e.kind == InputKind.KeyDown && e.sym == 0xff1b {
+        cancel_input(s)
+        return setting_row_write(r, r.drag.origin, SettingChange.Final)
+    }
+    if e.kind != InputKind.Move && e.kind != InputKind.Up { return SettingRowEvent { handled: true } }
+    return setting_slide(r, f, s, nodes, e.kind, x, y)
+}
+fn setting_slide(r: *SettingRow, f: *const SettingRowFrame, s: *InputState, nodes: []const InputNode,
+                 kind: i64, x: i64, y: i64) -> SettingRowEvent {
+    // Two events can arrive before the next layout. The row has the newest value.
+    var now = f.slider
+    now.spec.value = r.current
+    now.thumb_x = slider_thumb_pos(now.spec, now.track, now.view.rtl)
+    var drag = r.drag
+    let q = slider_drag(&now, &drag, s, nodes, kind, x, y, true)
+    // Up clears the caller's drag only after the final value went through.
+    if kind == InputKind.Down { r.drag = drag }
+    if q.action == SliderAction.Changed { return setting_row_write(r, q.value, SettingChange.Live) }
+    if q.action == SliderAction.Commit { return setting_row_write(r, q.value, SettingChange.Final) }
+    return SettingRowEvent { handled: q.handled }
+}
+
+// Send every event of the page here once, with the pointer in device pixels.
+// Buttons other than the first do not belong here. For controls outside the rows
+// set event.target and read event.input from the answer. After it lay out again
+// and publish new nodes.
+fn dispatch_setting_rows(rows: []SettingRow, frames: []const SettingRowFrame, s: *InputState,
+                         nodes: []const InputNode, event: InputEvent, x: i64, y: i64, mods: u32) -> SettingRowEvent {
+    if frames.len < rows.len { return SettingRowEvent {} }
+    for i, &r in rows {
+        if r.drag.active { return setting_drag_event(r, &frames[i], s, nodes, event, x, y) }
+    }
+    var e = event
+    let down = e.kind == InputKind.Down
+    if down || e.kind == InputKind.Move || e.kind == InputKind.Up {
+        let hit = setting_rows_hit(rows, frames, x, y)
+        if hit.index >= 0 {
+            let r = &rows[hit.index]
+            e.target = hit.key
+            if hit.label && r.kind != SettingRowKind.Switch {
+                e.target = ControlKey {}
+                if down && !valid_key(s.capture) {
+                    cue_pointer()
+                    s.hover = ControlKey {}
+                    focus_input(s, nodes, hit.key)
+                    return SettingRowEvent { handled: true }
+                }
+            } else if down && r.kind == SettingRowKind.Slider && hit.key.part == SETTING_CONTROL {
+                reconcile_input(s, nodes)
+                return setting_slide(r, &frames[hit.index], s, nodes, e.kind, x, y)
+            }
+        }
+    }
+    if e.kind == InputKind.KeyDown && !valid_key(s.capture) && input_target(s, nodes, s.focus) >= 0 {
+        let i = setting_find(rows, s.focus)
+        if i >= 0 && s.focus.part != SETTING_UNDO {
+            let r = &rows[i]
+            if r.kind == SettingRowKind.Dropdown { e = combo_shortcut(&frames[i].combo, s, nodes, e, mods, false) }
+            if r.kind == SettingRowKind.Slider && mods == 0 {
+                var now = frames[i].slider
+                now.spec.value = r.current
+                let q = slider_key(&now, s, nodes, e.sym)
+                if q.handled { return setting_row_write(r, q.value, SettingChange.Final) }
+            }
+            if s.focus.part >= SETTING_OPTION && mods == 0 {
+                let to = setting_arrow(r, s.focus.part-SETTING_OPTION, e.sym, frames[i].view.rtl)
+                if to >= 0 {
+                    cue_key(e.sym)
+                    focus_input(s, nodes, setting_part_key(r.key, SETTING_OPTION+to))
+                    return setting_row_write(r, to, SettingChange.Final)
+                }
+            }
+        }
+    }
+    return setting_reduce(rows, s, nodes, dispatch_input(s, nodes, e))
+}
+
+// The dropdown's list answered. Result comes from dispatch_combo.
+fn setting_row_choose(r: *SettingRow, key: ControlKey, revision: i64) -> SettingRowEvent {
+    let part = key.part-SETTING_OPTION
+    if r.kind != SettingRowKind.Dropdown || revision != r.revision || !setting_same_row(r.key, key) ||
+        part < 0 || part >= r.options.len { return SettingRowEvent {} }
+    return setting_row_write(r, part, SettingChange.Final)
+}
+
+// An assistive program sets a slider. Values between two steps are allowed.
+fn setting_row_set(r: *SettingRow, s: *const InputState, nodes: []const InputNode, key: ControlKey,
+                   revision: i64, value: i64) -> SettingRowEvent {
+    if r.kind != SettingRowKind.Slider || !same_key(key, r.key) || revision != r.revision || r.drag.active ||
+        input_target(s, nodes, key) < 0 || value < r.low || value > r.high { return SettingRowEvent {} }
+    return setting_row_write(r, value, SettingChange.Final)
+}
+
+// ---- Meaning ----
+
+enum SettingRole { None, Action, Switch, Dropdown, Slider, Group, Option, Undo }
+struct SettingRowInfo {
+    role: SettingRole, key: ControlKey, parent: ControlKey, name: *const u8, value: *const u8,
+    note: *const u8, reason: *const u8, state: InputSemantics, bounds: Box,
+    low: i64, high: i64, step: i64, current: i64, unit: *const u8, revision: i64,
+}
+// Entry 0 is the control or the group of options, then the options, then undo.
+fn setting_info_count(r: *const SettingRow) -> i64 {
+    var n = 1
+    if setting_has_options(r.kind) { n += r.options.len }
+    if setting_undo_shown(r) { n += 1 }
+    return n
+}
+fn describe_setting_row(r: *const SettingRow, f: *const SettingRowFrame, s: *const InputState,
+                        nodes: []const InputNode, i: i64) -> SettingRowInfo {
+    let count = setting_info_count(r)
+    if i < 0 || i >= count { return SettingRowInfo {} }
+    var a = SettingRowInfo { key: r.key, name: r.name, note: r.note, reason: r.reason, bounds: f.control.device,
+        revision: r.revision }
+    if i > 0 && i == count-1 && setting_undo_shown(r) {
+        a.role = SettingRole.Undo
+        a.key = setting_part_key(r.key, SETTING_UNDO)
+        a.name = setting_undo_text(r)
+        a.note = r.name
+        a.bounds = f.undo.device
+        a.state = describe_input(s, nodes, a.key)
+        return a
+    }
+    if i > 0 {
+        let o = &r.options[i-1]
+        a.role = SettingRole.Option
+        a.key = setting_part_key(r.key, SETTING_OPTION+i-1)
+        a.parent = r.key
+        a.name = o.name
+        a.note = null
+        if o.reason != null { a.reason = o.reason }
+        a.bounds = f.parts[i-1].box.device
+        a.state = describe_input(s, nodes, a.key)
+        return a
+    }
+    if r.kind != SettingRowKind.Action { a.value = setting_row_value(r) }
+    match r.kind {
+        SettingRowKind.Action => { a.role = SettingRole.Action }
+        SettingRowKind.Switch => { a.role = SettingRole.Switch }
+        SettingRowKind.Dropdown => { a.role = SettingRole.Dropdown }
+        SettingRowKind.Slider => {
+            a.role = SettingRole.Slider
+            a.low = r.low; a.high = r.high; a.step = r.step; a.current = r.current; a.unit = r.unit
+        }
+        _ => {
+            a.role = SettingRole.Group
+            a.state = InputSemantics { visible: f.control.device.w > 0, enabled: r.reason == null }
+            return a
+        }
+    }
+    a.state = describe_input(s, nodes, a.key)
+    return a
+}
