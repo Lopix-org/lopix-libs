@@ -1,0 +1,138 @@
+// A program that is held up past its reply deadlines must still use a reply
+// that waits in its socket. Four clients wait at different steps, the program
+// sleeps once for longer than any of their deadlines, then goes on. The peer
+// is this same program in another process, so it answers in the meantime.
+import lopix.service.client as svc
+import lopix.service.bus
+import std.process
+import std.env
+import std.os
+import std.io
+
+extern "libsystemd.so.0" fn sd_bus_request_name(bus: *void, name: *const u8, flags: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_wait(bus: *void, us: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_is_ready(bus: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_is_method_call(m: *void, interface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_method_return(m: *void, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
+struct PollFd { fd: i32, events: i16, returned: i16 }
+extern "libc.so.6" fn poll(fds: *PollFd, n: u64, ms: i32) -> i32
+
+const NAME = "org.lopix.Held"
+enum Step { Opening, Watch, Lookup, Request, Silent }
+var clients: [5]svc.Client
+
+fn peer() -> i64 {
+    var bus: *void
+    if sd_bus_open_user(&bus) < 0 { return 1 }
+    defer sd_bus_close_unref(bus)
+    if sd_bus_request_name(bus, NAME, 2) <= 0 { return 2 }
+    loop {
+        var m: *void
+        let rc = sd_bus_process(bus, &m)
+        if rc < 0 { return 3 }
+        if rc == 0 { if sd_bus_wait(bus, 1000000) < 0 { return 4 }; continue }
+        if m == null { continue }
+        defer sd_bus_message_unref(m)
+        if sd_bus_message_is_method_call(m, NAME, "Read") <= 0 { continue }
+        var reply: *void
+        let value = 7u32
+        if sd_bus_message_new_method_return(m, &reply) < 0 { return 5 }
+        defer sd_bus_message_unref(reply)
+        if sd_bus_message_append_basic(reply, 'u', &value) < 0 || sd_bus_send(null, reply, null) < 0 { return 6 }
+    }
+    return 0
+}
+
+fn waits(c: *svc.Client) -> bool {
+    var fd = PollFd { fd: sd_bus_get_fd(c.bus), events: 1 }
+    return poll(&fd, 1, 2000) == 1 && (fd.returned & 1) != 0
+}
+
+// One dispatch at a time, sleeping only when there is nothing left to do.
+fn step(c: *svc.Client) -> bool {
+    let rc = svc.dispatch(c)
+    if rc != 0 { return rc > 0 }
+    var watch: svc.Interest
+    if !svc.interest(c, &watch) { return false }
+    var fd = PollFd { fd: watch.fd, events: watch.events }
+    return poll(&fd, 1, 2000) == 1
+}
+
+fn at(c: *const svc.Client, wanted: i64) -> bool {
+    if wanted == Step.Opening { return sd_bus_get_events(c.bus) == 1 && sd_bus_is_ready(c.bus) == 0 }
+    if wanted == Step.Watch { return sd_bus_is_ready(c.bus) > 0 && c.lookup == null }
+    if wanted == Step.Lookup { return c.lookup != null }
+    return c.state == svc.State.Ready
+}
+
+fn ask(c: *svc.Client, member: *const u8) -> bool {
+    let method = svc.Method { path: "/Held", interface: NAME, member: member, signature: "u" }
+    return svc.request(c, method, 200) == svc.Error.None
+}
+
+fn finish(c: *svc.Client) {
+    let limit = os_clock_ns()+5000000000
+    while os_clock_ns() < limit && (c.state == svc.State.Discovering || c.state == svc.State.Pending) {
+        if !step(c) { return }
+    }
+}
+
+fn check() -> i64 {
+    let names = ["opening", "watch", "lookup", "request", "silent"]
+    // Settle the later steps first. Nothing but the held reply may be late.
+    for i in 0..5 {
+        let c = &clients[4-i]
+        let phase = 4-i
+        if svc.open(c, NAME, false) != svc.Error.None { return 10 }
+        while !at(c, phase) { if c.state == svc.State.Failed || !step(c) { return 11 } }
+        if phase == Step.Request && !ask(c, "Read") { return 12 }
+        if phase == Step.Silent && !ask(c, "Ignore") { return 13 }
+        // Let the library write the call, but never read past its answer.
+        if phase == Step.Request || phase == Step.Silent { svc.dispatch(c) }
+        if phase != Step.Silent && !waits(c) { return 14 }
+    }
+    os_sleep_ms(3200)
+    var result = 0
+    for i in 0..5 {
+        let c = &clients[i]
+        finish(c)
+        io_print("held at "); io_print(names[i]); io_print(": state "); io_print_i64(c.state)
+        io_print(" error "); io_print_i64(c.error); io_println("")
+        var good = c.state == svc.State.Ready && c.error == svc.Error.None
+        if i == Step.Request {
+            var value: u32
+            good = c.state == svc.State.Complete && c.error == svc.Error.None && c.reply != null &&
+                sd_bus_message_read_basic(c.reply, 'u', &value) > 0 && value == 7
+        }
+        // Without an answer the deadline still counts, and the next call works.
+        if i == Step.Silent {
+            good = c.state == svc.State.Complete && c.error == svc.Error.Timeout && c.reply == null &&
+                svc.available(c) && ask(c, "Read")
+            finish(c)
+            good = good && c.state == svc.State.Complete && c.error == svc.Error.None
+        }
+        if !good { result = 20+i }
+        svc.close(c)
+    }
+    return result
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !env_has("DBUS_SESSION_BUS_ADDRESS") { return 1 }
+    if env_has("HELD_PEER") { return peer() }
+    let command = ["/suite/tests/service/held"]
+    let vars = [ProcEnvPair { key: "HELD_PEER", val: "1" }]
+    let options = ProcOpts { env_overrides: vars[..] }
+    let p = proc_spawn(command[..], &options)
+    if p == null { return 2 }
+    defer { proc_kill(p); proc_wait(p, null) }
+    // Wait for the peer with a client that is allowed to see it appear.
+    var probe: svc.Client
+    if svc.open(&probe, NAME, false) != svc.Error.None { return 3 }
+    while probe.state != svc.State.Ready { if !step(&probe) { svc.close(&probe); return 4 } }
+    svc.close(&probe)
+    let result = check()
+    io_print("held service client result "); io_print_i64(result); io_println("")
+    return result
+}

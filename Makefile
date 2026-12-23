@@ -53,3 +53,7 @@ service: $(addprefix $(BUILD)/,$(SERVICE_PROGRAMS)) $(BUILD)/tests/private $(BUI
 	$(ISOLATE) --chdir /tmp/home --setenv PATH /usr/bin --ro-bind "$(abspath $(SERVER))" /server \
 		--ro-bind "$(abspath $(BUILD))/tests/service/run" /suite/tests/contracts/live \
 		/usr/bin/dbus-run-session -- /suite/tests/private
+
+.PHONY: service-held
+service-held: $(BUILD)/tests/service/held
+	$(ISOLATE) --chdir /tmp/home --setenv PATH /usr/bin /usr/bin/timeout 30 /usr/bin/dbus-run-session -- /suite/tests/service/held
