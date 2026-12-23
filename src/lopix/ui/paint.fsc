@@ -1,71 +1,137 @@
+import std.math
 import lopix.theme.index
+import lopix.theme.roles
 import lopix.draw.canvas
 import lopix.draw.text
+import lopix.draw.paths as paths
 import lopix.ui.control
+import lopix.ui.layout
 
-fn control_radius(t: *const Theme, offset: i64) -> i64 {
-    if t.override_radius { return t.radius }
-    return t.radius-offset
-}
+extern "libm.so.6" fn erfc(x: f64) -> f64
+
+fn theme_percent(t: *const Theme) -> i64 { return (t.scale*100.0+0.5) as i64 }
 
 // Preserve label padding and a line of text inside nested state cues.
 fn control_fill(c: *const Canvas, t: *const Theme, b: Box, radius: i64, padding: i64, bg: u32) {
-    if !t.override_border {
-        fill(c, b, radius, bg)
+    var width: i64
+    if t.override_border {
+        width = t.border
+        if width >= padding { width = padding-1 }
+        if width*2 > b.h-t.text_size { width = (b.h-t.text_size)/2 }
+        if width*2 >= b.w { width = (b.w-1)/2 }
+    }
+    edge_fill(c, b, theme_percent(t), radius, width, t.frame, bg)
+}
+
+// Leave this much room around a control so that its outline is not cut.
+fn focus_space(t: *const Theme) -> i64 { return t.ring+1 }
+
+// The outline runs one unit outside the box. The gap shows the surface behind.
+fn focus_outline(c: *const Canvas, t: *const Theme, box: Box, radius: i64, surface: u32) {
+    let p = theme_percent(t)
+    let gap = max_i64(1, snap_edge(1, p))
+    let w = max_i64(1, snap_edge(t.ring, p))
+    let b = inset(snapped(box, p), -gap)
+    if b.w <= 0 || b.h <= 0 { return }
+    let half = w as f64 / 2.0
+    var r = snap_edge(radius, p) as f64
+    if r > 0.0 { r += gap as f64 + half }
+    cairo_save(c.cr)
+    cairo_scale(c.cr, 100.0 / p as f64, 100.0 / p as f64)
+    color(c, indicator_ink(surface, t.key))
+    round_path(c, b.x as f64-half, b.y as f64-half, b.w as f64+w as f64, b.h as f64+w as f64, r)
+    paths.cairo_close_path(c.cr)
+    cairo_set_line_width(c.cr, w as f64)
+    cairo_stroke(c.cr)
+    cairo_restore(c.cr)
+}
+
+// The concept's panel shadow: a wide layer 12 down and 36 across, and a contact
+// layer 2 down and 8 across. A popup window needs this margin on every side.
+const POPUP_MARGIN = 48
+
+fn shadow_layer(c: *const Canvas, t: *const Theme, b: Box, radius: i64, drop: i64, blur: i64, alpha: u32) {
+    var before = 0.0
+    var d = blur
+    let step = max_i64(1, blur/18)
+    while d >= -drop {
+        let depth = alpha as f64 / 255.0 * erfc(d as f64*1.4142135623730951 / blur as f64) / 2.0
+        let part = 1.0-(1.0-depth)/(1.0-before)
+        before = depth
+        cairo_set_source_rgba(c.cr, ((t.shadow >> 16) & 255) as f64 / 255.0,
+            ((t.shadow >> 8) & 255) as f64 / 255.0, (t.shadow & 255) as f64 / 255.0, part)
+        let grown = inset(Box { x: b.x, y: b.y+drop, w: b.w, h: b.h }, -d)
+        box_path(c, grown, max_i64(0, radius+d))
+        cairo_fill(c.cr)
+        d -= step
+    }
+}
+
+// Without a compositor a window is opaque. Then the edge is square and plain.
+fn popup_surface(c: *const Canvas, t: *const Theme, b: Box, composited: bool) {
+    let p = theme_percent(t)
+    let width = max_i64(1, t.border)
+    if !composited {
+        edge_fill(c, b, p, 0, width, wash(t, t.face, Wash.Frame), t.face)
         return
     }
-    var width = t.border
-    if width >= padding { width = padding-1 }
-    if width*2 > b.h-t.text_size { width = (b.h-t.text_size)/2 }
-    if width*2 >= b.w { width = (b.w-1)/2 }
-    if width <= 0 { fill(c, b, radius, bg); return }
-    fill(c, b, radius, t.frame)
-    fill(c, inset(b, width), radius-width, bg)
+    if t.shadow_alpha > 0 { shadow_layer(c, t, b, t.popup_radius, 12, 36, t.shadow_alpha) }
+    if t.contact_alpha > 0 { shadow_layer(c, t, b, t.popup_radius, 2, 8, t.contact_alpha) }
+    edge_fill(c, b, p, t.popup_radius, width, wash(t, t.face, Wash.Frame), t.face)
 }
 
 fn button(c: *const Canvas, t: *const Theme, item: *const Control) {
     let b = item.bounds
     if b.w <= 0 || b.h <= 0 { return }
-    clip(c, b)
-    defer restore(c)
     let s = semantics(item)
     let task = s.role == Role.Task
-    var box = b
-    var bg = t.control
-    var fg = t.ink
-    if task {
-        fill(c, b, 0, t.panel)
-        box = Box { x: b.x+3, y: b.y+5, w: b.w-6, h: b.h-10 }
-        bg = t.panel
-        if s.selected { bg = t.hover }
-    } else if s.selected { bg = t.action; fg = t.on_action }
-    if !s.enabled { bg = t.base; fg = t.sub }
-    else if !task && s.selected {
-        // Keep the action pair intact. Indicate interaction at the edge.
-        if item.hovered || s.pressed {
-            var edge = 1
-            if s.pressed { edge = 2 }
-            fill(c, box, t.radius, t.on_action)
-            box = inset(box, edge)
-        }
+    var shape = b
+    if task { shape = Box { x: b.x+3, y: b.y+5, w: b.w-6, h: b.h-10 } }
+    paint_button(c, t, item, s, shape)
+    if s.ring {
+        var surface = t.base
+        if task { surface = t.panel }
+        focus_outline(c, t, shape, t.radius, surface)
     }
-    else if s.pressed { bg = t.selection; fg = t.ink }
-    else if item.hovered { bg = t.hover; fg = t.ink }
-    if s.focused {
-        fill(c, box, t.radius, t.focus)
-        box = inset(box, t.ring)
-        fill(c, box, t.radius-1, t.face)
-        box = inset(box, 1)
-    }
-    var radius = control_radius(t, 2)
-    if t.override_radius && s.focused { radius -= t.ring+1 }
-    control_fill(c, t, box, radius, b.x+10-box.x, bg)
-    label(c, Box { x: b.x+10, y: b.y, w: b.w-20, h: b.h }, s.name, t.font, t.text_size, 500, fg)
+    // The outline reaches the marker, so the marker goes on top.
     if task {
+        clip(c, b)
+        defer restore(c)
         var w = 11; var h = 2; var marker = t.sub
         if s.selected && s.enabled { w = b.w*52/100; h = 3; marker = t.action }
         fill(c, Box { x: b.x+(b.w-w)/2, y: b.y+b.h-h-2, w: w, h: h }, 1, marker)
     }
+}
+
+fn paint_button(c: *const Canvas, t: *const Theme, item: *const Control, s: Semantics, shape: Box) {
+    let b = item.bounds
+    clip(c, b)
+    defer restore(c)
+    let task = s.role == Role.Task
+    var box = shape
+    var bg = t.control
+    var fg = t.ink
+    if task {
+        fill(c, b, 0, t.panel)
+        bg = t.panel
+        if s.selected && s.enabled { bg = wash(t, bg, Wash.Press) }
+    } else if s.selected { bg = t.action; fg = t.on_action }
+    if !s.enabled {
+        if !task { bg = disabled_fill(t, t.base) }
+        fg = t.disabled_ink
+    } else if !task && s.selected {
+        // Keep the action pair intact. Indicate interaction at the edge.
+        if item.hovered || s.pressed {
+            var edge = 1
+            if s.pressed { edge = 2 }
+            edge_fill(c, box, theme_percent(t), t.radius, 0, t.on_action, t.on_action)
+            box = inset(box, edge)
+        }
+    } else {
+        bg = state_fill(t, bg, item.hovered && !s.selected, s.pressed)
+    }
+    control_fill(c, t, box, t.radius, b.x+10-box.x, bg)
+    label(c, Box { x: b.x+10, y: b.y, w: b.w-20, h: b.h }, s.name, t.font, t.text_size, 500, fg)
 }
 
 // Selected denotes the active window. Reserve the right edge for WM controls.

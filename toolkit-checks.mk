@@ -10,6 +10,7 @@ toolkit-core:
 	$(MAKE) -j1 -f typography.mk typography
 	$(MAKE) -j1 -f icons.mk icons
 	$(MAKE) -j1 -f roles.mk roles
+	$(MAKE) -j1 -f theme.mk theme-sheet
 	$(MAKE) -j1 -f ui-state.mk ui-state
 	$(MAKE) -j1 -f edit.mk edit
 	$(MAKE) -j1 -f ui-layout.mk ui-layout

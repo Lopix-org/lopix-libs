@@ -1,0 +1,222 @@
+// Every state of the shared theme, in both themes at each scale. The checks
+// read the drawn pixels, so a missing or blurred one unit line fails here.
+import std.testing
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.collection
+import lopix.ui.combo
+import lopix.ui.control
+import lopix.ui.cue
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.setting_paint
+import lopix.ui.state
+import lopix.ui.switch
+import lopix.ui.title
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+
+const WIDTH = 1040
+const HEIGHT = 724
+const CELL = 124
+const LEFT = 128
+
+struct State { name: *const u8, hover: bool, down: bool, active: bool, focus: bool, off: bool }
+fn states() -> [8]State {
+    return [State { name: "Rest" }, State { name: "Hover", hover: true },
+        State { name: "Pressed", hover: true, down: true }, State { name: "Active", active: true },
+        State { name: "Active, hover", active: true, hover: true }, State { name: "Keyboard focus", focus: true },
+        State { name: "Focus, after pointer", focus: true }, State { name: "Disabled", off: true }]
+}
+fn cell(col: i64, y: i64, h: i64) -> Box { return Box { x: LEFT+col*(CELL-12), y: y, w: CELL-22, h: h } }
+
+fn item_of(s: State, role: i64, name: *const u8, b: Box) -> Control {
+    return Control { role: role, name: name, bounds: b, hovered: s.hover, armed: s.down,
+        selected: s.active, focused: s.focus, disabled: s.off }
+}
+fn key(n: i64) -> ControlKey { return ControlKey { surface: 1, page: 1, object: n, generation: 1, name: n } }
+fn input(s: State) -> InputState {
+    var i = InputState { scope: 1 }
+    if s.hover { i.hover = key(1) }
+    if s.down { i.capture = key(1) }
+    if s.focus { i.focus = key(1) }
+    return i
+}
+
+fn small(c: *const Canvas, t: *const Theme, b: Box, name: *const u8) {
+    label(c, b, name, t.font, 12, 400, t.sub)
+}
+
+const BUTTONS = 150
+const TASKS = 198
+const ROWS = 260
+const CLOSES = 308
+const SWITCHES = 360
+const COMBOS = 410
+const POPUPS = 490
+
+fn sheet(c: *const Canvas, t: *const Theme, name: *const u8) -> bool {
+    clear(c, t.base)
+    label(c, Box { x: 20, y: 8, w: 600, h: 34 }, name, t.font, 18, 650, t.ink)
+    let names = ["ink","sub","base","face","deep","control","line","frame","hover","press","key","action","on action","tint","error","ok","danger"]
+    let colors = [t.ink,t.sub,t.base,t.face,t.deep,t.control,t.line,t.frame,t.hover,t.press,t.key,t.action,t.on_action,t.tint,t.error,t.ok,t.danger]
+    for i in 0..17 {
+        let b = Box { x: 20+i*59, y: 48, w: 50, h: 30 }
+        edge_fill(c, b, theme_percent(t), t.radius, 1, t.field_edge, colors[i])
+        small(c, t, Box { x: b.x, y: 80, w: 58, h: 18 }, names[i])
+    }
+    let labels = ["Button","Taskbar button","Settings row","Window close","Switch","Dropdown"]
+    let tops = [BUTTONS,TASKS,ROWS,CLOSES,SWITCHES,COMBOS]
+    for i in 0..6 { label(c, Box { x: 20, y: tops[i], w: LEFT-24, h: 34 }, labels[i], t.font, 14, 500, t.ink) }
+    let all = states()
+    fill(c, Box { x: LEFT-6, y: TASKS, w: 8*(CELL-12), h: 48 }, 0, t.panel)
+    let view = Viewport { clip: Box { w: WIDTH, h: HEIGHT }, percent: theme_percent(t) }
+    for i in 0..8 {
+        let s = all[i]
+        if s.focus && i == 6 { cue_pointer() } else { cue_key(0xff09) }
+        small(c, t, cell(i, 118, 24), s.name)
+        var role = Role.Button
+        if s.active { role = Role.Toggle }
+        let plain = item_of(s, role, "Apply", cell(i, BUTTONS, 34))
+        button(c, t, &plain)
+        let task = item_of(s, Role.Task, "Files", cell(i, TASKS, 48))
+        button(c, t, &task)
+        let row = cell(i, ROWS, 34)
+        let ink = setting_surface(c, t, row, !s.off, s.active, s.focus && focus_shown(), s.hover, s.down)
+        label(c, Box { x: row.x+12, y: row.y, w: row.w-24, h: row.h }, "Graphite", t.font, t.text_size, 500, ink)
+        let title = Control { role: Role.Title, selected: true, name: "", bounds: cell(i, CLOSES, 38) }
+        var bar = title_layout(t, title, false)
+        let close = &bar.buttons[Caption.Close]
+        close.hovered = s.hover; close.armed = s.down; close.focused = s.focus; close.disabled = s.off
+        title_bar(c, t, &bar)
+        var reason: *const u8
+        if s.off { reason = "Unavailable" }
+        let state = input(s)
+        var toggle: SwitchFrame
+        if !arrange_switch(c, t, view, cell(i, SWITCHES, 34),
+            SwitchSpec { key: key(1), name: "Dark", on_text: "", off_text: "", checked: s.active, reason: reason }, &toggle) { return false }
+        let toggles = [switch_nodes(&toggle, 1)]
+        paint_switch(c, t, &toggle, &state, toggles[..])
+        var combo: ComboField
+        let items = [CollectionItem { key: key(2), name: "Silver", checked: true }]
+        let model = ComboModel { key: key(1), revision: 1, name: "Theme", reason: reason, items: items[..] }
+        if !measure_combo(c, t, view, false, 1, model, &combo) ||
+            !arrange_combo(&combo, view, cell(i, COMBOS, 34)) { return false }
+        let combos = [combo.node]
+        paint_combo(c, t, &combo, &state, combos[..], s.active)
+    }
+    popups(c, t)
+    return flush(c)
+}
+
+fn popup_box(i: i64) -> Box { return Box { x: 84+i*330, y: POPUPS+34, w: 220, h: 150 } }
+fn popups(c: *const Canvas, t: *const Theme) {
+    let m = native_metrics(t, 18, false)
+    let names = ["Popup, composited","Popup, no compositor","One unit lines"]
+    for i in 0..2 {
+        let b = popup_box(i)
+        popup_surface(c, t, b, i == 0)
+        small(c, t, Box { x: b.x, y: POPUPS, w: 300, h: 20 }, names[i])
+        let rows = ["Open","Rename","Settings","Delete"]
+        for j in 0..4 {
+            let r = Box { x: b.x+5, y: b.y+6+j*(m.list_pitch+3), w: b.w-10, h: m.list_pitch }
+            var bg = t.face
+            var fg = t.ink
+            if j == 0 { bg = state_fill(t, t.face, true, false) }
+            if j == 1 { bg = state_fill(t, t.face, true, true) }
+            if j == 2 { bg = wash(t, t.face, Wash.Tint); fg = t.on_tint }
+            if j == 3 { bg = t.danger; fg = t.on_danger }
+            edge_fill(c, r, theme_percent(t), t.radius, 0, bg, bg)
+            label(c, Box { x: r.x+12, y: r.y, w: r.w-24, h: r.h }, rows[j], t.font, t.text_size, 500, fg)
+        }
+    }
+    small(c, t, Box { x: 744, y: POPUPS, w: 200, h: 20 }, names[2])
+    for i in 0..12 { edge_fill(c, line_box(i), theme_percent(t), t.radius, 1, t.field_edge, t.deep) }
+}
+fn line_box(i: i64) -> Box { return Box { x: 744+i%4*61, y: POPUPS+34+i/4*51, w: 49+i%3, h: 39+i%2 } }
+
+fn pixel(c: *const Canvas, x: i64, y: i64) -> u32 {
+    let stride = cairo_image_surface_get_stride(c.surface) as i64 / 4
+    return cairo_image_surface_get_data(c.surface)[stride*y+x] & 0xffffff
+}
+
+fn inspect(c: *const Canvas, t: *const Theme) {
+    let p = theme_percent(t)
+    // A fill under the pointer is gray. Only the active one carries the accent.
+    let rest = fill_at(c, t, 0); let hover = fill_at(c, t, 1); let press = fill_at(c, t, 2)
+    test_expect(rest == t.control && hover == state_fill(t, t.control, true, false) &&
+        press == state_fill(t, t.control, false, true) && rest != hover && hover != press, "rest, hover and pressed differ")
+    test_expect(fill_at(c, t, 3) == t.action && fill_at(c, t, 4) == t.action, "active keeps the action color")
+    test_expect(fill_at(c, t, 7) == disabled_fill(t, t.base), "disabled fill")
+    test_expect(contrast(rest, t.ink) >= 4.5 && contrast(hover, t.ink) >= 4.5 && contrast(press, t.ink) >= 4.5 &&
+        contrast(disabled_fill(t, t.base), t.disabled_ink) >= 4.5, "button text contrast")
+    let gap = max_unit(snap_edge(1, p))
+    let ring = max_unit(snap_edge(t.ring, p))
+    for i in 0..8 {
+        let b = snapped(cell(i, BUTTONS, 34), p)
+        let mid = b.x+b.w/2
+        for d in 0..(gap+ring+1) {
+            var expected = t.base
+            if i == 5 && d >= gap && d < gap+ring { expected = t.key }
+            test_expect(pixel(c, mid, b.y-1-d) == expected && pixel(c, mid, b.y+b.h+d) == expected &&
+                pixel(c, b.x-1-d, b.y+b.h/2) == expected && pixel(c, b.x+b.w+d, b.y+b.h/2) == expected,
+                "focus outline: 2 wide, 1 outside, keyboard only")
+        }
+    }
+    let unit = max_unit(snap_edge(1, p))
+    for i in 0..12 {
+        let b = snapped(line_box(i), p)
+        for d in 0..unit {
+            test_expect(pixel(c, b.x+d, b.y+b.h/2) == t.field_edge && pixel(c, b.x+b.w-1-d, b.y+b.h/2) == t.field_edge &&
+                pixel(c, b.x+b.w/2, b.y+d) == t.field_edge && pixel(c, b.x+b.w/2, b.y+b.h-1-d) == t.field_edge, "sharp line")
+        }
+        test_expect(pixel(c, b.x-1, b.y+b.h/2) == t.base && pixel(c, b.x+unit, b.y+b.h/2) == t.deep &&
+            pixel(c, b.x+b.w/2, b.y-1) == t.base && pixel(c, b.x+b.w/2, b.y+unit) == t.deep, "no blur beside a line")
+    }
+    test_expect(contrast(t.field_edge, t.base) >= 3.0 && contrast(t.field_edge, t.deep) >= 3.0, "control edge contrast")
+    for i in 0..2 {
+        let b = snapped(popup_box(i), p)
+        let edge = wash(t, t.face, Wash.Frame)
+        test_expect(pixel(c, b.x+b.w/2, b.y) == edge && pixel(c, b.x+b.w/2, b.y+b.h-1) == edge &&
+            pixel(c, b.x, b.y+b.h/2) == edge && pixel(c, b.x+b.w/2, b.y+unit) == t.face, "popup frame")
+        let corner = pixel(c, b.x, b.y)
+        let below = pixel(c, b.x+b.w/2, b.y+b.h+2)
+        if i == 1 { test_expect(corner == edge && below == t.base, "plain edge without a compositor") }
+        else { test_expect(corner != edge, "rounded popup corner") }
+        if i == 0 { test_expect((below != t.base) == (t.shadow_alpha > 0), "shadow, and none in high contrast") }
+    }
+    let far = popup_box(0)
+    test_expect(pixel(c, snap_edge(far.x-POPUP_MARGIN, p), snap_edge(far.y+60, p)) == t.base, "shadow ends inside its margin")
+}
+fn max_unit(n: i64) -> i64 { if n < 1 { return 1 }; return n }
+fn fill_at(c: *const Canvas, t: *const Theme, i: i64) -> u32 {
+    let b = snapped(cell(i, BUTTONS, 34), theme_percent(t))
+    return pixel(c, b.x+b.w-snap_edge(8, theme_percent(t)), b.y+b.h/2)
+}
+
+fn main() -> i64 {
+    let names = ["Graphite","Silver","Graphite, high contrast","Silver, high contrast"]
+    let files = ["graphite-100.png","silver-100.png","contrast-graphite-100.png","contrast-silver-100.png",
+        "graphite-125.png","silver-125.png","contrast-graphite-125.png","contrast-silver-125.png",
+        "graphite-150.png","silver-150.png","contrast-graphite-150.png","contrast-silver-150.png",
+        "graphite-200.png","silver-200.png","contrast-graphite-200.png","contrast-silver-200.png"]
+    let scales = [100,125,150,200]
+    for k in 0..4 {
+        for mode in 0..4 {
+            var t: Theme
+            let percent = scales[k]
+            if !resolve(Appearance { scale: percent, light: mode%2 == 1, high_contrast: mode >= 2 }, &t) { return 1 }
+            var c: Canvas
+            if !image((WIDTH*percent/100) as i32, (HEIGHT*percent/100) as i32, t.scale, &c) { return 2 }
+            defer finish(&c)
+            if !sheet(&c, &t, names[mode]) { return 3 }
+            inspect(&c, &t)
+            if cairo_surface_write_to_png(c.surface, files[k*4+mode]) != 0 { return 4 }
+        }
+    }
+    return test_finish()
+}
