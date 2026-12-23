@@ -8,6 +8,7 @@ import lopix.theme.metrics
 import lopix.theme.roles
 import lopix.ui.control as controls
 import lopix.ui.layout
+import lopix.ui.paint
 import lopix.ui.state
 
 const TOAST_ACTION_PART = 1
@@ -263,4 +264,154 @@ fn paint_toast(c: *const Canvas, t: *const Theme, f: *const ToastFrame,
                                        m.toolbar_icon, p)
         icons.paint_icon(c, icons.Icon.Close, dslot, readable_ink(dbg, t.sub), f.view.rtl)
     }
+}
+
+// The message with Undo. One line at the bottom of a monitor, with at most one
+// button. Nothing here reads a clock or a window. lopix.platform.message does.
+const MESSAGE_MS = 6000
+// The least time left once the pointer and the keyboard have both gone.
+const MESSAGE_REST_MS = 2000
+
+struct MessageSpec { key: ControlKey, text: *const u8, undo: *const u8 }
+struct MessageFrame {
+    spec: MessageSpec, view: Viewport, metrics: MessageMetrics,
+    outer: Placement, text_box: Box, text_opts: TextOptions, baseline: i64, clipped: bool,
+    button: Placement, button_baseline: i64,
+}
+// Token names one showing. Zero never names one.
+struct MessageState { clock: ToastState, token: i64, pointed: bool, focused: bool, undo: bool }
+
+fn message_visible(s: *const MessageState) -> bool { return s.clock.visible }
+
+// Replaces whatever is shown, whose Undo is then gone for good. The pointer and
+// focus flags describe the old surface, so the owner reports them again.
+fn message_show(s: *MessageState, now_ms: i64, undo: bool) -> i64 {
+    if !toast_show(&s.clock, now_ms, MESSAGE_MS) { return 0 }
+    s.token += 1
+    s.pointed = false
+    s.focused = false
+    s.undo = undo
+    return s.token
+}
+
+// The time stands still while either is true.
+fn message_hold(s: *MessageState, now_ms: i64, pointed: bool, focused: bool) {
+    if !s.clock.visible { return }
+    let before = s.pointed || s.focused
+    let after = pointed || focused
+    s.pointed = pointed
+    s.focused = focused
+    if before == after { return }
+    toast_pause(&s.clock, now_ms, after)
+    if !after { s.clock.remaining_ms = max_i64(s.clock.remaining_ms, MESSAGE_REST_MS) }
+}
+
+fn message_dismiss(s: *MessageState) -> bool {
+    s.undo = false
+    s.pointed = false
+    s.focused = false
+    return toast_dismiss(&s.clock)
+}
+
+// True once, when the time is up. Handle queued input first.
+fn message_tick(s: *MessageState, now_ms: i64) -> bool {
+    if !toast_tick(&s.clock, now_ms, MESSAGE_MS) { return false }
+    message_dismiss(s)
+    return true
+}
+
+// When to call message_tick, or -1 while nothing is counting.
+fn message_due(s: *const MessageState) -> i64 {
+    if !s.clock.visible || s.clock.paused { return -1 }
+    return s.clock.last_tick_ms+s.clock.remaining_ms
+}
+
+// True once per message, and only for the one on screen. It also dismisses.
+fn message_undo(s: *MessageState, token: i64) -> bool {
+    if !s.clock.visible || !s.undo || token != s.token { return false }
+    message_dismiss(s)
+    return true
+}
+
+// Centered above the bottom of the work area, all in device pixels. The work
+// area leaves out the taskbar, so any taskbar edge and any monitor will do.
+fn place_message(work: Box, w: i64, h: i64, percent: i64, edge: i64) -> Box {
+    let x = layout_clamp(work.x+(work.w-w)/2, work.x, work.x+work.w-w)
+    return Box { x: x, y: max_i64(work.y, work.y+work.h-h-snap_edge(edge, percent)), w: w, h: h }
+}
+
+// Natural width up to area.w. Longer text ends in an ellipsis and the reader
+// still gets all of it. Area.h does not limit the height.
+fn arrange_message(c: *const Canvas, t: *const Theme, view: Viewport, area: Box,
+                   spec: MessageSpec, out: *MessageFrame) -> bool {
+    if !valid_view(view) || !layout_box(area) || !valid_key(spec.key) || spec.key.part != 0 ||
+        t.scale != view.percent as f64/100.0 || spec.text == null || spec.text[0] == 0 { return false }
+    let has_undo = spec.undo != null && spec.undo[0] != 0
+    let natural = measure_text(c, spec.text, text_style(t, TypeRole.Body), TextOptions { rtl: view.rtl })
+    var u: TextMeasure
+    if has_undo { u = measure_text(c, spec.undo, message_button_style(t), TextOptions { rtl: view.rtl }) }
+    let m = message_metrics(t, max_i64(natural.logical.h, u.logical.h))
+    let button_w = u.logical.w+2*m.button_pad
+    var tail = m.bare_tail
+    if has_undo { tail = m.gap+button_w+m.tail }
+    // Room for a few letters and the ellipsis.
+    let text_w = min_i64(natural.logical.w, area.w-m.lead-tail)
+    if natural.lines != 1 || text_w < min_i64(natural.logical.w, 2*t.text_size) { return false }
+    let b = Box { x: area.x, y: area.y, w: m.lead+text_w+tail, h: m.height }
+    var f = MessageFrame { spec: spec, view: view, metrics: m, outer: place_box(view, b),
+        text_opts: TextOptions { width: text_w, rtl: view.rtl }, clipped: text_w < natural.logical.w }
+    let asc = ascent_of(natural)
+    let desc = descent_of(natural)
+    f.baseline = b.y+(b.h+asc-desc)/2
+    f.text_box = leading_part(view, b, m.lead, f.baseline-asc, text_w, asc+desc).logical
+    if has_undo {
+        let y = b.y+(b.h-m.button)/2
+        f.button = leading_part(view, b, b.w-m.tail-button_w, y, button_w, m.button)
+        f.button_baseline = y+(m.button+ascent_of(u)-descent_of(u))/2
+    }
+    *out = f
+    return true
+}
+
+fn message_button_style(t: *const Theme) -> TextStyle {
+    var s = text_style(t, TypeRole.Auxiliary)
+    s.weight = 600
+    return s
+}
+
+fn message_nodes(f: *const MessageFrame, scope: i64, out: []InputNode) -> i64 {
+    if out.len < 2 { return 0 }
+    out[0] = InputNode { key: f.spec.key, scope: scope, skip_tab: true }
+    if f.button.device.w == 0 { return 1 }
+    out[1] = InputNode { key: toast_action_key(f.spec.key), scope: scope, space: true, enter: true }
+    return 2
+}
+
+fn message_hit(f: *const MessageFrame, x: i64, y: i64) -> ControlKey {
+    if !controls.contains(f.outer.device, x, y) { return ControlKey {} }
+    if f.button.device.w > 0 && controls.contains(f.button.device, x, y) { return toast_action_key(f.spec.key) }
+    return f.spec.key
+}
+
+// Composited adds the shadow, which needs POPUP_MARGIN of room on every side.
+fn paint_message(c: *const Canvas, t: *const Theme, f: *const MessageFrame,
+                 s: *const InputState, nodes: []const InputNode, composited: bool) {
+    if f.outer.device.w == 0 { return }
+    var surface = *t
+    surface.face = t.base
+    popup_surface(c, &surface, f.outer.logical, composited)
+    paint_text(c, inset(f.text_box, -2), f.text_box.x, f.baseline, f.spec.text,
+               text_style(t, TypeRole.Body), f.text_opts, readable_ink(t.base, t.ink))
+    if f.button.device.w == 0 { return }
+    let b = f.button.logical
+    let look = describe_input(s, nodes, toast_action_key(f.spec.key))
+    // The concept has one wash here. A press shows it for the keyboard too.
+    let bg = state_fill(t, t.base, look.hovered || look.pressed, false)
+    var edge: i64
+    // High contrast has no key color, so an outline marks the button.
+    if t.key == t.ink { edge = 1 }
+    if edge > 0 || look.hovered || look.pressed { edge_fill(c, b, f.view.percent, t.radius, edge, t.frame, bg) }
+    paint_text(c, b, b.x, f.button_baseline, f.spec.undo, message_button_style(t),
+               TextOptions { width: b.w, rtl: f.view.rtl, align: TextAlign.Center }, readable_ink(bg, t.key))
+    if look.ring { focus_outline(c, t, b, t.radius, t.base) }
 }

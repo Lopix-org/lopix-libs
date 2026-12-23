@@ -1,0 +1,417 @@
+// The message window on a private server. XTEST gives the input and a second
+// connection reads the screen, the focus and what the app below receives.
+import gallery_runner.frame
+import std.env
+import std.mem
+import std.os
+import std.testing
+import lopix.draw.canvas
+import lopix.draw.xcb
+import lopix.platform.message
+import lopix.theme.index as look
+import lopix.ui.layout
+import lopix.ui.state
+import lopix.ui.toast
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+import lopix.x11.monitors as mon
+import lopix.x11.windows as win
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XGetInputFocus(d: *void, w: *u64, revert: *i32) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d: *void, w: u64, revert: i32, time: u64) -> i32
+extern "libX11.so.6" fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XCheckWindowEvent(d: *void, w: u64, mask: i64, event: *u64) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libX11.so.6" fn XInternAtom(d: *void, name: *const u8, only: i32) -> u64
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8, format: i32, w: i32, h: i32, stride: i32) -> *void
+extern "libxcb-util.so.1" fn xcb_aux_find_visual_by_attrs(s: *x.Screen, class_id: i8, depth: i8) -> *const u32
+extern "libxcb.so.1" fn xcb_create_colormap_checked(c: *void, alloc: u8, id: u32, window: u32, visual: u32) -> u32
+struct Info {
+    name: u64, primary: i32, automatic: i32, count: i32, x: i32, y: i32,
+    width: i32, height: i32, mmw: i32, mmh: i32, outputs: *u64,
+}
+extern "libXrandr.so.2" fn XRRSetMonitor(c: *void, root: u64, m: *Info)
+extern "libXrandr.so.2" fn XRRGetMonitors(c: *void, root: u64, active: i32, n: *i32) -> *Info
+extern "libXrandr.so.2" fn XRRFreeMonitors(m: *Info)
+
+const W = 1024
+const H = 768
+const BAR = 48
+const TEXT = "Web Browser unpinned. It is still in All apps."
+const ESCAPE = 0xff1bu32
+const ENTER = 0xff0du32
+const SPACE = 0x20u32
+
+struct Fixture {
+    d: x.Display, o: *void, keys: kb.Keyboard, app: u32, bar: u32, visual: win.Attributes,
+    m: MessageHost, t: Theme, work: Box, undone: [8]i64, count: i64, closed: i64,
+}
+
+fn show(f: *Fixture, now: i64) -> i64 {
+    f.count = 0
+    f.closed = 0
+    return show_message(&f.m,MessageRequest { text: TEXT, undo: "Undo", work: f.work, theme: &f.t, visual: f.visual },now)
+}
+
+// Everything sent so far has reached the message and the app.
+fn drain(f: *Fixture, now: i64) {
+    XSync(f.o,0)
+    var held: win.Focus
+    test_expect(win.input_focus(&f.d,&held) == 0,"connection")
+    var e: ev.Event
+    while ev.next(&f.d,false,&e) == 1 {
+        test_expect(e.kind != 0,"no protocol error")
+        kb.observe(&f.keys,&e)
+        let r = message_event(&f.m,&f.keys,&e,now)
+        if r.undone != 0 && f.count < 8 { f.undone[f.count] = r.undone; f.count += 1 }
+        if r.closed { f.closed += 1 }
+    }
+}
+fn move(f: *Fixture, px: i64, py: i64) { XTestFakeMotionEvent(f.o,0,px as i32,py as i32,0) }
+fn press(f: *Fixture, down: bool) {
+    var on: i32
+    if down { on = 1 }
+    XTestFakeButtonEvent(f.o,1,on,0)
+}
+fn click(f: *Fixture) { press(f,true); press(f,false) }
+fn key(f: *Fixture, sym: u32, down: bool) {
+    var on: i32
+    if down { on = 1 }
+    XTestFakeKeyEvent(f.o,XKeysymToKeycode(f.o,sym as u64) as u32,on,0)
+}
+fn tap(f: *Fixture, sym: u32) { key(f,sym,true); key(f,sym,false) }
+fn away(f: *Fixture) { move(f,20,300) }
+fn text_at(f: *Fixture) -> Box { let b = f.m.bounds; return Box { x: b.x+30, y: b.y+b.h/2 } }
+fn undo_at(f: *Fixture) -> Box {
+    let b = f.m.frame.button.device
+    let o = f.m.frame.outer.device
+    return Box { x: f.m.bounds.x+b.x-o.x+b.w/2, y: f.m.bounds.y+b.y-o.y+b.h/2 }
+}
+fn over_undo(f: *Fixture) { let b = undo_at(f); move(f,b.x,b.y) }
+
+fn focused(f: *Fixture) -> u32 {
+    var id: u64
+    var revert: i32
+    XSync(f.o,0)
+    XGetInputFocus(f.o,&id,&revert)
+    return id as u32
+}
+// Presses that a window received since the last call.
+fn received(f: *Fixture, id: u32, mask: i64) -> i64 {
+    XSync(f.o,0)
+    var event: [24]u64
+    var n: i64
+    while XCheckWindowEvent(f.o,id as u64,mask,&event) != 0 { n += 1 }
+    return n
+}
+fn windows(f: *Fixture) -> i64 {
+    var children: [128]u32
+    var tree: win.Tree
+    if win.query_tree(&f.d,f.d.screen.root,children[..],&tree) != 0 { return -1 }
+    return tree.count
+}
+
+fn timeout(f: *Fixture) {
+    away(f)
+    drain(f,0)
+    let before = windows(f)
+    let a = show(f,1000)
+    test_expect(a != 0 && message_shown(&f.m) && windows(f) == before+1,"message on screen")
+    drain(f,1000)
+    test_expect(focused(f) == f.app,"showing leaves the focus in the app")
+    received(f,f.app,3)
+    tap(f,0x61)
+    drain(f,1500)
+    test_expect(received(f,f.app,1) == 1,"typing still reaches the app")
+    test_expect(!message_time(&f.m,6999) && message_shown(&f.m),"5999 ms")
+    test_expect(message_time(&f.m,7000) && !message_shown(&f.m) && !message_time(&f.m,7001),"gone once at 6000 ms")
+    test_expect(windows(f) == before && focused(f) == f.app,"nothing left behind")
+}
+
+fn hover(f: *Fixture) {
+    show(f,0)
+    let b = text_at(f)
+    move(f,b.x,b.y)
+    drain(f,4000)
+    test_expect(!message_time(&f.m,60000) && message_shown(&f.m),"stays while pointed at, also beside the button")
+    away(f)
+    drain(f,60000)
+    test_expect(!message_time(&f.m,61999) && message_time(&f.m,62000),"two seconds after leaving")
+    // It appears under a pointer that does not move.
+    move(f,b.x,b.y)
+    drain(f,70000)
+    show(f,70000)
+    drain(f,70010)
+    test_expect(!message_time(&f.m,90000) && message_shown(&f.m),"appearing under the pointer counts")
+    away(f)
+    drain(f,90000)
+    test_expect(message_time(&f.m,95990),"and its remaining time runs on")
+}
+
+fn undo(f: *Fixture) {
+    let a = show(f,0)
+    over_undo(f)
+    drain(f,100)
+    received(f,f.app,12)
+    click(f)
+    drain(f,200)
+    test_expect(f.count == 1 && f.undone[0] == a && f.closed == 1 && !message_shown(&f.m),"click undoes and closes")
+    drain(f,9000)
+    test_expect(f.count == 1 && !message_time(&f.m,9000) && received(f,f.app,12) == 0 && focused(f) == f.app,"once")
+    let b = show(f,10000)
+    over_undo(f)
+    click(f)
+    click(f)
+    drain(f,10100)
+    test_expect(f.count == 1 && f.undone[0] == b && f.closed == 1,"double click undoes once")
+    // Pressed, moved off the button, released.
+    show(f,20000)
+    over_undo(f)
+    press(f,true)
+    drain(f,20100)
+    away(f)
+    drain(f,20200)
+    test_expect(!message_time(&f.m,40000) && message_shown(&f.m),"a held button keeps it")
+    press(f,false)
+    drain(f,40000)
+    test_expect(f.count == 0 && !message_time(&f.m,45899) && message_time(&f.m,45900),"released elsewhere does nothing")
+    // The click and the end of the time in the same turn, in both orders.
+    let c = show(f,50000)
+    over_undo(f)
+    click(f)
+    drain(f,56000)
+    test_expect(f.count == 1 && f.undone[0] == c && !message_time(&f.m,56000),"click first, it undoes and does not expire")
+    show(f,60000)
+    over_undo(f)
+    click(f)
+    XSync(f.o,0)
+    test_expect(message_time(&f.m,66000),"time first")
+    drain(f,66000)
+    test_expect(f.count == 0 && f.closed == 0,"then the late click does nothing")
+    away(f)
+}
+
+fn replace(f: *Fixture) {
+    let before = windows(f)
+    let a = show(f,0)
+    over_undo(f)
+    press(f,true)
+    drain(f,100)
+    let b = show(f,200)
+    test_expect(b != 0 && b != a && windows(f) == before+1,"one message at a time")
+    press(f,false)
+    drain(f,300)
+    test_expect(f.count == 0 && message_shown(&f.m),"a press on the old one does not undo the new one")
+    test_expect(!message_time(&f.m,30000),"still pointed at")
+    click(f)
+    drain(f,30100)
+    test_expect(f.count == 1 && f.undone[0] == b,"only the new one can be undone")
+    away(f)
+    drain(f,30200)
+    show(f,40000)
+    show(f,45000)
+    drain(f,45000)
+    test_expect(!message_time(&f.m,50999) && message_time(&f.m,51000),"a new message has its own six seconds")
+    show(f,60000)
+    test_expect(show_message(&f.m,MessageRequest { text: "", work: f.work, theme: &f.t },60100) == 0 &&
+        !message_shown(&f.m) && windows(f) == before,"an empty message only clears the old one")
+}
+
+fn keyboard(f: *Fixture) {
+    let a = show(f,0)
+    test_expect(focus_message(&f.m,1000) && focused(f) == f.m.window && message_look(&f.m).ring,"asked for, the keyboard moves to Undo")
+    drain(f,1000)
+    test_expect(!message_time(&f.m,60000),"stays while focused")
+    received(f,f.app,3)
+    tap(f,ENTER)
+    tap(f,ENTER)
+    drain(f,60000)
+    test_expect(f.count == 1 && f.undone[0] == a && focused(f) == f.app,"Enter undoes once and gives the keyboard back")
+    test_expect(received(f,f.app,3) == 0,"the app sees none of it")
+    show(f,70000)
+    focus_message(&f.m,70000)
+    tap(f,ESCAPE)
+    drain(f,70100)
+    test_expect(f.count == 0 && f.closed == 1 && !message_shown(&f.m) && focused(f) == f.app,"Escape closes and gives the keyboard back")
+    let b = show(f,80000)
+    focus_message(&f.m,80000)
+    key(f,SPACE,true)
+    drain(f,80100)
+    let c = show(f,80200)
+    test_expect(focused(f) == f.m.window && b != c,"a new message keeps the keyboard")
+    key(f,SPACE,false)
+    drain(f,80300)
+    test_expect(f.count == 0 && message_shown(&f.m) && !message_time(&f.m,99000),"a key held on the old one does nothing")
+    tap(f,SPACE)
+    drain(f,99000)
+    test_expect(f.count == 1 && f.undone[0] == c && focused(f) == f.app,"Space undoes the new one")
+    // The user goes elsewhere by himself.
+    show(f,100000)
+    focus_message(&f.m,100000)
+    drain(f,100000)
+    XSetInputFocus(f.o,f.bar as u64,1,0)
+    drain(f,110000)
+    test_expect(!message_time(&f.m,115999) && message_time(&f.m,116000) && focused(f) == f.bar,"runs on after the focus leaves, which stays where it is")
+    XSetInputFocus(f.o,f.app as u64,1,0)
+    XSync(f.o,0)
+    // The app that had the keyboard is gone.
+    let other = x.window(&f.d,f.d.screen.root,0,0,50,50,0,0,true)
+    x.map_window(&f.d,other)
+    win.set_input_focus(&f.d,other,1,0)
+    show(f,120000)
+    test_expect(focus_message(&f.m,120000),"focus from another window")
+    x.destroy(&f.d,other)
+    tap(f,ESCAPE)
+    drain(f,120100)
+    test_expect(!message_shown(&f.m) && focused(f) == 1,"its owner gone, the keyboard follows the pointer")
+    XSetInputFocus(f.o,f.app as u64,1,0)
+    XSync(f.o,0)
+    show_message(&f.m,MessageRequest { text: "Copied the address.", work: f.work, theme: &f.t, visual: f.visual },130000)
+    test_expect(!focus_message(&f.m,130000) && focused(f) == f.app,"without Undo there is nothing to focus")
+    close_message(&f.m)
+}
+
+fn overlap(a: Box, b: Box) -> bool { return intersect_device(a,b).w > 0 }
+
+fn edges(f: *Fixture) {
+    let bars = [Box { y: H-BAR, w: W, h: BAR }, Box { w: W, h: BAR }, Box { w: BAR, h: H }, Box { x: W-BAR, w: BAR, h: H }]
+    let works = [Box { w: W, h: H-BAR }, Box { y: BAR, w: W, h: H-BAR }, Box { x: BAR, w: W-BAR, h: H }, Box { w: W-BAR, h: H }]
+    let old = f.work
+    for i in 0..4 {
+        let b = bars[i]
+        win.configure(&f.d,f.bar,15,win.Changes { x: b.x as i16, y: b.y as i16, width: b.w as u16, height: b.h as u16 })
+        f.work = works[i]
+        test_expect(show(f,0) != 0 && !overlap(f.m.bounds,b),"clear of the taskbar")
+        test_expect(f.m.bounds.x == f.work.x+(f.work.w-f.m.bounds.w)/2 &&
+            f.m.bounds.y+f.m.bounds.h == f.work.y+f.work.h-24,"centered in what is left")
+        if i == 0 {
+            // The shadow lies over the taskbar and must let the click through.
+            received(f,f.bar,12)
+            move(f,W/2,H-BAR+6)
+            click(f)
+            drain(f,100)
+            test_expect(received(f,f.bar,12) == 2 && f.count == 0,"the shadow takes no clicks")
+            test_expect(message_time(&f.m,6000),"nor does it hold the message")
+        }
+        close_message(&f.m)
+    }
+    let b = bars[0]
+    win.configure(&f.d,f.bar,15,win.Changes { x: b.x as i16, y: b.y as i16, width: b.w as u16, height: b.h as u16 })
+    f.work = old
+}
+
+// Split the screen in two and use the right half, with a taskbar on its left.
+fn monitors(f: *Fixture) {
+    let root = f.d.screen.root as u64
+    var n: i32
+    let first = XRRGetMonitors(f.o,root,1,&n)
+    if first == null || n != 1 { test_expect(false,"one monitor to begin with"); return }
+    defer XRRFreeMonitors(first)
+    var output = first.outputs[0]
+    var a = Info { name: XInternAtom(f.o,"Left",0), primary: 1, width: 512, height: H, mmw: 150, mmh: 200, count: 1, outputs: &output }
+    var b = Info { name: XInternAtom(f.o,"Right",0), x: 512, width: 512, height: 600, mmw: 150, mmh: 200 }
+    XRRSetMonitor(f.o,root,&a)
+    XRRSetMonitor(f.o,root,&b)
+    XSync(f.o,0)
+    var all: mon.Layout
+    let ok = mon.query_monitors(&f.d,&all)
+    let i = mon.find_monitor(&all,"Right"[..])
+    if !ok || i < 0 { test_expect(false,"two monitors"); return }
+    let r = all.items[i]
+    let old = f.work
+    f.work = Box { x: r.x as i64+BAR, y: r.y as i64, w: r.width as i64-BAR, h: r.height as i64 }
+    test_expect(show(f,0) != 0,"message on the second monitor")
+    let m = f.m.bounds
+    test_expect(m.x >= 512+BAR && m.x+m.w <= W && m.y+m.h == 600-24,"inside that monitor, clear of its taskbar")
+    over_undo(f)
+    click(f)
+    drain(f,100)
+    test_expect(f.count == 1,"and Undo works there")
+    f.work = old
+    away(f)
+}
+
+// Wait until the compositor, if any, has drawn the message.
+fn picture(f: *Fixture, light: bool, percent: i64, path: *const u8) {
+    let old = f.t
+    if !look.resolve(Appearance { scale: percent, light: light },&f.t) { return }
+    show(f,0)
+    let b = f.m.bounds
+    let unit = snap_edge(1,percent)
+    let frame = wash(&f.t,f.t.base,Wash.Frame) as u64
+    let deadline = os_clock_ns()+2000000000
+    var good = false
+    while !good && os_clock_ns() < deadline {
+        let im = read_image(f.o,f.d.screen.root,0,0,W,H)
+        if im == null { break }
+        defer XDestroyImage(im)
+        let corner = XGetPixel(im,b.x as i32,b.y as i32) & 0xffffff
+        let below = XGetPixel(im,(b.x+b.w/2) as i32,(b.y+b.h+1) as i32) & 0xffffff
+        good = (XGetPixel(im,b.x as i32,(b.y+b.h/2) as i32) & 0xffffff) == frame &&
+            (XGetPixel(im,(b.x+unit+1) as i32,(b.y+b.h/2) as i32) & 0xffffff) == f.t.base as u64 &&
+            (corner != frame) == f.m.composited && (below != 0x606468) == f.m.composited
+        if good {
+            let s = cairo_image_surface_create_for_data(im.data,1,W,H,im.stride)
+            defer cairo_surface_destroy(s)
+            test_expect(cairo_surface_write_to_png(s,path) == 0,"picture saved")
+        } else { os_sleep_ms(5) }
+    }
+    test_expect(good,"frame, surface, corners and shadow on the root")
+    over_undo(f)
+    click(f)
+    drain(f,100)
+    test_expect(f.count == 1,"undo at this scale")
+    away(f)
+    drain(f,100)
+    f.t = old
+}
+
+fn main() -> i64 {
+    var mode: [16]u8
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || env_get("LOPIX_GALLERY_MODE",mode[..]) <= 0 { return 1 }
+    let composited = !str_equal(&mode,"plain")
+    var f: Fixture
+    if !x.connect(null,&f.d) { return 2 }
+    defer x.disconnect(&f.d)
+    f.o = XOpenDisplay(null)
+    if f.o == null || !kb.open(&f.d,"C.UTF-8",&f.keys) { return 3 }
+    defer { kb.close(&f.keys); XCloseDisplay(f.o) }
+    if composited {
+        let v = xcb_aux_find_visual_by_attrs(f.d.screen,4,32)
+        let id = x.xcb_generate_id(f.d.conn)
+        if v == null || x.check(&f.d,xcb_create_colormap_checked(f.d.conn,0,id,f.d.screen.root,v[0])) != 0 { return 4 }
+        f.visual = win.Attributes { visual: v[0], colormap: id }
+    }
+    f.app = x.window(&f.d,f.d.screen.root,0,0,W,H,0x606468,0,true)
+    f.bar = x.window(&f.d,f.d.screen.root,0,(H-BAR) as i16,W,BAR,0x1c1d20,0,true)
+    if !x.map_window(&f.d,f.app) || !x.map_window(&f.d,f.bar) || win.set_input_focus(&f.d,f.app,1,0) != 0 { return 5 }
+    XSelectInput(f.o,f.app as u64,15)
+    XSelectInput(f.o,f.bar as u64,12)
+    f.work = Box { w: W, h: H-BAR }
+    if !look.resolve(Appearance { scale: 100 },&f.t) || !open_message(&f.m,&f.d,7) { return 6 }
+    test_expect(f.m.shapes,"the server has SHAPE")
+    timeout(&f)
+    hover(&f)
+    undo(&f)
+    replace(&f)
+    keyboard(&f)
+    edges(&f)
+    picture(&f,false,100,"/output/graphite-100.png")
+    picture(&f,true,100,"/output/silver-100.png")
+    picture(&f,false,200,"/output/graphite-200.png")
+    picture(&f,true,200,"/output/silver-200.png")
+    monitors(&f)
+    let before = windows(&f)
+    for i in 0..50 { show(&f,i) }
+    close_message(&f.m)
+    test_expect(windows(&f) == before,"fifty messages leave no window")
+    return test_finish()
+}

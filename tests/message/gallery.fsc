@@ -1,0 +1,89 @@
+// The message with Undo in every state. Compare the first row with the
+// concept's start-unpinned picture.
+import std.testing
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.cue
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.state
+import lopix.ui.toast
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+
+const W = 640
+const ROW = 104
+const ROWS = 11
+const SAMPLE = "Web Browser unpinned. It is still in All apps."
+
+fn pixel(c: *const Canvas, x: i64, y: i64) -> u32 {
+    cairo_surface_flush(c.surface)
+    return cairo_image_surface_get_data(c.surface)[y*(cairo_image_surface_get_stride(c.surface) as i64/4)+x] & 0xffffff
+}
+
+fn row(c: *const Canvas, light: bool, percent: i64, i: i64) -> bool {
+    let names = ["Rest","Pointer over Undo","Pressed","Keyboard focus","Without Undo","Long name","Right to left",
+        "Large text","High contrast","High contrast, keyboard focus","No compositor"]
+    var t: Theme
+    let contrast = i == 8 || i == 9
+    if !resolve(Appearance { scale: percent, light: light, large_text: i == 7, high_contrast: contrast }, &t) { return false }
+    device_fill(c, snapped(Box { y: i*ROW, w: W, h: ROW }, percent), percent, t.control)
+    label(c, Box { x: 12, y: i*ROW+2, w: 400, h: 20 }, names[i], t.font, 12, 400, t.ink)
+    let key = ControlKey { surface: 1, page: 1, object: i+1, generation: 1, name: 1 }
+    var spec = MessageSpec { key: key, text: SAMPLE, undo: "Undo" }
+    if i == 4 { spec.text = "Copied the address."; spec.undo = null }
+    if i == 5 { spec.text = "Quarterly budget and staffing overview for the northern offices, final version.ods moved to the Trash." }
+    if i == 6 { spec.text = "أزيل متصفح الويب من شريط المهام."; spec.undo = "تراجع" }
+    let view = Viewport { clip: Box { w: W, h: ROW*ROWS }, percent: percent, rtl: i == 6 }
+    var f: MessageFrame
+    if !arrange_message(c, &t, view, Box { x: 48, y: i*ROW+27, w: W-96 }, spec, &f) { return false }
+    var nodes: [2]InputNode
+    let n = message_nodes(&f, 1, nodes[..])
+    var s = InputState { scope: 1 }
+    let undo = toast_action_key(key)
+    if i == 1 || i == 2 { s.hover = undo }
+    if i == 2 { s.capture = undo }
+    if i == 3 || i == 9 { s.focus = undo }
+    paint_message(c, &t, &f, &s, nodes[..n], i != 10)
+
+    let o = f.outer.device
+    let middle = o.y+o.h/2
+    test_expect(pixel(c, o.x, middle) == wash(&t, t.base, Wash.Frame) && pixel(c, o.x+o.w/2, o.y) == wash(&t, t.base, Wash.Frame),
+        "one unit frame")
+    test_expect(pixel(c, o.x+max_px(percent)+1, middle) == t.base, "base surface")
+    test_expect((pixel(c, o.x, o.y) == wash(&t, t.base, Wash.Frame)) == (i == 10), "corner is round with a compositor")
+    test_expect(f.clipped == (i == 5), "only the long name is cut")
+    if n == 2 {
+        let b = f.button.device
+        let look = describe_input(&s, nodes[..n], undo)
+        test_expect(pixel(c, b.x+b.w/2, b.y+4*percent/100) == state_fill(&t, t.base, look.hovered || look.pressed, false), "button wash")
+        var ink: i64
+        for y in b.y..b.y+b.h { for x in b.x..b.x+b.w { if pixel(c, x, y) == t.key { ink += 1 } } }
+        test_expect(ink > 10, "Undo in the key color")
+        let ring = pixel(c, b.x+b.w/2, b.y-1-max_px(percent)) == t.key
+        test_expect(ring == look.ring && ring == (i == 3 || i == 9), "outline only with keyboard focus")
+    }
+    return true
+}
+
+fn max_px(percent: i64) -> i64 { return snap_edge(1, percent) }
+
+fn sheet(light: bool, percent: i64, path: *const u8) -> bool {
+    var c: Canvas
+    if !image((W*percent/100) as i32, (ROW*ROWS*percent/100) as i32, percent as f64/100.0, &c) { return false }
+    defer finish(&c)
+    for i in 0..ROWS { if !row(&c, light, percent, i) { return false } }
+    return flush(&c) && cairo_surface_write_to_png(c.surface, path) == 0
+}
+
+fn main() -> i64 {
+    cue_key(0xff09)
+    test_expect(sheet(false, 100, "message-graphite-100.png"), "Graphite")
+    test_expect(sheet(true, 100, "message-silver-100.png"), "Silver")
+    test_expect(sheet(false, 200, "message-graphite-200.png"), "Graphite at 200 percent")
+    test_expect(sheet(true, 200, "message-silver-200.png"), "Silver at 200 percent")
+    return test_finish()
+}

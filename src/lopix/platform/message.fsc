@@ -1,0 +1,304 @@
+// The window for the message with Undo. One owner thread, which keeps the
+// Display, polls its events and passes the clock in milliseconds.
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.draw.xcb as render
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.cue
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.state
+import lopix.ui.toast
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+import lopix.x11.pixmap
+import lopix.x11.properties as prop
+import lopix.x11.shape
+import lopix.x11.windows as win
+
+extern "libcairo.so.2" fn cairo_push_group(cr: *void)
+extern "libcairo.so.2" fn cairo_pop_group_to_source(cr: *void)
+extern "libcairo.so.2" fn cairo_set_operator(cr: *void, op: i32)
+
+const MESSAGE_TEXT = 512
+const MESSAGE_LABEL = 64
+// KEYBOARD, POINTER, EXPOSURE and FocusChange.
+const MESSAGE_EVENTS = 0x20807fu32
+
+struct MessageHost {
+    display: *const x.Display, surface: i64, shapes: bool, kind: u32, notification: u32,
+    state: MessageState, frame: MessageFrame, input: InputState, nodes: [2]InputNode, count: i64,
+    text: [MESSAGE_TEXT]u8, undo: [MESSAGE_LABEL]u8,
+    theme: Theme, visual: win.Attributes, composited: bool,
+    // The visible surface on the root, without its shadow.
+    window: u32, bounds: Box, width: i64, height: i64, inside: bool, back: win.Focus,
+    published: ControlKey, announced: i64,
+}
+
+// Work is the usable part of the chosen monitor in root pixels, without the
+// taskbar. A 32 bit visual with its colormap, when a compositor runs, gives the
+// shadow and round corners. Leave it empty otherwise. All text is copied.
+struct MessageRequest {
+    text: *const u8, undo: *const u8, work: Box, theme: *const Theme, rtl: bool, visual: win.Attributes,
+}
+// Undone is the token to undo, zero for none. Each token appears at most once.
+struct MessageResult { handled: bool, undone: i64, closed: bool }
+
+// Surface is the caller's own nonzero token for this window. The Display must
+// outlive the host. Call close_message before disconnecting.
+fn open_message(m: *MessageHost, d: *const x.Display, surface: i64) -> bool {
+    if d.conn == null || surface <= 0 { return false }
+    *m = MessageHost { display: d, surface: surface, shapes: shape_supported(d),
+        kind: prop.atom(d,"_NET_WM_WINDOW_TYPE"[..]),
+        notification: prop.atom(d,"_NET_WM_WINDOW_TYPE_NOTIFICATION"[..]) }
+    return true
+}
+
+// Keeps whole characters. A line break or tab becomes a space.
+fn message_copy(out: []u8, text: *const u8) {
+    var n: i64
+    if text != null {
+        while text[n] != 0 && n < out.len-1 {
+            out[n] = text[n]
+            if text[n] < 32 { out[n] = 32 }
+            n += 1
+        }
+        if text[n] != 0 { while n > 0 && (text[n] & 192) == 128 { n -= 1 } }
+    }
+    out[n] = 0
+}
+
+fn message_window(m: *MessageHost, r: *const MessageRequest) -> u32 {
+    let d = m.display
+    let part = m.frame.outer.device
+    let left = m.bounds.x-part.x
+    let top = m.bounds.y-part.y
+    if left < -32768 || left > 32767 || top < -32768 || top > 32767 || m.width > 32767 || m.height > 32767 { return 0 }
+    if !m.composited {
+        return x.window(d,d.screen.root,left as i16,top as i16,m.width as u16,m.height as u16,m.theme.base,MESSAGE_EVENTS,true)
+    }
+    let id = win.visual_window(d,d.screen.root,r.visual,win.Geometry { x: left as i16, y: top as i16,
+        width: m.width as u16, height: m.height as u16, depth: 32 },MESSAGE_EVENTS,true)
+    // The shadow must not take clicks from the taskbar or an app.
+    let solid = [Rectangle { x: part.x as i16, y: part.y as i16, w: part.w as u16, h: part.h as u16 }]
+    if id != 0 && input_region(d,id,solid[..]) != 0 { x.destroy(d,id); return 0 }
+    return id
+}
+
+fn message_arrange(m: *MessageHost, r: *const MessageRequest) -> bool {
+    let p = theme_percent(r.theme)
+    if r.work.w <= 0 || r.work.h <= 0 || p < 75 || p > 400 { return false }
+    let edge = message_metrics(r.theme,0).edge
+    var origin: i64
+    if m.composited { origin = POPUP_MARGIN }
+    let area = Box { x: origin, y: origin, w: r.work.w*100/p-2*edge }
+    let key = ControlKey { surface: m.surface, page: 1, object: 1, generation: m.state.token, name: 1 }
+    var c: Canvas
+    if area.w <= 0 || !image(1,1,r.theme.scale,&c) { return false }
+    defer finish(&c)
+    let view = Viewport { clip: Box { w: r.work.w*100/p+2*origin, h: 4096 }, percent: p, rtl: r.rtl }
+    if !arrange_message(&c,r.theme,view,area,MessageSpec { key: key, text: &m.text, undo: &m.undo },&m.frame) { return false }
+    let b = m.frame.outer.device
+    m.bounds = place_message(r.work,b.w,b.h,p,edge)
+    m.width = b.w+2*b.x
+    m.height = b.h+2*b.y
+    m.count = message_nodes(&m.frame,1,m.nodes[..])
+    return true
+}
+
+// Shows a message without taking the keyboard. Returns its token, zero if it
+// cannot be shown. Either way the previous message and its Undo are gone. If
+// the previous one had the keyboard, a new one with Undo keeps it.
+fn show_message(m: *MessageHost, r: MessageRequest, now: i64) -> i64 {
+    let d = m.display
+    if d == null { return 0 }
+    let old = m.window
+    let keep = old != 0 && m.state.focused
+    let blank = r.text == null || r.text[0] == 0
+    message_copy(m.text[..],r.text)
+    message_copy(m.undo[..],r.undo)
+    var token: i64
+    if !blank { token = message_show(&m.state,now,m.undo[0] != 0) }
+    m.input = InputState { scope: 1 }
+    m.inside = false
+    m.theme = *r.theme
+    m.visual = r.visual
+    m.composited = r.visual.colormap != 0 && m.shapes
+    var id: u32
+    if token != 0 && message_arrange(m,&r) { id = message_window(m,&r) }
+    if id != 0 {
+        let kind = [m.notification]
+        prop.put32(d,id,m.kind,4,kind[..])
+        m.window = id
+        if !x.map_window(d,id) || !message_paint(m) { x.destroy(d,id); id = 0; m.window = old }
+    }
+    if id == 0 { message_hide(m); return 0 }
+    if keep && (!message_take(m,now) || !message_paint(m)) { message_return(m,old) }
+    if old != 0 { x.destroy(d,old) }
+    return token
+}
+
+fn message_paint(m: *MessageHost) -> bool {
+    var visual = m.display.screen.visual
+    if m.composited { visual = m.visual.visual }
+    var c: Canvas
+    if !render.visual_target(m.display,m.window,visual,m.width as i32,m.height as i32,m.theme.scale,&c) { return false }
+    defer finish(&c)
+    // Replace every pixel at once, alpha included.
+    cairo_push_group(c.cr)
+    paint_message(&c,&m.theme,&m.frame,&m.input,m.nodes[..m.count],m.composited)
+    cairo_pop_group_to_source(c.cr)
+    cairo_set_operator(c.cr,1)
+    cairo_paint(c.cr)
+    return render.present(m.display,&c)
+}
+
+fn message_take(m: *MessageHost, now: i64) -> bool {
+    if m.frame.button.device.w == 0 { return false }
+    // Revert to the pointer root, so a lost window never leaves the keys nowhere.
+    if win.set_input_focus(m.display,m.window,1,0) != 0 { return false }
+    focus_input(&m.input,m.nodes[..m.count],toast_action_key(m.frame.spec.key))
+    message_hold(&m.state,now,m.state.pointed,true)
+    return true
+}
+
+// Give the keyboard back unless somebody else has taken it meanwhile.
+fn message_return(m: *MessageHost, id: u32) {
+    var now: win.Focus
+    if id == 0 || win.input_focus(m.display,&now) != 0 || now.window != id { return }
+    if win.set_input_focus(m.display,m.back.window,m.back.revert,0) != 0 {
+        win.set_input_focus(m.display,1,1,0)
+    }
+}
+
+fn message_hide(m: *MessageHost) {
+    message_dismiss(&m.state)
+    let id = m.window
+    m.window = 0
+    m.input = InputState { scope: 1 }
+    if id == 0 { return }
+    message_return(m,id)
+    x.destroy(m.display,id)
+}
+
+// Also for a screen lock or a change of monitors.
+fn close_message(m: *MessageHost) { if m.display != null { message_hide(m) } }
+
+fn message_shown(m: *const MessageHost) -> bool { return m.window != 0 }
+
+// Moves the keyboard to Undo. Call it only when the user asks, from a global
+// shortcut or from the taskbar. Undo, Escape and closing give the keyboard back.
+fn focus_message(m: *MessageHost, now: i64) -> bool {
+    if m.window == 0 { return false }
+    var held: win.Focus
+    if win.input_focus(m.display,&held) != 0 { return false }
+    if held.window != m.window { m.back = held }
+    if !message_take(m,now) { return false }
+    // The user got here with a key.
+    cue_key(0xff09)
+    return message_paint(m)
+}
+
+fn message_look(m: *const MessageHost) -> InputSemantics {
+    return describe_input(&m.input,m.nodes[..m.count],toast_action_key(m.frame.spec.key))
+}
+
+fn message_route(m: *MessageHost, event: InputEvent, focused: bool, now: i64) -> MessageResult {
+    let before = message_look(m)
+    let intent = dispatch_input(&m.input,m.nodes[..m.count],event)
+    var out = MessageResult { handled: true }
+    if intent.kind == IntentKind.Cancel { out.closed = true }
+    if current_input(&m.input,m.nodes[..m.count],intent) &&
+        same_key(intent.target,toast_action_key(m.frame.spec.key)) &&
+        message_undo(&m.state,intent.target.generation) {
+        out.undone = intent.target.generation
+        out.closed = true
+    }
+    if out.closed { message_hide(m); return out }
+    message_hold(&m.state,now,m.inside || valid_key(m.input.capture),focused)
+    let after = message_look(m)
+    if before.hovered != after.hovered || before.pressed != after.pressed || before.ring != after.ring { message_paint(m) }
+    return out
+}
+
+// Pass every event, after kb.observe. Events of a message already gone do
+// nothing, so a click that comes too late can never undo.
+fn message_event(m: *MessageHost, keys: *kb.Keyboard, e: *const ev.Event, now: i64) -> MessageResult {
+    if m.window == 0 || e.window != m.window { return MessageResult {} }
+    let focused = m.state.focused
+    match e.kind {
+        2,3 => {
+            var key: kb.Key
+            if !kb.resolve(keys,e,&key) { return MessageResult { handled: true } }
+            var event = InputEvent { kind: InputKind.KeyDown, sym: key.sym }
+            if e.kind == 3 { event.kind = InputKind.KeyUp }
+            // Control, Alt and Super belong to shortcuts.
+            else if (key.mods & 0x4c) != 0 { return MessageResult { handled: true } }
+            return message_route(m,event,focused,now)
+        }
+        4,5,6,7,8 => {
+            if (e.kind == 4 || e.kind == 5) && e.detail != 1 { return MessageResult { handled: true } }
+            var event = InputEvent { kind: InputKind.Move, target: message_hit(&m.frame,e.x as i64,e.y as i64) }
+            if e.kind == 4 { event.kind = InputKind.Down }
+            if e.kind == 5 { event.kind = InputKind.Up }
+            if e.kind == 7 { m.inside = true }
+            if e.kind == 8 { m.inside = false; event.target = ControlKey {} }
+            return message_route(m,event,focused,now)
+        }
+        // NotifyPointer and up only say where the pointer is.
+        9 => {
+            if e.detail >= 5 || m.frame.button.device.w == 0 { return MessageResult { handled: true } }
+            focus_input(&m.input,m.nodes[..m.count],toast_action_key(m.frame.spec.key))
+            message_hold(&m.state,now,m.state.pointed,true)
+            message_paint(m)
+        }
+        10 => { if e.detail < 5 { return message_route(m,InputEvent { kind: InputKind.Blur },false,now) } }
+        12 => { message_paint(m) }
+    }
+    return MessageResult { handled: true }
+}
+
+// True when the message has just gone. Drain message_event first, so a click
+// made in time counts. message_due(&m.state) is the next useful time.
+fn message_time(m: *MessageHost, now: i64) -> bool {
+    if m.window == 0 || !message_tick(&m.state,now) { return false }
+    message_hide(m)
+    return true
+}
+
+// The Bridge belongs to this window and its context is up to the caller. Call
+// after every show, event, tick and pump. Each message is read out once,
+// politely, as soon as a reader is connected.
+fn publish_message(m: *MessageHost, b: *at.Bridge) -> bool {
+    let shown = m.window != 0
+    let key = m.frame.spec.key
+    if valid_key(m.published) && (!shown || !same_key(m.published,key)) {
+        if !at.remove_key(b,m.published) { return false }
+        m.published = ControlKey {}
+    }
+    if !shown { return at.frame(b,"Message",1,1,false,false) }
+    let part = m.frame.outer.device
+    if !at.frame(b,"Message",m.width,m.height,m.state.focused,true) ||
+        !at.geometry(b,m.bounds.x-part.x,m.bounds.y-part.y,m.theme.scale) ||
+        !at.publish_key(b,at.Publication { key: key, role: at.NativeRole.Notification, name: &m.text,
+            state: InputSemantics { visible: true, enabled: true }, device: part }) { return false }
+    m.published = key
+    if m.frame.button.device.w > 0 && !at.publish_key(b,at.Publication { key: toast_action_key(key), parent: key,
+        role: at.NativeRole.Command, name: &m.undo, state: message_look(m), device: m.frame.button.device }) { return false }
+    if !b.ready || m.announced == m.state.token { return true }
+    let node = at.access_find_key(b,key)
+    if node == null { return false }
+    m.announced = m.state.token
+    // 1 is ATSPI_LIVE_POLITE. It waits for the reader to finish a sentence.
+    return at.access_signal(b,node,at.EVENT,"Announcement","",1,0,null,&m.text)
+}
+
+// For the Bridge handler. A request for an older message is refused.
+fn message_request(m: *MessageHost, key: ControlKey, request: at.Request, now: i64) -> MessageResult {
+    if m.window == 0 || !same_key(key,toast_action_key(m.frame.spec.key)) { return MessageResult {} }
+    if request == at.Request.Focus { return MessageResult { handled: focus_message(m,now) } }
+    if request != at.Request.Activate { return MessageResult {} }
+    return message_route(m,InputEvent { kind: InputKind.Invoke, target: key },m.state.focused,now)
+}
