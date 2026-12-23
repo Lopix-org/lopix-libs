@@ -1,0 +1,63 @@
+// Override-redirect popup windows. With a compositor they have an alpha channel
+// for the shadow and round corners, otherwise the screen's own visual. The
+// caller maps, paints with visual_target and destroys them.
+import lopix.x11.core
+import lopix.x11.properties
+import lopix.x11.windows
+
+extern "libxcb-util.so.1" fn xcb_aux_find_visual_by_attrs(s: *Screen, class_id: i8, depth: i8) -> *const u32
+extern "libxcb.so.1" fn xcb_create_colormap_checked(c: *void, alloc: u8, id: u32, window: u32, visual: u32) -> u32
+extern "libxcb.so.1" fn xcb_free_colormap_checked(c: *void, id: u32) -> u32
+
+// One per connection. Opaque means visual is the root's and colormap is zero.
+struct PopupVisual { visual: u32, colormap: u32, manager: u32, owned: bool }
+
+// Whether a compositing manager owns this screen. Follow MANAGER messages or
+// ask before each opening; the answer is one round trip.
+fn compositor(d: *const Display, manager: u32) -> bool {
+    var id: u32
+    return manager != 0 && owner(d,manager,&id) && id != 0
+}
+
+fn popup_visual(d: *const Display, out: *PopupVisual) -> bool {
+    *out = PopupVisual { visual:d.screen.visual }
+    var name = "_NET_WM_CM_S00"[..]
+    var text: [14]u8
+    for i in 0..12 { text[i] = name[i] }
+    var n = 12
+    if d.number >= 10 { text[n] = (48+d.number/10%10) as u8; n += 1 }
+    text[n] = (48+d.number%10) as u8
+    out.manager = atom(d,text[..n+1])
+    // TrueColor, the only class with an alpha byte.
+    let visual = xcb_aux_find_visual_by_attrs(d.screen,4,32)
+    if visual == null { return false }
+    let id = xcb_generate_id(d.conn)
+    if check(d,xcb_create_colormap_checked(d.conn,0,id,d.screen.root,visual[0])) != 0 { return false }
+    out.visual = visual[0]
+    out.colormap = id
+    out.owned = true
+    return true
+}
+
+fn close_popup_visual(d: *const Display, v: *PopupVisual) {
+    if v.owned { check(d,xcb_free_colormap_checked(d.conn,v.colormap)) }
+    *v = PopupVisual {}
+}
+
+// Composited is what the caller will paint. It needs a 32 bit visual.
+fn popup_composited(d: *const Display, v: *const PopupVisual) -> bool {
+    return v.colormap != 0 && compositor(d,v.manager)
+}
+
+// Device pixels on the root. Zero on failure. The opaque window starts in
+// background, the other one transparent.
+fn create_popup(d: *const Display, v: *const PopupVisual, composited: bool, x: i64, y: i64, w: i64, h: i64,
+                background: u32, events: u32) -> u32 {
+    if x < -32768 || x > 32767 || y < -32768 || y > 32767 || w < 1 || w > 32767 || h < 1 || h > 32767 { return 0 }
+    if !composited {
+        return window(d,d.screen.root,x as i16,y as i16,w as u16,h as u16,background,events,true)
+    }
+    if v.colormap == 0 { return 0 }
+    return visual_window(d,d.screen.root,Attributes { visual:v.visual,colormap:v.colormap },
+        Geometry { x:x as i16,y:y as i16,width:w as u16,height:h as u16,depth:32 },events,true)
+}
