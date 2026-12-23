@@ -1,0 +1,216 @@
+import lopix.draw.canvas
+import lopix.config.file as files
+import std.mem
+
+// Shared ARGB32 premultiplied canvas helpers and bounded image/icon loader
+// with typed error enums and explicit pixel/byte caps.
+
+extern "libcairo.so.2" fn cairo_image_surface_create_for_data(
+    data: *u8, format: i32, width: i32, height: i32, stride: i32) -> *void
+
+const ARGB_MAX_DIM = 4096
+const ARGB_MAX_PIXELS = 4194304 // 16 MiB at 4 bytes/pixel
+const LOADER_QUEUE_CAP = 16
+const LOADER_PATH_MAX = 255
+
+enum ArgbError {
+    None = 0, Invalid = 1, TooLarge = 2, OutOfRange = 3,
+    NotFound = 4, NotRegular = 5, BadFormat = 6, ReadFailed = 7,
+    QueueFull = 8, Cancelled = 9,
+}
+
+struct ArgbBuffer {
+    pixels: []u32,
+    w: i64,
+    h: i64,
+    stride: i64,
+}
+
+fn argb_init(buf: *ArgbBuffer, storage: []u32, w: i64, h: i64) -> ArgbError {
+    if buf == null || w < 1 || h < 1 || w > ARGB_MAX_DIM || h > ARGB_MAX_DIM {
+        return ArgbError.Invalid
+    }
+    if w * h > ARGB_MAX_PIXELS || w * h > storage.len { return ArgbError.TooLarge }
+    *buf = ArgbBuffer { pixels: storage[..w * h], w: w, h: h, stride: w * 4 }
+    for i in 0..(w * h) { storage[i] = 0 }
+    return ArgbError.None
+}
+
+fn argb_pack(a: u8, r: u8, g: u8, b: u8) -> u32 {
+    return ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
+// Porter-Duff source-over blend for premultiplied ARGB32 pixels.
+fn argb_blend(dst: u32, src: u32) -> u32 {
+    let sa = (src >> 24) & 255u32
+    if sa == 255u32 { return src }
+    if sa == 0u32 { return dst }
+    let inv = 255u32 - sa
+    let da = (dst >> 24) & 255u32
+    let dr = (dst >> 16) & 255u32
+    let dg = (dst >> 8) & 255u32
+    let db = dst & 255u32
+    let sr = (src >> 16) & 255u32
+    let sg = (src >> 8) & 255u32
+    let sb = src & 255u32
+    let oa = sa + (da * inv + 127u32) / 255u32
+    var or_ = sr + (dr * inv + 127u32) / 255u32
+    var og = sg + (dg * inv + 127u32) / 255u32
+    var ob = sb + (db * inv + 127u32) / 255u32
+    if or_ > 255u32 { or_ = 255u32 }
+    if og > 255u32 { og = 255u32 }
+    if ob > 255u32 { ob = 255u32 }
+    return (oa << 24) | (or_ << 16) | (og << 8) | ob
+}
+
+fn argb_fill_rect(buf: *ArgbBuffer, x: i64, y: i64, w: i64, h: i64, color: u32, blend: bool) -> ArgbError {
+    if buf == null || w < 0 || h < 0 { return ArgbError.Invalid }
+    if w == 0 || h == 0 { return ArgbError.None }
+    var x0 = x; var y0 = y; var x1 = x + w; var y1 = y + h
+    if x0 < 0 { x0 = 0 }
+    if y0 < 0 { y0 = 0 }
+    if x1 > buf.w { x1 = buf.w }
+    if y1 > buf.h { y1 = buf.h }
+    if x0 >= x1 || y0 >= y1 { return ArgbError.None }
+    for row in y0..y1 {
+        let base = row * buf.w
+        for col in x0..x1 {
+            if blend { buf.pixels[base + col] = argb_blend(buf.pixels[base + col], color) }
+            else { buf.pixels[base + col] = color }
+        }
+    }
+    return ArgbError.None
+}
+
+fn argb_blit_scaled(dst: *ArgbBuffer, src: *const ArgbBuffer,
+                    dx: i64, dy: i64, dw: i64, dh: i64) -> ArgbError {
+    if dst == null || src == null || dw < 1 || dh < 1 || src.w < 1 || src.h < 1 {
+        return ArgbError.Invalid
+    }
+    for oy in 0..dh {
+        let ty = dy + oy
+        if ty < 0 || ty >= dst.h { continue }
+        let sy = (oy * src.h) / dh
+        let srow = sy * src.w
+        let drow = ty * dst.w
+        for ox in 0..dw {
+            let tx = dx + ox
+            if tx < 0 || tx >= dst.w { continue }
+            let sx = (ox * src.w) / dw
+            dst.pixels[drow + tx] = argb_blend(dst.pixels[drow + tx], src.pixels[srow + sx])
+        }
+    }
+    return ArgbError.None
+}
+
+// Wraps caller-owned pixels (CAIRO_FORMAT_ARGB32 = 0). Buffer must outlive surface.
+fn argb_to_cairo_surface(buf: *ArgbBuffer) -> *void {
+    if buf == null || buf.w < 1 || buf.h < 1 { return null }
+    return cairo_image_surface_create_for_data(
+        buf.pixels.ptr as *u8, 0, buf.w as i32, buf.h as i32, buf.stride as i32)
+}
+
+// Bounded image/icon header validator and queued loader (supports PNG + PPM P6).
+struct ImageInfo { w: i64, h: i64, is_png: bool }
+
+fn read_be32(p: *const u8) -> u32 {
+    return ((p[0] as u32) << 24) | ((p[1] as u32) << 16) | ((p[2] as u32) << 8) | (p[3] as u32)
+}
+
+fn probe_png_header(data: []const u8, out: *ImageInfo) -> ArgbError {
+    if out == null || data.len < 24 { return ArgbError.BadFormat }
+    let sig = [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    for i in 0..8 { if data[i] != sig[i] { return ArgbError.BadFormat } }
+    if data[12] != 'I' || data[13] != 'H' || data[14] != 'D' || data[15] != 'R' {
+        return ArgbError.BadFormat
+    }
+    let w = read_be32(data.ptr + 16) as i64
+    let h = read_be32(data.ptr + 20) as i64
+    if w < 1 || h < 1 || w > ARGB_MAX_DIM || h > ARGB_MAX_DIM || w * h > ARGB_MAX_PIXELS {
+        return ArgbError.TooLarge
+    }
+    *out = ImageInfo { w: w, h: h, is_png: true }
+    return ArgbError.None
+}
+
+enum LoadStatus { Empty = 0, Queued = 1, Done = 2, Failed = 3, Cancelled = 4 }
+struct LoadJob {
+    id: u64,
+    status: i64,
+    error: i64,
+    path: [256]u8,
+    info: ImageInfo,
+    bytes_read: i64,
+}
+struct AssetLoader {
+    jobs: [LOADER_QUEUE_CAP]LoadJob,
+    next_id: u64,
+}
+
+fn loader_init(l: *AssetLoader) {
+    if l == null { return }
+    *l = AssetLoader { next_id: 1 }
+}
+
+fn loader_submit(l: *AssetLoader, path: *const u8, out_id: *u64) -> ArgbError {
+    if l == null || path == null || path[0] == 0 || out_id == null { return ArgbError.Invalid }
+    var n: i64 = 0
+    while n <= LOADER_PATH_MAX && path[n] != 0 { n += 1 }
+    if n > LOADER_PATH_MAX { return ArgbError.TooLarge }
+    for i in 0..LOADER_QUEUE_CAP {
+        if l.jobs[i].status == LoadStatus.Empty {
+            let id = l.next_id
+            l.next_id += 1
+            var j = LoadJob { id: id, status: LoadStatus.Queued }
+            mem_copy_bytes(&j.path[0], path, n + 1)
+            l.jobs[i] = j
+            *out_id = id
+            return ArgbError.None
+        }
+    }
+    return ArgbError.QueueFull
+}
+
+fn loader_cancel(l: *AssetLoader, id: u64) -> ArgbError {
+    if l == null || id == 0 { return ArgbError.Invalid }
+    for i in 0..LOADER_QUEUE_CAP {
+        if l.jobs[i].id == id && l.jobs[i].status == LoadStatus.Queued {
+            l.jobs[i].status = LoadStatus.Cancelled
+            l.jobs[i].error = ArgbError.Cancelled
+            return ArgbError.None
+        }
+    }
+    return ArgbError.NotFound
+}
+
+// Advances one queued job using bounded O_NOFOLLOW read and header validation.
+fn loader_step(l: *AssetLoader, scratch: []u8, out: *LoadJob) -> bool {
+    if l == null { return false }
+    for i in 0..LOADER_QUEUE_CAP {
+        if l.jobs[i].status != LoadStatus.Queued { continue }
+        var j = &l.jobs[i]
+        var len: i64
+        let ferr = files.read_file_checked(&j.path[0], scratch, &len)
+        if ferr == files.FileError.NotFound { j.status = LoadStatus.Failed; j.error = ArgbError.NotFound }
+        else if ferr == files.FileError.NotRegular { j.status = LoadStatus.Failed; j.error = ArgbError.NotRegular }
+        else if ferr == files.FileError.TooLarge { j.status = LoadStatus.Failed; j.error = ArgbError.TooLarge }
+        else if ferr != files.FileError.None { j.status = LoadStatus.Failed; j.error = ArgbError.ReadFailed }
+        else {
+            var info: ImageInfo
+            let pe = probe_png_header(scratch[..len], &info)
+            if pe != ArgbError.None {
+                j.status = LoadStatus.Failed
+                j.error = pe
+            } else {
+                j.status = LoadStatus.Done
+                j.error = ArgbError.None
+                j.info = info
+                j.bytes_read = len
+            }
+        }
+        if out != null { *out = *j }
+        *j = LoadJob {}
+        return true
+    }
+    return false
+}

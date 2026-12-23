@@ -4,48 +4,152 @@ import std.mem
 
 extern "libc.so.6" fn mkostemp(path: *u8, flags: i32) -> i32
 
-// Same-directory replacement. The target is never opened for truncation.
-fn atomic_write(path: *const u8, data: []const u8) -> bool {
+enum FileError {
+    None = 0, InvalidPath = 1, TempFailed = 2, WriteFailed = 3,
+    SyncFailed = 4, RenameFailed = 5, DirSyncFailed = 6,
+    NotFound = 7, NotRegular = 8, TooLarge = 9, ReadFailed = 10,
+}
+
+// Open parent directory and fsync so rename durability survives power loss.
+fn fsync_parent_dir(path: *const u8) -> FileError {
+    var dir: [4096]u8
+    var n: i64 = 0
+    var last_slash: i64 = -1
+    while n < 4095 && path[n] != 0 {
+        if path[n] == '/' { last_slash = n }
+        dir[n] = path[n]
+        n += 1
+    }
+    if n == 0 || n >= 4095 { return FileError.InvalidPath }
+    if last_slash < 0 {
+        dir[0] = '.'
+        dir[1] = 0
+    } else if last_slash == 0 {
+        dir[1] = 0
+    } else {
+        dir[last_slash] = 0
+    }
+    // O_RDONLY | O_DIRECTORY | O_CLOEXEC = 0x90000 on Linux x86-64.
+    let dfd = os_open(&dir[0], 0x90000, 0)
+    if dfd < 0 { return FileError.DirSyncFailed }
+    let rc = fs_fsync(dfd)
+    let crc = os_close(dfd)
+    if rc != 0 || crc != 0 { return FileError.DirSyncFailed }
+    return FileError.None
+}
+
+// Same-directory replacement with file + parent-directory fsync.
+// The target is never opened for truncation.
+fn atomic_write_checked(path: *const u8, data: []const u8) -> FileError {
+    if path == null || path[0] == 0 { return FileError.InvalidPath }
     var tmp: [4096]u8
     let suffix = ".XXXXXX"
     var n: i64
     while n < 4089 && path[n] != 0 { n += 1 }
-    if n == 0 || n >= 4089 { return false }
+    if n == 0 || n >= 4089 { return FileError.InvalidPath }
     mem_copy_bytes(&tmp, path, n)
     mem_copy_bytes(&tmp[n], suffix, 8)
     let fd = mkostemp(&tmp, 0x80000) as i64
-    if fd < 0 { return false }
+    if fd < 0 { return FileError.TempFailed }
     var pos: i64
     while pos < data.len {
         let wrote = os_write(fd, data.ptr + pos, data.len - pos)
         if wrote == -4 { continue }
-        if wrote <= 0 { break }
+        if wrote <= 0 {
+            let _ = os_close(fd)
+            fs_unlink(&tmp)
+            return FileError.WriteFailed
+        }
         pos += wrote
     }
-    let synced = pos == data.len && fs_fsync(fd) == 0
+    let synced = fs_fsync(fd) == 0
     let closed = os_close(fd) == 0
-    if synced && closed && fs_rename(&tmp, path) == 0 { return true }
-    fs_unlink(&tmp)
-    return false
+    if !synced || !closed {
+        fs_unlink(&tmp)
+        return FileError.SyncFailed
+    }
+    if fs_rename(&tmp, path) != 0 {
+        fs_unlink(&tmp)
+        return FileError.RenameFailed
+    }
+    return fsync_parent_dir(path)
+}
+
+fn atomic_write(path: *const u8, data: []const u8) -> bool {
+    return atomic_write_checked(path, data) == FileError.None
+}
+
+// Return FileError.None with *written populated. Refuses symlinks (O_NOFOLLOW),
+// non-regular files, and oversized inputs without blocking on FIFOs.
+fn read_file_checked(path: *const u8, dst: []u8, written: *i64) -> FileError {
+    if path == null || path[0] == 0 || written == null { return FileError.InvalidPath }
+    // O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC = 0xa0800 on Linux x86-64.
+    let fd = os_open(path, 0xa0800, 0)
+    if fd < 0 {
+        if fd == -2 { return FileError.NotFound }
+        return FileError.ReadFailed
+    }
+    defer os_close(fd)
+    var st: FsStat
+    if fs_fstat(fd, &st) != 0 || st.kind != FS_KIND_FILE { return FileError.NotRegular }
+    if st.size > dst.len { return FileError.TooLarge }
+    var pos: i64
+    while pos < dst.len {
+        let n = os_read(fd, dst.ptr + pos, dst.len - pos)
+        if n == -4 { continue }
+        if n < 0 { return FileError.ReadFailed }
+        if n == 0 { *written = pos; return FileError.None }
+        pos += n
+    }
+    var extra: u8
+    if os_read(fd, &extra, 1) != 0 { return FileError.TooLarge }
+    *written = pos
+    return FileError.None
 }
 
 // Return a complete byte count, or -1 for missing, unreadable or oversized
 // input. Only use the output on success. Do not wait on a FIFO.
 fn read_file(path: *const u8, dst: []u8) -> i64 {
-    let fd = os_open(path, 0x80800, 0)
-    if fd < 0 { return -1 }
-    defer os_close(fd)
-    var st: FsStat
-    if fs_fstat(fd, &st) != 0 || st.kind != FS_KIND_FILE || st.size > dst.len { return -1 }
-    var pos: i64
-    while pos < dst.len {
-        let n = os_read(fd, dst.ptr + pos, dst.len - pos)
-        if n == -4 { continue }
-        if n < 0 { return -1 }
-        if n == 0 { return pos }
-        pos += n
+    var n: i64
+    if read_file_checked(path, dst, &n) != FileError.None { return -1 }
+    return n
+}
+
+fn backup_path(path: *const u8, out: *u8, cap: i64) -> bool {
+    if path == null || cap <= 5 { return false }
+    var n: i64 = 0
+    while n < cap - 5 && path[n] != 0 {
+        out[n] = path[n]
+        n += 1
     }
-    var extra: u8
-    if os_read(fd, &extra, 1) != 0 { return -1 }
-    return pos
+    if n == 0 || path[n] != 0 { return false }
+    out[n] = '.'; out[n + 1] = 'b'; out[n + 2] = 'a'; out[n + 3] = 'k'; out[n + 4] = 0
+    return true
+}
+
+// Preserves the previous regular primary file as "<path>.bak" before atomic swap.
+fn atomic_write_with_backup(path: *const u8, data: []const u8, backup_buf: []u8) -> FileError {
+    var bak: [4096]u8
+    if !backup_path(path, &bak[0], 4096) { return FileError.InvalidPath }
+    var old_len: i64
+    if read_file_checked(path, backup_buf, &old_len) == FileError.None && old_len > 0 {
+        let be = atomic_write_checked(&bak[0], backup_buf[..old_len])
+        if be != FileError.None { return be }
+    }
+    return atomic_write_checked(path, data)
+}
+
+// Reads primary; if missing/corrupt is signaled by caller or unreadable, falls back to "<path>.bak".
+fn read_file_or_backup(path: *const u8, dst: []u8, written: *i64, used_backup: *bool) -> FileError {
+    if used_backup != null { *used_backup = false }
+    let err = read_file_checked(path, dst, written)
+    if err == FileError.None { return FileError.None }
+    var bak: [4096]u8
+    if !backup_path(path, &bak[0], 4096) { return err }
+    let berr = read_file_checked(&bak[0], dst, written)
+    if berr == FileError.None {
+        if used_backup != null { *used_backup = true }
+        return FileError.None
+    }
+    return err
 }

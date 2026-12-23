@@ -1,0 +1,187 @@
+import lopix.config.values as values
+import lopix.config.file as files
+import std.mem
+
+// Shared strict versioned key=value document parser, duplicate rejection,
+// schema migration, and last-good backup loader/saver.
+
+enum ConfigError {
+    None = 0, Invalid = 1, Empty = 2, BadLine = 3, DuplicateKey = 4,
+    MissingVersion = 5, FutureVersion = 6, BadVersion = 7,
+    TooManyEntries = 8, MigrateFailed = 9, BufferTooSmall = 10,
+    FileError = 11,
+}
+
+const MAX_DOC_ENTRIES = 64
+const MAX_KEY_BYTES = 63
+const MAX_VAL_BYTES = 255
+
+struct KvEntry {
+    key: [64]u8, key_len: i64,
+    value: [256]u8, val_len: i64,
+}
+
+struct KvDoc {
+    version: i64,
+    entries: [MAX_DOC_ENTRIES]KvEntry,
+    count: i64,
+}
+
+type MigrateFn = fn(*KvDoc, i64, i64) -> bool
+
+fn kv_find(doc: *const KvDoc, key: []const u8) -> i64 {
+    if doc == null { return -1 }
+    for i in 0..doc.count {
+        let e = &doc.entries[i]
+        if e.key_len == key.len && values.equal(e.key[..e.key_len], key) { return i }
+    }
+    return -1
+}
+
+fn kv_set(doc: *KvDoc, key: []const u8, value: []const u8) -> ConfigError {
+    if doc == null || key.len == 0 || key.len > MAX_KEY_BYTES || value.len > MAX_VAL_BYTES {
+        return ConfigError.Invalid
+    }
+    for c in key {
+        if !(c >= 'a' && c <= 'z') && c != '_' { return ConfigError.BadLine }
+    }
+    for c in value {
+        if c < 32 || c == 127 { return ConfigError.BadLine }
+    }
+    let idx = kv_find(doc, key)
+    var slot: *KvEntry
+    if idx >= 0 {
+        slot = &doc.entries[idx]
+    } else {
+        if doc.count >= MAX_DOC_ENTRIES { return ConfigError.TooManyEntries }
+        slot = &doc.entries[doc.count]
+        doc.count += 1
+        mem_copy_bytes(&slot.key[0], key.ptr, key.len)
+        slot.key[key.len] = 0
+        slot.key_len = key.len
+    }
+    if value.len > 0 { mem_copy_bytes(&slot.value[0], value.ptr, value.len) }
+    slot.value[value.len] = 0
+    slot.val_len = value.len
+    return ConfigError.None
+}
+
+fn kv_parse(data: []const u8, current_version: i64, out: *KvDoc) -> ConfigError {
+    if out == null || current_version < 1 { return ConfigError.Invalid }
+    if data.len == 0 { return ConfigError.Empty }
+    var doc = KvDoc {}
+    var has_ver = false
+    var pos: i64 = 0
+    while pos < data.len {
+        var end = pos
+        while end < data.len && data[end] != '\n' { end += 1 }
+        if end >= data.len { return ConfigError.BadLine } // Require trailing LF.
+        let line = data[pos..end]
+        pos = end + 1
+        if line.len == 0 || line[0] == '#' { continue }
+        var e: values.Entry
+        if !values.entry(line, &e) { return ConfigError.BadLine }
+        if values.equal(e.key, "version"[..]) {
+            if has_ver { return ConfigError.DuplicateKey }
+            var v: i64
+            if !values.decimal(e.value, 1, 999999, &v) { return ConfigError.BadVersion }
+            if v > current_version { return ConfigError.FutureVersion }
+            doc.version = v
+            has_ver = true
+            continue
+        }
+        if kv_find(&doc, e.key) >= 0 { return ConfigError.DuplicateKey }
+        let se = kv_set(&doc, e.key, e.value)
+        if se != ConfigError.None { return se }
+    }
+    if !has_ver { return ConfigError.MissingVersion }
+    *out = doc
+    return ConfigError.None
+}
+
+fn kv_parse_and_migrate(data: []const u8, current_version: i64, migrate: MigrateFn, out: *KvDoc) -> ConfigError {
+    var doc: KvDoc
+    let err = kv_parse(data, current_version, &doc)
+    if err != ConfigError.None { return err }
+    while doc.version < current_version {
+        if migrate == null { return ConfigError.MigrateFailed }
+        let next = doc.version + 1
+        if !migrate(&doc, doc.version, next) { return ConfigError.MigrateFailed }
+        doc.version = next
+    }
+    *out = doc
+    return ConfigError.None
+}
+
+fn append_u64_cfg(v: u64, out: []u8, pos: *i64) -> bool {
+    var tmp: [24]u8
+    var n: i64 = 0
+    var x = v
+    if x == 0 { tmp[0] = '0'; n = 1 }
+    else {
+        while x > 0 { tmp[n] = (48 + (x % 10u64)) as u8; x /= 10u64; n += 1 }
+    }
+    if *pos + n >= out.len { return false }
+    for i in 0..n rev { out[*pos] = tmp[i]; *pos += 1 }
+    return true
+}
+
+fn kv_encode(doc: *const KvDoc, out: []u8) -> i64 {
+    if doc == null || doc.version < 1 || out.len < 12 { return -1 }
+    var pos: i64 = 0
+    let hdr = "version="
+    for i in 0..8 { out[pos] = hdr[i]; pos += 1 }
+    if !append_u64_cfg(doc.version as u64, out, &pos) { return -1 }
+    if pos >= out.len { return -1 }
+    out[pos] = '\n'; pos += 1
+    for i in 0..doc.count {
+        let e = &doc.entries[i]
+        if pos + e.key_len + 1 + e.val_len + 1 > out.len { return -1 }
+        mem_copy_bytes(out.ptr + pos, &e.key[0], e.key_len)
+        pos += e.key_len
+        out[pos] = '='; pos += 1
+        if e.val_len > 0 { mem_copy_bytes(out.ptr + pos, &e.value[0], e.val_len) }
+        pos += e.val_len
+        out[pos] = '\n'; pos += 1
+    }
+    return pos
+}
+
+fn kv_load_or_backup(path: *const u8, current_version: i64, migrate: MigrateFn,
+                     scratch: []u8, out: *KvDoc, used_backup: *bool) -> ConfigError {
+    if used_backup != null { *used_backup = false }
+    var len: i64
+    let ferr = files.read_file_checked(path, scratch, &len)
+    if ferr == files.FileError.None {
+        let perr = kv_parse_and_migrate(scratch[..len], current_version, migrate, out)
+        if perr == ConfigError.None { return ConfigError.None }
+        var bak: [4096]u8
+        if files.backup_path(path, &bak[0], 4096) &&
+           files.read_file_checked(&bak[0], scratch, &len) == files.FileError.None &&
+           kv_parse_and_migrate(scratch[..len], current_version, migrate, out) == ConfigError.None {
+            if used_backup != null { *used_backup = true }
+            return ConfigError.None
+        }
+        return perr
+    }
+    var bak: [4096]u8
+    if files.backup_path(path, &bak[0], 4096) &&
+       files.read_file_checked(&bak[0], scratch, &len) == files.FileError.None {
+        let perr = kv_parse_and_migrate(scratch[..len], current_version, migrate, out)
+        if perr == ConfigError.None {
+            if used_backup != null { *used_backup = true }
+            return ConfigError.None
+        }
+    }
+    return ConfigError.FileError
+}
+
+fn kv_save_with_backup(path: *const u8, doc: *const KvDoc,
+                       encode_buf: []u8, backup_buf: []u8) -> ConfigError {
+    let n = kv_encode(doc, encode_buf)
+    if n < 0 { return ConfigError.BufferTooSmall }
+    if files.atomic_write_with_backup(path, encode_buf[..n], backup_buf) != files.FileError.None {
+        return ConfigError.FileError
+    }
+    return ConfigError.None
+}

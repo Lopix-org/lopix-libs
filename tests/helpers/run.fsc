@@ -1,0 +1,155 @@
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.testing
+import lopix.config.file as files
+import lopix.config.schema as schema
+import lopix.service.cache as cache
+import lopix.draw.argb as argb
+import lopix.draw.canvas
+
+extern "libc.so.6" fn symlink(target: *const u8, linkpath: *const u8) -> i32
+
+fn migrate_v1_v2(doc: *schema.KvDoc, from: i64, to: i64) -> bool {
+    if from == 1 && to == 2 {
+        return schema.kv_set(doc, "theme"[..], "dark"[..]) == schema.ConfigError.None
+    }
+    return false
+}
+
+fn test_files_and_schema() {
+    let path = "/tmp/home/lib07.conf"
+    let link = "/tmp/home/lib07.link"
+    let _ = fs_unlink(path)
+    let _ = fs_unlink("/tmp/home/lib07.conf.bak")
+    let _ = fs_unlink(link)
+
+    var scratch: [1024]u8
+    var len: i64
+    test_expect(files.read_file_checked(path, scratch[..], &len) == files.FileError.NotFound, "missing returns NotFound")
+
+    let v1 = "version=1\nname=alpha\n"[..]
+    test_expect(files.atomic_write_checked(path, v1) == files.FileError.None, "atomic_write_checked with dir fsync")
+    test_expect(files.read_file_checked(path, scratch[..], &len) == files.FileError.None && len == v1.len, "read back v1")
+
+    var tiny: [4]u8
+    test_expect(files.read_file_checked(path, tiny[..], &len) == files.FileError.TooLarge, "oversized returns TooLarge")
+
+    test_expect(symlink(path, link) == 0, "create symlink")
+    test_expect(files.read_file_checked(link, scratch[..], &len) == files.FileError.ReadFailed, "symlink rejected by O_NOFOLLOW")
+    let _ = fs_unlink(link)
+
+    var doc: schema.KvDoc
+    test_expect(schema.kv_parse(""[..], 2, &doc) == schema.ConfigError.Empty, "empty doc")
+    test_expect(schema.kv_parse("name=x\n"[..], 2, &doc) == schema.ConfigError.MissingVersion, "missing version")
+    test_expect(schema.kv_parse("version=3\n"[..], 2, &doc) == schema.ConfigError.FutureVersion, "future version")
+    test_expect(schema.kv_parse("version=1\na=1\na=2\n"[..], 2, &doc) == schema.ConfigError.DuplicateKey, "dup key rejected")
+    test_expect(schema.kv_parse("version=1\nbad"[..], 2, &doc) == schema.ConfigError.BadLine, "missing trailing LF rejected")
+    test_expect(schema.kv_parse_and_migrate(v1, 2, migrate_v1_v2, &doc) == schema.ConfigError.None &&
+                doc.version == 2 && schema.kv_find(&doc, "theme"[..]) >= 0, "v1->v2 migration")
+
+    var enc: [1024]u8
+    var bak_buf: [1024]u8
+    test_expect(schema.kv_save_with_backup(path, &doc, enc[..], bak_buf[..]) == schema.ConfigError.None, "save with backup")
+    // Corrupt primary and ensure kv_load_or_backup recovers from .bak.
+    test_expect(files.atomic_write_checked(path, "corrupt"[..]) == files.FileError.None, "corrupt primary")
+    var used_bak = false
+    var rec: schema.KvDoc
+    test_expect(schema.kv_load_or_backup(path, 2, migrate_v1_v2, scratch[..], &rec, &used_bak) == schema.ConfigError.None &&
+                used_bak && rec.version == 2, "recovered valid config from backup")
+    let _ = fs_unlink(path)
+    let _ = fs_unlink("/tmp/home/lib07.conf.bak")
+}
+
+fn test_cache_and_mailbox() {
+    var entries: [2]cache.PropertyEntry
+    var pc: cache.PropertyCache
+    cache.prop_cache_init(&pc, entries[..])
+    cache.prop_cache_set_owner_gen(&pc, 1)
+
+    var out: [64]u8
+    var olen: i64
+    test_expect(cache.prop_cache_get(&pc, "/p"[..], "i.A"[..], "k1"[..], out[..], &olen) == cache.CacheError.Miss, "initial miss")
+    test_expect(cache.prop_cache_put(&pc, "/p"[..], "i.A"[..], "k1"[..], "val1"[..], 10) == cache.CacheError.None, "put k1")
+    test_expect(cache.prop_cache_put(&pc, "/p"[..], "i.A"[..], "k1"[..], "old"[..], 9) == cache.CacheError.Stale, "older rev rejected")
+    test_expect(cache.prop_cache_get(&pc, "/p"[..], "i.A"[..], "k1"[..], out[..], &olen) == cache.CacheError.None &&
+                olen == 4 && str_equal(&out[0], "val1"), "cache hit")
+    test_expect(cache.prop_cache_put(&pc, "/p"[..], "i.A"[..], "k2"[..], "val2"[..], 1) == cache.CacheError.None, "put k2")
+    test_expect(cache.prop_cache_put(&pc, "/p"[..], "i.A"[..], "k3"[..], "val3"[..], 1) == cache.CacheError.Full, "full rejected")
+
+    cache.prop_cache_set_owner_gen(&pc, 2)
+    test_expect(cache.prop_cache_get(&pc, "/p"[..], "i.A"[..], "k1"[..], out[..], &olen) == cache.CacheError.Stale, "owner gen change marks stale")
+    test_expect(cache.prop_cache_put(&pc, "/p"[..], "i.A"[..], "k3"[..], "val3"[..], 1) == cache.CacheError.None, "dirty slot recycled")
+
+    var slots: [2]cache.MailboxItem
+    var mb: cache.Mailbox
+    test_expect(cache.mailbox_open(&mb, slots[..]) == cache.MailboxError.None && mb.wake_fd >= 0, "mailbox open")
+    test_expect(cache.mailbox_push(&mb, 1, 10, "ab"[..]) == cache.MailboxError.None, "push 1")
+    test_expect(cache.mailbox_push(&mb, 2, 11, "cd"[..]) == cache.MailboxError.None, "push 2")
+    test_expect(cache.mailbox_push(&mb, 3, 12, "ef"[..]) == cache.MailboxError.Full && mb.dropped == 1, "push full dropped")
+    var item: cache.MailboxItem
+    test_expect(cache.mailbox_pop(&mb, &item) == cache.MailboxError.None && item.tag == 1 && item.gen == 10, "pop 1")
+    test_expect(cache.mailbox_pop(&mb, &item) == cache.MailboxError.None && item.tag == 2 && item.gen == 11, "pop 2")
+    test_expect(cache.mailbox_pop(&mb, &item) == cache.MailboxError.Empty, "pop empty")
+    cache.mailbox_close(&mb)
+    test_expect(cache.mailbox_push(&mb, 4, 13, "gh"[..]) == cache.MailboxError.Closed, "closed rejects push")
+}
+
+fn test_argb_and_loader() {
+    var src_px: [16]u32
+    var dst_px: [64]u32
+    var src: argb.ArgbBuffer
+    var dst: argb.ArgbBuffer
+    test_expect(argb.argb_init(&src, src_px[..], 4, 4) == argb.ArgbError.None, "src init")
+    test_expect(argb.argb_init(&dst, dst_px[..], 8, 8) == argb.ArgbError.None, "dst init")
+    test_expect(argb.argb_init(&dst, dst_px[..], 0, 8) == argb.ArgbError.Invalid, "zero dim rejected")
+    test_expect(argb.argb_fill_rect(&dst, 0, 0, 8, 8, argb.argb_pack(255, 0, 0, 200), false) == argb.ArgbError.None, "fill opaque")
+    test_expect(argb.argb_fill_rect(&src, 0, 0, 4, 4, argb.argb_pack(128, 128, 0, 0), false) == argb.ArgbError.None, "fill src")
+    test_expect(argb.argb_blit_scaled(&dst, &src, 0, 0, 8, 8) == argb.ArgbError.None, "blit scaled")
+    let px = dst.pixels[0]
+    test_expect(((px >> 24) & 255) == 255 && ((px >> 16) & 255) > 100 && (px & 255) > 80, "premultiplied alpha blend")
+    let surf = argb.argb_to_cairo_surface(&dst)
+    test_expect(surf != null && cairo_surface_status(surf) == 0, "cairo surface wrap")
+    cairo_surface_destroy(surf)
+
+    let png_path = "/tmp/home/lib07.png"
+    let bad_path = "/tmp/home/lib07.bad"
+    let png = [
+        0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0, 0, 0, 13, 'I', 'H', 'D', 'R',
+        0, 0, 0, 32, 0, 0, 0, 16,
+    ]
+    test_expect(files.atomic_write_checked(png_path, png[..]) == files.FileError.None, "write mock png")
+    test_expect(files.atomic_write_checked(bad_path, "not a png"[..]) == files.FileError.None, "write bad file")
+
+    var loader: argb.AssetLoader
+    argb.loader_init(&loader)
+    var id1: u64; var id2: u64; var id3: u64
+    test_expect(argb.loader_submit(&loader, png_path, &id1) == argb.ArgbError.None, "submit png")
+    test_expect(argb.loader_submit(&loader, bad_path, &id2) == argb.ArgbError.None, "submit bad")
+    test_expect(argb.loader_submit(&loader, png_path, &id3) == argb.ArgbError.None, "submit cancel target")
+    test_expect(argb.loader_cancel(&loader, id3) == argb.ArgbError.None, "cancel queued job")
+
+    var scratch: [1024]u8
+    var done: argb.LoadJob
+    test_expect(argb.loader_step(&loader, scratch[..], &done) && done.status == argb.LoadStatus.Done &&
+                done.info.w == 32 && done.info.h == 16 && done.info.is_png, "png header decoded")
+    test_expect(argb.loader_step(&loader, scratch[..], &done) && done.status == argb.LoadStatus.Failed &&
+                done.error == argb.ArgbError.BadFormat, "bad format failed typed")
+    test_expect(!argb.loader_step(&loader, scratch[..], &done), "cancelled job skipped")
+    let _ = fs_unlink(png_path)
+    let _ = fs_unlink(bad_path)
+}
+
+fn main() -> i64 {
+    test_files_and_schema()
+    test_cache_and_mailbox()
+    test_argb_and_loader()
+    io_print("Tests passed: ")
+    io_print_i64(g_test_pass)
+    io_print(", failed: ")
+    io_print_i64(g_test_fail)
+    io_println("")
+    return g_test_fail
+}

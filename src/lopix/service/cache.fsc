@@ -1,0 +1,209 @@
+import std.mem
+import std.os
+
+// Shared D-Bus property cache (owner-generation and PropertiesChanged aware)
+// and bounded non-blocking worker mailbox with eventfd wake signaling.
+
+extern "libc.so.6" fn eventfd(initval: u32, flags: i32) -> i32
+
+enum CacheError { None = 0, Invalid = 1, Miss = 2, Stale = 3, Full = 4 }
+enum MailboxError { None = 0, Invalid = 1, Full = 2, Empty = 3, Closed = 4 }
+
+const PROP_KEY_MAX = 63
+const PROP_VAL_MAX = 127
+
+struct PropertyEntry {
+    valid: bool,
+    dirty: bool,
+    owner_gen: u64,
+    revision: u64,
+    path: [64]u8, path_len: i64,
+    iface: [64]u8, iface_len: i64,
+    name: [64]u8, name_len: i64,
+    value: [128]u8, val_len: i64,
+}
+
+struct PropertyCache {
+    entries: []PropertyEntry,
+    owner_gen: u64,
+    hits: i64,
+    misses: i64,
+}
+
+fn prop_cache_init(c: *PropertyCache, storage: []PropertyEntry) {
+    if c == null { return }
+    c.entries = storage
+    c.owner_gen = 0
+    c.hits = 0
+    c.misses = 0
+    for &e in c.entries { *e = PropertyEntry {} }
+}
+
+fn prop_cache_set_owner_gen(c: *PropertyCache, gen: u64) {
+    if c == null || c.owner_gen == gen { return }
+    c.owner_gen = gen
+    for &e in c.entries {
+        if e.valid { e.dirty = true }
+    }
+}
+
+fn prop_eq(a: *const u8, alen: i64, b: *const u8, blen: i64) -> bool {
+    if alen != blen { return false }
+    for i in 0..alen { if a[i] != b[i] { return false } }
+    return true
+}
+
+fn prop_copy(dst: *u8, src: *const u8, len: i64) {
+    if len > 0 { mem_copy_bytes(dst, src, len) }
+    dst[len] = 0
+}
+
+fn prop_cache_put(c: *PropertyCache, path: []const u8, iface: []const u8,
+                  name: []const u8, value: []const u8, revision: u64) -> CacheError {
+    if c == null || c.entries.len == 0 || path.len == 0 || path.len > PROP_KEY_MAX ||
+       iface.len == 0 || iface.len > PROP_KEY_MAX || name.len == 0 || name.len > PROP_KEY_MAX ||
+       value.len > PROP_VAL_MAX {
+        return CacheError.Invalid
+    }
+    var free_idx: i64 = -1
+    var dirty_idx: i64 = -1
+    for i in 0..c.entries.len {
+        let e = &c.entries[i]
+        if !e.valid { if free_idx < 0 { free_idx = i }; continue }
+        if e.dirty && dirty_idx < 0 { dirty_idx = i }
+        if prop_eq(&e.path[0], e.path_len, path.ptr, path.len) &&
+           prop_eq(&e.iface[0], e.iface_len, iface.ptr, iface.len) &&
+           prop_eq(&e.name[0], e.name_len, name.ptr, name.len) {
+            if e.owner_gen == c.owner_gen && !e.dirty && revision < e.revision {
+                return CacheError.Stale
+            }
+            prop_copy(&e.value[0], value.ptr, value.len)
+            e.val_len = value.len
+            e.owner_gen = c.owner_gen
+            e.revision = revision
+            e.dirty = false
+            return CacheError.None
+        }
+    }
+    var target = free_idx
+    if target < 0 { target = dirty_idx }
+    if target < 0 { return CacheError.Full }
+    let e = &c.entries[target]
+    *e = PropertyEntry { valid: true, dirty: false, owner_gen: c.owner_gen, revision: revision,
+        path_len: path.len, iface_len: iface.len, name_len: name.len, val_len: value.len }
+    prop_copy(&e.path[0], path.ptr, path.len)
+    prop_copy(&e.iface[0], iface.ptr, iface.len)
+    prop_copy(&e.name[0], name.ptr, name.len)
+    prop_copy(&e.value[0], value.ptr, value.len)
+    return CacheError.None
+}
+
+fn prop_cache_get(c: *PropertyCache, path: []const u8, iface: []const u8,
+                  name: []const u8, out: []u8, out_len: *i64) -> CacheError {
+    if c == null || out_len == null || path.len == 0 || iface.len == 0 || name.len == 0 {
+        return CacheError.Invalid
+    }
+    for i in 0..c.entries.len {
+        let e = &c.entries[i]
+        if !e.valid { continue }
+        if prop_eq(&e.path[0], e.path_len, path.ptr, path.len) &&
+           prop_eq(&e.iface[0], e.iface_len, iface.ptr, iface.len) &&
+           prop_eq(&e.name[0], e.name_len, name.ptr, name.len) {
+            if e.dirty || e.owner_gen != c.owner_gen {
+                c.misses += 1
+                return CacheError.Stale
+            }
+            if e.val_len >= out.len { return CacheError.Invalid }
+            prop_copy(out.ptr, &e.value[0], e.val_len)
+            *out_len = e.val_len
+            c.hits += 1
+            return CacheError.None
+        }
+    }
+    c.misses += 1
+    return CacheError.Miss
+}
+
+fn prop_cache_invalidate_prefix(c: *PropertyCache, path: []const u8, iface: []const u8) -> i64 {
+    if c == null { return 0 }
+    var marked: i64 = 0
+    for &e in c.entries {
+        if !e.valid || e.dirty { continue }
+        if prop_eq(&e.path[0], e.path_len, path.ptr, path.len) &&
+           (iface.len == 0 || prop_eq(&e.iface[0], e.iface_len, iface.ptr, iface.len)) {
+            e.dirty = true
+            marked += 1
+        }
+    }
+    return marked
+}
+
+// Bounded mailbox for worker->UI or daemon->loop messages with eventfd wake.
+struct MailboxItem {
+    tag: u32,
+    gen: u64,
+    payload: [128]u8,
+    len: i64,
+}
+
+struct Mailbox {
+    slots: []MailboxItem,
+    head: i64,
+    count: i64,
+    dropped: i64,
+    closed: bool,
+    wake_fd: i32,
+}
+
+fn mailbox_open(mb: *Mailbox, storage: []MailboxItem) -> MailboxError {
+    if mb == null || storage.len == 0 { return MailboxError.Invalid }
+    // EFD_NONBLOCK | EFD_CLOEXEC = 0x80800
+    let fd = eventfd(0, 0x80800)
+    if fd < 0 { return MailboxError.Invalid }
+    *mb = Mailbox { slots: storage, wake_fd: fd }
+    return MailboxError.None
+}
+
+fn mailbox_close(mb: *Mailbox) {
+    if mb == null { return }
+    mb.closed = true
+    if mb.wake_fd >= 0 {
+        let _ = os_close(mb.wake_fd as i64)
+        mb.wake_fd = -1
+    }
+}
+
+fn mailbox_push(mb: *Mailbox, tag: u32, gen: u64, data: []const u8) -> MailboxError {
+    if mb == null || data.len > 128 { return MailboxError.Invalid }
+    if mb.closed { return MailboxError.Closed }
+    if mb.count >= mb.slots.len {
+        mb.dropped += 1
+        return MailboxError.Full
+    }
+    let idx = (mb.head + mb.count) % mb.slots.len
+    var item = MailboxItem { tag: tag, gen: gen, len: data.len }
+    if data.len > 0 { mem_copy_bytes(&item.payload[0], data.ptr, data.len) }
+    mb.slots[idx] = item
+    mb.count += 1
+    if mb.wake_fd >= 0 {
+        let one: u64 = 1
+        let _ = os_write(mb.wake_fd as i64, &one as *const u8, 8)
+    }
+    return MailboxError.None
+}
+
+fn mailbox_pop(mb: *Mailbox, out: *MailboxItem) -> MailboxError {
+    if mb == null || out == null { return MailboxError.Invalid }
+    if mb.count == 0 {
+        if mb.closed { return MailboxError.Closed }
+        return MailboxError.Empty
+    }
+    *out = mb.slots[mb.head]
+    mb.head = (mb.head + 1) % mb.slots.len
+    mb.count -= 1
+    if mb.count == 0 && mb.wake_fd >= 0 {
+        var drain: u64
+        let _ = os_read(mb.wake_fd as i64, &drain as *u8, 8)
+    }
+    return MailboxError.None
+}
