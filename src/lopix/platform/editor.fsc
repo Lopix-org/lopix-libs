@@ -13,21 +13,28 @@ import lopix.ui.state
 import lopix.ui.layout
 import lopix.ui.menu
 import lopix.ui.edit_menu
+import lopix.ui.paint as style
 import lopix.ui.popup
 import lopix.draw.canvas as canvas
 import lopix.x11.selection as clip
 import lopix.draw.caret
+import lopix.draw.paths as path
 import lopix.draw.xcb as render
 import lopix.theme.index
 import lopix.x11.core as x
 import lopix.x11.grabs
+import lopix.x11.popups
 import lopix.x11.properties as prop
 import lopix.x11.events as ev
+
+extern "libcairo.so.2" fn cairo_surface_create_similar(surface: *void, content: i32, w: i32, h: i32) -> *void
 
 struct Editor {
     stream: fi.Stream, transfer: field.Transfer, job: ax.Job,
     stack: PopupStack, grabs: ActiveGrabs, views: [1]MenuView,
     popup: u32, saved: field.Snapshot, surface: i64, lifetime: i64, window: u32, published: ControlKey,
+    // Outer is the menu window in root pixels, with room for its shadow.
+    visual: PopupVisual, composited: bool, outer: canvas.Box,
 }
 
 // Turn-local borrows only. The host owns ancestor changes and other families.
@@ -94,6 +101,7 @@ fn clipboard(a: *Editor, s: fi.Site, phase: tx.ClipboardPhase,
 
 fn unmap(a: *Editor) {
     if a.popup != 0 { x.destroy(a.stream.exchange.display,a.popup); a.popup = 0 }
+    if a.visual.owned { close_popup_visual(a.stream.exchange.display,&a.visual) }
 }
 
 fn apply_owned(a: *Editor, o: Owner, change: PopupChange) -> bool {
@@ -151,11 +159,34 @@ fn menu_nodes(a: *const Editor) -> []const InputNode {
 fn paint(a: *Editor, theme: *const Theme, input: *const InputState) -> bool {
     let d = a.stream.exchange.display
     let v = &a.views[0]
+    if a.popup == 0 { return false }
+    var visual = d.screen.visual
+    if a.composited { visual = a.visual.visual }
+    let w = a.outer.w as i32
+    let h = a.outer.h as i32
     var c: canvas.Canvas
-    if a.popup == 0 || !render.target(d,a.popup,v.bounds.w as i32,v.bounds.h as i32,theme.scale,&c) { return false }
+    if !render.visual_target(d,a.popup,visual,w,h,theme.scale,&c) { return false }
     defer canvas.finish(&c)
-    paint_menu(&c,theme,v,input,ControlKey {})
+    // Replace every pixel at once. A compositor would show a half drawn menu.
+    var whole: canvas.Canvas
+    if !canvas.begin(cairo_surface_create_similar(c.surface,0x3000,w,h),theme.scale,&whole) { return false }
+    defer canvas.finish(&whole)
+    paint_menu_window(&whole,theme,v,input,ControlKey {},a.composited)
+    path.cairo_identity_matrix(c.cr)
+    cairo_set_source_surface(c.cr,whole.surface,0.0,0.0)
+    path.cairo_set_operator(c.cr,1)
+    canvas.cairo_paint(c.cr)
     return render.present(d,&c)
+}
+
+fn show(a: *Editor, theme: *const Theme, input: *const InputState) -> bool {
+    let d = a.stream.exchange.display
+    popup_visual(d,&a.visual)
+    a.composited = popup_composited(d,&a.visual)
+    a.outer = popup_window(a.views[0].bounds,style.theme_percent(theme),a.composited)
+    let b = a.outer
+    a.popup = create_popup(d,&a.visual,a.composited,b.x,b.y,b.w,b.h,theme.base,ev.KEYBOARD|ev.POINTER)
+    return a.popup != 0 && x.map_window(d,a.popup) && paint(a,theme,input)
 }
 
 // measure.anchor is the context result translated to root pixels.
@@ -200,11 +231,13 @@ fn open_owned(a: *Editor, o: Owner, s: fi.Site, c: *const canvas.Canvas, theme: 
     if !open_popup(p,t.input,nodes,p.generation,v.request).opened { return false }
     // The field took the Menu key itself, so this is where the outline learns it.
     if keyboard { cue_key(0xff67) }
-    let b = v.bounds
-    a.popup = x.window(d,d.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,
-        theme.base,ev.KEYBOARD|ev.POINTER,true)
-    let ok = a.popup != 0 && x.map_window(d,a.popup) && paint(a,theme,t.input) &&
-        acquire_grabs(d,o.grabs,s.window,0)
+    // Grab first. A refused grab then never shows a window.
+    let grabbed = acquire_grabs(d,o.grabs,s.window,0)
+    let ok = grabbed && show(a,theme,t.input)
+    if !ok {
+        unmap(a)
+        if grabbed { release_grabs(d,o.grabs) }
+    }
     apply_owned(a,o,popup_acquired(p,t.input,nodes,token,ok))
     if ok { fi.blur(&a.stream,s); ax.reconcile(exchange,&a.job,t) }
     return ok
