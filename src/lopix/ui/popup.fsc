@@ -3,6 +3,7 @@ import std.math
 import lopix.draw.canvas
 import lopix.ui.layout
 import lopix.ui.control
+import lopix.ui.paint
 import lopix.ui.scroll
 import lopix.ui.state
 
@@ -10,6 +11,10 @@ enum PopupEdge { Below, Above, Trailing, Leading }
 struct PopupMeasure {
     monitor: i64, topology: i64, work: Box, anchor: Box,
     width: i64, height: i64, edge: i64, rtl: bool,
+    // Device pixels kept free along the work area, and between anchor and popup.
+    margin: i64, gap: i64,
+    // When neither side fits, cover the anchor instead of shrinking.
+    shift: bool,
 }
 struct PopupPlacement { ok: bool, bounds: Box, reversed: bool, scroll_x: bool, scroll_y: bool }
 
@@ -17,20 +22,21 @@ struct PopupPlacement { ok: bool, bounds: Box, reversed: bool, scroll_x: bool, s
 // When neither side fits, reserve the larger side for a scrolling viewport.
 fn place_popup(m: PopupMeasure) -> PopupPlacement {
     let a = m.anchor
-    let w = m.work
+    var w = m.work
     if m.monitor <= 0 || m.topology <= 0 || !layout_box(w) || !layout_box(a) ||
         w.w == 0 || w.h == 0 || m.width <= 0 || m.height <= 0 ||
-        !extent_ok(m.width) || !extent_ok(m.height) ||
+        !extent_ok(m.width) || !extent_ok(m.height) || !extent_ok(m.margin) || !extent_ok(m.gap) ||
         m.edge < PopupEdge.Below || m.edge > PopupEdge.Leading { return PopupPlacement {} }
+    if w.w > 4*m.margin && w.h > 4*m.margin { w = inset(w,m.margin) }
     let side = m.edge >= PopupEdge.Trailing
     var positive = m.edge == PopupEdge.Below
-    var before = a.y-w.y
-    var after = w.y+w.h-a.y-a.h
+    var before = a.y-w.y-m.gap
+    var after = w.y+w.h-a.y-a.h-m.gap
     var need = m.height
     if side {
         positive = (m.edge == PopupEdge.Trailing) != m.rtl
-        before = a.x-w.x
-        after = w.x+w.w-a.x-a.w
+        before = a.x-w.x-m.gap
+        after = w.x+w.w-a.x-a.w-m.gap
         need = m.width
     }
     var room = after
@@ -40,17 +46,24 @@ fn place_popup(m: PopupMeasure) -> PopupPlacement {
     if reverse { positive = !positive; room = other }
     var b = Box { x:a.x, y:a.y, w:min_i64(m.width,w.w), h:min_i64(m.height,w.h) }
     if side {
-        if room > 0 { b.w = min_i64(b.w,room) }
-        if positive { b.x += a.w } else { b.x -= b.w }
+        if room > 0 && !m.shift { b.w = min_i64(b.w,room) }
+        if positive { b.x += a.w+m.gap } else { b.x -= b.w+m.gap }
     } else {
-        if room > 0 { b.h = min_i64(b.h,room) }
-        if positive { b.y += a.h } else { b.y -= b.h }
+        if room > 0 && !m.shift { b.h = min_i64(b.h,room) }
+        if positive { b.y += a.h+m.gap } else { b.y -= b.h+m.gap }
         if m.rtl { b.x += a.w-b.w }
     }
     b.x = layout_clamp(b.x,w.x,w.x+w.w-b.w)
     b.y = layout_clamp(b.y,w.y,w.y+w.h-b.h)
     return PopupPlacement { ok:true, bounds:b, reversed:reverse,
         scroll_x:b.w < m.width, scroll_y:b.h < m.height }
+}
+
+// The native window for a surface. A composited one also holds the shadow.
+// Hit testing keeps using the surface bounds.
+fn popup_window(bounds: Box, percent: i64, composited: bool) -> Box {
+    if !composited { return bounds }
+    return inset(bounds,-snap_edge(POPUP_MARGIN,percent))
 }
 
 // Popup-local device coordinates, including the caller's measured scrollbar.
@@ -74,6 +87,8 @@ struct PopupStack {
     owner: i64, generation: i64, last_token: i64,
     entries: [SCOPE_LIMIT]PopupEntry, count: i64,
     family: i64, pending: bool, draining: bool, buttons: [256]bool, suppressed: [256]bool,
+    // Pressed while this family was open. Any other release ends the opening press.
+    fresh: [256]bool,
 }
 struct PopupChange {
     opened: bool, acquire: bool, release: bool, release_keyboard: bool,
@@ -109,8 +124,24 @@ fn open_popup(p: *PopupStack, s: *InputState, nodes: []const InputNode,
     if r.policy == PopupPolicy.Cascade && p.family == 0 {
         p.family = r.token
         p.pending = true
+        var none: [256]bool
+        p.fresh = none
     }
     return PopupChange { opened:true,acquire:p.pending }
+}
+
+// Record the press that opened the family, once acquired. Closing the family
+// while it is still held then drains its release instead of leaking it.
+fn popup_press(p: *PopupStack, button: u8) {
+    if p.family != 0 && !p.pending { p.buttons[button] = true }
+}
+
+// A press the caller handles without route_popup still needs its release.
+fn popup_down(p: *PopupStack, button: u8) {
+    if p.family == 0 || p.pending { return }
+    p.buttons[button] = true
+    p.fresh[button] = true
+    p.suppressed[button] = false
 }
 
 fn popup_buttons(p: *const PopupStack) -> bool {
@@ -185,6 +216,7 @@ fn route_popup(p: *PopupStack, s: *InputState, nodes: []const InputNode,
     let up = event.kind == InputKind.Up
     if p.pending { return PopupChange { consumed:true } }
     if (p.draining || p.family != 0) && (down || up) { p.buttons[button] = down }
+    if p.family != 0 && down { p.fresh[button] = true }
     let suppressed = up && p.suppressed[button]
     if down || up { p.suppressed[button] = false }
     if p.draining && (down || up || event.kind == InputKind.Move) {
