@@ -1,0 +1,234 @@
+// Every line icon at four sizes, in both themes, at 100 and 200 percent. The
+// checks read the drawn pixels, so a blurred line or a wrong shape fails here.
+import std.math
+import std.testing
+import lopix.draw.canvas
+import lopix.draw.icons
+import lopix.draw.outline as outline
+import lopix.draw.text
+import lopix.theme.index
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+
+const COLUMNS = 9
+const CELL_W = 156
+const CELL_H = 78
+const TOP = 48
+const CELLS = 126
+const SIZES: [4]i64 = [16,18,24,48]
+const OFFSETS: [4]i64 = [10,34,60,92]
+const LEVELS: [7]i64 = [82,50,20,5,0,50,5]
+var g_names: [CELLS]*const u8
+
+fn load_names() {
+    let names = [
+    "Missing", "Search", "Clear", "Back", "Forward", "Help", "Disclosure", "Reset", "Apply",
+    "Check", "Radio", "Menu", "Dropdown", "Close", "Display", "Palette", "Panel", "Keyboard",
+    "Accessibility", "Workspaces", "Applications", "Files", "Clock", "Warning", "Sliders",
+    "TypeSize", "Download", "Network", "Settings", "Run", "Power", "Lock", "Up", "Plus",
+    "Expand", "Minus", "Enter", "Bell", "Wifi", "Volume", "Bluetooth", "Laptop", "Moon", "Sun",
+    "Windows", "Desk", "Desktop", "Effects", "List", "Terminal", "Browser", "Edit", "Code",
+    "Mail", "Music", "File", "User", "Home", "Heart", "Pin", "Tile", "Layers", "Camera",
+    "Maximize", "Info", "EdgeLeft", "EdgeRight", "EdgeTop", "EdgeBottom", "Undo", "Redo",
+    "Trash", "Copy", "Paste", "Dots", "Spread", "AlignLeft", "AlignRight", "AlignCenter",
+    "Chip", "Play", "Star", "Sleep", "LogOut", "Restart", "Leaf", "Mouse", "Printer", "Brush",
+    "Grip", "Headphones", "Phone", "VolumeMuted", "Mic", "Cable", "Shield", "Cut", "Eject",
+    "Drive", "CapsLock", "Link", "Cloud", "Chat", "Key", "Tablet", "Gauge", "SelectArea",
+    "Details", "Pause", "NextTrack", "PreviousTrack", "WifiNone", "WifiWeak", "WifiFair",
+    "WifiGood", "VolumeOff", "VolumeLow", "Battery", "BatteryCharging",
+        "Battery 82", "Battery 50", "Battery 20", "Battery 5", "Battery 0", "Charging 50", "Charging 5",
+    ]
+    for i, name in names { g_names[i] = name }
+}
+
+fn icon_at(i: i64) -> i64 {
+    if i < ICON_COUNT { return i }
+    return battery_icon(LEVELS[i-ICON_COUNT],i-ICON_COUNT >= 5)
+}
+fn name_at(i: i64) -> *const u8 { return g_names[i] }
+fn slot_at(i: i64, k: i64, percent: i64) -> IconSlot {
+    let size = SIZES[k]
+    return measure_icon(i%COLUMNS*CELL_W+OFFSETS[k],TOP+i/COLUMNS*CELL_H+(52-size)/2,size,percent)
+}
+
+fn sheet(c: *const Canvas, t: *const Theme, title: *const u8) -> bool {
+    clear(c,t.base)
+    label(c,Box { x:10,y:8,w:700,h:32 },title,t.font,18,650,t.ink)
+    for i in 0..CELLS {
+        for k in 0..4 { paint_icon(c,icon_at(i),slot_at(i,k,(t.scale*100.0+0.5) as i64),t.ink,false) }
+        label(c,Box { x:i%COLUMNS*CELL_W+10,y:TOP+i/COLUMNS*CELL_H+53,w:CELL_W-12,h:18 },
+            name_at(i),t.font,12,400,t.sub)
+    }
+    return flush(c)
+}
+
+fn row(c: *const Canvas, y: i64) -> *u32 {
+    return cairo_image_surface_get_data(c.surface)+y*(cairo_image_surface_get_stride(c.surface) as i64/4)
+}
+// White ink on black makes the blue byte the coverage.
+fn cover(c: *const Canvas, x: i64, y: i64) -> i64 { return (row(c,y)[x] & 255) as i64 }
+
+fn draw(c: *const Canvas, id: i64, x: i64, side: i64, rtl: bool) {
+    paint_icon(c,id,IconSlot { device:Box { x:x,y:0,w:side,h:side },master:16 },0xffffff,rtl)
+}
+fn ink(c: *const Canvas, side: i64) -> i64 {
+    var sum: i64
+    for y in 0..side { for x in 0..side { sum += cover(c,x,y) } }
+    return sum
+}
+fn measure(c: *const Canvas, id: i64, side: i64) -> i64 {
+    clear(c,0); draw(c,id,0,side,false)
+    if !flush(c) { return -1 }
+    return ink(c,side)
+}
+
+// Share a drawing on purpose: Forward is Disclosure and Sleep is Moon.
+fn same_shape(a: i64, b: i64) -> bool {
+    return (a == Icon.Forward && b == Icon.Disclosure) || (a == Icon.Moon && b == Icon.Sleep) ||
+        (a == Icon.Battery && b == battery_icon(100,false)) || (a == Icon.BatteryCharging && b == battery_icon(100,true))
+}
+
+const SIDES: [8]i64 = [16,18,20,24,32,36,48,96]
+fn shapes(c: *const Canvas) -> bool {
+    for id in 0..ICON_COUNT {
+        var o: outline.Outline
+        let path = icon_path(id)
+        let drawn = path != null && outline.trace(path,16.0,ICON_WEIGHT,&o)
+        test_expect(drawn == (id != Icon.Missing && id != Icon.Radio),g_names[id])
+        for side in SIDES {
+            if !drawn || !outline.trace(path,side as f64,ICON_WEIGHT,&o) { continue }
+            clear(c,0); draw(c,id,0,side,false)
+            if !flush(c) { return false }
+            // The middle of every straight line fills its pixel. Unsnapped, a
+            // one pixel line falls to about half on two of them. Faint arcs and
+            // the battery behind the bolt are left out.
+            if (id >= Icon.WifiNone && id <= Icon.WifiFair) || id == Icon.BatteryCharging { continue }
+            var x: f64; var y: f64
+            for i in 0..o.count {
+                let s = &o.steps[i]
+                let w = abs_f64(s.x-x); let h = abs_f64(s.y-y)
+                if (s.kind == 'L' || s.kind == 'Z') && (w < 0.001 || h < 0.001) && w+h >= 3.0*o.pen {
+                    let px = ((s.x+x)/2.0-0.001) as i64; let py = ((s.y+y)/2.0-0.001) as i64
+                    test_expect(cover(c,px,py) >= 204,g_names[id])
+                }
+                x = s.x; y = s.y
+            }
+        }
+    }
+    // No two icons look alike by accident, at the smallest size.
+    var masks: [32256]u8
+    for i in 0..CELLS {
+        clear(c,0); draw(c,icon_at(i),0,16,false)
+        if !flush(c) { return false }
+        for p in 0..256 { masks[i*256+p] = cover(c,p%16,p/16) as u8 }
+        for j in 0..i {
+            var error: i64
+            for p in 0..256 { error += abs_i64(masks[i*256+p] as i64-masks[j*256+p] as i64) }
+            if same_shape(icon_at(j),icon_at(i)) { test_expect(error == 0,"shared shape") }
+            else if icon_at(i) == Icon.WifiWeak { test_expect(error > 100,"one bar is one bright dot") }
+            else { test_expect(error > 600,name_at(i)) }
+        }
+    }
+    return true
+}
+
+fn crisp(c: *const Canvas) -> bool {
+    // A plus at 16 pixels: one full row and column, almost nothing beside them.
+    if measure(c,Icon.Plus,16) <= 0 { return false }
+    for i in 5..12 {
+        if i == 8 { continue }
+        test_expect(cover(c,i,8) == 255 && cover(c,8,i) == 255,"one solid pixel")
+        if i != 7 && i != 9 {
+            test_expect(cover(c,i,7) < 32 && cover(c,i,9) < 32 && cover(c,7,i) < 32 && cover(c,9,i) < 32,"no blur beside it")
+        }
+    }
+    return true
+}
+
+fn variants(c: *const Canvas) -> bool {
+    for side in SIDES {
+        var last: i64
+        for bars in 0..5 {
+            let now = measure(c,wifi_icon(bars),side)
+            test_expect(now > last,"each bar of signal adds ink"); last = now
+        }
+        test_expect(measure(c,wifi_icon(0),side)*4 > last,"bars without signal stay visible")
+        let off = measure(c,volume_icon(0,false),side)
+        let low = measure(c,volume_icon(30,false),side)
+        let high = measure(c,volume_icon(80,false),side)
+        let muted = measure(c,volume_icon(80,true),side)
+        test_expect(off < low && low < high && muted > off && muted != low && muted != high,"volume levels")
+        last = -1
+        for step in 0..11 {
+            let now = measure(c,battery_icon(step*10,false),side)
+            test_expect(now > last || (side < 24 && now == last),"battery fills up"); last = now
+        }
+        test_expect(measure(c,battery_icon(1,false),side) > measure(c,battery_icon(0,false),side),"a little charge shows")
+        test_expect(last == measure(c,Icon.Battery,side),"plain battery is full")
+        for step in 0..3 {
+            let plain = measure(c,battery_icon(step*50,false),side)
+            test_expect(abs_i64(measure(c,battery_icon(step*50,true),side)-plain) > 255,"charging shows a bolt")
+        }
+        test_expect(measure(c,battery_icon(5,true),side) < measure(c,battery_icon(95,true),side),"charging keeps the level")
+    }
+    test_expect(battery_icon(-5,false) == battery_icon(0,false) && battery_icon(400,true) == battery_icon(100,true),"level limits")
+    test_expect(wifi_icon(-1) == wifi_icon(0) && wifi_icon(9) == wifi_icon(4) && volume_icon(-3,false) == Icon.VolumeOff,"range limits")
+    let wrong = [-1,ICON_COUNT,ICON_LEVEL,ICON_LEVEL+Icon.Sun,102*ICON_LEVEL+Icon.Battery,9000000000000000000]
+    for id in wrong { test_expect(measure(c,id,24) == measure(c,Icon.Missing,24),"unknown number") }
+    return true
+}
+
+fn color_and_limits(c: *const Canvas) -> bool {
+    // Exact color, the right half untouched, and the caller's state kept.
+    for i in 0..CELLS {
+        clear(c,0x123456)
+        color(c,0x00ff00)
+        cairo_set_line_width(c.cr,7.0)
+        paint_icon(c,icon_at(i),IconSlot { device:Box { x:32,y:32,w:48,h:48 } },0xff895a,false)
+        cairo_rectangle(c.cr,0.0,0.0,4.0,4.0); cairo_fill(c.cr)
+        if !flush(c) { return false }
+        var solid: i64; var spill: i64
+        for y in 0..112 { for x in 0..112 {
+            let p = row(c,y)[x] & 0xffffff
+            if p == 0xff895a { solid += 1 }
+            if (x < 32 || y < 32 || x >= 80 || y >= 80) && !(x < 4 && y < 4) && p != 0x123456 { spill += 1 }
+        } }
+        let faint = icon_at(i) == Icon.WifiNone
+        test_expect((solid > 0) != faint && spill == 0 && (row(c,1)[1] & 0xffffff) == 0x00ff00,name_at(i))
+    }
+    // A slot may ask for a heavier line.
+    clear(c,0)
+    paint_icon(c,Icon.Check,IconSlot { device:Box { w:48,h:48 },weight:2.6 },0xffffff,false)
+    if !flush(c) { return false }
+    let heavy = ink(c,48)
+    test_expect(heavy*10 > measure(c,Icon.Check,48)*13,"heavier stroke")
+    test_expect(measure_icon(0,0,64,400).device.w == 256 && measure_icon(0,0,65,100).device.w == 0 &&
+        measure_icon(0,0,15,100).device.w == 0,"size limits")
+    let bad = ["","M","M4","M4 4X3","L4 4","4 4","M4 4a2 3 45 0 1 4 4","M4 4l3"]
+    for path in bad {
+        var o: outline.Outline
+        test_expect(!outline.trace(path,16.0,ICON_WEIGHT,&o),"broken path data is refused")
+    }
+    return true
+}
+
+fn main() -> i64 {
+    load_names()
+    var c: Canvas
+    if !image(256,256,1.0,&c) { return 1 }
+    defer finish(&c)
+    if !shapes(&c) || !crisp(&c) || !variants(&c) || !color_and_limits(&c) { return 2 }
+    let files = ["gallery-graphite-100.png","gallery-silver-100.png","gallery-graphite-200.png","gallery-silver-200.png"]
+    let titles = ["Lopix icons, Graphite: 16, 18, 24 and 48","Lopix icons, Silver: 16, 18, 24 and 48"]
+    for k in 0..4 {
+        var t: Theme
+        let percent = 100+k/2*100
+        if !resolve(Appearance { scale:percent,light:k%2 == 1 },&t) { return 3 }
+        var page: Canvas
+        if !image((COLUMNS*CELL_W*percent/100) as i32,((TOP+(CELLS+COLUMNS-1)/COLUMNS*CELL_H)*percent/100) as i32,t.scale,&page) { return 4 }
+        defer finish(&page)
+        if !sheet(&page,&t,titles[k%2]) || cairo_surface_write_to_png(page.surface,files[k]) != 0 { return 5 }
+    }
+    return test_finish()
+}

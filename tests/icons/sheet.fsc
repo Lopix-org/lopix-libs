@@ -22,6 +22,43 @@ extern "libcairo.so.2" fn cairo_surface_mark_dirty(s: *void)
 const W = 936
 const H = 576
 const SIZES: [4]i64 = [16,20,24,32]
+// Five pages of 26 hold every icon. The last cells hold battery levels.
+const PAGES = 5
+fn entry(page: i64, i: i64) -> i64 {
+    let id = page*26+i
+    if id < ICON_COUNT { return id }
+    let k = id-ICON_COUNT
+    if k < 6 { return battery_icon(k*18,false) }
+    // The bolt covers the middle, so nearby levels there look the same.
+    let charging = [0,10,50,90,100]
+    return battery_icon(charging[k-6],true)
+}
+// These share one drawing on purpose. A battery without a level is full.
+fn twins(a: i64, b: i64) -> bool {
+    return (a == Icon.Forward && b == Icon.Disclosure) || (a == Icon.Moon && b == Icon.Sleep) ||
+        (a == Icon.BatteryCharging && b == battery_icon(100,true))
+}
+// Levels of one picture may differ by a single dot or column.
+fn levels(a: i64, b: i64) -> bool {
+    let wifi = a >= Icon.WifiNone && a <= Icon.WifiGood && b >= Icon.WifiNone && b <= Icon.WifiGood
+    return wifi || (icon_base(a) == icon_base(b) && (icon_base(a) == Icon.Battery || icon_base(a) == Icon.BatteryCharging))
+}
+// Nothing but round dots at full strength, so no line that fills a pixel.
+fn dotted(id: i64) -> bool { return id == Icon.Dots || id == Icon.Grip || id == Icon.WifiWeak }
+// A line comes at least four fifths of the way to the ink, a small dot half.
+fn strong_ink(p: u32, bg: u32, ink: u32, dot: bool) -> bool {
+    if dot { return ink_share(p,bg,ink) >= 50 }
+    return ink_share(p,bg,ink) >= 80
+}
+fn ink_share(p: u32, bg: u32, ink: u32) -> i64 {
+    var way: i64; var whole: i64
+    for shift in 0..24 by 8 {
+        let base = ((bg >> shift) & 255) as i64
+        way += abs_i64(((p >> shift) & 255) as i64-base)
+        whole += abs_i64(((ink >> shift) & 255) as i64-base)
+    }
+    return way*100/whole
+}
 
 fn pixels(c: *const Canvas) -> *u32 {
     return cairo_image_surface_get_data(c.surface)
@@ -62,7 +99,7 @@ fn save(c: *const Canvas, variant: i64, percent: i64, live: bool) -> bool {
     return cairo_surface_write_to_png(c.surface,&path) == 0
 }
 
-fn scene(c: *const Canvas, t: *const Theme, percent: i64, rtl: bool) {
+fn scene(c: *const Canvas, t: *const Theme, page: i64, percent: i64, rtl: bool) {
     clear(c,t.base)
     for row, size in SIZES {
         for id in 0..26 {
@@ -71,12 +108,12 @@ fn scene(c: *const Canvas, t: *const Theme, percent: i64, rtl: bool) {
             let y = (row*2+id/13)*72+(72-side)/2
             var slot = measure_icon(0,0,size,percent)
             slot.device.x = x; slot.device.y = y
-            paint_icon(c,id,slot,t.key,rtl)
+            paint_icon(c,entry(page,id),slot,t.key,rtl)
         }
     }
 }
 
-fn inspect(c: *const Canvas, t: *const Theme, percent: i64) {
+fn inspect(c: *const Canvas, t: *const Theme, page: i64, percent: i64) {
     let data = pixels(c)
     for row, size in SIZES {
         let side = size*percent/100
@@ -92,14 +129,18 @@ fn inspect(c: *const Canvas, t: *const Theme, percent: i64) {
                     let a = (72-side)/2
                     if x < a || y < a || x >= a+side || y >= a+side { spill += 1 }
                     ink += 1
-                    if p == t.key { strong += 1 }
+                    if strong_ink(p,t.base,t.key,dotted(entry(page,id))) { strong += 1 }
                 }
             }
-            if strong == 0 || spill != 0 || ink < side || ink > side*side*3/4 {
-                io_print("symbol "); io_print_i64(id); io_print(" size "); io_print_i64(size)
+            // Without a signal the Wi-Fi arcs are faint throughout.
+            if entry(page,id) == Icon.WifiNone { test_expect(strong == 0,"faint arcs"); strong = 1 }
+            var least = side
+            if dotted(entry(page,id)) { least = 3 }
+            if strong == 0 || spill != 0 || ink < least || ink > side*side*3/4 {
+                io_print("symbol "); io_print_i64(entry(page,id)); io_print(" size "); io_print_i64(size)
                 io_print(" percent "); io_print_i64(percent); io_println("")
             }
-            test_expect(strong > 0 && ink >= side && ink <= side*side*3/4,"meaningful foreground and open space")
+            test_expect(strong > 0 && ink >= least && ink <= side*side*3/4,"meaningful foreground and open space")
             test_expect(spill == 0,"clean gutters")
         }
     }
@@ -110,7 +151,7 @@ fn cell(id: i64, row: i64, side: i64) -> i64 {
     return ((row*2+id/13)*72+margin)*W+(id%13)*72+margin
 }
 
-fn compare(off: *const Canvas, live: *const Canvas, percent: i64, bg: u32) {
+fn compare(off: *const Canvas, live: *const Canvas, page: i64, percent: i64, t: *const Theme) {
     let a = pixels(off); let b = pixels(live)
     for row, size in SIZES {
         let n = size*percent/100
@@ -136,14 +177,25 @@ fn compare(off: *const Canvas, live: *const Canvas, percent: i64, bg: u32) {
                         if b[start+i] != b[other+i] { different += 1 }
                     }
                 }
-                test_expect(different >= n/2,"distinct live silhouettes")
+                if twins(entry(page,prior),entry(page,id)) { test_expect(different == 0,"shared drawing") }
+                else if levels(entry(page,prior),entry(page,id)) { test_expect(different > 0,"distinct levels") }
+                else { test_expect(different >= n/2,"distinct live silhouettes") }
             }
         }
+        if page != 0 { continue }
         let grid = cell(Icon.Workspaces,row,n)
-        var gap = true
-        for i in 0..n {
-            if (b[grid+n/2+i*W] & 0xffffff) != bg || (b[grid+i+n/2*W] & 0xffffff) != bg { gap = false }
+        // The stroke keeps its true width, so up to a quarter of a pixel spills
+        // over. An odd gap has one middle pixel, on either side of the center.
+        var across = false; var down = false
+        for middle in (n-1)/2..n/2+1 {
+            var column = true; var line = true
+            for i in 0..n {
+                if ink_share(b[grid+middle+i*W],t.base,t.key) > 25 { column = false }
+                if ink_share(b[grid+i+middle*W],t.base,t.key) > 25 { line = false }
+            }
+            across = across || column; down = down || line
         }
+        let gap = across && down
         test_expect(gap,"workspace quadrants separated on both axes")
     }
 }
@@ -162,14 +214,16 @@ fn samples(d: *const x.Display, observer: *void, id: u32, percent: i64) -> bool 
     for variant in 0..4 {
         var t: Theme
         if !resolve(Appearance { light:variant%2 == 1, high_contrast:variant >= 2, scale:percent },&t) { return false }
-        scene(&off,&t,percent,variant >= 2)
-        scene(&window,&t,percent,variant >= 2)
-        var geom: win.Geometry
-        if !flush(&off) || !present(d,&window) || win.geometry(d,id,&geom) != 0 ||
-           !read_window(observer,id,&live) { return false }
-        inspect(&off,&t,percent); inspect(&live,&t,percent)
-        compare(&off,&live,percent,t.base)
-        if !save(&off,variant,percent,false) || !save(&live,variant,percent,true) { return false }
+        for page in 0..PAGES {
+            scene(&off,&t,page,percent,variant >= 2)
+            scene(&window,&t,page,percent,variant >= 2)
+            var geom: win.Geometry
+            if !flush(&off) || !present(d,&window) || win.geometry(d,id,&geom) != 0 ||
+               !read_window(observer,id,&live) { return false }
+            inspect(&off,&t,page,percent); inspect(&live,&t,page,percent)
+            compare(&off,&live,page,percent,&t)
+            if page == 0 && (!save(&off,variant,percent,false) || !save(&live,variant,percent,true)) { return false }
+        }
     }
     return true
 }
@@ -208,7 +262,7 @@ fn contracts() -> bool {
             var a = measure_icon(0,0,size,percent)
             test_expect(a.master == size && a.device.w == size*percent/100,"optical master and extent")
             var b = a; b.device.x = 144
-            for id in 0..26 {
+            for id in 0..ICON_COUNT {
                 clear(&c,0)
                 paint_icon(&c,id,a,0xffffff,false)
                 var other = id
@@ -216,7 +270,8 @@ fn contracts() -> bool {
                 paint_icon(&c,other,b,0xffffff,true)
                 if !flush(&c) { return false }
                 let data = pixels(&c)
-                let mirror = id == Icon.Back || id == Icon.Forward || id == Icon.Reset || id == Icon.Disclosure
+                let mirror = id == Icon.Back || id == Icon.Forward || id == Icon.Reset || id == Icon.Disclosure ||
+                    id == Icon.Undo || id == Icon.Redo || id == Icon.LogOut || id == Icon.Enter || id == Icon.List
                 var delta: i64
                 var changed: i64
                 let n = a.device.w
@@ -242,8 +297,9 @@ fn contracts() -> bool {
     let data = pixels(&c)
     for y in 0..16 {
         for x in 0..16 {
-            let mark = x >= 5 && x < 11 && y >= 7 && y < 9
-            test_expect(((data[y*288+x] & 0xffffff) == 0xffffff) == mark,"damage clip and snapped menu bar")
+            let mark = x >= 5 && x < 11 && y == 8
+            test_expect(((data[y*288+x] & 0xffffff) == 0xffffff) == mark,"damage clip and one solid menu bar")
+            test_expect((x >= 5 && x < 11 && y >= 5 && y < 11) || (data[y*288+x] & 0xffffff) == 0,"nothing outside the clip")
         }
     }
     return true

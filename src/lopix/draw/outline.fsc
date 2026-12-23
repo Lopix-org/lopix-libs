@@ -1,0 +1,306 @@
+// Fits SVG path data on a 24 unit grid to device pixels and strokes it.
+// Straight lines and the flat ends of curves move at most half a pixel, so
+// they land on whole pixels. Everything between them follows. No storage is
+// kept and nothing is allocated. Import qualified.
+import lopix.draw.canvas
+import lopix.draw.paths as paths
+import std.math
+
+const GRID = 24.0
+const MAX_STEPS = 160
+const MAX_ANCHORS = 24
+
+// Curves keep both control points. A move or a line uses x and y alone.
+struct Step { kind: u8, x1: f64, y1: f64, x2: f64, y2: f64, x: f64, y: f64 }
+// Grid positions in rising order and the device positions they snap to.
+struct Axis { count: i64, scale: f64, from: [MAX_ANCHORS]f64, to: [MAX_ANCHORS]f64, rank: [MAX_ANCHORS]f64 }
+struct Outline { count: i64, parts: i64, pen: f64, x: Axis, y: Axis, steps: [MAX_STEPS]Step }
+
+fn near(v: f64) -> f64 { return floor_f64(v+0.500001) }
+
+fn add(o: *Outline, s: Step) -> bool {
+    if o.count >= MAX_STEPS { return false }
+    o.steps[o.count] = s
+    o.count += 1
+    if s.kind == 'M' { o.parts += 1 }
+    return true
+}
+
+fn gap(p: *const u8, at: *i64) {
+    while p[*at] == ' ' || p[*at] == ',' || p[*at] == '\n' { *at += 1 }
+}
+fn digit(ch: u8) -> bool { return ch >= '0' && ch <= '9' }
+fn number(p: *const u8, at: *i64, out: *f64) -> bool {
+    gap(p,at)
+    var sign = 1.0
+    if p[*at] == '-' { sign = -1.0; *at += 1 }
+    var v = 0.0
+    var seen = false
+    while digit(p[*at]) { v = v*10.0+(p[*at]-'0') as f64; *at += 1; seen = true }
+    if p[*at] == '.' {
+        *at += 1
+        var unit = 0.1
+        while digit(p[*at]) { v += (p[*at]-'0') as f64*unit; unit /= 10.0; *at += 1; seen = true }
+    }
+    *out = sign*v
+    return seen
+}
+
+// The unit circle axis after a, turning from x toward y.
+fn next_axis(ax: f64, ay: f64, nx: *f64, ny: *f64) {
+    *nx = 0.0; *ny = 0.0
+    if ax > 0.0 && ay >= 0.0 { *ny = 1.0 }
+    else if ax <= 0.0 && ay > 0.0 { *nx = -1.0 }
+    else if ax < 0.0 && ay <= 0.0 { *ny = -1.0 }
+    else { *nx = 1.0 }
+}
+fn flat(v: f64) -> f64 { if abs_f64(v) < 0.000001 { return 0.0 }; return v }
+
+// Upright elliptical arc as curves that break where it is level or vertical.
+fn arc(o: *Outline, x0: f64, y0: f64, rx0: f64, ry0: f64, large: bool, sweep: bool, x: f64, y: f64) -> bool {
+    var rx = rx0; var ry = ry0
+    if !(rx > 0.0) || !(ry > 0.0) { return false }
+    let px = (x0-x)/2.0; let py = (y0-y)/2.0
+    var m = (px*px)/(rx*rx)+(py*py)/(ry*ry)
+    if !(m > 0.0) { return false }
+    if m > 1.0 { rx *= @sqrt(m); ry *= @sqrt(m); m = 1.0 }
+    var k = @sqrt((1.0-m)/m)
+    if large == sweep { k = -k }
+    let ox = k*rx*py/ry; let oy = -k*ry*px/rx
+    let cx = ox+(x0+x)/2.0; let cy = oy+(y0+y)/2.0
+    // Work on a unit circle that always turns the same way.
+    var turn = 1.0
+    if !sweep { turn = -1.0 }
+    var ax = flat((px-ox)/rx); var ay = flat((py-oy)/ry*turn)
+    let ex = flat((-px-ox)/rx); let ey = flat((-py-oy)/ry*turn)
+    for piece in 0..6 {
+        var bx: f64; var by: f64
+        next_axis(ax,ay,&bx,&by)
+        let ahead = ax*ey-ay*ex
+        let last = ahead > 0.000001 && ax*ex+ay*ey > -0.000001 && ex*by-ey*bx > -0.000001
+        if last { bx = ex; by = ey }
+        let cosine = ax*bx+ay*by
+        var half = (1.0+cosine)/2.0
+        if half > 1.0 { half = 1.0 }
+        let reach = 4.0/3.0*@sqrt(1.0-half)/(1.0+@sqrt(half))
+        var s = Step { kind: 'C',
+            x1: cx+rx*(ax-reach*ay), y1: cy+ry*turn*(ay+reach*ax),
+            x2: cx+rx*(bx+reach*by), y2: cy+ry*turn*(by-reach*bx),
+            x: cx+rx*bx, y: cy+ry*turn*by }
+        if last { s.x = x; s.y = y }
+        if !add(o,s) { return false }
+        if last { return true }
+        ax = bx; ay = by
+    }
+    return false
+}
+
+fn parse(p: *const u8, o: *Outline) -> bool {
+    var at: i64
+    var verb: u8
+    var x: f64; var y: f64
+    var start_x: f64; var start_y: f64
+    loop {
+        gap(p,&at)
+        let ch = p[at]
+        if ch == 0 { return o.count > 0 }
+        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') {
+            verb = ch; at += 1
+            if ch == 'z' || ch == 'Z' {
+                if !add(o,Step { kind: 'Z', x: start_x, y: start_y }) { return false }
+                x = start_x; y = start_y
+                continue
+            }
+        }
+        var relative = verb >= 'a'
+        var kind = verb
+        if relative { kind -= 32 }
+        var bx: f64; var by: f64
+        if relative { bx = x; by = y }
+        var n: [7]f64
+        var need = 2
+        match kind {
+            'M', 'L' => {}
+            'H', 'V' => { need = 1 }
+            'Q', 'S' => { need = 4 }
+            'C' => { need = 6 }
+            'A' => { need = 7 }
+            _ => { return false }
+        }
+        for i in 0..need { if !number(p,&at,&n[i]) { return false } }
+        var s = Step { kind: 'L', x: bx+n[0], y: by+n[1] }
+        match kind {
+            'M' => {
+                s.kind = 'M'; start_x = s.x; start_y = s.y
+                // More pairs after a move are lines.
+                verb -= 1
+            }
+            'H' => { s.y = y }
+            'V' => { s.x = x; s.y = by+n[0] }
+            'Q' => {
+                let qx = bx+n[0]; let qy = by+n[1]
+                s = Step { kind: 'C', x: bx+n[2], y: by+n[3] }
+                s.x1 = x+(qx-x)*2.0/3.0; s.y1 = y+(qy-y)*2.0/3.0
+                s.x2 = s.x+(qx-s.x)*2.0/3.0; s.y2 = s.y+(qy-s.y)*2.0/3.0
+            }
+            'C' => {
+                s = Step { kind: 'C', x1: bx+n[0], y1: by+n[1], x2: bx+n[2], y2: by+n[3], x: bx+n[4], y: by+n[5] }
+            }
+            'S' => {
+                // The first control point mirrors the curve before it.
+                s = Step { kind: 'C', x1: x, y1: y, x2: bx+n[0], y2: by+n[1], x: bx+n[2], y: by+n[3] }
+                if o.count > 0 && o.steps[o.count-1].kind == 'C' {
+                    s.x1 = 2.0*x-o.steps[o.count-1].x2; s.y1 = 2.0*y-o.steps[o.count-1].y2
+                }
+            }
+            'A' => {
+                s.x = bx+n[5]; s.y = by+n[6]
+                if n[2] != 0.0 || !arc(o,x,y,n[0],n[1],n[3] != 0.0,n[4] != 0.0,s.x,s.y) { return false }
+            }
+            _ => {}
+        }
+        if kind != 'A' && !add(o,s) { return false }
+        x = s.x; y = s.y
+    }
+}
+
+// Keep the strongest anchors. Two closer than a pixel cannot both be snapped.
+fn anchor(a: *Axis, v: f64, rank: f64) {
+    var i: i64
+    while i < a.count {
+        if abs_f64(a.from[i]-v)*a.scale < 0.999 {
+            if a.rank[i] >= rank { return }
+            for j in i+1..a.count { a.from[j-1] = a.from[j]; a.rank[j-1] = a.rank[j] }
+            a.count -= 1
+        } else { i += 1 }
+    }
+    if a.count >= MAX_ANCHORS { return }
+    i = a.count
+    while i > 0 && a.from[i-1] > v { a.from[i] = a.from[i-1]; a.rank[i] = a.rank[i-1]; i -= 1 }
+    a.from[i] = v; a.rank[i] = rank
+    a.count += 1
+}
+
+// Where a line may land: two whole positions, or its own unsnapped place.
+fn landing(v: f64, odd: bool, choice: i64) -> f64 {
+    if choice == 2 { return v }
+    var offset: f64
+    if odd { offset = 0.5 }
+    return near(v-offset-0.5)+offset+choice as f64
+}
+// Moving a line is cheap, changing a small distance is dear, closing a gap is
+// worse than leaving one line soft.
+fn move_cost(v: f64, to: f64, choice: i64, rank: f64) -> f64 {
+    if choice == 2 { return 0.35+0.03*rank }
+    var cost = 0.3*(to-v)*(to-v)
+    if to < v { cost += 0.0001 }
+    return cost
+}
+fn pair_cost(was: f64, now: f64, pen: f64, round: bool) -> f64 {
+    var cost = (now-was)*(now-was)/was
+    // Both sides of a circle: hold its size, or it turns into an egg.
+    if round { cost *= 20.0 }
+    if was-pen > 0.3 && now-pen < (was-pen)*0.5 { cost += 1.0 }
+    return cost
+}
+
+// A pen an odd number of pixels wide is centered on a pixel, else on an edge.
+// Pick the cheapest landing for the whole row of lines.
+fn snap_axis(a: *Axis, pen: f64) {
+    if a.count == 0 { return }
+    let odd = near(pen) as i64%2 == 1
+    var best: [MAX_ANCHORS][3]f64
+    var back: [MAX_ANCHORS][3]i64
+    for i in 0..a.count {
+        let v = a.from[i]*a.scale
+        for k in 0..3 {
+            let to = landing(v,odd,k)
+            let own = move_cost(v,to,k,a.rank[i])
+            if i == 0 { best[i][k] = own; continue }
+            let u = a.from[i-1]*a.scale
+            let round = a.rank[i] < 1.0 && a.rank[i-1] < 1.0
+            for j in 0..3 {
+                let total = best[i-1][j]+own+pair_cost(v-u,to-landing(u,odd,j),pen,round)
+                if j == 0 || total < best[i][k] { best[i][k] = total; back[i][k] = j }
+            }
+        }
+    }
+    var k: i64
+    let last = a.count-1
+    for j in 1..3 { if best[last][j] < best[last][k] { k = j } }
+    for i in 0..a.count rev {
+        a.to[i] = landing(a.from[i]*a.scale,odd,k)
+        k = back[i][k]
+    }
+}
+
+fn fit(a: *const Axis, v: f64) -> f64 {
+    if a.count == 0 { return v*a.scale }
+    if v <= a.from[0] { return a.to[0]+(v-a.from[0])*a.scale }
+    for i in 1..a.count {
+        if v > a.from[i] { continue }
+        let part = (v-a.from[i-1])/(a.from[i]-a.from[i-1])
+        return a.to[i-1]+part*(a.to[i]-a.to[i-1])
+    }
+    return a.to[a.count-1]+(v-a.from[a.count-1])*a.scale
+}
+
+const EVEN = 0.0001
+fn line_anchors(o: *Outline, x0: f64, y0: f64, x1: f64, y1: f64) {
+    let w = abs_f64(x1-x0); let h = abs_f64(y1-y0)
+    if w+h < EVEN { return }
+    if w+h < 0.7 { anchor(&o.x,(x0+x1)/2.0,1.0); anchor(&o.y,(y0+y1)/2.0,1.0); return }
+    if w < EVEN { anchor(&o.x,x0,1.0+h) }
+    if h < EVEN { anchor(&o.y,y0,1.0+w) }
+}
+fn curve_anchor(o: *Outline, x: f64, y: f64, dx: f64, dy: f64) {
+    let w = abs_f64(dx); let h = abs_f64(dy)
+    if w < EVEN && h > EVEN { anchor(&o.x,x,0.5) }
+    if h < EVEN && w > EVEN { anchor(&o.y,y,0.5) }
+}
+
+// side is the device extent of the 24 unit square, weight the stroke in units.
+fn trace(p: *const u8, side: f64, weight: f64, o: *Outline) -> bool {
+    *o = Outline {}
+    if p == null || !(side > 0.0) || !(weight > 0.0) || !parse(p,o) || o.steps[0].kind != 'M' { return false }
+    o.pen = side*weight/GRID
+    if o.pen < 1.0 { o.pen = 1.0 }
+    o.x.scale = side/GRID; o.y.scale = side/GRID
+    var x: f64; var y: f64
+    for i in 0..o.count {
+        let s = &o.steps[i]
+        if s.kind == 'L' || s.kind == 'Z' { line_anchors(o,x,y,s.x,s.y) }
+        if s.kind == 'C' {
+            curve_anchor(o,x,y,s.x1-x,s.y1-y)
+            curve_anchor(o,s.x,s.y,s.x-s.x2,s.y-s.y2)
+        }
+        x = s.x; y = s.y
+    }
+    snap_axis(&o.x,o.pen); snap_axis(&o.y,o.pen)
+    for i in 0..o.count {
+        let s = &o.steps[i]
+        s.x = fit(&o.x,s.x); s.y = fit(&o.y,s.y)
+        s.x1 = fit(&o.x,s.x1); s.y1 = fit(&o.y,s.y1)
+        s.x2 = fit(&o.x,s.x2); s.y2 = fit(&o.y,s.y2)
+    }
+    return true
+}
+
+// One stroke for the parts lo to hi. A part starts at each move.
+fn stroke(cr: *void, o: *const Outline, lo: i64, hi: i64) {
+    cairo_new_path(cr)
+    var part = -1
+    for i in 0..o.count {
+        let s = &o.steps[i]
+        if s.kind == 'M' { part += 1 }
+        if part < lo || part >= hi { continue }
+        match s.kind {
+            'M' => { cairo_move_to(cr,s.x,s.y) }
+            'L' => { cairo_line_to(cr,s.x,s.y) }
+            'C' => { paths.cairo_curve_to(cr,s.x1,s.y1,s.x2,s.y2,s.x,s.y) }
+            _ => { paths.cairo_close_path(cr) }
+        }
+    }
+    cairo_set_line_width(cr,o.pen)
+    cairo_stroke(cr)
+}

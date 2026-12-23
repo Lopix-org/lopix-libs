@@ -1,10 +1,15 @@
 include Makefile
 
-.PHONY: icons icons-imports
+.PHONY: icons icons-imports icons-gallery
 icons-imports:
 	$(COMPILE) -I tests --check tests/icons/imports.fsc
 
-icons: icons-imports $(BUILD)/tests/icons/sheet $(BUILD)/tests/private $(BUILD)/tests/contracts/live
+# Every icon at four sizes in both themes. Needs no display.
+icons-gallery: $(BUILD)/tests/icons/gallery
+	mkdir -p $(BUILD)/icons
+	$(ISOLATE) --bind "$(abspath $(BUILD))/icons" /output --chdir /output /suite/tests/icons/gallery
+
+icons: icons-imports icons-gallery $(BUILD)/tests/icons/sheet $(BUILD)/tests/private $(BUILD)/tests/contracts/live
 	mkdir -p $(BUILD)/icons
 	$(ISOLATE) --chdir /tmp/home --bind "$(abspath $(BUILD))/icons" /output \
 		--ro-bind "$(abspath $(SERVER))" /server \
