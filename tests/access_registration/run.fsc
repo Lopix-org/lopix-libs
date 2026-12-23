@@ -123,12 +123,19 @@ fn settle(b: *at.Bridge, success: bool) -> bool {
     }
     return success && !b.failed
 }
-enum Outcome { Success, Reject, Malformed, Cancel, Timeout }
+enum Outcome { Success, Reject, Malformed, Cancel, Timeout, LateOwner, LateEmbed }
 fn held(socket: *void, owner: *const u8, result: Outcome) -> bool {
     var b: at.Bridge
     var nodes: [2]at.Node
+    var wants: at.Interest
     defer at.close(&b)
     if !publish(&b, nodes[..]) { return false }
+    if result == Outcome.LateOwner {
+        // The bus answers while the application is held up past the deadline.
+        while b.unique == null { if at.pump(&b) < 0 { return false } os_sleep_ms(1) }
+        while at.interest(&b, &wants) && (wants.events & 4) != 0 { if at.pump(&b) < 0 { return false } }
+        os_sleep_ms(2300)
+    }
     loop {
         var q: *void
         if at.pump(&b) < 0 || sd_bus_process(socket, &q) < 0 { return false }
@@ -151,6 +158,7 @@ fn held(socket: *void, owner: *const u8, result: Outcome) -> bool {
         if !reference(reply, parent, ROOT) || sd_bus_send(socket, reply, null) < 0 { return false }
         if result == Outcome.Cancel { return b.bus == null && !b.ready && at.pump(&b) < 0 }
         if result == Outcome.Malformed { return settle(&b, false) }
+        if result == Outcome.LateEmbed { os_sleep_ms(2300) }
         return settle(&b, true) && inspect(&b, app, owner)
     }
 }
@@ -161,7 +169,15 @@ fn controlled() -> bool {
     var owner: *const u8
     if sd_bus_request_name(socket, REG, 0) < 0 || sd_bus_get_unique_name(socket, &owner) < 0 { return false }
     return held(socket, owner, Outcome.Success) && held(socket, owner, Outcome.Reject) &&
-        held(socket, owner, Outcome.Malformed) && held(socket, owner, Outcome.Cancel) && held(socket, owner, Outcome.Timeout)
+        held(socket, owner, Outcome.Malformed) && held(socket, owner, Outcome.Cancel) && held(socket, owner, Outcome.Timeout) &&
+        late(socket, owner)
+}
+fn late(socket: *void, owner: *const u8) -> bool {
+    let first = held(socket, owner, Outcome.LateOwner)
+    if !first { io_println("An owner answer that waited past the deadline was lost") }
+    let second = held(socket, owner, Outcome.LateEmbed)
+    if !second { io_println("An Embed answer that waited past the deadline was lost") }
+    return first && second
 }
 // Only the independent observer makes synchronous calls, to registryd.
 fn members(client: *void) -> *void {

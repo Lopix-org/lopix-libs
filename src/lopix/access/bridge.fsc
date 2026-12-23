@@ -3,6 +3,7 @@ import lopix.access.wire
 import lopix.access.text as tx
 import lopix.ui.edit
 import lopix.service.bus
+import lopix.service.patience as pt
 import lopix.ui.control
 import lopix.ui.state
 import lopix.ui.settings
@@ -27,6 +28,8 @@ const CACHE_PATH = "/org/a11y/atspi/cache"
 const PROPS = "org.freedesktop.DBus.Properties"
 const EVENT = "org.a11y.atspi.Event.Object"
 
+const CONNECT_US = 25000000u64
+const ANSWER_US = 2000000u64
 enum Request { Activate, Focus, SetValue, Select, Reveal }
 type Dispatch = fn(*void, i64, i64, i64) -> bool
 type KeyDispatch = fn(*void, ControlKey, Request) -> bool
@@ -76,6 +79,7 @@ struct Bridge {
     clipboard: tx.ClipboardDispatch, pending: PendingClipboard,
     root_bus: *const u8, root_path: *const u8,
     bus: *void, unique: *const u8, registration: *void, ready: bool, failed: bool,
+    patience: pt.Patience,
     root: Node, nodes: []Node, serial: i64, app_id: i32,
     window: Node, active: bool, showing: bool,
     keyed: KeyDispatch,
@@ -103,11 +107,18 @@ fn access_connect_bridge(b: *Bridge, address: *const u8, name: *const u8, slots:
     b.root.info.state.name = name
     for &slot in slots { slot.path = null; slot.entry = null }
     if sd_bus_new(&b.bus) < 0 || sd_bus_set_address(b.bus, address) < 0 ||
-        sd_bus_set_bus_client(b.bus, 1) < 0 || sd_bus_start(b.bus) < 0 {
+        sd_bus_set_bus_client(b.bus, 1) < 0 ||
+        sd_bus_set_method_call_timeout(b.bus, pt.NEVER_US) < 0 || sd_bus_start(b.bus) < 0 {
         close(b)
         return false
     }
+    pt.wait_for(&b.patience, CONNECT_US)
     return true
+}
+// One call is out at a time until we are registered.
+fn access_ask(b: *Bridge, m: *void, callback: Handler) -> bool {
+    pt.wait_for(&b.patience, ANSWER_US)
+    return sd_bus_call_async(b.bus, null, m, callback, b, pt.NEVER_US) >= 0
 }
 // Resolve the Socket before it can announce us. A reader may need the
 // desktop reference to finish processing that announcement before Embed
@@ -125,13 +136,14 @@ fn embedded(m: *void, data: *void, error: *void) -> i32 {
     } else {
         b.ready = true
     }
+    pt.settled(&b.patience)
     return 1
 }
 fn send_embed(b: *Bridge) -> bool {
     var m: *void
     if sd_bus_message_new_method_call(b.bus, &m, b.root_bus, ROOT, "org.a11y.atspi.Socket", "Embed") < 0 { return false }
     defer sd_bus_message_unref(m)
-    return reference(m, b.unique, ROOT) && sd_bus_call_async(b.bus, null, m, embedded, b, 2000000) >= 0
+    return reference(m, b.unique, ROOT) && access_ask(b, m, embedded)
 }
 fn registry_query(b: *Bridge, start: bool, callback: Handler) -> bool {
     var m: *void
@@ -140,7 +152,7 @@ fn registry_query(b: *Bridge, start: bool, callback: Handler) -> bool {
     if sd_bus_message_new_method_call(b.bus, &m, "org.freedesktop.DBus", "/org/freedesktop/DBus",
         "org.freedesktop.DBus", method) < 0 { return false }
     defer sd_bus_message_unref(m)
-    return string(m, REGISTRY) && (!start || word(m, 0)) && sd_bus_call_async(b.bus, null, m, callback, b, 2000000) >= 0
+    return string(m, REGISTRY) && (!start || word(m, 0)) && access_ask(b, m, callback)
 }
 fn registry_owner(m: *void, data: *void, error: *void) -> i32 {
     let b = data as *Bridge
@@ -183,6 +195,7 @@ fn interest(b: *Bridge, out: *Interest) -> bool {
     let mask = sd_bus_get_events(b.bus)
     if fd < 0 || mask < 0 || sd_bus_get_timeout(b.bus, &out.deadline_us) < 0 { return false }
     if b.pending.call != null && b.pending.due as u64 < out.deadline_us { out.deadline_us = b.pending.due as u64 }
+    out.deadline_us = pt.sooner(&b.patience, out.deadline_us)
     out.fd = fd; out.events = mask as i16
     return true
 }
@@ -193,7 +206,7 @@ fn pump(b: *Bridge) -> i32 {
     defer sd_bus_message_unref(m)
     if rc < 0 || b.failed || (b.unique == null && sd_bus_is_ready(b.bus) > 0 && !embed(b)) ||
         (m != null && sd_bus_message_is_method_call(m, null, null) > 0 && !serve(b, m)) ||
-        (b.pending.call != null && !poll_clipboard(b)) {
+        (b.pending.call != null && !poll_clipboard(b)) || pt.is_over(&b.patience, rc) {
         cancel_clipboard(b)
         b.failed = true
         b.ready = false
