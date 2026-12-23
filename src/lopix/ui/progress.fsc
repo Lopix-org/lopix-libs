@@ -1,0 +1,158 @@
+// Determinate progress bar and caller-driven indeterminate busy indicator.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.layout
+import lopix.ui.state
+
+struct ProgressSpec {
+    key: ControlKey, name: *const u8,
+    minimum: i64, maximum: i64, value: i64,
+    busy: bool, phase_permille: i64, reduced_motion: bool,
+    show_percent: bool, compact: bool, text: *const u8,
+}
+struct ProgressFrame {
+    spec: ProgressSpec, view: Viewport, metrics: NativeMetrics,
+    outer: Placement, track: Box, fill_box: Box, label_box: Box,
+    baseline: i64, percent: i64,
+}
+struct ProgressInfo {
+    spec: ProgressSpec, bounds: Box, percent: i64, busy: bool,
+}
+
+fn progress_percent(spec: ProgressSpec) -> i64 {
+    if spec.busy || spec.maximum <= spec.minimum { return 0 }
+    let v = layout_clamp(spec.value, spec.minimum, spec.maximum)
+    return (v - spec.minimum) * 100 / (spec.maximum - spec.minimum)
+}
+
+fn progress_format_percent(pct: i64, out: []u8) -> i64 {
+    if out.len < 5 { return 0 }
+    let p = layout_clamp(pct, 0, 100)
+    var buf: [4]u8
+    var pos = 4
+    var mag = p
+    loop {
+        pos -= 1
+        buf[pos] = (48 + mag % 10) as u8
+        mag /= 10
+        if mag == 0 { break }
+    }
+    var n: i64
+    for i in pos..4 { out[n] = buf[i]; n += 1 }
+    out[n] = '%'; n += 1
+    out[n] = 0
+    return n
+}
+
+fn arrange_progress(c: *const Canvas, t: *const Theme, view: Viewport, area: Box,
+                    spec: ProgressSpec, out: *ProgressFrame) -> bool {
+    if !valid_view(view) || !layout_box(area) || !valid_key(spec.key) ||
+        t.scale != view.percent as f64/100.0 || spec.name == null || spec.name[0] == 0 ||
+        (!spec.busy && spec.minimum > spec.maximum) { return false }
+    var s = spec
+    if !s.busy { s.value = layout_clamp(s.value, s.minimum, s.maximum) }
+    s.phase_permille = s.phase_permille % 1000
+    if s.phase_permille < 0 { s.phase_permille += 1000 }
+    let pct = progress_percent(s)
+    var label_w: i64
+    var above: i64
+    var below: i64
+    let style = text_style(t, TypeRole.Numeric)
+    if s.show_percent {
+        var sample: *const u8 = "100%"
+        if s.text != null && s.text[0] != 0 { sample = s.text }
+        else if s.busy { sample = "Busy" }
+        let tm = measure_text(c, sample, style, TextOptions { rtl: view.rtl })
+        label_w = tm.logical.w + 4
+        above = ascent_of(tm)
+        below = descent_of(tm)
+    }
+    let m = native_metrics(t, above+below, s.compact)
+    let bar_h = max_i64(8, m.mark/2 + 2)
+    let h = max_i64(bar_h+4, above+below+4)
+    var tail: i64
+    if s.show_percent { tail = label_w + m.inline_gap }
+    if area.w < tail + 24 || (area.h > 0 && area.h < h) { return false }
+    var b = area
+    b.h = h
+    if area.h > 0 { b.y += (area.h-h)/2 }
+    var f = ProgressFrame { spec: s, view: view, metrics: m, outer: place_box(view, b), percent: pct }
+    if f.outer.logical.w == 0 { return false }
+    let tr_w = b.w - tail
+    let tr_y = b.y + (b.h - bar_h) / 2
+    f.track = leading_part(view, b, 0, tr_y, tr_w, bar_h).logical
+    let border = max_i64(1, m.border)
+    let inner = inset(f.track, border)
+    if inner.w > 0 && inner.h > 0 {
+        if s.busy {
+            let seg_w = max_i64(min_i64(inner.w, 16), inner.w * 28 / 100)
+            var offset = (inner.w - seg_w) / 2
+            if !s.reduced_motion {
+                // Smooth triangle wave across [0, inner.w - seg_w].
+                var p = s.phase_permille
+                if p > 500 { p = 1000 - p }
+                offset = (inner.w - seg_w) * (p * 2) / 1000
+            }
+            if view.rtl { offset = inner.w - seg_w - offset }
+            f.fill_box = Box { x: inner.x + offset, y: inner.y, w: seg_w, h: inner.h }
+        } else if s.maximum > s.minimum {
+            let span = s.maximum - s.minimum
+            let fw = (s.value - s.minimum) * inner.w / span
+            var fx = inner.x
+            if view.rtl { fx = inner.x + inner.w - fw }
+            f.fill_box = Box { x: fx, y: inner.y, w: fw, h: inner.h }
+        }
+    }
+    if s.show_percent {
+        f.label_box = leading_part(view, b, b.w - label_w, b.y, label_w, b.h).logical
+        f.baseline = b.y + (b.h + above - below) / 2
+    }
+    *out = f
+    return true
+}
+
+fn progress_node(f: *const ProgressFrame, scope: i64) -> InputNode {
+    return InputNode { key: f.spec.key, scope: scope, disabled: false,
+        hidden: f.outer.device.w == 0, skip_tab: true }
+}
+
+fn describe_progress(f: *const ProgressFrame) -> ProgressInfo {
+    return ProgressInfo { spec: f.spec, bounds: f.outer.device,
+        percent: f.percent, busy: f.spec.busy }
+}
+
+fn paint_progress(c: *const Canvas, t: *const Theme, f: *const ProgressFrame) {
+    if f.outer.device.w == 0 { return }
+    let p = f.view.percent
+    let m = f.metrics
+    let sp = f.spec
+    device_clip(c, f.outer.device, p)
+    defer restore(c)
+    let tr = f.track
+    let radius = tr.h/2
+    let border = max_i64(1, m.border)
+    fill(c, tr, radius, indicator_ink(t.base, t.field_edge))
+    fill(c, inset(tr, border), max_i64(0, radius-border), t.deep)
+    if f.fill_box.w > 0 && f.fill_box.h > 0 {
+        fill(c, f.fill_box, max_i64(0, f.fill_box.h/2), indicator_ink(t.deep, t.action))
+    }
+    if sp.show_percent && f.label_box.w > 0 {
+        var buf: [16]u8
+        var text: *const u8 = &buf
+        if sp.text != null && sp.text[0] != 0 {
+            text = sp.text
+        } else if sp.busy {
+            text = "Busy"
+        } else {
+            progress_format_percent(f.percent, buf[..])
+        }
+        paint_text(c, inset(f.label_box, -2), f.label_box.x, f.baseline, text,
+                   text_style(t, TypeRole.Numeric),
+                   TextOptions { width: f.label_box.w, rtl: f.view.rtl, align: TextAlign.Trailing },
+                   readable_ink(t.base, t.sub))
+    }
+}

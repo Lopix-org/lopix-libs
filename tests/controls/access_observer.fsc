@@ -1,0 +1,192 @@
+// Public libatspi observer verifying Switch, ProgressBar, Image, PasswordText, Table and TableCell.
+import std.env
+import std.io
+import std.mem
+import std.os
+import keyed_access.reader
+import lopix.service.bus
+import lopix.access.wire as wire
+
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, timeout: u64, e: *BusError, out: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_error_free(e: *BusError)
+struct Application { parent: [3]u64, hash: *void, name: *const u8 }
+struct AtspiObj { parent: [3]u64, app: *Application, path: *const u8 }
+fn expect_set_invalid(v: *void, n: f64) -> bool {
+    let o = v as *AtspiObj
+    var address: [256]u8
+    var bus: *void
+    if env_get("AT_SPI_BUS_ADDRESS", address[..]) <= 0 || wire.sd_bus_new(&bus) < 0 { return false }
+    defer sd_bus_close_unref(bus)
+    var q: *void
+    if wire.sd_bus_set_address(bus, &address) < 0 || wire.sd_bus_set_bus_client(bus, 1) < 0 ||
+       wire.sd_bus_start(bus) < 0 || sd_bus_message_new_method_call(bus, &q, o.app.name, o.path,
+       "org.freedesktop.DBus.Properties", "Set") < 0 { return false }
+    defer sd_bus_message_unref(q)
+    if !wire.string(q, "org.a11y.atspi.Value") || !wire.string(q, "CurrentValue") ||
+       !wire.container(q, 'v', "d") || !wire.number(q, n) || !wire.end(q) { return false }
+    var error: BusError
+    defer sd_bus_error_free(&error)
+    return sd_bus_call(bus, q, 1000000, &error, null) < 0 && error.name != null &&
+        str_equal(error.name, "org.freedesktop.DBus.Error.InvalidArgs")
+}
+
+extern "libatspi.so.0" fn atspi_accessible_get_value_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_value_get_current_value(v: *void, e: *void) -> f64
+extern "libatspi.so.0" fn atspi_action_get_action_name(a: *void, i: i32, e: *void) -> *u8
+extern "libatspi.so.0" fn atspi_accessible_get_image_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_image_get_image_description(img: *void, e: *void) -> *u8
+extern "libatspi.so.0" fn atspi_image_get_image_locale(img: *void, e: *void) -> *u8
+extern "libatspi.so.0" fn atspi_image_get_image_extents(img: *void, ctype: u32, e: *void) -> *Rect
+extern "libatspi.so.0" fn atspi_accessible_get_table_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_table_get_n_rows(t: *void, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_table_get_n_columns(t: *void, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_table_get_accessible_at(t: *void, r: i32, c: i32, e: *void) -> *void
+extern "libatspi.so.0" fn atspi_table_get_index_at(t: *void, r: i32, c: i32, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_table_get_row_at_index(t: *void, idx: i32, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_table_get_column_at_index(t: *void, idx: i32, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_table_get_row_extent_at(t: *void, r: i32, c: i32, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_table_get_column_extent_at(t: *void, r: i32, c: i32, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_table_is_selected(t: *void, r: i32, c: i32, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_table_is_row_selected(t: *void, r: i32, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_table_get_column_header(t: *void, c: i32, e: *void) -> *void
+extern "libatspi.so.0" fn atspi_accessible_get_table_cell(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_table_cell_get_row_span(c: *void, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_table_cell_get_column_span(c: *void, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_table_cell_get_position(c: *void, r: *i32, col: *i32, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_table_cell_get_table(c: *void, e: *void) -> *void
+extern "libatspi.so.0" fn atspi_table_cell_get_row_column_span(c: *void, r: *i32, col: *i32, rs: *i32, cs: *i32, e: *void)
+extern "libatspi.so.0" fn atspi_accessible_get_text_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_rect_get_type() -> u64
+
+fn eq_free(s: *u8, want: *const u8) -> bool {
+    if s == null { return false }
+    defer g_free(s)
+    return str_equal(s, want)
+}
+
+fn inspect(f: *void) -> i64 {
+    if !count(f, 5) { return 10 }
+    let sw = atspi_accessible_get_child_at_index(f, 0, null)
+    let pb = atspi_accessible_get_child_at_index(f, 1, null)
+    let im = atspi_accessible_get_child_at_index(f, 2, null)
+    let pw = atspi_accessible_get_child_at_index(f, 3, null)
+    let tb = atspi_accessible_get_child_at_index(f, 4, null)
+    if sw == null || pb == null || im == null || pw == null || tb == null { return 11 }
+    defer { g_object_unref(sw); g_object_unref(pb); g_object_unref(im); g_object_unref(pw); g_object_unref(tb) }
+
+    // 1. Switch role=130, toggle action, checked state transitions
+    if atspi_accessible_get_role(sw, null) != 130 || !named(sw, "Dark mode") { return 12 }
+    if state(sw, 4) || !state(sw, 41) { return 13 } // not checked, IS checkable
+    let swa = atspi_accessible_get_action_iface(sw)
+    if swa == null { return 14 }
+    defer g_object_unref(swa)
+    if !eq_free(atspi_action_get_action_name(swa, 0, null), "toggle") { return 15 }
+    if atspi_action_do_action(swa, 0, null) == 0 { return 16 }
+    for i in 0..10 { tick() }
+    if !state(sw, 4) { return 17 }
+
+    // 2. ProgressBar role=42, read-only Value, busy(3), indeterminate(32)
+    if atspi_accessible_get_role(pb, null) != 42 || !state(pb, 3) || !state(pb, 32) { return 20 }
+    let pbv = atspi_accessible_get_value_iface(pb)
+    if pbv == null { return 21 }
+    defer g_object_unref(pbv)
+    if atspi_value_get_current_value(pbv, null) != 40.0 { return 22 }
+    // This libatspi aborts on an error reply to Set; inspect refusal directly via sd-bus.
+    if !expect_set_invalid(pbv, 90.0) { return 23 }
+
+    // 3. Image role=27, Image interface
+    if atspi_accessible_get_role(im, null) != 27 { return 30 }
+    let ii = atspi_accessible_get_image_iface(im)
+    if ii == null { return 31 }
+    defer g_object_unref(ii)
+    if !eq_free(atspi_image_get_image_description(ii, null), "Sunset ridge") { return 32 }
+    if !eq_free(atspi_image_get_image_locale(ii, null), "en-US") { return 33 }
+    let r = atspi_image_get_image_extents(ii, 1, null)
+    if r == null || r.x != 10 || r.y != 80 || r.width != 160 || r.height != 90 {
+        if r != null { g_boxed_free(atspi_rect_get_type(), r) }
+        return 34
+    }
+    g_boxed_free(atspi_rect_get_type(), r)
+
+    // 4. PasswordText role=40, must NOT expose plaintext Text iface
+    if atspi_accessible_get_role(pw, null) != 40 { return 40 }
+    if atspi_accessible_get_text_iface(pw) != null { return 41 }
+
+    // 5. Table role=55 + TableCell role=56
+    if atspi_accessible_get_role(tb, null) != 55 { return 50 }
+    let ti = atspi_accessible_get_table_iface(tb)
+    if ti == null { return 51 }
+    defer g_object_unref(ti)
+    if atspi_table_get_n_rows(ti, null) != 2 || atspi_table_get_n_columns(ti, null) != 2 { return 52 }
+    let cell = atspi_table_get_accessible_at(ti, 0, 0, null)
+    if cell == null { return 53 }
+    defer g_object_unref(cell)
+    if atspi_accessible_get_role(cell, null) != 56 || !named(cell, "Screenshot") { return 54 }
+    let idx = atspi_table_get_index_at(ti, 0, 0, null)
+    if idx != 2 { return 55 }
+    if atspi_table_get_row_at_index(ti, idx, null) != 0 || atspi_table_get_column_at_index(ti, idx, null) != 0 { return 56 }
+    if atspi_table_get_row_extent_at(ti, 0, 0, null) != 1 || atspi_table_get_column_extent_at(ti, 0, 0, null) != 1 { return 57 }
+    let ch = atspi_table_get_column_header(ti, 0, null)
+    if ch == null || !named(ch, "Action") {
+        if ch != null { g_object_unref(ch) }
+        return 58
+    }
+    g_object_unref(ch)
+    if atspi_table_is_selected(ti, 0, 0, null) != 0 || atspi_table_is_row_selected(ti, 0, null) != 0 { return 59 }
+    let ca = atspi_accessible_get_action_iface(cell)
+    if ca == null || atspi_action_do_action(ca, 0, null) == 0 {
+        if ca != null { g_object_unref(ca) }
+        return 60
+    }
+    g_object_unref(ca)
+    for i in 0..10 { tick() }
+    if atspi_table_is_selected(ti, 0, 0, null) == 0 || atspi_table_is_row_selected(ti, 0, null) == 0 { return 61 }
+
+    // TableCell interface
+    let tci = atspi_accessible_get_table_cell(cell)
+    if tci == null { return 62 }
+    defer g_object_unref(tci)
+    if atspi_table_cell_get_row_span(tci, null) != 1 || atspi_table_cell_get_column_span(tci, null) != 1 { return 63 }
+    var pr: i32
+    var pc: i32
+    if atspi_table_cell_get_position(tci, &pr, &pc, null) == 0 || pr != 0 || pc != 0 { return 64 }
+    let back = atspi_table_cell_get_table(tci, null)
+    if back == null || !named(back, "Shortcuts") {
+        if back != null { g_object_unref(back) }
+        return 65
+    }
+    g_object_unref(back)
+    var sr: i32
+    var sc: i32
+    var srs: i32
+    var scs: i32
+    atspi_table_cell_get_row_column_span(tci, &sr, &sc, &srs, &scs, null)
+    if sr != 0 || sc != 0 || srs != 1 || scs != 1 { return 66 }
+    return 0
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("AT_SPI_BUS_ADDRESS") || atspi_init() != 0 { return 1 }
+    defer atspi_exit()
+    let desktop = atspi_get_desktop(0)
+    if desktop == null { return 2 }
+    defer g_object_unref(desktop)
+    io_print("R")
+    var app: *void
+    for attempt in 0..300 {
+        tick()
+        for i in 0..atspi_accessible_get_child_count(desktop, null) as i64 {
+            let item = atspi_accessible_get_child_at_index(desktop, i as i32, null)
+            if item == null { continue }
+            if named(item, "ControlsDemo") { app = item; break }
+            g_object_unref(item)
+        }
+        if app != null { break }
+    }
+    if app == null { return 7 }
+    defer g_object_unref(app)
+    let frame = atspi_accessible_get_child_at_index(app, 0, null)
+    if frame == null { return 8 }
+    defer g_object_unref(frame)
+    return inspect(frame)
+}

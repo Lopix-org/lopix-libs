@@ -1,0 +1,239 @@
+// Tooltip content, caller-clocked timing and popup placement. No global timers.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.layout
+import lopix.ui.popup
+import lopix.ui.state
+
+struct TooltipTiming {
+    show_delay_ms: i64, hide_delay_ms: i64, warmup_ms: i64,
+}
+struct TooltipContent {
+    title: *const u8, body: *const u8, shortcut: *const u8,
+}
+struct TooltipState {
+    target: ControlKey, anchor: Box, content: TooltipContent,
+    visible: bool, armed: bool, hiding: bool,
+    arm_at_ms: i64, hide_at_ms: i64, last_hide_ms: i64, has_last_hide: bool,
+    revision: i64,
+}
+struct TooltipFrame {
+    content: TooltipContent, view: Viewport, metrics: NativeMetrics,
+    placement: PopupPlacement,
+    title_box: Box, title_baseline: i64,
+    shortcut_box: Box, shortcut_baseline: i64,
+    body_box: Box, body_baseline: i64, body_opts: TextOptions,
+}
+
+fn default_tooltip_timing() -> TooltipTiming {
+    return TooltipTiming { show_delay_ms: 500, hide_delay_ms: 100, warmup_ms: 300 }
+}
+
+fn tooltip_valid_timing(timing: TooltipTiming) -> bool {
+    return timing.show_delay_ms >= 0 && timing.show_delay_ms <= 10000 &&
+        timing.hide_delay_ms >= 0 && timing.hide_delay_ms <= 5000 &&
+        timing.warmup_ms >= 0 && timing.warmup_ms <= 5000
+}
+
+fn tooltip_has_content(content: TooltipContent) -> bool {
+    return (content.title != null && content.title[0] != 0) ||
+        (content.body != null && content.body[0] != 0)
+}
+
+fn tooltip_hover(s: *TooltipState, now_ms: i64, target: ControlKey, anchor: Box,
+                 content: TooltipContent, timing: TooltipTiming) -> bool {
+    if !valid_key(target) || !layout_box(anchor) || !tooltip_has_content(content) ||
+        !tooltip_valid_timing(timing) || now_ms < 0 { return false }
+    if same_key(s.target, target) && (s.visible || s.armed) {
+        s.anchor = anchor
+        s.content = content
+        s.hiding = false
+        return false
+    }
+    let warm = s.visible || (s.has_last_hide && now_ms >= s.last_hide_ms &&
+        now_ms - s.last_hide_ms <= timing.warmup_ms)
+    s.target = target
+    s.anchor = anchor
+    s.content = content
+    s.hiding = false
+    s.revision += 1
+    if warm || timing.show_delay_ms == 0 {
+        let changed = !s.visible
+        s.visible = true
+        s.armed = false
+        return changed
+    }
+    s.visible = false
+    s.armed = true
+    s.arm_at_ms = now_ms + timing.show_delay_ms
+    return false
+}
+
+fn tooltip_leave(s: *TooltipState, now_ms: i64, timing: TooltipTiming) -> bool {
+    if !tooltip_valid_timing(timing) || now_ms < 0 { return false }
+    if s.armed {
+        s.armed = false
+        s.target = ControlKey {}
+        s.hiding = false
+        return false
+    }
+    if !s.visible { return false }
+    if timing.hide_delay_ms == 0 {
+        return tooltip_dismiss(s, now_ms)
+    }
+    s.hiding = true
+    s.hide_at_ms = now_ms + timing.hide_delay_ms
+    return false
+}
+
+fn tooltip_dismiss(s: *TooltipState, now_ms: i64) -> bool {
+    let was = s.visible
+    s.armed = false
+    s.hiding = false
+    s.visible = false
+    s.target = ControlKey {}
+    if was && now_ms >= 0 {
+        s.last_hide_ms = now_ms
+        s.has_last_hide = true
+        s.revision += 1
+    }
+    return was
+}
+
+fn tooltip_tick(s: *TooltipState, now_ms: i64) -> bool {
+    if now_ms < 0 { return false }
+    if s.armed && now_ms >= s.arm_at_ms {
+        s.armed = false
+        s.visible = true
+        s.hiding = false
+        s.revision += 1
+        return true
+    }
+    if s.visible && s.hiding && now_ms >= s.hide_at_ms {
+        return tooltip_dismiss(s, now_ms)
+    }
+    return false
+}
+
+fn arrange_tooltip(c: *const Canvas, t: *const Theme, view: Viewport,
+                   monitor: i64, topology: i64, work: Box, anchor: Box,
+                   content: TooltipContent, max_width: i64, out: *TooltipFrame) -> bool {
+    if !valid_view(view) || !tooltip_has_content(content) ||
+        t.scale != view.percent as f64/100.0 || max_width < 48 { return false }
+    let m = native_metrics(t, 0, true)
+    let pad_x = max_i64(8, m.inline_gap)
+    let pad_y = max_i64(6, m.mark_gap+2)
+    let inner_max = max_width - 2*pad_x
+    if inner_max < 24 { return false }
+    let title_style = text_style(t, TypeRole.Emphasis)
+    let body_style = text_style(t, TypeRole.Auxiliary)
+    var title_w: i64
+    var title_h: i64
+    var title_asc: i64
+    var title_desc: i64
+    var sc_w: i64
+    var sc_asc: i64
+    var sc_desc: i64
+    let has_title = content.title != null && content.title[0] != 0
+    let has_sc = content.shortcut != null && content.shortcut[0] != 0
+    let has_body = content.body != null && content.body[0] != 0
+    if has_title {
+        let tm = measure_text(c, content.title, title_style, TextOptions { rtl: view.rtl })
+        title_w = min_i64(inner_max, tm.logical.w)
+        title_asc = ascent_of(tm)
+        title_desc = descent_of(tm)
+        title_h = title_asc + title_desc
+    }
+    if has_sc {
+        let sm = measure_text(c, content.shortcut, body_style, TextOptions { rtl: view.rtl })
+        sc_w = min_i64(inner_max/2, sm.logical.w)
+        sc_asc = ascent_of(sm)
+        sc_desc = descent_of(sm)
+        title_h = max_i64(title_h, sc_asc + sc_desc)
+    }
+    var head_w = title_w
+    if has_sc {
+        if has_title { head_w += m.inline_gap }
+        head_w += sc_w
+    }
+    head_w = min_i64(inner_max, head_w)
+    var body_w: i64
+    var body_h: i64
+    var body_asc: i64
+    let body_opts = TextOptions { width: inner_max, wrap: true, rtl: view.rtl }
+    if has_body {
+        let bm = measure_text(c, content.body, body_style, body_opts)
+        body_w = min_i64(inner_max, bm.logical.w)
+        body_h = bm.logical.h
+        body_asc = ascent_of(bm)
+    }
+    let content_w = max_i64(head_w, body_w)
+    var content_h = title_h
+    if has_body {
+        if content_h > 0 { content_h += m.mark_gap }
+        content_h += body_h
+    }
+    let total_w = max_i64(32, content_w + 2*pad_x)
+    let total_h = max_i64(24, content_h + 2*pad_y)
+    let place = place_popup(PopupMeasure {
+        monitor: monitor, topology: topology, work: work, anchor: anchor,
+        width: total_w, height: total_h, edge: PopupEdge.Below, rtl: view.rtl })
+    if !place.ok { return false }
+    let b = place.bounds
+    var f = TooltipFrame { content: content, view: view, metrics: m, placement: place,
+        body_opts: TextOptions { width: max_i64(1, b.w - 2*pad_x), wrap: true, rtl: view.rtl } }
+    var y = b.y + pad_y
+    if has_title || has_sc {
+        let row_h = max_i64(title_h, 1)
+        if has_title {
+            var tw = max_i64(1, b.w - 2*pad_x)
+            if has_sc { tw = max_i64(1, tw - sc_w - m.inline_gap) }
+            f.title_box = leading_part(view, b, pad_x, y, tw, row_h).logical
+            f.title_baseline = y + (row_h + title_asc - title_desc) / 2
+        }
+        if has_sc {
+            f.shortcut_box = leading_part(view, b, b.w - pad_x - sc_w, y, max_i64(1, sc_w), row_h).logical
+            f.shortcut_baseline = y + (row_h + sc_asc - sc_desc) / 2
+        }
+        y += row_h
+        if has_body { y += m.mark_gap }
+    }
+    if has_body {
+        f.body_box = Box { x: b.x + pad_x, y: y, w: max_i64(1, b.w - 2*pad_x), h: max_i64(1, b.y+b.h-pad_y-y) }
+        f.body_baseline = y + body_asc
+    }
+    *out = f
+    return true
+}
+
+fn paint_tooltip(c: *const Canvas, t: *const Theme, f: *const TooltipFrame) {
+    if !f.placement.ok { return }
+    let b = f.placement.bounds
+    let m = f.metrics
+    let border = max_i64(1, m.border)
+    let bg = t.face
+    let edge = indicator_ink(bg, t.frame)
+    fill(c, b, m.popup_radius, edge)
+    fill(c, inset(b, border), max_i64(0, m.popup_radius-border), bg)
+    if f.title_box.w > 0 && f.content.title != null {
+        paint_text(c, inset(f.title_box, -2), f.title_box.x, f.title_baseline,
+                   f.content.title, text_style(t, TypeRole.Emphasis),
+                   TextOptions { width: f.title_box.w, rtl: f.view.rtl },
+                   readable_ink(bg, t.ink))
+    }
+    if f.shortcut_box.w > 0 && f.content.shortcut != null {
+        paint_text(c, inset(f.shortcut_box, -2), f.shortcut_box.x, f.shortcut_baseline,
+                   f.content.shortcut, text_style(t, TypeRole.Auxiliary),
+                   TextOptions { width: f.shortcut_box.w, rtl: f.view.rtl, align: TextAlign.Trailing },
+                   readable_ink(bg, t.sub))
+    }
+    if f.body_box.w > 0 && f.content.body != null {
+        paint_text(c, inset(f.body_box, -2), f.body_box.x, f.body_baseline,
+                   f.content.body, text_style(t, TypeRole.Auxiliary),
+                   f.body_opts, readable_ink(bg, t.sub))
+    }
+}

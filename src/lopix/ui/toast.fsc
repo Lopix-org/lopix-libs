@@ -1,0 +1,274 @@
+// Inline message and caller-clocked toast notification with action and dismiss cues.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.control as controls
+import lopix.ui.layout
+import lopix.ui.state
+
+const TOAST_ACTION_PART = 1
+const TOAST_DISMISS_PART = 2
+
+enum ToastSeverity { Info, Success, Warning, Error }
+struct ToastSpec {
+    key: ControlKey, message: *const u8, action_label: *const u8,
+    dismissible: bool, severity: ToastSeverity, ttl_ms: i64,
+    reduced_motion: bool, compact: bool,
+}
+struct ToastState {
+    visible: bool, paused: bool,
+    remaining_ms: i64, last_tick_ms: i64,
+    revision: i64,
+}
+struct ToastFrame {
+    spec: ToastSpec, view: Viewport, metrics: NativeMetrics,
+    outer: Placement, icon_box: Box, text_box: Box, text_baseline: i64,
+    text_opts: TextOptions, action_part: Placement, action_baseline: i64,
+    dismiss_part: Placement,
+}
+enum ToastAction { None, Action, Dismiss }
+struct ToastIntent {
+    handled: bool, action: ToastAction, key: ControlKey,
+}
+
+fn toast_action_key(key: ControlKey) -> ControlKey {
+    var k = key
+    k.part = TOAST_ACTION_PART
+    return k
+}
+
+fn toast_dismiss_key(key: ControlKey) -> ControlKey {
+    var k = key
+    k.part = TOAST_DISMISS_PART
+    return k
+}
+
+fn toast_show(s: *ToastState, now_ms: i64, ttl_ms: i64) -> bool {
+    if s == null || now_ms < 0 || ttl_ms < 0 { return false }
+    s.visible = true
+    s.paused = false
+    s.remaining_ms = ttl_ms
+    s.last_tick_ms = now_ms
+    s.revision += 1
+    return true
+}
+
+fn toast_pause(s: *ToastState, now_ms: i64, paused: bool) {
+    if s == null || !s.visible || now_ms < 0 { return }
+    if !s.paused && s.remaining_ms > 0 && now_ms > s.last_tick_ms {
+        let elapsed = now_ms - s.last_tick_ms
+        if elapsed >= s.remaining_ms { s.remaining_ms = 0 }
+        else { s.remaining_ms -= elapsed }
+    }
+    s.last_tick_ms = now_ms
+    s.paused = paused
+}
+
+fn toast_dismiss(s: *ToastState) -> bool {
+    if s == null || !s.visible { return false }
+    s.visible = false
+    s.paused = false
+    s.remaining_ms = 0
+    s.revision += 1
+    return true
+}
+
+// Returns true when the toast transitions from visible to dismissed.
+// ttl_ms == 0 means persistent (never auto-dismisses).
+fn toast_tick(s: *ToastState, now_ms: i64, ttl_ms: i64) -> bool {
+    if s == null || !s.visible || now_ms < 0 || ttl_ms == 0 || s.paused {
+        if s != null && now_ms >= 0 { s.last_tick_ms = now_ms }
+        return false
+    }
+    if now_ms > s.last_tick_ms {
+        let elapsed = now_ms - s.last_tick_ms
+        s.last_tick_ms = now_ms
+        if elapsed >= s.remaining_ms {
+            return toast_dismiss(s)
+        }
+        s.remaining_ms -= elapsed
+    }
+    return false
+}
+
+fn toast_accent(t: *const Theme, sev: ToastSeverity) -> u32 {
+    match sev {
+        ToastSeverity.Success => { return t.success }
+        ToastSeverity.Warning => { return t.warning }
+        ToastSeverity.Error => { return t.error }
+        _ => { return t.action }
+    }
+}
+
+fn arrange_toast(c: *const Canvas, t: *const Theme, view: Viewport, area: Box,
+                 spec: ToastSpec, out: *ToastFrame) -> bool {
+    if !valid_view(view) || !layout_box(area) || !valid_key(spec.key) || spec.key.part != 0 ||
+        t.scale != view.percent as f64/100.0 || spec.message == null || spec.message[0] == 0 {
+        return false
+    }
+    let m = native_metrics(t, 0, spec.compact)
+    let bar_w = 4
+    let pad_x = max_i64(8, m.inline_gap)
+    let pad_y = max_i64(6, m.mark_gap+2)
+    let has_action = spec.action_label != null && spec.action_label[0] != 0
+    let body_style = text_style(t, TypeRole.Body)
+    let btn_style = text_style(t, TypeRole.Emphasis)
+    var act_w: i64
+    var act_asc: i64
+    var act_desc: i64
+    if has_action {
+        let am = measure_text(c, spec.action_label, btn_style, TextOptions { rtl: view.rtl })
+        act_w = am.logical.w + 2*pad_x
+        act_asc = ascent_of(am)
+        act_desc = descent_of(am)
+    }
+    var tail = pad_x
+    if spec.dismissible { tail += m.min_target + m.mark_gap }
+    if has_action { tail += act_w + m.mark_gap }
+    let lead = bar_w + pad_x + m.toolbar_icon + m.inline_gap
+    if area.w < lead + tail + 32 { return false }
+    let text_w = area.w - lead - tail
+    let text_opts = TextOptions { width: text_w, wrap: true, rtl: view.rtl }
+    let tm = measure_text(c, spec.message, body_style, text_opts)
+    let content_h = max_i64(m.min_target, tm.logical.h)
+    let h = content_h + 2*pad_y
+    if area.h > 0 && area.h < h { return false }
+    var b = area
+    b.h = h
+    var f = ToastFrame {
+        spec: spec, view: view, metrics: m,
+        outer: place_box(view, b),
+        text_opts: text_opts,
+    }
+    let icon_y = b.y + (b.h - m.toolbar_icon) / 2
+    f.icon_box = leading_part(view, b, bar_w + pad_x, icon_y, m.toolbar_icon, m.toolbar_icon).logical
+    let text_y = b.y + (b.h - tm.logical.h) / 2
+    f.text_box = leading_part(view, b, lead, text_y, text_w, max_i64(1, tm.logical.h)).logical
+    f.text_baseline = text_y + ascent_of(tm)
+    var right_off = pad_x
+    if spec.dismissible {
+        right_off += m.min_target
+        f.dismiss_part = leading_part(view, b, b.w - right_off, b.y + (b.h - m.min_target)/2,
+                                      m.min_target, m.min_target)
+        right_off += m.mark_gap
+    }
+    if has_action {
+        right_off += act_w
+        let ay = b.y + (b.h - m.min_target)/2
+        f.action_part = leading_part(view, b, b.w - right_off, ay, act_w, m.min_target)
+        f.action_baseline = ay + (m.min_target + act_asc - act_desc)/2
+    }
+    *out = f
+    return true
+}
+
+fn toast_nodes(f: *const ToastFrame, scope: i64, out: []InputNode) -> i64 {
+    var n: i64
+    if n < out.len {
+        out[n] = InputNode { key: f.spec.key, scope: scope, disabled: false,
+            hidden: f.outer.device.w == 0, skip_tab: true }
+        n += 1
+    }
+    if f.action_part.device.w > 0 && n < out.len {
+        out[n] = InputNode { key: toast_action_key(f.spec.key), scope: scope,
+            disabled: false, hidden: false, space: true, enter: true }
+        n += 1
+    }
+    if f.dismiss_part.device.w > 0 && n < out.len {
+        out[n] = InputNode { key: toast_dismiss_key(f.spec.key), scope: scope,
+            disabled: false, hidden: false, space: true, enter: true }
+        n += 1
+    }
+    return n
+}
+
+fn toast_hit(f: *const ToastFrame, x: i64, y: i64) -> ControlKey {
+    if !controls.contains(f.outer.device, x, y) { return ControlKey {} }
+    if f.dismiss_part.device.w > 0 && controls.contains(f.dismiss_part.device, x, y) {
+        return toast_dismiss_key(f.spec.key)
+    }
+    if f.action_part.device.w > 0 && controls.contains(f.action_part.device, x, y) {
+        return toast_action_key(f.spec.key)
+    }
+    return f.spec.key
+}
+
+fn toast_intent(f: *const ToastFrame, s: *const InputState, nodes: []const InputNode,
+                r: InputIntent) -> ToastIntent {
+    if !current_input(s, nodes, r) { return ToastIntent {} }
+    if same_key(r.target, toast_action_key(f.spec.key)) {
+        return ToastIntent { handled: true, action: ToastAction.Action, key: f.spec.key }
+    }
+    if same_key(r.target, toast_dismiss_key(f.spec.key)) {
+        return ToastIntent { handled: true, action: ToastAction.Dismiss, key: f.spec.key }
+    }
+    return ToastIntent {}
+}
+
+fn paint_toast(c: *const Canvas, t: *const Theme, f: *const ToastFrame,
+               s: *const InputState, nodes: []const InputNode) {
+    if f.outer.device.w == 0 { return }
+    let p = f.view.percent
+    let m = f.metrics
+    let sp = f.spec
+    let b = f.outer.logical
+    let border = max_i64(1, m.border)
+    let bg = t.face
+    let accent = indicator_ink(bg, toast_accent(t, sp.severity))
+    device_clip(c, f.outer.device, p)
+    defer restore(c)
+    fill(c, b, m.popup_radius, indicator_ink(t.base, t.frame))
+    fill(c, inset(b, border), max_i64(0, m.popup_radius-border), bg)
+    cairo_save(c.cr)
+    box_path(c, inset(b, border), max_i64(0, m.popup_radius-border))
+    cairo_clip(c.cr)
+    var bar_x = b.x + border
+    if f.view.rtl { bar_x = b.x + b.w - border - 4 }
+    fill(c, Box { x: bar_x, y: b.y+border, w: 4, h: max_i64(1, b.h-2*border) }, 0, accent)
+    cairo_restore(c.cr)
+    var icon_id = icons.Icon.Help
+    if sp.severity == ToastSeverity.Success { icon_id = icons.Icon.Apply }
+    if sp.severity == ToastSeverity.Warning || sp.severity == ToastSeverity.Error { icon_id = icons.Icon.Warning }
+    let slot = icons.measure_icon(f.icon_box.x, f.icon_box.y, f.icon_box.w, p)
+    icons.paint_icon(c, icon_id, slot, accent, f.view.rtl)
+    paint_text(c, inset(f.text_box, -2), f.text_box.x, f.text_baseline, sp.message,
+               text_style(t, TypeRole.Body), f.text_opts, readable_ink(bg, t.ink))
+    if f.action_part.device.w > 0 && sp.action_label != null {
+        let ast = describe_input(s, nodes, toast_action_key(sp.key))
+        let ab = f.action_part.logical
+        var abg = t.control
+        if ast.hovered { abg = t.hover }
+        if ast.pressed { abg = t.selection }
+        if ast.focused {
+            fill(c, ab, m.field_radius, indicator_ink(bg, t.focus))
+            fill(c, inset(ab, max_i64(1, m.focus)), max_i64(0, m.field_radius-1), abg)
+        } else {
+            fill(c, ab, m.field_radius, indicator_ink(bg, t.field_edge))
+            fill(c, inset(ab, 1), max_i64(0, m.field_radius-1), abg)
+        }
+        paint_text(c, inset(ab, -2), ab.x, f.action_baseline, sp.action_label,
+                   text_style(t, TypeRole.Emphasis),
+                   TextOptions { width: ab.w, rtl: f.view.rtl, align: TextAlign.Center },
+                   readable_ink(abg, t.ink))
+    }
+    if f.dismiss_part.device.w > 0 {
+        let dst = describe_input(s, nodes, toast_dismiss_key(sp.key))
+        let db = f.dismiss_part.logical
+        var dbg = bg
+        if dst.hovered { dbg = t.hover }
+        if dst.pressed { dbg = t.selection }
+        if dst.focused {
+            fill(c, db, m.field_radius, indicator_ink(bg, t.focus))
+            fill(c, inset(db, max_i64(1, m.focus)), max_i64(0, m.field_radius-1), dbg)
+        } else if dst.hovered || dst.pressed {
+            fill(c, db, m.field_radius, dbg)
+        }
+        let dslot = icons.measure_icon(db.x+(db.w-m.toolbar_icon)/2, db.y+(db.h-m.toolbar_icon)/2,
+                                       m.toolbar_icon, p)
+        icons.paint_icon(c, icons.Icon.Close, dslot, readable_ink(dbg, t.sub), f.view.rtl)
+    }
+}

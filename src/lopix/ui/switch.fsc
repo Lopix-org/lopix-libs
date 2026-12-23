@@ -1,0 +1,208 @@
+// Standalone binary toggle switch. Caller owns checked state and publishes via InputNode.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.availability
+import lopix.ui.control as controls
+import lopix.ui.layout
+import lopix.ui.state
+
+struct SwitchSpec {
+    key: ControlKey, name: *const u8, on_text: *const u8, off_text: *const u8,
+    checked: bool, selected: bool, compact: bool, reason: *const u8,
+}
+struct SwitchFrame {
+    spec: SwitchSpec, view: Viewport, metrics: NativeMetrics,
+    outer: Placement, track: Box, label_box: Box, state_box: Box,
+    baseline: i64, state_label: *const u8, min_width: i64, height: i64,
+}
+struct SwitchInfo {
+    spec: SwitchSpec, state: InputSemantics, bounds: Box, track: Box,
+}
+struct SwitchIntent {
+    handled: bool, input: InputIntent, key: ControlKey, checked: bool,
+}
+
+fn switch_track_size(m: NativeMetrics) -> Box {
+    let h = max_i64(m.mark+4, 20)
+    let w = max_i64(h*2-4, 36)
+    return Box { w: w, h: h }
+}
+
+fn switch_state_text(spec: SwitchSpec) -> *const u8 {
+    if spec.checked {
+        if spec.on_text != null && spec.on_text[0] != 0 { return spec.on_text }
+        return null
+    }
+    if spec.off_text != null && spec.off_text[0] != 0 { return spec.off_text }
+    return null
+}
+
+fn measure_switch(c: *const Canvas, t: *const Theme, view: Viewport,
+                  spec: SwitchSpec, out: *SwitchFrame) -> bool {
+    if !valid_view(view) || !valid_key(spec.key) || t.scale != view.percent as f64/100.0 ||
+        spec.name == null || spec.name[0] == 0 ||
+        (spec.reason != null && spec.reason[0] == 0) { return false }
+    let style = text_style(t, TypeRole.Body)
+    let opt = TextOptions { rtl: view.rtl }
+    let name_m = measure_text(c, spec.name, style, opt)
+    if name_m.lines != 1 { return false }
+    var above = ascent_of(name_m)
+    var below = descent_of(name_m)
+    var state_w: i64
+    let st = switch_state_text(spec)
+    if spec.on_text != null && spec.on_text[0] != 0 {
+        let m_on = measure_text(c, spec.on_text, style, opt)
+        if m_on.lines != 1 { return false }
+        above = max_i64(above, ascent_of(m_on))
+        below = max_i64(below, descent_of(m_on))
+        state_w = max_i64(state_w, m_on.logical.w)
+    }
+    if spec.off_text != null && spec.off_text[0] != 0 {
+        let m_off = measure_text(c, spec.off_text, style, opt)
+        if m_off.lines != 1 { return false }
+        above = max_i64(above, ascent_of(m_off))
+        below = max_i64(below, descent_of(m_off))
+        state_w = max_i64(state_w, m_off.logical.w)
+    }
+    let m = native_metrics(t, above+below, spec.compact)
+    let ts = switch_track_size(m)
+    let h = max_i64(m.field_height, ts.h+2*(max_i64(1, m.border)+2))
+    var min_w = m.mark_gap+ts.w+m.inline_gap+name_m.logical.w+m.mark_gap
+    if state_w > 0 { min_w += m.inline_gap+state_w }
+    *out = SwitchFrame { spec: spec, view: view, metrics: m, state_label: st,
+        min_width: min_w, height: h }
+    return true
+}
+
+fn arrange_switch(c: *const Canvas, t: *const Theme, view: Viewport, area: Box,
+                  spec: SwitchSpec, out: *SwitchFrame) -> bool {
+    var f: SwitchFrame
+    if !measure_switch(c, t, view, spec, &f) || !layout_box(area) { return false }
+    let m = f.metrics
+    let ts = switch_track_size(m)
+    let h = f.height
+    if area.w < ts.w+2*m.mark_gap+m.inline_gap+1 || (area.h > 0 && area.h < h) { return false }
+    var b = area
+    b.h = h
+    if area.h > 0 { b.y += (area.h-h)/2 }
+    f.outer = place_box(view, b)
+    if f.outer.logical.w == 0 { return false }
+    var state_w: i64
+    let style = text_style(t, TypeRole.Body)
+    if spec.on_text != null && spec.on_text[0] != 0 {
+        state_w = max_i64(state_w, measure_text(c, spec.on_text, style, TextOptions { rtl: view.rtl }).logical.w)
+    }
+    if spec.off_text != null && spec.off_text[0] != 0 {
+        state_w = max_i64(state_w, measure_text(c, spec.off_text, style, TextOptions { rtl: view.rtl }).logical.w)
+    }
+    let track_y = b.y+(b.h-ts.h)/2
+    f.track = leading_part(view, b, m.mark_gap, track_y, ts.w, ts.h).logical
+    let name_start = m.mark_gap+ts.w+m.inline_gap
+    var tail = m.mark_gap
+    if state_w > 0 {
+        f.state_box = leading_part(view, b, b.w-m.mark_gap-state_w, b.y, state_w, b.h).logical
+        tail += state_w+m.inline_gap
+    }
+    let lw = max_i64(1, b.w-name_start-tail)
+    f.label_box = leading_part(view, b, name_start, b.y, lw, b.h).logical
+    let nm = measure_text(c, spec.name, style, TextOptions { rtl: view.rtl })
+    f.baseline = b.y+(b.h+ascent_of(nm)-descent_of(nm))/2
+    *out = f
+    return true
+}
+
+fn switch_nodes(f: *const SwitchFrame, scope: i64) -> InputNode {
+    return InputNode { key: f.spec.key, scope: scope, disabled: f.spec.reason != null,
+        hidden: f.outer.device.w == 0, checked: f.spec.checked, selected: f.spec.selected,
+        space: true, enter: true }
+}
+
+fn switch_hit(f: *const SwitchFrame, x: i64, y: i64) -> ControlKey {
+    if f.spec.reason == null && controls.contains(f.outer.device, x, y) { return f.spec.key }
+    return ControlKey {}
+}
+
+fn describe_switch(f: *const SwitchFrame, s: *const InputState, nodes: []const InputNode) -> SwitchInfo {
+    return SwitchInfo { spec: f.spec, state: describe_input(s, nodes, f.spec.key),
+        bounds: f.outer.device, track: f.track }
+}
+
+fn switch_intent(f: *const SwitchFrame, s: *const InputState, nodes: []const InputNode,
+                 r: InputIntent) -> SwitchIntent {
+    if current_input(s, nodes, r) && same_key(r.target, f.spec.key) && f.spec.reason == null {
+        return SwitchIntent { handled: true, input: r, key: f.spec.key, checked: !f.spec.checked }
+    }
+    return SwitchIntent {}
+}
+
+fn paint_switch(c: *const Canvas, t: *const Theme, f: *const SwitchFrame,
+                s: *const InputState, nodes: []const InputNode) {
+    if f.outer.device.w == 0 { return }
+    let m = f.metrics
+    let p = f.view.percent
+    let state = describe_input(s, nodes, f.spec.key)
+    let b = f.outer.logical
+    var bg = t.base
+    if state.hovered { bg = t.hover }
+    if state.pressed { bg = t.deep }
+    var fg = t.ink
+    if !state.enabled { fg = t.disabled_ink }
+    device_clip(c, f.outer.device, p)
+    defer restore(c)
+    if state.focused {
+        device_fill(c, snapped(b, p), p, indicator_ink(bg, t.focus))
+        device_fill(c, inset(snapped(b, p), snap_edge(m.focus, p)), p, bg)
+    } else if state.hovered || state.pressed {
+        device_fill(c, snapped(b, p), p, bg)
+    }
+    let tr = f.track
+    let radius = tr.h/2
+    var face = t.deep
+    var edge = t.field_edge
+    var thumb = t.ink
+    if state.checked {
+        face = t.action
+        edge = t.action
+        thumb = t.on_action
+    }
+    if !state.enabled {
+        face = t.control
+        edge = t.disabled_ink
+        thumb = t.disabled_ink
+    }
+    let border = max_i64(1, m.border)
+    fill(c, tr, radius, indicator_ink(bg, edge))
+    fill(c, inset(tr, border), max_i64(0, radius-border), face)
+    if !state.enabled {
+        paint_unavailable(c, f.view, snapped(tr, p), CueSpace.Compact, face, readable_ink(face, fg))
+    }
+    let pad = border+2
+    let knob_d = max_i64(6, tr.h-2*pad)
+    let on_right = state.checked != f.view.rtl
+    var knob_x = tr.x+pad
+    if on_right { knob_x = tr.x+tr.w-pad-knob_d }
+    var knob_r = knob_d/2
+    if state.pressed && state.enabled && knob_d+2 <= tr.h-2*border {
+        knob_x -= 1
+        knob_r = (knob_d+2)/2
+        fill(c, Box { x: knob_x, y: tr.y+pad-1, w: knob_d+2, h: knob_d+2 }, knob_r,
+             indicator_ink(face, thumb))
+    } else {
+        fill(c, Box { x: knob_x, y: tr.y+pad, w: knob_d, h: knob_d }, knob_r,
+             indicator_ink(face, thumb))
+    }
+    let style = text_style(t, TypeRole.Body)
+    paint_text(c, inset(f.label_box, -2), f.label_box.x, f.baseline, f.spec.name, style,
+               TextOptions { width: f.label_box.w, rtl: f.view.rtl }, readable_ink(bg, fg))
+    if f.state_box.w > 0 && f.state_label != null {
+        var s_ink = t.sub
+        if !state.enabled { s_ink = t.disabled_ink }
+        paint_text(c, inset(f.state_box, -2), f.state_box.x, f.baseline, f.state_label, style,
+                   TextOptions { width: f.state_box.w, rtl: f.view.rtl, align: TextAlign.Trailing },
+                   readable_ink(bg, s_ink))
+    }
+}

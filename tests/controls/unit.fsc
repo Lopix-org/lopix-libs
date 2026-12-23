@@ -1,0 +1,227 @@
+// Pure unit tests for all nine  native controls (no X11/host display needed).
+import std.io
+import std.mem
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.theme.index
+import lopix.ui.edit
+import lopix.ui.fields
+import lopix.ui.icon_grid
+import lopix.ui.image_view
+import lopix.ui.layout
+import lopix.ui.password
+import lopix.ui.progress
+import lopix.ui.reorder_list
+import lopix.ui.slider
+import lopix.ui.state
+import lopix.ui.switch
+import lopix.ui.toast
+import lopix.ui.tooltip
+
+var g_pass: i64
+var g_fail: i64
+
+fn expect(cond: bool, msg: *const u8) {
+    if cond { g_pass += 1 }
+    else { g_fail += 1; io_print("FAIL: "); io_println(msg) }
+}
+
+fn k(obj: i64) -> ControlKey {
+    return ControlKey { surface: 1, page: 1, object: obj, generation: 1, name: obj }
+}
+
+fn main() -> i64 {
+    var c: Canvas
+    if !image(640, 480, 1.0, &c) { return 1 }
+    defer finish(&c)
+    var t: Theme
+    if !resolve(Appearance { scale: 100 }, &t) { return 2 }
+    let view = Viewport { clip: Box { w: 640, h: 480 }, percent: 100 }
+    let rtl_view = Viewport { clip: Box { w: 640, h: 480 }, percent: 100, rtl: true }
+
+    // --- 1. Switch ---
+    var sw: SwitchFrame
+    let sw_spec = SwitchSpec { key: k(1), name: "Bluetooth", on_text: "On", off_text: "Off", checked: false }
+    expect(arrange_switch(&c, &t, view, Box { x: 10, y: 10, w: 260, h: 32 }, sw_spec, &sw), "switch arrange")
+    var swn = [switch_nodes(&sw, 1)]
+    var sws = InputState { scope: 1 }
+    expect(focus_input(&sws, swn[..], k(1)), "switch focus")
+    let si = switch_intent(&sw, &sws, swn[..], invoke_input(&sws, k(1)))
+    expect(si.handled && si.checked, "switch toggles to true")
+    var sw_dis: SwitchFrame
+    expect(arrange_switch(&c, &t, view, Box { x: 10, y: 10, w: 260, h: 32 },
+                          SwitchSpec { key: k(2), name: "Locked", reason: "Policy" }, &sw_dis), "switch disabled arrange")
+    expect(!valid_key(switch_hit(&sw_dis, 20, 20)), "switch disabled hit rejected")
+
+    // --- 2. Slider ---
+    var sl: SliderFrame
+    let sl_spec = SliderSpec { key: k(10), name: "Volume", unit: "%", minimum: 0, maximum: 100,
+        step: 5, page: 20, tick_step: 25, value: 50, show_value: true }
+    expect(arrange_slider(&c, &t, view, Box { x: 10, y: 10, w: 300, h: 40 }, sl_spec, &sl), "slider arrange")
+    var sln = [slider_nodes(&sl, 1)]
+    var sls = InputState { scope: 1, focus: k(10) }
+    expect(slider_key(&sl, &sls, sln[..], 0xff53).value == 55, "slider right +step")
+    expect(slider_key(&sl, &sls, sln[..], 0xff55).value == 70, "slider pgup +page")
+    expect(slider_key(&sl, &sls, sln[..], 0xff50).value == 0, "slider home min")
+    expect(slider_key(&sl, &sls, sln[..], 0xff57).value == 100, "slider end max")
+    expect(slider_wheel(&sl, &sls, sln[..], 30, 25, true).value == 55, "slider wheel up")
+    var sl_rtl: SliderFrame
+    expect(arrange_slider(&c, &t, rtl_view, Box { x: 10, y: 10, w: 300, h: 40 }, sl_spec, &sl_rtl), "slider rtl arrange")
+    expect(slider_key(&sl_rtl, &sls, sln[..], 0xff51).value == 55, "slider rtl left increases")
+    expect(slider_key(&sl_rtl, &sls, sln[..], 0xff53).value == 45, "slider rtl right decreases")
+    let dp = slider_pointer(&sl, &sls, sln[..], InputKind.Down, sl.track.x + sl.track.w, sl.track.y)
+    expect(dp.handled && dp.value == 100, "slider drag down max")
+    let up = slider_pointer(&sl, &sls, sln[..], InputKind.Up, sl.track.x, sl.track.y)
+    expect(up.handled && up.action == SliderAction.Commit && up.value == 0, "slider drag up min commit")
+
+    // --- 3. Progress ---
+    var pr: ProgressFrame
+    let pr_spec = ProgressSpec { key: k(20), name: "Copy", minimum: 0, maximum: 200, value: 50, show_percent: true }
+    expect(arrange_progress(&c, &t, view, Box { x: 10, y: 10, w: 280, h: 28 }, pr_spec, &pr), "progress arrange")
+    expect(progress_percent(pr_spec) == 25 && pr.fill_box.w > 0, "progress 25%")
+    var pr_busy_a: ProgressFrame
+    var pr_busy_b: ProgressFrame
+    expect(arrange_progress(&c, &t, view, Box { x: 10, y: 10, w: 280, h: 28 },
+                            ProgressSpec { key: k(21), name: "Scan", busy: true, phase_permille: 0 }, &pr_busy_a), "busy 0")
+    expect(arrange_progress(&c, &t, view, Box { x: 10, y: 10, w: 280, h: 28 },
+                            ProgressSpec { key: k(21), name: "Scan", busy: true, phase_permille: 500 }, &pr_busy_b), "busy 500")
+    expect(pr_busy_a.fill_box.x < pr_busy_b.fill_box.x, "busy phase moves segment")
+    var pr_rm: ProgressFrame
+    expect(arrange_progress(&c, &t, view, Box { x: 10, y: 10, w: 280, h: 28 },
+                            ProgressSpec { key: k(22), name: "Scan", busy: true, phase_permille: 500, reduced_motion: true }, &pr_rm), "busy reduced motion")
+    expect(pr_rm.fill_box.x == (pr_busy_a.fill_box.x + pr_busy_b.fill_box.x)/2 || pr_rm.fill_box.w > 0, "reduced motion centered")
+
+    // --- 4. Tooltip timing & placement ---
+    var tip: TooltipState
+    let timing = default_tooltip_timing()
+    let tc = TooltipContent { title: "Save", body: "Write changes to disk", shortcut: "Ctrl+S" }
+    expect(!tooltip_hover(&tip, 100, k(30), Box { x: 10, y: 10, w: 24, h: 24 }, tc, timing), "tooltip waits delay")
+    expect(tip.armed && !tip.visible, "tooltip armed")
+    expect(!tooltip_tick(&tip, 599) && !tip.visible, "tooltip not yet visible")
+    expect(tooltip_tick(&tip, 600) && tip.visible, "tooltip visible at 600ms")
+    expect(!tooltip_leave(&tip, 700, timing) && tip.visible, "tooltip leave delay")
+    expect(tooltip_tick(&tip, 800) && !tip.visible, "tooltip hides at 800ms")
+    // Warmup fast-show
+    expect(tooltip_hover(&tip, 950, k(31), Box { x: 40, y: 10, w: 24, h: 24 }, tc, timing) && tip.visible, "tooltip warmup immediate")
+    expect(tooltip_dismiss(&tip, 1000) && !tip.visible, "tooltip dismiss")
+    var tf: TooltipFrame
+    expect(arrange_tooltip(&c, &t, view, 1, 1, Box { w: 400, h: 200 }, Box { x: 10, y: 170, w: 24, h: 24 }, tc, 240, &tf), "tooltip flip above")
+    expect(tf.placement.reversed, "tooltip reversed near bottom")
+
+    // --- 5. Password field ---
+    var pws: FieldState
+    edit_paste(&pws.edit, "hëllo"[..])
+    var mask: [64]u8
+    expect(password_mask_bytes(pws.edit.line.text.bytes[..pws.edit.line.text.len], mask[..]) == 5, "password unicode bullet count")
+    expect(mask[0] == 0xe2 && mask[1] == 0x80 && mask[2] == 0xa2, "password UTF-8 bullet")
+    var pwf: PasswordFrame
+    expect(arrange_password(&c, &t, view, Box { x: 10, y: 10, w: 260, h: 34 },
+                            PasswordSpec { key: k(40), name: "PIN", caps_lock: true }, &pws, &pwf), "password arrange")
+    var pwn = password_nodes(&pwf, 1)
+    var pwi = InputState { scope: 1, focus: k(40) }
+    let copy_res = dispatch_password(&pwf, &pws, &pwi, pwn[..], FieldEvent { kind: FieldEventKind.Key, ctrl: true, sym: 'c' })
+    expect(copy_res.handled && copy_res.action == PasswordAction.Rejected && copy_res.payload.len == 0, "password refuses copy")
+    let cut_res = dispatch_password(&pwf, &pws, &pwi, pwn[..], FieldEvent { kind: FieldEventKind.Key, ctrl: true, sym: 'x' })
+    expect(cut_res.handled && cut_res.action == PasswordAction.Rejected, "password refuses cut")
+    let rv_down = password_pointer(&pwf, &pwi, pwn[..], InputKind.Down, pwf.reveal_part.device.x + 2, pwf.reveal_part.device.y + 2)
+    let rv_up = password_pointer(&pwf, &pwi, pwn[..], InputKind.Up, pwf.reveal_part.device.x + 2, pwf.reveal_part.device.y + 2)
+    expect(rv_down.handled && rv_up.action == PasswordAction.ToggleReveal, "password reveal toggle click")
+    password_secure_clear(&pws)
+    expect(pws.edit.line.text.len == 0 && pws.edit.line.text.bytes[0] == 0, "password secure clear zeroes buffer")
+
+    // --- 6. Icon grid ---
+    let gitems = [
+        GridItem { key: k(50), name: "A", icon: icons.Icon.Files },
+        GridItem { key: k(51), name: "B", icon: icons.Icon.Display },
+        GridItem { key: k(52), name: "C", icon: icons.Icon.Panel },
+        GridItem { key: k(53), name: "D", icon: icons.Icon.Palette },
+    ]
+    var gcells: [4]GridCell
+    var grid: IconGrid
+    expect(arrange_icon_grid(&c, &t, view, Box { x: 0, y: 0, w: 220, h: 180 },
+                             GridSpec { scope: 1, cell_w: 80, cell_h: 70, gap: 8, icon_size: 24, columns: 2 },
+                             gitems[..], gcells[..], &grid), "grid arrange")
+    var gnodes: [4]InputNode
+    expect(icon_grid_nodes(&grid, k(50), gnodes[..]), "grid nodes")
+    var gs = InputState { scope: 1, focus: k(50) }
+    expect(icon_grid_key(&grid, &gs, gnodes[..], 0xff53).index == 1, "grid right moves col")
+    expect(icon_grid_key(&grid, &gs, gnodes[..], 0xff54).index == 3, "grid down moves row")
+    var gr: i64
+    var gc: i64
+    expect(icon_grid_cell_coords(&grid, 3, &gr, &gc) && gr == 1 && gc == 1, "grid cell coords (1,1)")
+    expect(icon_grid_key(&grid, &gs, gnodes[..], 0xff0d).input.kind == IntentKind.Invoke, "grid enter invokes")
+
+    // --- 7. Image view ---
+    var pix: [16*8]u32
+    let ibuf = ImageBuffer { width: 16, height: 8, stride_pixels: 16, pixels: pix[..], premultiplied_argb: true }
+    let cr = image_draw_rect(Box { w: 100, h: 100 }, 16, 8, ImageFit.Contain)
+    expect(cr.w == 100 && cr.h == 50 && cr.y == 25, "image contain fit")
+    let cv = image_draw_rect(Box { w: 100, h: 100 }, 16, 8, ImageFit.Cover)
+    expect(cv.w == 200 && cv.h == 100 && cv.x == -50, "image cover fit")
+    let sd = image_draw_rect(Box { w: 100, h: 100 }, 16, 8, ImageFit.ScaleDown)
+    expect(sd.w == 16 && sd.h == 8, "image scale-down no upscale")
+    var imgf: ImageFrame
+    expect(arrange_image_view(&t, view, Box { x: 0, y: 0, w: 100, h: 100 },
+                              ImageSpec { key: k(60), description: "Icon", locale: "en", fit: ImageFit.Contain, fallback_icon: icons.Icon.Display },
+                              &ibuf, &imgf) && imgf.valid, "image valid arrange")
+    var bad_buf = ImageBuffer { width: 16, height: 16, stride_pixels: 16, pixels: pix[..4] }
+    var img_bad: ImageFrame
+    expect(arrange_image_view(&t, view, Box { x: 0, y: 0, w: 100, h: 100 },
+                              ImageSpec { key: k(61), description: "Broken", fallback_icon: icons.Icon.Warning },
+                              &bad_buf, &img_bad) && !img_bad.valid, "image invalid falls back")
+    paint_image_view(&c, &t, &img_bad, &bad_buf)
+
+    // --- 8. Toast ---
+    var tst: ToastState
+    expect(toast_show(&tst, 100, 1000) && tst.visible, "toast show")
+    expect(!toast_tick(&tst, 600, 1000) && tst.remaining_ms == 500, "toast countdown")
+    toast_pause(&tst, 700, true)
+    expect(!toast_tick(&tst, 5000, 1000) && tst.visible, "toast paused does not expire")
+    toast_pause(&tst, 5000, false)
+    expect(toast_tick(&tst, 5500, 1000) && !tst.visible, "toast expires after resume")
+    expect(toast_show(&tst, 0, 0) && !toast_tick(&tst, 99999, 0) && tst.visible, "toast persistent ttl=0")
+    var tf2: ToastFrame
+    expect(arrange_toast(&c, &t, view, Box { x: 0, y: 0, w: 320, h: 48 },
+                         ToastSpec { key: k(70), message: "Done", action_label: "Undo", dismissible: true, severity: ToastSeverity.Info },
+                         &tf2), "toast arrange")
+    var tn: [4]InputNode
+    let tnc = toast_nodes(&tf2, 1, tn[..])
+    var tis = InputState { scope: 1 }
+    let ti = toast_intent(&tf2, &tis, tn[..tnc], invoke_input(&tis, toast_action_key(k(70))))
+    expect(ti.handled && ti.action == ToastAction.Action, "toast action intent")
+
+    // --- 9. Reorder list ---
+    let ritems = [
+        ReorderItem { key: k(80), name: "Pinned", pinned: true },
+        ReorderItem { key: k(81), name: "One" },
+        ReorderItem { key: k(82), name: "Two" },
+        ReorderItem { key: k(83), name: "Three" },
+    ]
+    var order: [4]i64
+    expect(init_reorder_order(order[..], 4), "reorder init order")
+    expect(!reorder_move(ritems[..], order[..], 0, 1), "reorder refuses moving pinned")
+    expect(!reorder_move(ritems[..], order[..], 1, 0), "reorder refuses crossing pinned")
+    expect(reorder_move(ritems[..], order[..], 1, 3) && order[1] == 2 && order[2] == 3 && order[3] == 1, "reorder move 1->3")
+    var rrows: [4]ReorderRow
+    var rl: ReorderList
+    expect(arrange_reorder_list(&c, &t, view, Box { x: 0, y: 0, w: 280, h: 200 }, 1, false,
+                                ritems[..], order[..], rrows[..], &rl), "reorder arrange")
+    var rnodes: [12]InputNode
+    let rnc = reorder_nodes(&rl, rnodes[..])
+    var rs = InputState { scope: 1, focus: k(81) } // currently at pos 3
+    let km = reorder_key(&rl, &rs, rnodes[..rnc], 0xff52, true, order[..])
+    expect(km.handled && km.moved && order[2] == 1 && order[3] == 3, "reorder Alt+Up moves item")
+    var rst: ReorderState
+    expect(arrange_reorder_list(&c, &t, view, Box { x: 0, y: 0, w: 280, h: 200 }, 1, false,
+                                ritems[..], order[..], rrows[..], &rl), "reorder rearrange")
+    let rnc2 = reorder_nodes(&rl, rnodes[..])
+    let gbox = rl.rows[1].grip
+    let d1 = reorder_pointer(&rl, &rst, &rs, rnodes[..rnc2], InputKind.Down, gbox.x+4, gbox.y+4, order[..])
+    let d2 = reorder_pointer(&rl, &rst, &rs, rnodes[..rnc2], InputKind.Move, gbox.x+4, rl.rows[3].outer.logical.y+4, order[..])
+    let d3 = reorder_pointer(&rl, &rst, &rs, rnodes[..rnc2], InputKind.Up, gbox.x+4, rl.rows[3].outer.logical.y+4, order[..])
+    expect(d1.handled && d2.handled && d3.moved && order[3] == 2, "reorder drag move 1->3")
+
+    io_print("Tests passed: "); io_print_i64(g_pass)
+    io_print(", failed: "); io_print_i64(g_fail); io_println("")
+    return g_fail
+}

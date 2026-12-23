@@ -1,0 +1,316 @@
+// Standalone ticked slider independent of Setting. Caller owns value and InputState.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.availability
+import lopix.ui.control as controls
+import lopix.ui.layout
+import lopix.ui.state
+
+const SLIDER_MAX_TICKS = 101
+
+struct SliderSpec {
+    key: ControlKey, name: *const u8, unit: *const u8, reason: *const u8,
+    minimum: i64, maximum: i64, step: i64, page: i64, tick_step: i64,
+    value: i64, compact: bool, show_value: bool,
+}
+struct SliderFrame {
+    spec: SliderSpec, view: Viewport, metrics: NativeMetrics,
+    outer: Placement, track: Box, thumb_x: i64, thumb_r: i64,
+    tick_y: i64, tick_h: i64, value_box: Box, baseline: i64,
+}
+enum SliderAction { None, Changed, Commit }
+struct SliderIntent {
+    handled: bool, action: SliderAction, key: ControlKey, scope: i64, value: i64,
+}
+struct SliderInfo {
+    spec: SliderSpec, state: InputSemantics, bounds: Box, track: Box, value: i64,
+}
+
+fn slider_format_value(v: i64, unit: *const u8, out: []u8) -> i64 {
+    if out.len < 2 { return 0 }
+    var buf: [24]u8
+    var pos = 24
+    let neg = v < 0
+    var mag: u64
+    if neg { mag = 0u64 - v as u64 } else { mag = v as u64 }
+    loop {
+        pos -= 1
+        buf[pos] = (48u64 + mag % 10u64) as u8
+        mag /= 10u64
+        if mag == 0u64 { break }
+    }
+    if neg { pos -= 1; buf[pos] = '-' }
+    var n: i64
+    for i in pos..24 {
+        if n+1 >= out.len { break }
+        out[n] = buf[i]; n += 1
+    }
+    if unit != null {
+        var j: i64
+        while unit[j] != 0 && n+1 < out.len {
+            out[n] = unit[j]; n += 1; j += 1
+        }
+    }
+    out[n] = 0
+    return n
+}
+
+fn slider_clamp_step(spec: SliderSpec, raw: i64) -> i64 {
+    if spec.maximum <= spec.minimum { return spec.minimum }
+    let step = max_i64(1, spec.step)
+    let clamped = layout_clamp(raw, spec.minimum, spec.maximum)
+    let offset = clamped - spec.minimum
+    let rem = offset % step
+    var snapped_off = offset - rem
+    if rem * 2 >= step && snapped_off + step <= spec.maximum - spec.minimum {
+        snapped_off += step
+    }
+    return layout_clamp(spec.minimum + snapped_off, spec.minimum, spec.maximum)
+}
+
+fn slider_thumb_pos(spec: SliderSpec, track: Box, rtl: bool) -> i64 {
+    if track.w <= 0 || spec.maximum <= spec.minimum {
+        if rtl { return track.x+track.w }
+        return track.x
+    }
+    let val = layout_clamp(spec.value, spec.minimum, spec.maximum)
+    let span = spec.maximum - spec.minimum
+    let dist = (val - spec.minimum) * track.w / span
+    if rtl { return track.x + track.w - dist }
+    return track.x + dist
+}
+
+fn slider_value_from_x(f: *const SliderFrame, x_device: i64) -> i64 {
+    let spec = f.spec
+    let tr = f.track
+    if tr.w <= 0 || spec.maximum <= spec.minimum { return spec.minimum }
+    let logical_x = x_device * 100 / f.view.percent
+    var rel = layout_clamp(logical_x, tr.x, tr.x + tr.w) - tr.x
+    if f.view.rtl { rel = tr.w - rel }
+    let span = spec.maximum - spec.minimum
+    let raw = spec.minimum + (rel * span + tr.w / 2) / tr.w
+    return slider_clamp_step(spec, raw)
+}
+
+fn arrange_slider(c: *const Canvas, t: *const Theme, view: Viewport, area: Box,
+                  spec: SliderSpec, out: *SliderFrame) -> bool {
+    if !valid_view(view) || !layout_box(area) || !valid_key(spec.key) ||
+        t.scale != view.percent as f64/100.0 || spec.name == null || spec.name[0] == 0 ||
+        (spec.reason != null && spec.reason[0] == 0) ||
+        spec.minimum > spec.maximum || spec.step <= 0 || spec.page < spec.step ||
+        spec.tick_step < 0 { return false }
+    var s = spec
+    s.value = slider_clamp_step(s, s.value)
+    let style = text_style(t, TypeRole.Numeric)
+    var val_w: i64
+    var above: i64
+    var below: i64
+    if s.show_value {
+        var bmin: [64]u8
+        var bmax: [64]u8
+        slider_format_value(s.minimum, s.unit, bmin[..])
+        slider_format_value(s.maximum, s.unit, bmax[..])
+        let m1 = measure_text(c, &bmin, style, TextOptions {})
+        let m2 = measure_text(c, &bmax, style, TextOptions {})
+        val_w = max_i64(m1.logical.w, m2.logical.w) + 4
+        above = max_i64(ascent_of(m1), ascent_of(m2))
+        below = max_i64(descent_of(m1), descent_of(m2))
+    }
+    let m = native_metrics(t, above+below, s.compact)
+    let thumb_r = max_i64(6, m.mark/2)
+    let tick_h = 5
+    var min_h = max_i64(m.field_height, thumb_r*2+2*max_i64(1, m.border)+4)
+    if s.tick_step > 0 { min_h = max_i64(min_h, thumb_r*2+tick_h+6+m.mark_gap) }
+    var tail = m.mark_gap
+    if s.show_value { tail += val_w + m.inline_gap }
+    let pad = max_i64(m.mark_gap, thumb_r+m.focus+1)
+    if area.w < pad*2+16+tail || (area.h > 0 && area.h < min_h) { return false }
+    var b = area
+    b.h = min_h
+    if area.h > 0 { b.y += (area.h-min_h)/2 }
+    var f = SliderFrame { spec: s, view: view, metrics: m, outer: place_box(view, b),
+        thumb_r: thumb_r, tick_h: tick_h }
+    if f.outer.logical.w == 0 { return false }
+    let track_h = 4
+    var track_y = b.y + (b.h - track_h) / 2
+    if s.tick_step > 0 {
+        track_y = b.y + max_i64(thumb_r+2, (b.h - tick_h - 4 - track_h)/2)
+        f.tick_y = track_y + track_h + max_i64(4, thumb_r-track_h/2+1)
+    }
+    let tr_w = b.w - pad - tail - thumb_r
+    var tr_x = b.x + pad
+    if view.rtl { tr_x = b.x + tail + thumb_r }
+    f.track = Box { x: tr_x, y: track_y, w: max_i64(1, tr_w), h: track_h }
+    f.thumb_x = slider_thumb_pos(s, f.track, view.rtl)
+    if s.show_value {
+        f.value_box = leading_part(view, b, b.w - m.mark_gap - val_w, b.y, val_w, b.h).logical
+        f.baseline = b.y + (b.h + above - below) / 2
+    }
+    *out = f
+    return true
+}
+
+fn slider_nodes(f: *const SliderFrame, scope: i64) -> InputNode {
+    return InputNode { key: f.spec.key, scope: scope, disabled: f.spec.reason != null,
+        hidden: f.outer.device.w == 0 }
+}
+
+fn slider_hit(f: *const SliderFrame, x: i64, y: i64) -> ControlKey {
+    if f.spec.reason == null && controls.contains(f.outer.device, x, y) { return f.spec.key }
+    return ControlKey {}
+}
+
+fn describe_slider(f: *const SliderFrame, s: *const InputState, nodes: []const InputNode) -> SliderInfo {
+    return SliderInfo { spec: f.spec, state: describe_input(s, nodes, f.spec.key),
+        bounds: f.outer.device, track: f.track, value: f.spec.value }
+}
+
+fn slider_key(f: *const SliderFrame, s: *const InputState, nodes: []const InputNode,
+              sym: u32) -> SliderIntent {
+    if f.spec.reason != null || !same_key(s.focus, f.spec.key) ||
+        input_target(s, nodes, f.spec.key) < 0 || valid_key(s.capture) { return SliderIntent {} }
+    let sp = f.spec
+    var next = sp.value
+    var horz = sp.step
+    if f.view.rtl { horz = -horz }
+    match sym {
+        0xff51 => { next -= horz }
+        0xff53 => { next += horz }
+        0xff52 => { next += sp.step }
+        0xff54 => { next -= sp.step }
+        0xff55 => { next += sp.page }
+        0xff56 => { next -= sp.page }
+        0xff50 => { next = sp.minimum }
+        0xff57 => { next = sp.maximum }
+        _ => { return SliderIntent {} }
+    }
+    next = slider_clamp_step(sp, next)
+    var act = SliderAction.None
+    if next != sp.value { act = SliderAction.Commit }
+    return SliderIntent { handled: true, action: act, key: sp.key, scope: s.scope, value: next }
+}
+
+fn slider_pointer(f: *const SliderFrame, s: *InputState, nodes: []const InputNode,
+                  kind: i64, x: i64, y: i64) -> SliderIntent {
+    if f.spec.reason != null || input_target(s, nodes, f.spec.key) < 0 { return SliderIntent {} }
+    let hit = slider_hit(f, x, y)
+    let busy = valid_key(s.capture)
+    let dragging = same_key(s.capture, f.spec.key)
+    if busy && !dragging { return SliderIntent {} }
+    if !busy && !valid_key(hit) {
+        if kind == InputKind.Move && same_key(s.hover, f.spec.key) { s.hover = ControlKey {} }
+        return SliderIntent {}
+    }
+    if kind == InputKind.Move {
+        if valid_key(hit) { s.hover = f.spec.key } else { s.hover = ControlKey {} }
+        if !dragging { return SliderIntent { handled: true } }
+        let next = slider_value_from_x(f, x)
+        var act = SliderAction.None
+        if next != f.spec.value { act = SliderAction.Changed }
+        return SliderIntent { handled: true, action: act, key: f.spec.key, scope: s.scope, value: next }
+    }
+    if kind == InputKind.Down && !busy && valid_key(hit) {
+        s.focus = f.spec.key
+        s.hover = f.spec.key
+        s.capture = f.spec.key
+        let next = slider_value_from_x(f, x)
+        var act = SliderAction.None
+        if next != f.spec.value { act = SliderAction.Changed }
+        return SliderIntent { handled: true, action: act, key: f.spec.key, scope: s.scope, value: next }
+    }
+    if kind == InputKind.Up && dragging {
+        cancel_input(s)
+        if valid_key(hit) { s.hover = f.spec.key } else { s.hover = ControlKey {} }
+        let next = slider_value_from_x(f, x)
+        return SliderIntent { handled: true, action: SliderAction.Commit, key: f.spec.key, scope: s.scope, value: next }
+    }
+    return SliderIntent {}
+}
+
+fn slider_wheel(f: *const SliderFrame, s: *const InputState, nodes: []const InputNode,
+                x: i64, y: i64, up: bool) -> SliderIntent {
+    if f.spec.reason != null || !same_key(s.focus, f.spec.key) || valid_key(s.capture) ||
+        input_target(s, nodes, f.spec.key) < 0 || !controls.contains(f.outer.device, x, y) {
+        return SliderIntent {}
+    }
+    var next = f.spec.value - f.spec.step
+    if up { next = f.spec.value + f.spec.step }
+    next = slider_clamp_step(f.spec, next)
+    var act = SliderAction.None
+    if next != f.spec.value { act = SliderAction.Commit }
+    return SliderIntent { handled: true, action: act, key: f.spec.key, scope: s.scope, value: next }
+}
+
+fn paint_slider(c: *const Canvas, t: *const Theme, f: *const SliderFrame,
+                s: *const InputState, nodes: []const InputNode) {
+    if f.outer.device.w == 0 { return }
+    let p = f.view.percent
+    let m = f.metrics
+    let sp = f.spec
+    let state = describe_input(s, nodes, sp.key)
+    let b = f.outer.logical
+    var bg = t.base
+    if state.hovered || state.pressed { bg = t.hover }
+    device_clip(c, f.outer.device, p)
+    defer restore(c)
+    if state.focused {
+        device_fill(c, snapped(b, p), p, indicator_ink(bg, t.focus))
+        device_fill(c, inset(snapped(b, p), snap_edge(m.focus, p)), p, bg)
+    } else if state.hovered || state.pressed {
+        device_fill(c, snapped(b, p), p, bg)
+    }
+    let tr = f.track
+    var accent = t.action
+    var rail = t.field_edge
+    var fg = t.ink
+    if !state.enabled { accent = t.disabled_ink; rail = t.disabled_ink; fg = t.disabled_ink }
+    fill(c, tr, 2, indicator_ink(bg, rail))
+    let tx = f.thumb_x
+    if sp.maximum > sp.minimum {
+        if f.view.rtl {
+            fill(c, Box { x: tx, y: tr.y, w: tr.x+tr.w-tx, h: tr.h }, 2, indicator_ink(bg, accent))
+        } else {
+            fill(c, Box { x: tr.x, y: tr.y, w: tx-tr.x, h: tr.h }, 2, indicator_ink(bg, accent))
+        }
+    }
+    if sp.tick_step > 0 && sp.maximum > sp.minimum {
+        let span = sp.maximum - sp.minimum
+        let tick_c = indicator_ink(bg, t.sub)
+        var drawn: i64
+        var v = sp.minimum
+        while v <= sp.maximum && drawn < SLIDER_MAX_TICKS {
+            var x = tr.x + (v - sp.minimum) * tr.w / span
+            if f.view.rtl { x = tr.x + tr.w - (v - sp.minimum) * tr.w / span }
+            var th = f.tick_h
+            if v == sp.minimum || v == sp.maximum { th += 1 }
+            fill(c, Box { x: x, y: f.tick_y, w: 1, h: th }, 0, tick_c)
+            drawn += 1
+            if v > sp.maximum - sp.tick_step { break }
+            v += sp.tick_step
+        }
+    }
+    var r = f.thumb_r
+    if state.enabled && state.hovered { r += 1 }
+    if state.enabled && state.pressed { r += 2 }
+    let cy = tr.y + tr.h/2
+    fill(c, Box { x: tx-r, y: cy-r, w: r*2, h: r*2 }, r, indicator_ink(bg, accent))
+    if r >= 4 {
+        fill(c, Box { x: tx-r+2, y: cy-r+2, w: (r-2)*2, h: (r-2)*2 }, r-2,
+             readable_ink(indicator_ink(bg, accent), t.on_action))
+    }
+    if !state.enabled {
+        paint_unavailable(c, f.view, snapped(tr, p), CueSpace.Compact, bg, readable_ink(bg, fg))
+    }
+    if sp.show_value && f.value_box.w > 0 {
+        var text: [64]u8
+        slider_format_value(sp.value, sp.unit, text[..])
+        paint_text(c, inset(f.value_box, -2), f.value_box.x, f.baseline, &text,
+                   text_style(t, TypeRole.Numeric),
+                   TextOptions { width: f.value_box.w, rtl: f.view.rtl, align: TextAlign.Trailing },
+                   readable_ink(bg, fg))
+    }
+}

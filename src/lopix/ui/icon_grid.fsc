@@ -1,0 +1,230 @@
+// Multi-column icon grid with RTL order, 2D keyboard navigation and AT-SPI cell coordinates.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.availability
+import lopix.ui.control as controls
+import lopix.ui.layout
+import lopix.ui.state
+
+struct GridItem {
+    key: ControlKey, name: *const u8, icon: i64,
+    has_swatch: bool, swatch: u32,
+    selected: bool, checked: bool, reason: *const u8,
+}
+struct GridSpec {
+    scope: i64, cell_w: i64, cell_h: i64, gap: i64, icon_size: i64,
+    scroll_y: i64, columns: i64, compact: bool,
+}
+struct GridCell {
+    item: GridItem, row: i64, col: i64,
+    outer: Placement, icon_box: Box, label_box: Box, label_baseline: i64,
+}
+struct IconGrid {
+    view: Viewport, metrics: NativeMetrics, area: Box,
+    spec: GridSpec, cols: i64, rows: i64, count: i64,
+    content_h: i64, max_scroll: i64, cells: []GridCell,
+}
+struct GridIntent {
+    handled: bool, input: InputIntent, index: i64, key: ControlKey,
+}
+
+fn arrange_icon_grid(c: *const Canvas, t: *const Theme, view: Viewport, area: Box,
+                     spec: GridSpec, items: []const GridItem, cells: []GridCell,
+                     out: *IconGrid) -> bool {
+    if !valid_view(view) || !layout_box(area) || t.scale != view.percent as f64/100.0 ||
+        spec.cell_w < 40 || spec.cell_h < 40 || spec.gap < 0 ||
+        spec.icon_size < 16 || spec.icon_size > 32 || spec.columns < 0 ||
+        items.len > INPUT_LIMIT || cells.len < items.len { return false }
+    let m = native_metrics(t, 0, spec.compact)
+    var cols = spec.columns
+    if cols == 0 {
+        cols = max_i64(1, (area.w + spec.gap) / (spec.cell_w + spec.gap))
+    }
+    var rows: i64
+    if items.len > 0 { rows = (items.len + cols - 1) / cols }
+    var content_h: i64
+    if rows > 0 { content_h = rows * spec.cell_h + (rows - 1) * spec.gap }
+    let max_scroll = max_i64(0, content_h - area.h)
+    var sp = spec
+    sp.scroll_y = layout_clamp(sp.scroll_y, 0, max_scroll)
+    let style = text_style(t, TypeRole.Auxiliary)
+    let sample = measure_text(c, "Ag", style, TextOptions { rtl: view.rtl })
+    let asc = ascent_of(sample)
+    let desc = descent_of(sample)
+    let total_w = cols * sp.cell_w + max_i64(0, cols - 1) * sp.gap
+    let start_x = area.x + max_i64(0, (area.w - total_w) / 2)
+    for i, &it in items {
+        if !valid_key(it.key) || it.name == null || it.name[0] == 0 ||
+            (it.reason != null && it.reason[0] == 0) { return false }
+        for j in 0..i {
+            if same_key(it.key, items[j].key) { return false }
+        }
+        let r = i / cols
+        let col = i % cols
+        var vis_col = col
+        if view.rtl { vis_col = cols - 1 - col }
+        let x = start_x + vis_col * (sp.cell_w + sp.gap)
+        let y = area.y + r * (sp.cell_h + sp.gap) - sp.scroll_y
+        let box = Box { x: x, y: y, w: sp.cell_w, h: sp.cell_h }
+        let outer = place_box(view, box)
+        let pad = max_i64(4, m.mark_gap)
+        let icon_x = x + (sp.cell_w - sp.icon_size) / 2
+        let icon_y = y + pad + max_i64(0, (sp.cell_h - sp.icon_size - (asc+desc) - pad*3)/2)
+        let lbl_y = icon_y + sp.icon_size + pad
+        let lbl_h = max_i64(asc+desc, y + sp.cell_h - pad - lbl_y)
+        cells[i] = GridCell {
+            item: *it, row: r, col: col, outer: outer,
+            icon_box: Box { x: icon_x, y: icon_y, w: sp.icon_size, h: sp.icon_size },
+            label_box: Box { x: x + pad, y: lbl_y, w: max_i64(1, sp.cell_w - 2*pad), h: lbl_h },
+            label_baseline: lbl_y + (lbl_h + asc - desc) / 2,
+        }
+    }
+    *out = IconGrid {
+        view: view, metrics: m, area: area, spec: sp,
+        cols: cols, rows: rows, count: items.len,
+        content_h: content_h, max_scroll: max_scroll,
+        cells: cells[..items.len],
+    }
+    return true
+}
+
+fn icon_grid_nodes(g: *const IconGrid, focus: ControlKey, out: []InputNode) -> bool {
+    if out.len < g.count { return false }
+    var stop = -1
+    for i in 0..g.count {
+        let cell = &g.cells[i]
+        out[i] = InputNode {
+            key: cell.item.key, scope: g.spec.scope,
+            disabled: cell.item.reason != null,
+            hidden: cell.outer.device.w == 0 || cell.outer.device.h == 0,
+            selected: cell.item.selected, checked: cell.item.checked,
+            space: true, enter: true, skip_tab: true,
+        }
+        if out[i].hidden || out[i].disabled { continue }
+        if stop < 0 || same_key(cell.item.key, focus) ||
+            (cell.item.selected && !same_key(out[stop].key, focus)) { stop = i }
+    }
+    if stop >= 0 { out[stop].skip_tab = false }
+    return true
+}
+
+fn icon_grid_hit(g: *const IconGrid, x: i64, y: i64) -> i64 {
+    for i in 0..g.count {
+        if g.cells[i].item.reason == null && controls.contains(g.cells[i].outer.device, x, y) {
+            return i
+        }
+    }
+    return -1
+}
+
+fn icon_grid_cell_coords(g: *const IconGrid, index: i64, row: *i64, col: *i64) -> bool {
+    if index < 0 || index >= g.count || row == null || col == null { return false }
+    *row = g.cells[index].row
+    *col = g.cells[index].col
+    return true
+}
+
+fn icon_grid_key(g: *const IconGrid, s: *InputState, nodes: []const InputNode,
+                 sym: u32) -> GridIntent {
+    if g.count == 0 || valid_key(s.capture) { return GridIntent {} }
+    var cur = -1
+    for i in 0..g.count {
+        if same_key(g.cells[i].item.key, s.focus) { cur = i; break }
+    }
+    if cur < 0 { return GridIntent {} }
+    if sym == 0x20 || sym == 0xff0d || sym == 0xff8d {
+        let k = g.cells[cur].item.key
+        if input_target(s, nodes, k) >= 0 {
+            return GridIntent { handled: true, input: invoke_input(s, k), index: cur, key: k }
+        }
+        return GridIntent {}
+    }
+    var target = cur
+    match sym {
+        0xff51 => { if g.view.rtl { target += 1 } else { target -= 1 } }
+        0xff53 => { if g.view.rtl { target -= 1 } else { target += 1 } }
+        0xff52 => { target -= g.cols }
+        0xff54 => { target += g.cols }
+        0xff50 => { target = 0 }
+        0xff57 => { target = g.count - 1 }
+        _ => { return GridIntent {} }
+    }
+    if target < 0 || target >= g.count { return GridIntent { handled: true, index: cur, key: s.focus } }
+    if focus_input(s, nodes, g.cells[target].item.key) {
+        return GridIntent { handled: true, index: target, key: g.cells[target].item.key }
+    }
+    return GridIntent { handled: true, index: cur, key: s.focus }
+}
+
+fn icon_grid_pointer(g: *const IconGrid, s: *InputState, nodes: []const InputNode,
+                     kind: i64, x: i64, y: i64) -> GridIntent {
+    let idx = icon_grid_hit(g, x, y)
+    var target: ControlKey
+    if idx >= 0 { target = g.cells[idx].item.key }
+    let r = dispatch_input(s, nodes, InputEvent { kind: kind, target: target })
+    if r.kind == IntentKind.Invoke {
+        for i in 0..g.count {
+            if same_key(g.cells[i].item.key, r.target) {
+                return GridIntent { handled: true, input: r, index: i, key: r.target }
+            }
+        }
+    }
+    return GridIntent { handled: r.handled, index: idx }
+}
+
+fn paint_icon_grid(c: *const Canvas, t: *const Theme, g: *const IconGrid,
+                   s: *const InputState, nodes: []const InputNode) {
+    let p = g.view.percent
+    let m = g.metrics
+    let clip_dev = place_box(g.view, g.area).device
+    device_clip(c, clip_dev, p)
+    defer restore(c)
+    let style = text_style(t, TypeRole.Auxiliary)
+    for i in 0..g.count {
+        let cell = &g.cells[i]
+        if cell.outer.device.w == 0 || cell.outer.device.h == 0 { continue }
+        let it = cell.item
+        let st = describe_input(s, nodes, it.key)
+        let b = cell.outer.logical
+        var bg = t.base
+        var fg = t.ink
+        if st.selected { bg = t.selection }
+        if st.hovered { bg = t.hover }
+        if st.pressed { bg = t.deep }
+        if !st.enabled { fg = t.disabled_ink; bg = t.base }
+        device_clip(c, cell.outer.device, p)
+        if st.focused {
+            fill(c, b, m.field_radius, indicator_ink(t.base, t.focus))
+            fill(c, inset(b, max_i64(1, m.focus)), max_i64(0, m.field_radius-1), bg)
+        } else if st.selected || st.hovered || st.pressed {
+            fill(c, b, m.field_radius, bg)
+            if st.selected {
+                fill(c, Box { x: b.x, y: b.y+b.h-2, w: b.w, h: 2 }, 1, indicator_ink(bg, t.action))
+            }
+        }
+        if !st.enabled {
+            paint_unavailable(c, g.view, snapped(b, p), CueSpace.Compact, bg, readable_ink(bg, fg))
+        }
+        let ib = cell.icon_box
+        if it.has_swatch {
+            fill(c, ib, m.field_radius, indicator_ink(bg, t.field_edge))
+            fill(c, inset(ib, 1), max_i64(0, m.field_radius-1), it.swatch)
+        } else {
+            let slot = icons.measure_icon(ib.x, ib.y, ib.w, p)
+            var ic = t.ink
+            if st.selected && st.enabled { ic = t.action }
+            if !st.enabled { ic = t.disabled_ink }
+            icons.paint_icon(c, it.icon, slot, readable_ink(bg, ic), g.view.rtl)
+        }
+        paint_text(c, inset(cell.label_box, -2), cell.label_box.x, cell.label_baseline,
+                   it.name, style,
+                   TextOptions { width: cell.label_box.w, rtl: g.view.rtl, align: TextAlign.Center },
+                   readable_ink(bg, fg))
+        restore(c)
+    }
+}

@@ -1,0 +1,342 @@
+// Reorderable list with drag handle, insertion line, explicit buttons and Alt+Up/Down keyboard moves.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.availability
+import lopix.ui.control as controls
+import lopix.ui.layout
+import lopix.ui.state
+
+const REORDER_UP_PART = 1
+const REORDER_DOWN_PART = 2
+const REORDER_DRAG_THRESHOLD = 4
+
+struct ReorderItem {
+    key: ControlKey, name: *const u8, reason: *const u8, pinned: bool,
+}
+struct ReorderRow {
+    item_index: i64, pos: i64,
+    outer: Placement, grip: Box, text_box: Box,
+    up_part: Placement, down_part: Placement, baseline: i64,
+}
+struct ReorderState {
+    dragging: bool, drag_pos: i64, drop_pos: i64,
+    drag_start_y: i64, drag_y: i64,
+    revision: i64,
+}
+struct ReorderList {
+    view: Viewport, metrics: NativeMetrics, area: Box,
+    scope: i64, count: i64, row_h: i64, gap: i64,
+    items: []const ReorderItem, rows: []ReorderRow,
+}
+struct ReorderIntent {
+    handled: bool, moved: bool, from_pos: i64, to_pos: i64,
+    key: ControlKey,
+}
+
+fn reorder_up_key(key: ControlKey) -> ControlKey {
+    var k = key
+    k.part = REORDER_UP_PART
+    return k
+}
+
+fn reorder_down_key(key: ControlKey) -> ControlKey {
+    var k = key
+    k.part = REORDER_DOWN_PART
+    return k
+}
+
+fn init_reorder_order(order: []i64, count: i64) -> bool {
+    if count < 0 || order.len < count { return false }
+    for i in 0..count { order[i] = i }
+    return true
+}
+
+fn reorder_movable(it: ReorderItem) -> bool {
+    return !it.pinned && it.reason == null
+}
+
+// Move item at from_pos to to_pos in caller-owned order[]. Refuses moving pinned or disabled items.
+fn reorder_move(items: []const ReorderItem, order: []i64, from_pos: i64, to_pos: i64) -> bool {
+    let n = items.len
+    if order.len < n || from_pos < 0 || from_pos >= n || to_pos < 0 || to_pos >= n ||
+        from_pos == to_pos { return false }
+    let src_idx = order[from_pos]
+    let dst_idx = order[to_pos]
+    if src_idx < 0 || src_idx >= n || dst_idx < 0 || dst_idx >= n { return false }
+    if !reorder_movable(items[src_idx]) || !reorder_movable(items[dst_idx]) { return false }
+    // Ensure we do not cross a pinned item either.
+    let lo = min_i64(from_pos, to_pos)
+    let hi = max_i64(from_pos, to_pos)
+    for p in lo..(hi+1) {
+        let idx = order[p]
+        if idx < 0 || idx >= n || items[idx].pinned { return false }
+    }
+    if from_pos < to_pos {
+        for p in from_pos..to_pos { order[p] = order[p+1] }
+    } else {
+        var p = from_pos
+        while p > to_pos { order[p] = order[p-1]; p -= 1 }
+    }
+    order[to_pos] = src_idx
+    return true
+}
+
+fn arrange_reorder_list(c: *const Canvas, t: *const Theme, view: Viewport, area: Box,
+                        scope: i64, compact: bool, items: []const ReorderItem,
+                        order: []const i64, rows: []ReorderRow, out: *ReorderList) -> bool {
+    let n = items.len
+    if !valid_view(view) || !layout_box(area) || t.scale != view.percent as f64/100.0 ||
+        n > INPUT_LIMIT || order.len < n || rows.len < n { return false }
+    let style = text_style(t, TypeRole.Body)
+    let sample = measure_text(c, "Ag", style, TextOptions { rtl: view.rtl })
+    let asc = ascent_of(sample)
+    let desc = descent_of(sample)
+    let m = native_metrics(t, asc+desc, compact)
+    let row_h = max_i64(m.min_target+4, m.field_height)
+    let gap = 2
+    let btn_w = m.min_target
+    let grip_w = 18
+    if area.w < grip_w + btn_w*2 + m.inline_gap*4 + 24 { return false }
+    for pos in 0..n {
+        let idx = order[pos]
+        if idx < 0 || idx >= n { return false }
+        for prev in 0..pos {
+            if order[prev] == idx { return false }
+        }
+        let it = items[idx]
+        if !valid_key(it.key) || it.key.part != 0 || it.name == null || it.name[0] == 0 {
+            return false
+        }
+        let y = area.y + pos * (row_h + gap)
+        let box = Box { x: area.x, y: y, w: area.w, h: row_h }
+        let grip = leading_part(view, box, m.mark_gap, y, grip_w, row_h).logical
+        let text_start = m.mark_gap + grip_w + m.mark_gap
+        let tail = m.mark_gap + btn_w*2 + m.mark_gap
+        let text_box = leading_part(view, box, text_start, y, max_i64(1, box.w - text_start - tail), row_h).logical
+        let down_part = leading_part(view, box, box.w - m.mark_gap - btn_w, y + (row_h - btn_w)/2, btn_w, btn_w)
+        let up_part = leading_part(view, box, box.w - m.mark_gap - btn_w*2 - m.mark_gap, y + (row_h - btn_w)/2, btn_w, btn_w)
+        rows[pos] = ReorderRow {
+            item_index: idx, pos: pos, outer: place_box(view, box),
+            grip: grip, text_box: text_box, up_part: up_part, down_part: down_part,
+            baseline: y + (row_h + asc - desc)/2,
+        }
+    }
+    *out = ReorderList {
+        view: view, metrics: m, area: area, scope: scope,
+        count: n, row_h: row_h, gap: gap,
+        items: items, rows: rows[..n],
+    }
+    return true
+}
+
+fn reorder_nodes(l: *const ReorderList, out: []InputNode) -> i64 {
+    var k: i64
+    for pos in 0..l.count {
+        let row = &l.rows[pos]
+        let it = l.items[row.item_index]
+        let dis = it.reason != null
+        let can_up = reorder_movable(it) && pos > 0 && !l.items[l.rows[pos-1].item_index].pinned
+        let can_down = reorder_movable(it) && pos+1 < l.count && !l.items[l.rows[pos+1].item_index].pinned
+        if k < out.len {
+            out[k] = InputNode { key: it.key, scope: l.scope, disabled: dis,
+                hidden: row.outer.device.w == 0, space: true, enter: true }
+            k += 1
+        }
+        if k < out.len {
+            out[k] = InputNode { key: reorder_up_key(it.key), scope: l.scope,
+                disabled: !can_up, hidden: row.up_part.device.w == 0, skip_tab: true, space: true, enter: true }
+            k += 1
+        }
+        if k < out.len {
+            out[k] = InputNode { key: reorder_down_key(it.key), scope: l.scope,
+                disabled: !can_down, hidden: row.down_part.device.w == 0, skip_tab: true, space: true, enter: true }
+            k += 1
+        }
+    }
+    return k
+}
+
+fn reorder_drop_slot(l: *const ReorderList, y_device: i64) -> i64 {
+    if l.count == 0 { return 0 }
+    let logical_y = y_device * 100 / l.view.percent
+    let pitch = l.row_h + l.gap
+    let rel = logical_y - l.area.y
+    if rel <= 0 { return 0 }
+    return layout_clamp(rel / pitch, 0, l.count - 1)
+}
+
+fn reorder_key(l: *const ReorderList, s: *InputState, nodes: []const InputNode,
+               sym: u32, alt: bool, order: []i64) -> ReorderIntent {
+    if l.count == 0 || valid_key(s.capture) { return ReorderIntent {} }
+    var pos = -1
+    for i in 0..l.count {
+        if same_key(l.items[l.rows[i].item_index].key, s.focus) { pos = i; break }
+    }
+    if pos < 0 { return ReorderIntent {} }
+    if alt && (sym == 0xff52 || sym == 0xff54) {
+        var to = pos - 1
+        if sym == 0xff54 { to = pos + 1 }
+        let ok = reorder_move(l.items, order, pos, to)
+        return ReorderIntent { handled: true, moved: ok, from_pos: pos, to_pos: to,
+            key: l.items[l.rows[pos].item_index].key }
+    }
+    if sym == 0xff52 || sym == 0xff54 || sym == 0xff50 || sym == 0xff57 {
+        var target = pos
+        if sym == 0xff52 { target = max_i64(0, pos - 1) }
+        if sym == 0xff54 { target = min_i64(l.count - 1, pos + 1) }
+        if sym == 0xff50 { target = 0 }
+        if sym == 0xff57 { target = l.count - 1 }
+        focus_input(s, nodes, l.items[l.rows[target].item_index].key)
+        return ReorderIntent { handled: true, key: l.items[l.rows[target].item_index].key }
+    }
+    return ReorderIntent {}
+}
+
+fn reorder_pointer(l: *const ReorderList, st: *ReorderState, s: *InputState,
+                   nodes: []const InputNode, kind: i64, x: i64, y: i64,
+                   order: []i64) -> ReorderIntent {
+    if kind == InputKind.Move && st.dragging {
+        st.drag_y = y
+        st.drop_pos = reorder_drop_slot(l, y)
+        return ReorderIntent { handled: true }
+    }
+    if kind == InputKind.Up && st.dragging {
+        let from = st.drag_pos
+        let moved_px = abs_i64(y - st.drag_start_y)
+        let to = reorder_drop_slot(l, y)
+        st.dragging = false
+        cancel_input(s)
+        var ok = false
+        if moved_px >= REORDER_DRAG_THRESHOLD && to != from {
+            ok = reorder_move(l.items, order, from, to)
+            if ok { st.revision += 1 }
+        }
+        return ReorderIntent { handled: true, moved: ok, from_pos: from, to_pos: to,
+            key: l.items[l.rows[from].item_index].key }
+    }
+    for pos in 0..l.count {
+        let row = &l.rows[pos]
+        let it = l.items[row.item_index]
+        if !controls.contains(row.outer.device, x, y) { continue }
+        if controls.contains(row.up_part.device, x, y) {
+            let r = dispatch_input(s, nodes, InputEvent { kind: kind, target: reorder_up_key(it.key) })
+            if r.kind == IntentKind.Invoke {
+                let ok = reorder_move(l.items, order, pos, pos - 1)
+                if ok { st.revision += 1 }
+                return ReorderIntent { handled: true, moved: ok, from_pos: pos, to_pos: pos - 1, key: it.key }
+            }
+            return ReorderIntent { handled: r.handled }
+        }
+        if controls.contains(row.down_part.device, x, y) {
+            let r = dispatch_input(s, nodes, InputEvent { kind: kind, target: reorder_down_key(it.key) })
+            if r.kind == IntentKind.Invoke {
+                let ok = reorder_move(l.items, order, pos, pos + 1)
+                if ok { st.revision += 1 }
+                return ReorderIntent { handled: true, moved: ok, from_pos: pos, to_pos: pos + 1, key: it.key }
+            }
+            return ReorderIntent { handled: r.handled }
+        }
+        let grip_dev = place_box(l.view, row.grip).device
+        if kind == InputKind.Down && reorder_movable(it) && controls.contains(grip_dev, x, y) {
+            focus_input(s, nodes, it.key)
+            s.capture = it.key
+            st.dragging = true
+            st.drag_pos = pos
+            st.drop_pos = pos
+            st.drag_start_y = y
+            st.drag_y = y
+            return ReorderIntent { handled: true, key: it.key }
+        }
+        let r = dispatch_input(s, nodes, InputEvent { kind: kind, target: it.key })
+        return ReorderIntent { handled: r.handled, key: it.key }
+    }
+    return ReorderIntent {}
+}
+
+fn paint_reorder_list(c: *const Canvas, t: *const Theme, l: *const ReorderList,
+                      st: *const ReorderState, s: *const InputState, nodes: []const InputNode) {
+    let p = l.view.percent
+    let m = l.metrics
+    let style = text_style(t, TypeRole.Body)
+    for pos in 0..l.count {
+        let row = &l.rows[pos]
+        if row.outer.device.w == 0 { continue }
+        let it = l.items[row.item_index]
+        let rs = describe_input(s, nodes, it.key)
+        let b = row.outer.logical
+        var bg = t.control
+        var fg = t.ink
+        if rs.hovered { bg = t.hover }
+        if st.dragging && st.drag_pos == pos { bg = t.selection }
+        if !rs.enabled { bg = t.base; fg = t.disabled_ink }
+        device_clip(c, row.outer.device, p)
+        if rs.focused {
+            fill(c, b, m.field_radius, indicator_ink(t.base, t.focus))
+            fill(c, inset(b, max_i64(1, m.focus)), max_i64(0, m.field_radius-1), bg)
+        } else {
+            fill(c, b, m.field_radius, indicator_ink(t.base, t.frame))
+            fill(c, inset(b, 1), max_i64(0, m.field_radius-1), bg)
+        }
+        if !rs.enabled {
+            paint_unavailable(c, l.view, snapped(b, p), CueSpace.Compact, bg, readable_ink(bg, fg))
+        }
+        // Drag grip dots (2x3 matrix) or pinned cue.
+        var g_ink = t.sub
+        if it.pinned || !rs.enabled { g_ink = t.disabled_ink }
+        let gx = row.grip.x + row.grip.w/2 - 3
+        let gy = row.grip.y + row.grip.h/2 - 6
+        if it.pinned {
+            fill(c, Box { x: gx+1, y: gy+3, w: 6, h: 6 }, 1, indicator_ink(bg, g_ink))
+        } else {
+            for r in 0..3 {
+                fill(c, Box { x: gx, y: gy+r*5, w: 2, h: 2 }, 1, indicator_ink(bg, g_ink))
+                fill(c, Box { x: gx+5, y: gy+r*5, w: 2, h: 2 }, 1, indicator_ink(bg, g_ink))
+            }
+        }
+        paint_text(c, inset(row.text_box, -2), row.text_box.x, row.baseline, it.name, style,
+                   TextOptions { width: row.text_box.w, rtl: l.view.rtl }, readable_ink(bg, fg))
+        // Move Up / Move Down buttons (chevrons).
+        for bi in 0..2 {
+            var part = row.up_part
+            var key = reorder_up_key(it.key)
+            if bi == 1 { part = row.down_part; key = reorder_down_key(it.key) }
+            let bst = describe_input(s, nodes, key)
+            let pb = inset(part.logical, max_i64(0, m.focus - 1))
+            var bbg = bg
+            if bst.hovered && bst.enabled { bbg = t.hover }
+            if bst.pressed && bst.enabled { bbg = t.selection }
+            if (bst.hovered || bst.pressed) && bst.enabled {
+                fill(c, pb, m.field_radius, bbg)
+            }
+            var cik = t.sub
+            if !bst.enabled { cik = t.disabled_ink }
+            color(c, indicator_ink(bbg, cik))
+            cairo_set_line_width(c.cr, 1.5)
+            let cx = (pb.x + pb.w/2) as f64
+            let cy = (pb.y + pb.h/2) as f64
+            if bi == 0 {
+                cairo_move_to(c.cr, cx - 4.0, cy + 2.0)
+                cairo_line_to(c.cr, cx, cy - 2.0)
+                cairo_line_to(c.cr, cx + 4.0, cy + 2.0)
+            } else {
+                cairo_move_to(c.cr, cx - 4.0, cy - 2.0)
+                cairo_line_to(c.cr, cx, cy + 2.0)
+                cairo_line_to(c.cr, cx + 4.0, cy - 2.0)
+            }
+            cairo_stroke(c.cr)
+        }
+        restore(c)
+    }
+    if st.dragging && st.drop_pos >= 0 && st.drop_pos < l.count {
+        let target = l.rows[st.drop_pos].outer.logical
+        var line_y = target.y - 1
+        if st.drop_pos > st.drag_pos { line_y = target.y + target.h - 1 }
+        fill(c, Box { x: l.area.x, y: line_y, w: l.area.w, h: 2 }, 1,
+             indicator_ink(t.base, t.action))
+    }
+}

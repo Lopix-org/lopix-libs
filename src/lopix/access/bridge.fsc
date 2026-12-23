@@ -19,6 +19,9 @@ const ACTION = "org.a11y.atspi.Action"
 const COMPONENT = "org.a11y.atspi.Component"
 const VALUE = "org.a11y.atspi.Value"
 const SELECTION = "org.a11y.atspi.Selection"
+const IMAGE = "org.a11y.atspi.Image"
+const TABLE = "org.a11y.atspi.Table"
+const TABLE_CELL = "org.a11y.atspi.TableCell"
 const CACHE = "org.a11y.atspi.Cache"
 const CACHE_PATH = "/org/a11y/atspi/cache"
 const PROPS = "org.freedesktop.DBus.Properties"
@@ -38,10 +41,14 @@ type CharacterBox = fn(*void, ControlKey, i64, *Box) -> bool
 enum Kind { Application, Frame, Widget, Option, Keyed }
 // AT-SPI role numbers from atspi-constants.h.
 enum NativeRole {
+    Alert = 2,
     ColumnHeader = 10,
+    Icon = 26, Image = 27,
+    PasswordText = 40, ProgressBar = 42,
     ScrollBar = 48,
     CheckMenuItem = 8, RadioMenuItem = 45, Slider = 51, SpinButton = 52, SplitPane = 53,
-    Status = 54, Heading = 83, MenuButton = 129,
+    Status = 54, Table = 55, TableCell = 56, Tooltip = 64,
+    Heading = 83, Notification = 101, MenuButton = 129, Switch = 130,
     Check = 7, Combo = 11, Dialog = 16, Label = 29, Item = 32, Menu = 33,
     MenuItem = 35, Tab = 37, Tabs = 38, Command = 43, Radio = 44,
     Tree = 65, Entry = 79, TreeItem = 91, List = 98, Group = 99,
@@ -54,6 +61,9 @@ struct Publication {
     adjustment: Adjustment, primary: bool, has_popup: bool, shortcut: *const u8,
     // Popup-only combo. Its label names the field and Name presents the visible choice.
     combo_value_name: bool,
+    busy: bool, indeterminate: bool, image_locale: *const u8,
+    table_rows: i64, table_cols: i64,
+    table_key: ControlKey, cell_row: i64, cell_col: i64, row_span: i64, col_span: i64,
 }
 struct Node {
     entry: *tx.Entry,
@@ -199,10 +209,16 @@ fn group(n: *Node) -> bool {
 fn adjustable(r: NativeRole) -> bool {
     return r == NativeRole.ScrollBar || r == NativeRole.Slider || r == NativeRole.SpinButton || r == NativeRole.SplitPane
 }
+fn readonly_range(r: NativeRole) -> bool {
+    return r == NativeRole.ProgressBar
+}
 fn range(n: *Node) -> bool {
-    if n.kind == Kind.Keyed { return adjustable(n.native.role) }
+    if n.kind == Kind.Keyed { return adjustable(n.native.role) || readonly_range(n.native.role) }
     return n.info.state.role == Role.Slider || n.info.state.role == Role.Numeric
 }
+fn is_table(n: *Node) -> bool { return n.kind == Kind.Keyed && n.native.role == NativeRole.Table }
+fn is_table_cell(n: *Node) -> bool { return n.kind == Kind.Keyed && n.native.role == NativeRole.TableCell }
+fn is_image(n: *Node) -> bool { return n.kind == Kind.Keyed && n.native.role == NativeRole.Image }
 fn popup_cue(p: Publication) -> bool {
     return p.has_popup || p.role == NativeRole.MenuButton || p.role == NativeRole.Combo
 }
@@ -260,6 +276,8 @@ fn states(b: *Bridge, m: *void, n: *Node) -> bool {
             high |= 1u32 << 6
             if s.actionable { bits |= 1u32 << 7 }
         }
+        if p.busy { bits |= 1u32 << 3 }
+        if p.indeterminate { high |= 1u32 << 0 }
         if p.state.checked { bits |= 1u32 << 4 }
         if p.expandable { bits |= 1u32 << 9 }
         if p.expanded { bits |= 1u32 << 10 }
@@ -269,7 +287,7 @@ fn states(b: *Bridge, m: *void, n: *Node) -> bool {
         if p.error != null { high |= 1u32 << 4 }
         if p.primary { high |= 1u32 << 7 }
         if popup_cue(p) { high |= 1u32 << 10 }
-        if p.role == NativeRole.Radio || p.role == NativeRole.Check ||
+        if p.role == NativeRole.Radio || p.role == NativeRole.Check || p.role == NativeRole.Switch ||
            p.role == NativeRole.CheckMenuItem || p.role == NativeRole.RadioMenuItem { high |= 1u32 << 9 }
     }
     return container(m, 'a', "u") && word(m, bits) && word(m, high) && end(m)
@@ -279,7 +297,10 @@ fn interfaces(m: *void, n: *Node) -> bool {
         (role(n) != NativeRole.Entry as u32 || (string(m, tx.TEXT) && string(m, tx.EDITABLE))) &&
         (n.parent != null || string(m, APP)) && (n.parent == null || string(m, COMPONENT)) &&
         (!action(n) || string(m, ACTION)) && (!range(n) || string(m, VALUE)) &&
-        (!group(n) || string(m, SELECTION)) && end(m)
+        (!group(n) || string(m, SELECTION)) &&
+        (!is_image(n) || string(m, IMAGE)) &&
+        (!is_table(n) || string(m, TABLE)) &&
+        (!is_table_cell(n) || string(m, TABLE_CELL)) && end(m)
 }
 fn parent_ref(b: *Bridge, m: *void, n: *Node) -> bool {
     if n.parent != null { return reference(m, b.unique, n.parent.path) }
@@ -538,7 +559,7 @@ fn invoke(b: *Bridge, n: *Node, request: i64, value: i64) -> bool {
         if !n.info.state.enabled || (b.window.path != null && !b.showing) { return false }
         if request == Request.SetValue {
             let a = n.native.adjustment
-            return range(n) && access_in_view(n) && a.dispatch != null &&
+            return adjustable(n.native.role) && access_in_view(n) && a.dispatch != null &&
                 a.dispatch(b.context,n.native.key,a.revision,value)
         }
         return b.keyed(b.context, n.native.key, request)
@@ -581,6 +602,31 @@ fn property(b: *Bridge, n: *Node, m: *void, iface: *const u8, key: *const u8) ->
         var count: i64
         if n.count > 0 { count = 1 }
         return container(m, 'v', "i") && integer(m, count)
+    } else if str_equal(iface, IMAGE) && is_image(n) {
+        if str_equal(key, "ImageDescription") { return container(m, 'v', "s") && string(m, description(n)) }
+        if str_equal(key, "ImageLocale") { return container(m, 'v', "s") && string(m, access_optional_text(n.native.image_locale)) }
+    } else if str_equal(iface, TABLE) && is_table(n) {
+        if str_equal(key, "NRows") { return container(m, 'v', "i") && integer(m, n.native.table_rows) }
+        if str_equal(key, "NColumns") { return container(m, 'v', "i") && integer(m, n.native.table_cols) }
+        if str_equal(key, "Caption") || str_equal(key, "Summary") {
+            return container(m, 'v', "(so)") && object_ref(b, m, null)
+        }
+        if str_equal(key, "NSelectedRows") {
+            var sr: i64
+            for r in 0..n.native.table_rows { if access_table_row_selected(b, n, r) { sr += 1 } }
+            return container(m, 'v', "i") && integer(m, sr)
+        }
+        if str_equal(key, "NSelectedColumns") { return container(m, 'v', "i") && integer(m, 0) }
+    } else if str_equal(iface, TABLE_CELL) && is_table_cell(n) {
+        if str_equal(key, "RowSpan") { return container(m, 'v', "i") && integer(m, access_cell_span(n.native.row_span)) }
+        if str_equal(key, "ColumnSpan") { return container(m, 'v', "i") && integer(m, access_cell_span(n.native.col_span)) }
+        if str_equal(key, "Position") {
+            return container(m, 'v', "(ii)") && container(m, 'r', "ii") &&
+                integer(m, n.native.cell_row) && integer(m, n.native.cell_col) && end(m)
+        }
+        if str_equal(key, "Table") {
+            return container(m, 'v', "(so)") && object_ref(b, m, access_find_key(b, n.native.table_key))
+        }
     }
     return false
 }
@@ -605,7 +651,7 @@ fn properties(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
         return sd_bus_message_enter_container(q, 'v', "i") > 0 && sd_bus_message_read_basic(q, 'i', &b.app_id) > 0
     }
     var v: f64
-    return str_equal(iface, VALUE) && range(n) && str_equal(key, "CurrentValue") &&
+    return str_equal(iface, VALUE) && n.native.role != NativeRole.ProgressBar && range(n) && str_equal(key, "CurrentValue") &&
         sd_bus_message_enter_container(q, 'v', "d") > 0 && sd_bus_message_read_basic(q, 'd', &v) > 0 &&
         v >= n.info.low as f64 && v <= n.info.high as f64 && v == (v as i64) as f64 && invoke(b, n, Request.SetValue, v as i64)
 }
@@ -641,8 +687,8 @@ fn respond(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
         if n.kind == Kind.Keyed {
             match n.native.role {
                 NativeRole.ColumnHeader => { label = "sort" }
-                NativeRole.Check, NativeRole.CheckMenuItem => { label = "toggle" }
-                NativeRole.Item, NativeRole.Radio, NativeRole.RadioMenuItem, NativeRole.Tab => { label = "select" }
+                NativeRole.Check, NativeRole.CheckMenuItem, NativeRole.Switch => { label = "toggle" }
+                NativeRole.Item, NativeRole.Radio, NativeRole.RadioMenuItem, NativeRole.Tab, NativeRole.TableCell => { label = "select" }
                 NativeRole.Combo, NativeRole.MenuButton => { label = "open" }
                 NativeRole.TreeItem, NativeRole.MenuItem => { label = "activate" }
             }
@@ -666,6 +712,25 @@ fn respond(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
         let valid = index >= 0 && index as i64 < n.count
         if str_equal(method, "IsChildSelected") { return boolean(m, valid && n.info.value == index as i64) }
         if str_equal(method, "SelectChild") { return boolean(m, valid && invoke(b, n, Request.Select, index as i64)) }
+    }
+    if is_image(n) && sd_bus_message_is_method_call(q, IMAGE, null) > 0 {
+        if str_equal(method, "GetImageDescription") { return string(m, description(n)) }
+        if str_equal(method, "GetImageLocale") { return string(m, access_optional_text(n.native.image_locale)) }
+        var coords: u32
+        if str_equal(method, "GetImageSize") {
+            let r = rect(b, n, 1)
+            return integer(m, r.w) && integer(m, r.h)
+        }
+        if sd_bus_message_read_basic(q, 'u', &coords) <= 0 || coords > 2 { return false }
+        let r = rect(b, n, coords)
+        if str_equal(method, "GetImageExtents") { return rectangle(m, r) }
+        if str_equal(method, "GetImagePosition") { return integer(m, r.x) && integer(m, r.y) }
+    }
+    if is_table(n) && sd_bus_message_is_method_call(q, TABLE, null) > 0 {
+        return access_table_reply(b, n, q, m, method)
+    }
+    if is_table_cell(n) && sd_bus_message_is_method_call(q, TABLE_CELL, null) > 0 {
+        return access_table_cell_reply(b, n, q, m, method)
     }
     if n.parent != null && sd_bus_message_is_method_call(q, COMPONENT, null) > 0 {
         if str_equal(method, "GrabFocus") { return boolean(m, sd_bus_message_has_signature(q, "") > 0 && invoke(b, n, Request.Focus, 0)) }
@@ -725,10 +790,150 @@ fn serve(b: *Bridge, q: *void) -> bool {
     return sd_bus_send(b.bus, m, null) >= 0
 }
 
+fn access_cell_span(v: i64) -> i64 {
+    if v <= 0 { return 1 }
+    return v
+}
+fn access_table_cell_at(b: *Bridge, tbl: *Node, row: i64, col: i64) -> *Node {
+    if row < 0 || col < 0 || row >= tbl.native.table_rows || col >= tbl.native.table_cols { return null }
+    for &slot in b.nodes {
+        if slot.path == null || !is_table_cell(slot) || !same_key(slot.native.table_key, tbl.native.key) { continue }
+        let r0 = slot.native.cell_row
+        let c0 = slot.native.cell_col
+        let rs = access_cell_span(slot.native.row_span)
+        let cs = access_cell_span(slot.native.col_span)
+        if row >= r0 && row < r0+rs && col >= c0 && col < c0+cs { return slot }
+    }
+    return null
+}
+fn access_table_row_selected(b: *Bridge, tbl: *Node, row: i64) -> bool {
+    if row < 0 || row >= tbl.native.table_rows { return false }
+    for &slot in b.nodes {
+        if slot.path != null && is_table_cell(slot) && same_key(slot.native.table_key, tbl.native.key) &&
+           slot.native.cell_row == row && slot.info.state.selected { return true }
+    }
+    return false
+}
+fn access_table_reply(b: *Bridge, tbl: *Node, q: *void, m: *void, method: *const u8) -> bool {
+    var a: i32
+    var c: i32
+    let cols = tbl.native.table_cols
+    let rows = tbl.native.table_rows
+    if str_equal(method, "GetAccessibleAt") && sd_bus_message_has_signature(q, "ii") > 0 &&
+       sd_bus_message_read_basic(q, 'i', &a) > 0 && sd_bus_message_read_basic(q, 'i', &c) > 0 {
+        return object_ref(b, m, access_table_cell_at(b, tbl, a as i64, c as i64))
+    }
+    if str_equal(method, "GetIndexAt") && sd_bus_message_has_signature(q, "ii") > 0 &&
+       sd_bus_message_read_basic(q, 'i', &a) > 0 && sd_bus_message_read_basic(q, 'i', &c) > 0 {
+        let cell = access_table_cell_at(b, tbl, a as i64, c as i64)
+        if cell == null { return integer(m, -1) }
+        return integer(m, cell.index)
+    }
+    if str_equal(method, "GetRowAtIndex") && sd_bus_message_has_signature(q, "i") > 0 &&
+       sd_bus_message_read_basic(q, 'i', &a) > 0 {
+        let cell = child(b, tbl, a as i64)
+        if cell != null && is_table_cell(cell) { return integer(m, cell.native.cell_row) }
+        if a >= 0 && cols > 0 && (a as i64) < rows*cols { return integer(m, a as i64 / cols) }
+        return integer(m, -1)
+    }
+    if str_equal(method, "GetColumnAtIndex") && sd_bus_message_has_signature(q, "i") > 0 &&
+       sd_bus_message_read_basic(q, 'i', &a) > 0 {
+        let cell = child(b, tbl, a as i64)
+        if cell != null && is_table_cell(cell) { return integer(m, cell.native.cell_col) }
+        if a >= 0 && cols > 0 && (a as i64) < rows*cols { return integer(m, a as i64 % cols) }
+        return integer(m, -1)
+    }
+    if str_equal(method, "GetRowExtentAt") && sd_bus_message_has_signature(q, "ii") > 0 &&
+       sd_bus_message_read_basic(q, 'i', &a) > 0 && sd_bus_message_read_basic(q, 'i', &c) > 0 {
+        let cell = access_table_cell_at(b, tbl, a as i64, c as i64)
+        if cell == null { return integer(m, 0) }
+        return integer(m, access_cell_span(cell.native.row_span))
+    }
+    if str_equal(method, "GetColumnExtentAt") && sd_bus_message_has_signature(q, "ii") > 0 &&
+       sd_bus_message_read_basic(q, 'i', &a) > 0 && sd_bus_message_read_basic(q, 'i', &c) > 0 {
+        let cell = access_table_cell_at(b, tbl, a as i64, c as i64)
+        if cell == null { return integer(m, 0) }
+        return integer(m, access_cell_span(cell.native.col_span))
+    }
+    if str_equal(method, "GetRowDescription") || str_equal(method, "GetColumnDescription") {
+        return sd_bus_message_has_signature(q, "i") > 0 && sd_bus_message_read_basic(q, 'i', &a) > 0 && string(m, "")
+    }
+    if str_equal(method, "GetRowHeader") {
+        return sd_bus_message_has_signature(q, "i") > 0 && sd_bus_message_read_basic(q, 'i', &a) > 0 && object_ref(b, m, null)
+    }
+    if str_equal(method, "GetColumnHeader") && sd_bus_message_has_signature(q, "i") > 0 &&
+       sd_bus_message_read_basic(q, 'i', &a) > 0 {
+        for &slot in b.nodes {
+            if slot.path != null && slot.parent == tbl && slot.native.role == NativeRole.ColumnHeader &&
+               slot.native.cell_col == a as i64 { return object_ref(b, m, slot) }
+        }
+        return object_ref(b, m, null)
+    }
+    if str_equal(method, "GetSelectedRows") {
+        if !container(m, 'a', "i") { return false }
+        for r in 0..rows { if access_table_row_selected(b, tbl, r) && !integer(m, r) { return false } }
+        return end(m)
+    }
+    if str_equal(method, "GetSelectedColumns") {
+        return container(m, 'a', "i") && end(m)
+    }
+    if str_equal(method, "IsRowSelected") && sd_bus_message_has_signature(q, "i") > 0 &&
+       sd_bus_message_read_basic(q, 'i', &a) > 0 {
+        return boolean(m, access_table_row_selected(b, tbl, a as i64))
+    }
+    if str_equal(method, "IsColumnSelected") && sd_bus_message_has_signature(q, "i") > 0 &&
+       sd_bus_message_read_basic(q, 'i', &a) > 0 {
+        return boolean(m, false)
+    }
+    if str_equal(method, "IsSelected") && sd_bus_message_has_signature(q, "ii") > 0 &&
+       sd_bus_message_read_basic(q, 'i', &a) > 0 && sd_bus_message_read_basic(q, 'i', &c) > 0 {
+        let cell = access_table_cell_at(b, tbl, a as i64, c as i64)
+        return boolean(m, cell != null && cell.info.state.selected)
+    }
+    if str_equal(method, "GetRowColumnExtentsAtIndex") && sd_bus_message_has_signature(q, "i") > 0 &&
+       sd_bus_message_read_basic(q, 'i', &a) > 0 {
+        let cell = child(b, tbl, a as i64)
+        if cell == null || !is_table_cell(cell) {
+            return boolean(m, false) && integer(m, -1) && integer(m, -1) &&
+                integer(m, 0) && integer(m, 0) && boolean(m, false)
+        }
+        return boolean(m, true) && integer(m, cell.native.cell_row) && integer(m, cell.native.cell_col) &&
+            integer(m, access_cell_span(cell.native.row_span)) &&
+            integer(m, access_cell_span(cell.native.col_span)) &&
+            boolean(m, cell.info.state.selected)
+    }
+    return false
+}
+fn access_table_cell_reply(b: *Bridge, cell: *Node, q: *void, m: *void, method: *const u8) -> bool {
+    if str_equal(method, "GetRowColumnSpan") {
+        return integer(m, cell.native.cell_row) && integer(m, cell.native.cell_col) &&
+            integer(m, access_cell_span(cell.native.row_span)) &&
+            integer(m, access_cell_span(cell.native.col_span))
+    }
+    if str_equal(method, "GetRowHeaderCells") {
+        return container(m, 'a', "(so)") && end(m)
+    }
+    if str_equal(method, "GetColumnHeaderCells") {
+        if !container(m, 'a', "(so)") { return false }
+        for &slot in b.nodes {
+            if slot.path != null && slot.native.role == NativeRole.ColumnHeader &&
+               same_key(slot.native.table_key, cell.native.table_key) &&
+               slot.native.cell_col == cell.native.cell_col && !object_ref(b, m, slot) { return false }
+        }
+        return end(m)
+    }
+    return false
+}
+
 // Keyed publications use the final device box clipped to its own surface.
 fn access_native_name(r: NativeRole) -> *const u8 {
     match r {
+        NativeRole.Alert => { return "alert" }
         NativeRole.ColumnHeader => { return "column header" }
+        NativeRole.Icon => { return "icon" }
+        NativeRole.Image => { return "image" }
+        NativeRole.PasswordText => { return "password text" }
+        NativeRole.ProgressBar => { return "progress bar" }
         NativeRole.ScrollBar => { return "scroll bar" }
         NativeRole.SpinButton => { return "spin button" }
         NativeRole.Slider => { return "slider" }
@@ -738,6 +943,11 @@ fn access_native_name(r: NativeRole) -> *const u8 {
         NativeRole.MenuButton => { return "push button menu" }
         NativeRole.Heading => { return "heading" }
         NativeRole.Status => { return "status bar" }
+        NativeRole.Table => { return "table" }
+        NativeRole.TableCell => { return "table cell" }
+        NativeRole.Tooltip => { return "tool tip" }
+        NativeRole.Notification => { return "notification" }
+        NativeRole.Switch => { return "switch" }
         NativeRole.Check => { return "check box" }
         NativeRole.Entry => { return "entry" }
         NativeRole.Combo => { return "combo box" }
@@ -761,7 +971,7 @@ fn access_native_action(r: NativeRole) -> bool {
     return r == NativeRole.ColumnHeader || r == NativeRole.Check || r == NativeRole.Combo || r == NativeRole.Item ||
         r == NativeRole.CheckMenuItem || r == NativeRole.RadioMenuItem || r == NativeRole.MenuButton ||
         r == NativeRole.MenuItem || r == NativeRole.Tab || r == NativeRole.Command ||
-        r == NativeRole.Radio || r == NativeRole.TreeItem
+        r == NativeRole.Radio || r == NativeRole.TreeItem || r == NativeRole.Switch || r == NativeRole.TableCell
 }
 fn access_optional_text(s: *const u8) -> *const u8 {
     if s == null { return "" }
@@ -859,7 +1069,7 @@ fn publish_native(b: *Bridge, p: Publication) -> bool {
         let label = access_find_key(b, p.labelled_by)
         if label == null || label.native.role != NativeRole.Label || same_key(p.key, p.labelled_by) { return false }
     }
-    let numeric = adjustable(p.role)
+    let numeric = adjustable(p.role) || readonly_range(p.role)
     var text = p.value
     if p.combo_value_name {
         if p.role != NativeRole.Combo || !valid_key(p.labelled_by) || p.value == null ||
@@ -869,23 +1079,26 @@ fn publish_native(b: *Bridge, p: Publication) -> bool {
     if numeric && p.adjustment.separate_description { text = null }
     if p.reason != null { text = p.reason }
     if p.error != null { text = p.error }
-    // Arming a check box or radio is visual feedback. Its accessible
+    // Arming a check box, radio or switch is visual feedback. Its accessible
     // toggle state changes only on commit. Project once for queries and events.
-    let pressed = s.pressed && p.role != NativeRole.Check && p.role != NativeRole.Radio
+    let pressed = s.pressed && p.role != NativeRole.Check && p.role != NativeRole.Radio && p.role != NativeRole.Switch
     var info = SettingInfo { text: text, state: Semantics { name: p.name, bounds: r,
         enabled: s.enabled, focused: s.focused, pressed: pressed, selected: s.selected,
-        actionable: s.enabled && s.actionable && (numeric || access_native_action(p.role) || p.role == NativeRole.Entry) } }
+        actionable: s.enabled && s.actionable && (adjustable(p.role) || access_native_action(p.role) || p.role == NativeRole.Entry || p.role == NativeRole.PasswordText) } }
     if numeric {
         let a = p.adjustment
         // Keep every integer in the exposed interval exactly representable on D-Bus.
         if a.minimum < -9007199254740991 || a.maximum > 9007199254740991 ||
            a.current < a.minimum || a.current > a.maximum || a.step <= 0 || a.step > 9007199254740991 ||
-           a.dispatch == null || p.value == null || p.value[0] == 0 || a.unit == null { return false }
+           (adjustable(p.role) && a.dispatch == null) || p.value == null || p.value[0] == 0 || a.unit == null { return false }
         info.low = a.minimum
         info.high = a.maximum
         info.step = a.step
         info.value = a.current
     }
+    if p.role == NativeRole.Table && (p.table_rows < 0 || p.table_cols < 0) { return false }
+    if p.role == NativeRole.TableCell && (!valid_key(p.table_key) || access_find_key(b, p.table_key) == null ||
+       p.cell_row < 0 || p.cell_col < 0) { return false }
     let n = access_find_key(b, p.key)
     if n == null { return access_insert_node(b, parent, info, &p) != null }
     let old = n.native
@@ -902,6 +1115,8 @@ fn publish_native(b: *Bridge, p: Publication) -> bool {
     return update(b, n, info) &&
         ((b.window.path != null && !b.showing) || changed(b, n, "showing", showing, access_in_view(n))) &&
         changed(b, n, "checked", old.state.checked, s.checked) &&
+        changed(b, n, "busy", old.busy, p.busy) &&
+        changed(b, n, "indeterminate", old.indeterminate, p.indeterminate) &&
         changed(b, n, "expandable", old.expandable, p.expandable) &&
         changed(b, n, "expanded", old.expanded, p.expanded) &&
         changed(b, n, "collapsed", old.expandable && !old.expanded, p.expandable && !p.expanded) &&
