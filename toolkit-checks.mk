@@ -26,7 +26,7 @@ toolkit-core:
 	$(MAKE) -j1 -f popup-owner.mk popup-owner
 	$(MAKE) -j1 -f menu.mk menu
 	$(MAKE) -j1 -f menu-gallery.mk menu-gallery
-	$(MAKE) -j1 -f menu-window.mk menu-window
+	$(MAKE) -j1 -f menu-window.mk gallery-plain-1024x768
 	$(MAKE) -j1 -f dialog.mk dialog
 	$(MAKE) -j1 -f combo.mk combo
 	$(MAKE) -j1 -f backing.mk gallery-plain-1024x768 GALLERY_CLIENT=tests/backing/live
