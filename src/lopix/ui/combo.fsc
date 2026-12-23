@@ -1,4 +1,6 @@
-// Finite choices. The owner alone updates checked values after reduction.
+// The dropdown: a closed control with the value, and a list of choices. It shares
+// placement, surface and row painting with the menu. The owner alone updates
+// checked values after reduction. Opening, hovering and scrolling change nothing.
 import std.math
 import lopix.draw.canvas
 import lopix.draw.text
@@ -10,10 +12,13 @@ import lopix.ui.availability
 import lopix.ui.collection
 import lopix.ui.commands
 import lopix.ui.control
+import lopix.ui.cue
 import lopix.ui.layout
+import lopix.ui.paint
 import lopix.ui.popup
 import lopix.ui.scroll
 import lopix.ui.state
+import lopix.ui.tooltip
 
 struct ComboModel {
     key: ControlKey, revision: i64, name: *const u8, reason: *const u8,
@@ -22,23 +27,43 @@ struct ComboModel {
 struct ComboField {
     model: ComboModel, node: InputNode, value: *const u8, metrics: NativeMetrics,
     view: Viewport, compact: bool, box: Placement, minimum: i64, preferred: i64,
+    parts: ComboMetrics,
+    // One possible value is no choice. It is plain text that takes no focus.
+    plain: bool,
+    icon: i64, picture: *void, value_width: i64,
+    // The value does not fit. combo_tip offers the whole name.
+    shortened: bool,
 }
 struct ComboList {
     request: PopupRequest, bounds: Box, revision: i64, list: Collection,
     drag: ScrollView, dx: i64, dy: i64,
     prefix: [256]u8, length: i64, typed: u32,
+    parts: ComboMetrics,
+    // The current row is highlighted without the pointer.
+    keyboard: bool,
 }
 struct ComboResult { change: PopupChange, intent: InputIntent, revision: i64 }
 struct ComboInfo {
     key: ControlKey, name: *const u8, value: *const u8, reason: *const u8,
     bounds: Box, state: InputSemantics, expanded: bool,
+    // Publish a Label and not a Combo.
+    plain: bool,
 }
 
 fn describe_combo(f: *const ComboField, s: *const InputState, nodes: []const InputNode,
                   p: *const PopupStack, v: *const ComboList) -> ComboInfo {
     let expanded = p.family != 0 && p.family == v.request.token && same_key(v.request.anchor,f.node.key)
+    var state = describe_input(s,nodes,f.node.key)
+    if f.plain { state.enabled = f.model.reason == null }
     return ComboInfo { key:f.node.key,name:f.model.name,value:f.value,reason:f.model.reason,
-        bounds:f.box.device,state:describe_input(s,nodes,f.node.key),expanded:expanded }
+        bounds:f.box.device,state:state,expanded:expanded,plain:f.plain }
+}
+
+// Room before the value for this item's icon or picture.
+fn combo_lead(m: *const ComboMetrics, icon: i64, picture: *void) -> i64 {
+    if picture != null { return m.picture+m.gap }
+    if icon != 0 { return m.icon+m.gap }
+    return 0
 }
 
 fn measure_combo(c: *const Canvas, t: *const Theme, v: Viewport, compact: bool,
@@ -50,6 +75,10 @@ fn measure_combo(c: *const Canvas, t: *const Theme, v: Viewport, compact: bool,
     var width: i64
     var height: i64
     var value: *const u8
+    var chosen: CollectionItem
+    var value_width: i64
+    var lead: i64
+    let kinds = combo_metrics(t,0,compact)
     var enabled = false
     for i, item in model.items {
         if item.group || item.depth != 0 || item.collapsed || !valid_key(item.key) ||
@@ -59,19 +88,36 @@ fn measure_combo(c: *const Canvas, t: *const Theme, v: Viewport, compact: bool,
         if item.checked {
             if value != null { return false }
             value = item.name
+            chosen = item
         }
         if item.reason == null { enabled = true }
+        lead = max_i64(lead,combo_lead(&kinds,item.icon,item.picture))
         let r = measure_text(c,item.name,text_style(t,TypeRole.Body),TextOptions { rtl:v.rtl })
         width = max_i64(width,r.logical.w)
+        if item.checked { value_width = r.logical.w }
         height = max_i64(height,ascent_of(r)+descent_of(r))
     }
     if value == null || (!enabled && model.reason == null) { return false }
     let m = native_metrics(t,height,compact)
-    let fixed = 3*m.inline_gap+m.toolbar_icon
-    *field = ComboField { model:model,value:value,metrics:m,view:v,compact:compact,
-        node:InputNode { key:model.key,scope:scope,disabled:model.reason != null,space:true,enter:true },
+    let parts = combo_metrics(t,height,compact)
+    let edges = 2*parts.popup.border+parts.start+parts.end
+    let plain = model.items.len == 1
+    let fixed = edges+lead+parts.gap+parts.arrow
+    *field = ComboField { model:model,value:value,metrics:m,view:v,compact:compact,parts:parts,plain:plain,
+        node:InputNode { key:model.key,scope:scope,disabled:plain || model.reason != null,space:true,enter:true },
+        icon:chosen.icon,picture:chosen.picture,value_width:value_width,
         minimum:fixed+m.min_target,preferred:fixed+max_i64(m.min_target,width) }
     return true
+}
+
+// Where the value starts and how much room it has.
+struct ComboSpan { start: i64, width: i64 }
+fn combo_span(f: *const ComboField) -> ComboSpan {
+    let m = &f.parts
+    let start = m.popup.border+m.start+combo_lead(m,f.icon,f.picture)
+    var end = f.box.logical.w-m.popup.border-m.end
+    if !f.plain { end -= m.arrow+m.gap }
+    return ComboSpan { start:start,width:end-start }
 }
 
 fn arrange_combo(f: *ComboField, v: Viewport, area: Box) -> bool {
@@ -80,11 +126,13 @@ fn arrange_combo(f: *ComboField, v: Viewport, area: Box) -> bool {
         !layout_box(area) || area.w < f.minimum || area.w > 2097151 || area.h < f.metrics.field_height { return false }
     f.view = v
     f.box = place_box(v,area)
+    f.shortened = combo_span(f).width < f.value_width
     return true
 }
 
+// A plain value is not a target.
 fn combo_hit(f: *const ComboField, x: i64, y: i64) -> ControlKey {
-    if contains(f.box.device,x,y) { return f.node.key }
+    if !f.plain && contains(f.box.device,x,y) { return f.node.key }
     return ControlKey {}
 }
 
@@ -95,6 +143,7 @@ fn combo_shortcut(f: *const ComboField, s: *const InputState, nodes: []const Inp
     if e.kind == InputKind.KeyDown && !e.repeat && !valid_key(s.capture) &&
         same_key(s.focus,f.node.key) && input_target(s,nodes,s.focus) >= 0 &&
         ((e.sym == 0xff54 && mods == COMMAND_ALT) || (e.sym == 0xffc1 && mods == 0 && f4_available)) {
+        cue_key(e.sym)
         return InputEvent { kind:InputKind.Invoke,target:s.focus }
     }
     return e
@@ -106,85 +155,228 @@ fn arrange_combo_list(c: *const Canvas, t: *const Theme, f: *const ComboField, t
                       monitor: PopupMeasure, x: i64, y: i64, rows: []CollectionRow,
                       nodes: []InputNode, order: []i64, out: *ComboList) -> bool {
     *out = ComboList {}
-    if token <= 0 || f.node.disabled || f.box.device.h == 0 || f.box.device.w == 0 ||
+    if token <= 0 || f.plain || f.node.disabled || f.box.device.h == 0 || f.box.device.w == 0 ||
         t.scale != f.view.percent as f64/100.0 { return false }
-    let m = f.metrics
-    let pad = m.mark_gap
+    let m = &f.parts
     let scale = f.view.percent
-    var v = ComboList { revision:f.model.revision,
+    var v = ComboList { revision:f.model.revision,parts:*m,keyboard:focus_shown(),
         request:PopupRequest { token:token,anchor:f.node.key,measure:monitor } }
     let a = &v.list
-    if !arrange_collection(c,t,f.view,Box { w:f.preferred,h:m.field_height },f.compact,
+    if !arrange_collection(c,t,f.view,Box { w:f.preferred,h:m.row },f.compact,
         token,f.model.items,rows,nodes,order,null,a) { return false }
-    var width = m.min_target
-    var tallest: i64
+    let start = m.inset+m.check+m.gap
+    var width: i64
     v.request.initial = a.entry
     for i, &r in a.rows {
-        let opt = TextOptions { rtl:f.view.rtl }
-        let label = measure_text(c,r.item.name,text_style(t,TypeRole.Emphasis),opt)
-        width = max_i64(width,label.logical.w)
-        tallest = max_i64(tallest,r.height)
-        if r.item.reason != null {
-            let note = measure_text(c,r.item.reason,text_style(t,TypeRole.Auxiliary),opt)
-            width = max_i64(width,note.logical.w)
+        // Every row is one line. Its reason stands where the note would.
+        r.top = i*m.row
+        r.height = m.row
+        r.name_width = measure_text(c,r.item.name,combo_style(t,false,r.item.checked),TextOptions { rtl:f.view.rtl }).logical.w
+        var need = start+r.name_width+m.stop
+        let note = combo_note(&r.item)
+        if note != null {
+            r.note_width = measure_text(c,note,combo_style(t,true,r.item.checked),TextOptions { rtl:f.view.rtl }).logical.w
+            // A long reason is no cause for a wide list. The tooltip has all of it.
+            need += m.gap+min_i64(r.note_width,m.popup.min_width)
         }
+        width = max_i64(width,need)
+        a.nodes[i].space = true
         if r.item.checked && !a.nodes[i].disabled { v.request.initial = r.item.key }
     }
-    let last = a.rows[a.count-1]
-    let fixed = 3*m.inline_gap+m.category_icon+m.mark+m.mark_gap
     let measure = &v.request.measure
     measure.anchor = f.box.device
     measure.anchor.x += x
     measure.anchor.y += y
     measure.edge = PopupEdge.Below
     measure.rtl = f.view.rtl
-    measure.height = snap_edge(last.top+last.height+2*pad,scale)
-    measure.width = max_i64(measure.anchor.w,snap_edge(width+fixed+2*pad,scale))
-    if place_popup(*measure).scroll_y {
-        measure.width = max_i64(measure.anchor.w,snap_edge(width+fixed+2*pad+2*m.inline_gap,scale))
+    // At least as wide as the control, whichever way its edges were rounded.
+    var least = f.box.logical.w
+    if snap_edge(least,scale) < measure.anchor.w { least += 1 }
+    let height = a.count*m.row
+    var fit = fit_popup(measure,&m.popup,scale,width,height,least,m.tallest)
+    if !fit.ok || fit.area.h < min_i64(a.count,4)*m.row {
+        // Too little room on either side. Then the list may cover the control.
+        measure.shift = true
+        fit = fit_popup(measure,&m.popup,scale,width,height,least,m.tallest)
     }
-    let placed = place_popup(*measure)
-    if !placed.ok { return false }
-    v.bounds = placed.bounds
-    a.area = Box { x:pad,y:pad,w:(v.bounds.w*100+49)/scale-2*pad,h:(v.bounds.h*100+49)/scale-2*pad }
-    if a.area.h < tallest || a.area.w < fixed+m.min_target { return false }
-    a.view.clip = a.area
+    if !fit.ok || fit.area.h < m.row || fit.area.w < start+f.metrics.min_target+m.stop { return false }
+    v.bounds = fit.bounds
+    a.area = fit.area
+    a.track = fit.track
+    a.view.clip = fit.area
+    a.metrics.list_pitch = m.row
     collection_entry(a,v.request.initial)
     collection_window(a,0)
-    if !a.scroll.ok || a.body.w < fixed+m.min_target || !collection_reveal(a,v.request.initial) { return false }
+    if !a.scroll.ok || !collection_reveal(a,v.request.initial) { return false }
     collection_select(a,v.request.initial)
     *out = v
     return true
 }
 
+// The current choice is bold in the list, with its note.
+fn combo_style(t: *const Theme, note: bool, checked: bool) -> TextStyle {
+    var style = text_style(t,TypeRole.Body)
+    if note { style = text_style(t,TypeRole.Auxiliary) }
+    if checked { style.weight = 600 }
+    return style
+}
+
+fn combo_note(item: *const CollectionItem) -> *const u8 {
+    if item.note != null && item.note[0] != 0 { return item.note }
+    return item.reason
+}
+
+// The one highlighted row: under the pointer, or current for the keyboard. A
+// press holds on to its own row.
+fn combo_hot(v: *const ComboList, s: *const InputState) -> ControlKey {
+    if valid_key(s.capture) && s.held == 0 && !same_key(s.capture,s.hover) { return ControlKey {} }
+    if valid_key(s.hover) { return s.hover }
+    if v.keyboard { return s.focus }
+    return ControlKey {}
+}
+
+// Widths of name and note in a row. The note gives way first.
+struct ComboRowSpan { name: i64, note: i64, shortened: bool }
+fn combo_row_span(v: *const ComboList, i: i64) -> ComboRowSpan {
+    let m = &v.parts
+    let r = &v.list.rows[i]
+    let room = v.list.body.w-m.inset-m.check-m.gap-m.stop
+    var note = min_i64(r.note_width,room-r.name_width-m.gap)
+    // Less than this shows nothing worth reading.
+    if note < min_i64(r.note_width,3*m.check) { note = 0 }
+    var name = room
+    if note > 0 { name -= note+m.gap }
+    return ComboRowSpan { name:name,note:note,shortened:name < r.name_width || note < r.note_width }
+}
+
+// Expanded is true while the list is open.
 fn paint_combo(c: *const Canvas, t: *const Theme, f: *const ComboField,
                s: *const InputState, nodes: []const InputNode, expanded: bool) {
     let state = describe_input(s,nodes,f.node.key)
     if !state.visible || f.box.device.h == 0 { return }
     let b = f.box.logical
-    let m = f.metrics
+    let m = &f.parts
     let v = f.view
-    let bg = state_fill(t,t.control,state.hovered,state.pressed || expanded)
+    let enabled = f.model.reason == null
+    var bg = t.base
     var ink = t.ink
-    if !state.enabled { ink = t.disabled_ink }
-    device_clip(c,f.box.device,v.percent)
+    if !enabled { ink = t.disabled_ink }
+    // The outline lies outside the box.
+    device_clip(c,snapped(v.clip,v.percent),v.percent)
     defer restore(c)
-    let border = max_i64(1,m.border)
-    edge_fill(c,b,v.percent,m.field_radius,border,t.field_edge,bg)
-    if state.ring {
-        edge_fill(c,inset(b,border),v.percent,m.field_radius-border,m.focus,indicator_ink(bg,t.key),bg)
+    let border = m.popup.border
+    if !f.plain {
+        bg = state_fill(t,t.control,false,state.pressed)
+        var edge = wash(t,t.control,Wash.Frame)
+        var width = border
+        if !enabled { bg = disabled_fill(t,t.base) }
+        else if expanded || state.hovered || state.pressed {
+            edge = t.sub
+            if expanded { edge = t.key }
+            // Ink is the frame of high contrast already.
+            if t.frame == t.ink { edge = t.ink; width += 1 }
+        }
+        edge_fill(c,b,v.percent,t.radius,width,edge,bg)
+        if !enabled { paint_unavailable(c,v,snapped(b,v.percent),CueSpace.Regular,bg,indicator_ink(bg,ink)) }
+        let arrow = leading_part(v,b,b.w-border-m.end-m.arrow,b.y+(b.h-m.arrow)/2,m.arrow,m.arrow).logical
+        paint_arrow(c,v,arrow,icons.Icon.Dropdown,indicator_ink(bg,ink))
     }
-    let start = b.w-m.inline_gap-m.toolbar_icon
-    let label = leading_part(v,b,m.inline_gap,b.y,start-2*m.inline_gap,b.h)
-    collection_label(c,label.logical,v.rtl,f.value,text_style(t,TypeRole.Body),readable_ink(bg,ink))
-    collection_symbol(c,v,b,start,m.toolbar_icon,icons.Icon.Dropdown,indicator_ink(bg,ink))
-    if !state.enabled { paint_unavailable(c,v,snapped(b,v.percent),CueSpace.Regular,bg,indicator_ink(bg,ink)) }
+    let lead = border+m.start
+    if f.picture != null {
+        paint_picture(c,f.picture,leading_part(v,b,lead,b.y+(b.h-m.picture)/2,m.picture,m.picture).logical,enabled)
+    } else if f.icon != 0 { collection_symbol(c,v,b,lead,m.icon,f.icon,indicator_ink(bg,ink)) }
+    let span = combo_span(f)
+    paint_row_text(c,v,text_style(t,TypeRole.Body),b,span.start,span.width,f.value,TextAlign.Leading,readable_ink(bg,ink))
+    if state.ring && !f.plain { focus_outline(c,t,b,t.radius,t.base) }
 }
 
+fn paint_combo_row(c: *const Canvas, t: *const Theme, v: *const ComboList, i: i64, hot: bool) {
+    let a = &v.list
+    let m = &v.parts
+    let item = &a.rows[i].item
+    let b = collection_place(a,i).logical
+    let enabled = !a.nodes[i].disabled
+    var bg = t.base
+    var ink = t.ink
+    var sub = t.sub
+    if hot && enabled {
+        bg = wash(t,t.base,Wash.Press)
+        edge_fill(c,b,a.view.percent,t.radius,0,bg,bg)
+    }
+    if !enabled {
+        ink = disabled_row_ink(t,bg,ink)
+        sub = disabled_row_ink(t,bg,sub)
+    } else { sub = readable_ink(bg,sub) }
+    if item.checked { collection_symbol(c,a.view,b,m.inset,m.check,icons.Icon.Check,ink) }
+    let start = m.inset+m.check+m.gap
+    let span = combo_row_span(v,i)
+    paint_row_text(c,a.view,combo_style(t,false,item.checked),b,start,span.name,item.name,TextAlign.Leading,ink)
+    paint_row_text(c,a.view,combo_style(t,true,item.checked),b,b.w-m.stop-span.note,span.note,combo_note(item),
+        TextAlign.Trailing,sub)
+    if !enabled && t.ring >= 3 { paint_row_mark(c,a.view,b,start-m.gap/2,ink) }
+}
+
+// An opaque window of exactly list.bounds, with a square edge.
 fn paint_combo_list(c: *const Canvas, t: *const Theme, v: *const ComboList, s: *const InputState) {
-    clear(c,t.field_edge)
-    device_fill(c,inset(Box { w:v.bounds.w,h:v.bounds.h },1),v.list.view.percent,t.face)
-    paint_collection(c,t,&v.list,s)
+    paint_combo_window(c,t,v,s,false)
+}
+
+// The window from popup_window. Composited, it holds an alpha channel.
+fn paint_combo_window(c: *const Canvas, t: *const Theme, v: *const ComboList, s: *const InputState, composited: bool) {
+    popup_begin(c,t,v.bounds,composited,t.base)
+    defer popup_end(c)
+    let a = &v.list
+    let hot = combo_hot(v,s)
+    var ring = -1
+    for i in a.first..a.end {
+        let p = collection_place(a,i)
+        if p.device.h == 0 { continue }
+        let on = same_key(hot,a.nodes[i].key)
+        device_clip(c,p.device,a.view.percent)
+        paint_combo_row(c,t,v,i,on)
+        restore(c)
+        if on && v.keyboard && focus_shown() && p.device.h == snapped(p.logical,a.view.percent).h { ring = i }
+    }
+    // On top of the neighbors, since rows touch.
+    if ring >= 0 { focus_outline(c,t,collection_place(a,ring).logical,t.radius,t.base) }
+    if a.scroll.enabled { popup_thumb(c,t,a.scroll.thumb,v.parts.popup.thumb,v.drag.enabled,t.base) }
+}
+
+// The whole value when it does not fit. Pass the pointer in device pixels of the
+// field's window, so that plain and unavailable values answer too. Call after
+// every event and before tooltip_tick. A visible tooltip came or went when it
+// returns true. A tooltip of another control in the same state stays untouched.
+fn combo_tip(f: *const ComboField, s: *const InputState, x: i64, y: i64,
+             tip: *TooltipState, now_ms: i64, timing: TooltipTiming) -> bool {
+    let key = f.node.key
+    let over = contains(f.box.device,x,y) || (focus_shown() && same_key(s.focus,key))
+    if over && f.shortened && s.scope == f.node.scope && !valid_key(s.capture) {
+        return tooltip_hover(tip,now_ms,key,f.box.logical,TooltipContent { body:f.value },timing)
+    }
+    if !same_key(tip.target,key) { return false }
+    if valid_key(s.capture) { return tooltip_dismiss(tip,now_ms) }
+    return !tip.hiding && tooltip_leave(tip,now_ms,timing)
+}
+
+// The same for names, notes and reasons in the open list. The pointer is in root
+// pixels and the anchor in logical units of the list's surface.
+fn combo_list_tip(v: *const ComboList, s: *const InputState, root_x: i64, root_y: i64,
+                  tip: *TooltipState, now_ms: i64, timing: TooltipTiming) -> bool {
+    let a = &v.list
+    var key = collection_hit(a,root_x-v.bounds.x,root_y-v.bounds.y)
+    if v.keyboard { key = s.focus }
+    let i = input_index(a.nodes,key)
+    let quiet = valid_key(s.capture) || v.drag.enabled
+    if i >= 0 && !quiet && combo_row_span(v,i).shortened {
+        let item = &a.rows[i].item
+        var content = TooltipContent { body:item.name }
+        if item.reason != null { content = TooltipContent { title:item.name,body:item.reason } }
+        else if item.note != null { content = TooltipContent { title:item.name,body:item.note } }
+        return tooltip_hover(tip,now_ms,key,collection_place(a,i).logical,content,timing)
+    }
+    if input_index(a.nodes,tip.target) < 0 { return false }
+    if quiet { return tooltip_dismiss(tip,now_ms) }
+    return !tip.hiding && tooltip_leave(tip,now_ms,timing)
 }
 
 // Reconcile the complete popup stack first. Increment revision for every
@@ -209,11 +401,17 @@ fn current_combo(v: *const ComboList, s: *const InputState, nodes: []const Input
     return model.items.len == v.list.count && same_key(model.items[i].key,q.target) && model.items[i].reason == null
 }
 
+fn combo_typing(v: *const ComboList, now: u32) -> bool {
+    return v.length > 0 && now >= v.typed && now-v.typed <= 750
+}
+
 // Accumulate complete UTF-8 commits, never a partial code point. Repeating
 // an unmatched extension starts a fresh search at the following row.
 fn combo_type(v: *ComboList, s: *InputState, text: []const u8, now: u32) -> bool {
     if text.len == 0 || text.len > 256 || text[0] < 32 || text[0] == 127 { return false }
-    if now < v.typed || now-v.typed > 750 || v.length+text.len > 256 { v.length = 0 }
+    if !combo_typing(v,now) || v.length+text.len > 256 { v.length = 0 }
+    // A space alone chooses the row.
+    if v.length == 0 && text[0] == 32 { return false }
     v.typed = now
     let fresh = v.length == 0
     for i, ch in text { v.prefix[v.length+i] = ch }
@@ -226,6 +424,33 @@ fn combo_type(v: *ComboList, s: *InputState, text: []const u8, now: u32) -> bool
     return true
 }
 
+// Highlight the current row from the keyboard and bring it into view.
+fn combo_place(v: *ComboList, s: *InputState) {
+    s.hover = ControlKey {}
+    v.keyboard = true
+    collection_select(&v.list,s.focus)
+    collection_reveal(&v.list,s.focus)
+}
+
+// Focus from a screen reader.
+fn combo_focus(v: *ComboList, s: *InputState, nodes: []const InputNode, key: ControlKey) -> bool {
+    if input_target(s,v.list.nodes,key) < 0 || !focus_input(s,nodes,key) { return false }
+    collection_follow(&v.list,s,true)
+    combo_place(v,s)
+    return true
+}
+
+// The row under the pointer becomes the current one. Between the rows the
+// keyboard keeps its own.
+fn combo_point(v: *ComboList, s: *InputState, nodes: []const InputNode, key: ControlKey) {
+    if focus_input(s,nodes,key) {
+        s.hover = key
+        v.keyboard = false
+        collection_follow(&v.list,s,false)
+        collection_select(&v.list,key)
+    } else { s.hover = ControlKey {} }
+}
+
 // Pass committed text on KeyDown and the event time in milliseconds.
 fn dispatch_combo(v: *ComboList, p: *PopupStack, s: *InputState, nodes: []const InputNode,
                   event: InputEvent, mods: u32, root_x: i64, root_y: i64, button: u8,
@@ -235,6 +460,8 @@ fn dispatch_combo(v: *ComboList, p: *PopupStack, s: *InputState, nodes: []const 
     let move = event.kind == InputKind.Move
     let key = event.kind == InputKind.KeyDown
     var used = ComboResult { change:PopupChange { consumed:true } }
+    if key { cue_key(event.sym) }
+    if down { cue_pointer() }
     if key && event.sym == 0xff1b && v.drag.enabled && p.family == v.request.token {
         collection_window(a,v.drag.preferred)
         v.drag = ScrollView {}
@@ -265,7 +492,9 @@ fn dispatch_combo(v: *ComboList, p: *PopupStack, s: *InputState, nodes: []const 
             var delta = a.metrics.list_pitch
             if button == 4 { delta = -delta }
             collection_window(a,scroll_by(track,delta).preferred)
-            s.hover = ControlKey {}
+            // The row now under the pointer becomes current.
+            v.keyboard = false
+            combo_point(v,s,nodes,collection_hit(a,x,y))
             return used
         }
         if button == 1 && contains(track.track.device,x,y) {
@@ -282,20 +511,29 @@ fn dispatch_combo(v: *ComboList, p: *PopupStack, s: *InputState, nodes: []const 
     if move || down || event.kind == InputKind.Up {
         if !move && button != 1 { return used }
         local.target = collection_hit(a,x,y)
+        if move && !valid_key(s.capture) { combo_point(v,s,nodes,local.target); return used }
+        if down { v.keyboard = false }
     } else if key && !valid_key(s.capture) {
         if mods != 0 && mods != COMMAND_SHIFT { return used }
         let moved = collection_move(a,s,event.sym,false)
         if moved { v.length = 0 }
+        let typing = combo_typing(v,now)
         if moved || combo_type(v,s,text,now) {
-            s.hover = ControlKey {}
-            collection_select(a,s.focus)
+            combo_place(v,s)
             return used
         }
-        if mods != 0 { return used }
+        // A space inside a prefix belongs to it, even without a match.
+        if mods != 0 || (typing && event.sym == 0x20) { return used }
+        let i = input_target(s,a.nodes,s.focus)
+        if i >= 0 && accepts_key(a.nodes[i],event.sym) && !v.keyboard && !valid_key(s.hover) {
+            // Nothing is highlighted yet. Show the position before acting on it.
+            combo_place(v,s)
+            return used
+        }
     }
     let intent = dispatch_input(s,nodes,local)
     if down || key {
-        collection_follow(a,s,key)
+        collection_follow(a,s,key && v.keyboard)
         collection_select(a,s.focus)
     }
     if current_input(s,nodes,intent) {
