@@ -1,0 +1,125 @@
+// A small settings window behind the accessibility bridge: rows, the bottom bar and
+// the dialog that asks to keep the change. The observer is another process. It
+// moves the clock: each time it asks for the focus of Go back, a second passes.
+import std.env
+import std.os
+import lopix.access.bridge as at
+import lopix.access.dialogs
+import lopix.access.setting_rows
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.change_bar
+import lopix.ui.commands
+import lopix.ui.countdown
+import lopix.ui.dialog
+import lopix.ui.layout
+import lopix.ui.popup
+import lopix.ui.setting_row
+import lopix.ui.state
+import setting_pages
+import change_pages
+
+struct Model {
+    bridge: at.Bridge, p: ChangePage, c: Canvas, t: Theme, view: Viewport, undo: [PAGE_ROWS]bool,
+    k: Countdown, d: DialogView, state: DialogState, stack: PopupStack, now: i64,
+    nodes: [PAGE_NODES]InputNode, count: i64, kept: i64, expired: i64, declined: i64,
+}
+var m: Model
+
+fn open() -> bool { return m.stack.count > 0 }
+fn nodes() -> []const InputNode { return m.nodes[..m.count] }
+
+fn refresh() -> bool {
+    let p = &m.p
+    if !arrange_change_page(&m.c, &m.t, m.view, false, 0, p) { return false }
+    m.count = 0
+    for n in change_nodes(p) { m.nodes[m.count] = n; m.count += 1 }
+    if m.d.strip.count > 0 { for i in 0..m.d.strip.count { m.nodes[m.count] = m.d.strip.nodes[i]; m.count += 1 } }
+    let s = &p.page.input
+    for i in 0..p.page.count {
+        let r = &p.page.rows[i]
+        let undo = setting_undo_shown(r)
+        if m.undo[i] && !undo && !at.remove_key(&m.bridge, setting_part_key(r.key, SETTING_UNDO)) { return false }
+        m.undo[i] = undo
+        for j in 0..setting_info_count(r) {
+            let info = describe_setting_row(r, &p.page.frames[i], s, nodes(), j)
+            if !at.publish_key(&m.bridge, setting_publication(r, info, false, null)) { return false }
+        }
+    }
+    if !publish_change_bar(&m.bridge, &p.bar, &p.view, s) { return false }
+    if open() { return publish_dialog(&m.bridge, &m.d, s, 183, 200) }
+    if at.access_find_key(&m.bridge, m.d.spec.key) != null { return at.remove_key(&m.bridge, m.d.spec.key) }
+    return true
+}
+
+// Applied: ask whether to keep it.
+fn ask() -> bool {
+    let s = &m.p.page.input
+    m.now = 0
+    m.state = DialogState {}
+    dialog_token += 1
+    let room = Viewport { clip: Box { w: DIALOG_WIDTH, h: 500 }, percent: 100 }
+    if !open_countdown(&m.k, 0, 15, KEEP_BODY, KEEP_LAST, null) || !keep_dialog(&m.c, &m.t, room, &m.k, null, &m.d) || !refresh() { return false }
+    let measure = PopupMeasure { work: Box { w: 1200, h: 900 }, monitor: 1, topology: 1, anchor: Box { x: 20, y: 640, w: 80, h: 34 } }
+    return open_dialog(&m.d, &m.stack, s, nodes(), 1, s.focus, measure).opened && refresh()
+}
+fn answer(r: DialogResult) -> bool {
+    let s = &m.p.page.input
+    let rows = m.p.page.rows[..m.p.page.count]
+    var q = r
+    if q.request.serial != 0 { q = finish_dialog(&m.d, &m.state, &m.stack, s, nodes(), q.request, true) }
+    if q.action == DialogAction.Choose { m.kept += 1 }
+    if q.action == DialogAction.Cancel {
+        if q.expired { m.expired += 1 } else { m.declined += 1 }
+        setting_rows_revert(rows)
+    }
+    if !refresh() { return false }
+    change_bar_focus(&m.p.bar, rows, s, nodes())
+    return refresh()
+}
+fn dispatch(ctx: *void, key: ControlKey, request: at.Request) -> bool {
+    let p = &m.p
+    let s = &p.page.input
+    if request == at.Request.Focus {
+        if !focus_input(s, nodes(), key) { return false }
+        if !open() || !same_key(key, dialog_key(2)) { return refresh() }
+        m.now += 1000
+        let tick = tick_dialog(&m.d, &m.state, &m.stack, s, nodes(), m.now)
+        if tick.result.action != DialogAction.None { return answer(tick.result) }
+        if tick.time.say && !announce_countdown(&m.bridge, &m.d) { return false }
+        return refresh()
+    }
+    if request != at.Request.Activate { return false }
+    let e = InputEvent { kind: InputKind.Invoke, target: key }
+    if open() { return answer(dispatch_dialog(&m.d, &m.state, &m.stack, s, nodes(), e, 0, 0, 0, 0)) }
+    let rows = p.page.rows[..p.page.count]
+    let r = dispatch_change_page(&p.bar, &p.view, rows, p.page.frames[..p.page.count], s, nodes(), e, -1, -1, 0)
+    if r.command == ChangeCommand.Restore { setting_rows_restore(rows) }
+    if r.command == ChangeCommand.Discard { setting_rows_discard(rows) }
+    if r.command == ChangeCommand.Apply { setting_rows_save(rows); return ask() }
+    if r.command == ChangeCommand.None && !r.row.handled { return false }
+    if !refresh() { return false }
+    change_bar_focus(&p.bar, rows, s, nodes())
+    return refresh()
+}
+
+fn main() -> i64 {
+    var address: [256]u8
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") || env_get("AT_SPI_BUS_ADDRESS", address[..]) <= 0 { return 1 }
+    m.view = Viewport { clip: Box { w: 826, h: 690 }, percent: 100 }
+    m.stack = PopupStack { owner: 1, generation: 1 }
+    if !resolve(Appearance { scale: 100 }, &m.t) || !image(826, 690, 1.0, &m.c) || !open_change_page(&m.p) { return 2 }
+    defer finish(&m.c)
+    var slots: [64]at.Node
+    let b = &m.bridge
+    if !at.open_keyed(b, &address, "Bar", slots[..], dispatch, &m) { return 3 }
+    defer at.close(b)
+    if !at.frame(b, "Settings", 826, 690, true, true) || !refresh() { return 4 }
+    loop {
+        let rc = at.pump(b)
+        if rc < 0 { break }
+        if rc == 0 { os_sleep_ms(1) }
+    }
+    if m.expired != 1 || m.declined != 1 || m.kept != 1 || open() { return 5 }
+    return 0
+}

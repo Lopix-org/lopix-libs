@@ -1,0 +1,183 @@
+// Public libatspi client. It sees and hears only what a screen reader gets.
+import keyed_access.reader
+import std.env
+import std.io
+import std.mem
+
+extern "libatspi.so.0" fn atspi_accessible_get_description(o: *void, e: *void) -> *u8
+
+const MODAL = 16i32
+const ENABLED = 8i32
+const FOCUSED = 12i32
+const DIALOG = 16i32
+const COMMAND = 43i32
+const STATUS = 54i32
+const SWITCH = 130i32
+const ANNOUNCE = "object:announcement"
+
+// The event's text is a GValue after the two numbers.
+struct Said { kind: *const u8, source: *void, detail: i32, second: i32, type_: u64, text: *const u8 }
+struct Heard { count: i64, ten: i64, five: i64, urgent: i64, last: [128]u8 }
+var heard: Heard
+fn listen(event: *Event, data: *void) {
+    defer g_boxed_free(atspi_event_get_type(), event)
+    if !str_equal(event.kind, ANNOUNCE) { return }
+    let q = event as *void as *Said
+    heard.count += 1
+    if q.detail == 2 { heard.urgent += 1 }
+    if q.text == null { return }
+    if str_equal(q.text, "10 seconds left") { heard.ten += 1 }
+    if str_equal(q.text, "5 seconds left") { heard.five += 1 }
+}
+
+// The caller frees the result. Null when no child has the role and the name.
+fn child(o: *void, name: *const u8, role: i32) -> *void {
+    for i in 0..atspi_accessible_get_child_count(o, null) as i64 {
+        let c = atspi_accessible_get_child_at_index(o, i as i32, null)
+        if c == null { continue }
+        if atspi_accessible_get_role(c, null) == role && named(c, name) { return c }
+        g_object_unref(c)
+    }
+    return null
+}
+fn has(o: *void, name: *const u8, role: i32) -> bool {
+    let c = child(o, name, role)
+    if c == null { return false }
+    g_object_unref(c)
+    return true
+}
+fn described(o: *void, want: *const u8) -> bool {
+    let s = atspi_accessible_get_description(o, null)
+    if s == null { return false }
+    defer g_free(s)
+    if !str_equal(s, want) { io_eprintln(s); return false }
+    return true
+}
+fn act(o: *void, name: *const u8) -> bool {
+    let c = child(o, name, COMMAND)
+    if c == null { return false }
+    defer g_object_unref(c)
+    let a = atspi_accessible_get_action_iface(c)
+    if a == null { return false }
+    defer g_object_unref(a)
+    let ok = atspi_action_do_action(a, 0, null) != 0
+    tick()
+    return ok
+}
+// A button that is off says why.
+fn button(o: *void, name: *const u8, on: bool, why: *const u8) -> bool {
+    let c = child(o, name, COMMAND)
+    if c == null { return false }
+    defer g_object_unref(c)
+    return state(c, ENABLED) == on && (on || described(c, why))
+}
+fn focused(o: *void, name: *const u8) -> bool {
+    let c = child(o, name, COMMAND)
+    if c == null { return false }
+    defer g_object_unref(c)
+    return state(c, FOCUSED)
+}
+fn second(dialog: *void) -> bool {
+    let c = child(dialog, "Go back", COMMAND)
+    if c == null { return false }
+    defer g_object_unref(c)
+    let q = atspi_accessible_get_component_iface(c)
+    if q == null { return false }
+    defer g_object_unref(q)
+    let ok = atspi_component_grab_focus(q, null) != 0
+    tick()
+    return ok
+}
+
+fn bar(f: *void) -> i64 {
+    if !has(f, "2 changes in Taskbar", STATUS) || !button(f, "Restore defaults", true, null) ||
+        !button(f, "Discard", true, null) || !button(f, "Apply", true, null) { return 20 }
+    if !act(f, "Put back off") || !has(f, "1 change in Taskbar", STATUS) || has(f, "2 changes in Taskbar", STATUS) { return 21 }
+    if !act(f, "Discard") || has(f, "1 change in Taskbar", STATUS) { return 22 }
+    if !button(f, "Discard", false, "There are no changes.") || !button(f, "Apply", false, "There are no changes.") ||
+        !button(f, "Restore defaults", false, "This page has its default values.") { return 23 }
+    // Seven rows and three buttons. The text and the undo arrows are gone.
+    if !count(f, 10) { return 24 }
+    let light = child(f, "Show window titles", SWITCH)
+    if light == null { return 25 }
+    defer g_object_unref(light)
+    let a = atspi_accessible_get_action_iface(light)
+    if a == null { return 26 }
+    defer g_object_unref(a)
+    if atspi_action_do_action(a, 0, null) == 0 { return 27 }
+    tick()
+    if !has(f, "1 change in Taskbar", STATUS) || !button(f, "Apply", true, null) { return 28 }
+    return 0
+}
+
+const FULL = "1920 × 1080 at 120 Hz. If you do nothing, the previous settings come back in 15 seconds."
+fn asked(f: *void) -> i64 {
+    // Apply, then no answer.
+    if !act(f, "Apply") { return 30 }
+    let d = child(f, "Keep these display settings?", DIALOG)
+    if d == null || !state(d, MODAL) || !described(d, FULL) || !count(d, 2) || !focused(d, "Go back") { return 31 }
+    if act(f, "Discard") { g_object_unref(d); return 32 }
+    for i in 1..15 {
+        if !second(d) { g_object_unref(d); return 33 }
+        var want: i64
+        if i >= 5 { want = 1 }
+        if i >= 10 { want = 2 }
+        for wait in 0..100 { if heard.count >= want { break }; tick() }
+        if heard.count != want { g_object_unref(d); return 34 }
+    }
+    if heard.ten != 1 || heard.five != 1 || heard.urgent != 2 { g_object_unref(d); return 35 }
+    second(d)
+    g_object_unref(d)
+    if has(f, "Keep these display settings?", DIALOG) || !button(f, "Apply", false, "There are no changes.") { return 36 }
+    let light = child(f, "Show window titles", SWITCH)
+    if light == null { return 37 }
+    defer g_object_unref(light)
+    // The old value is back, so the switch is off, and the focus is in the window.
+    if state(light, 4) || !state(light, FOCUSED) { return 38 }
+    return 0
+}
+fn answered(f: *void, choice: *const u8, on: bool) -> i64 {
+    let light = child(f, "Show window titles", SWITCH)
+    if light == null { return 40 }
+    defer g_object_unref(light)
+    let a = atspi_accessible_get_action_iface(light)
+    if a == null { return 41 }
+    defer g_object_unref(a)
+    if atspi_action_do_action(a, 0, null) == 0 { return 42 }
+    tick()
+    if !act(f, "Apply") { return 43 }
+    let d = child(f, "Keep these display settings?", DIALOG)
+    if d == null { return 44 }
+    defer g_object_unref(d)
+    if !act(d, choice) || has(f, "Keep these display settings?", DIALOG) || state(light, 4) != on { return 45 }
+    return 0
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("AT_SPI_BUS_ADDRESS") || atspi_init() != 0 { return 1 }
+    defer atspi_exit()
+    let desktop = atspi_get_desktop(0)
+    if desktop == null { return 2 }
+    defer g_object_unref(desktop)
+    let ear = atspi_event_listener_new(listen, null, null)
+    if ear == null || atspi_event_listener_register(ear, ANNOUNCE, null) == 0 { return 9 }
+    defer g_object_unref(ear)
+    if !count(desktop, 0) { return 3 }
+    io_print("R")
+    if !count(desktop, 1) { return 4 }
+    let app = atspi_accessible_get_child_at_index(desktop, 0, null)
+    if app == null || !named(app, "Bar") { return 5 }
+    defer g_object_unref(app)
+    let f = atspi_accessible_get_child_at_index(app, 0, null)
+    if f == null { return 6 }
+    defer g_object_unref(f)
+    // Seven rows, two undo arrows, the text and three buttons.
+    if !count(f, 13) { return 7 }
+    var rc = bar(f)
+    if rc == 0 { rc = asked(f) }
+    if rc == 0 { rc = answered(f, "Go back", false) }
+    if rc == 0 { rc = answered(f, "Keep", true) }
+    atspi_event_listener_deregister(ear, ANNOUNCE, null)
+    if rc == 0 { io_eprintln("Bottom bar and dialog: names, reasons, focus, countdown at 10 and 5, answers passed") }
+    return rc
+}

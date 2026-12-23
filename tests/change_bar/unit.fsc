@@ -1,0 +1,516 @@
+// The bottom bar, the countdown and the confirm dialog without a window: counts,
+// texts, input, focus and places.
+import std.io
+import std.mem
+import std.testing
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.change_bar
+import lopix.ui.commands
+import lopix.ui.countdown
+import lopix.ui.dialog
+import lopix.ui.layout
+import lopix.ui.phrase
+import lopix.ui.popup
+import lopix.ui.setting_row
+import lopix.ui.state
+import setting_pages
+import change_pages
+
+const TAB = 0xff09u32
+const ESC = 0xff1bu32
+const ENTER = 0xff0du32
+const KEYPAD = 0xff8du32
+const CTRL = 4u32
+const SHIFT = 1u32
+const RESTORE = ChangeCommand.Restore
+const DISCARD = ChangeCommand.Discard
+const APPLY = ChangeCommand.Apply
+
+var p: ChangePage
+var c: Canvas
+var t: Theme
+var view: Viewport
+var narrow: bool
+var elsewhere: i64
+var k: Countdown
+var d: DialogView
+
+fn text_is(a: *const u8, want: *const u8, name: *const u8) {
+    let ok = a != null && str_equal(a, want)
+    if !ok && a != null { io_eprintln(a) }
+    test_expect(ok, name)
+}
+fn rows() -> []SettingRow { return p.page.rows[..p.page.count] }
+fn lay() { test_expect(arrange_change_page(&c, &t, view, narrow, elsewhere, &p), "the page has room") }
+fn setup(w: i64, h: i64, percent: i64, small: bool) {
+    if c.cr != null { finish(&c) }
+    view = Viewport { clip: Box { w: w, h: h }, percent: percent }
+    narrow = small
+    test_expect(resolve(Appearance { scale: percent }, &t) && image((w*percent/100) as i32, (h*percent/100) as i32, t.scale, &c), "canvas")
+}
+fn fresh() { elsewhere = 0; test_expect(open_change_page(&p), "page"); lay() }
+fn cell(command: i64) -> CommandCell {
+    let i = input_index(p.view.nodes[..p.view.count], change_key(&p.bar, command))
+    if i < 0 { return CommandCell {} }
+    return p.view.cells[i]
+}
+fn works(command: ChangeCommand) -> bool { return input_target(&p.page.input, change_nodes(&p), change_key(&p.bar, command)) >= 0 }
+fn status() -> *const u8 {
+    let a = cell(ChangePart.Status)
+    if a.item.name == null { return "" }
+    return a.item.name
+}
+
+// What a settings window does with the answer.
+fn send(e: InputEvent, x: i64, y: i64, mods: u32) -> ChangeEvent {
+    let s = &p.page.input
+    let r = dispatch_change_page(&p.bar, &p.view, rows(), p.page.frames[..p.page.count], s, change_nodes(&p), e, x, y, mods)
+    match r.command {
+        ChangeCommand.Restore => { setting_rows_restore(rows()) }
+        ChangeCommand.Discard => { setting_rows_discard(rows()); elsewhere = 0 }
+        ChangeCommand.Apply => { setting_rows_save(rows()); elsewhere = 0 }
+        _ => {}
+    }
+    lay()
+    if r.command != ChangeCommand.None { change_bar_focus(&p.bar, rows(), s, change_nodes(&p)) }
+    return r
+}
+fn down(sym: u32, mods: u32) -> ChangeEvent { return send(InputEvent { kind: InputKind.KeyDown, sym: sym, backwards: mods == SHIFT }, 0, 0, mods) }
+fn tap(sym: u32, mods: u32) -> ChangeEvent {
+    let r = down(sym, mods)
+    let up = send(InputEvent { kind: InputKind.KeyUp, sym: sym }, 0, 0, mods)
+    if r.command == ChangeCommand.None && !r.row.open { return up }
+    return r
+}
+fn click(b: Box) -> ChangeEvent {
+    let x = b.x+b.w/2
+    let y = b.y+b.h/2
+    send(InputEvent { kind: InputKind.Move }, x, y, 0)
+    send(InputEvent { kind: InputKind.Down }, x, y, 0)
+    return send(InputEvent { kind: InputKind.Up }, x, y, 0)
+}
+fn focus_row(i: i64) { test_expect(focus_input(&p.page.input, change_nodes(&p), setting_focus_key(&p.page.rows[i])), "focus a row") }
+
+// Which buttons work is told by the changes alone.
+fn turned(restore: bool, change: bool, name: *const u8) {
+    test_expect(works(RESTORE) == restore && works(DISCARD) == change && works(APPLY) == change, name)
+}
+
+fn counting() {
+    setup(826, 690, 100, false)
+    fresh()
+    text_is(status(), "2 changes in Taskbar", "changes of one page")
+    turned(true, true, "a changed page")
+    elsewhere = 1
+    lay()
+    text_is(status(), "3 changes in Taskbar and Displays", "the page on screen comes first")
+    let old = status()
+    lay()
+    test_expect(status() == old, "an equal text keeps its address")
+    setting_row_undo(&p.page.rows[1])
+    lay()
+    test_expect(status() != old, "a new text has a new address")
+    setting_row_undo(&p.page.rows[5])
+    lay()
+    text_is(status(), "1 change in Displays", "one change on another page")
+    turned(false, true, "nothing to restore on this page")
+    text_is(cell(RESTORE).item.reason, "This page has its default values.", "why Restore defaults is off")
+    elsewhere = 0
+    lay()
+    text_is(status(), "", "no text without changes")
+    turned(false, false, "nothing to do")
+    text_is(cell(APPLY).item.reason, "There are no changes.", "why Apply is off")
+    text_is(cell(DISCARD).item.reason, "There are no changes.", "why Discard is off")
+
+    var b = ChangeBar { key: bar_key(), idle: "Changes on this page happen at once." }
+    change_bar_begin(&b)
+    test_expect(change_bar_end(&b) && b.item_count == 4, "a page that acts at once")
+    text_is(b.items[1].name, "Changes on this page happen at once.", "its text")
+    change_bar_begin(&b)
+    for n in 1..4 { change_bar_page(&b, "Displays", n, false, false) }
+    test_expect(change_bar_end(&b) && b.count == 6 && b.pages == 3, "three pages")
+    text_is(b.items[1].name, "6 changes in 3 pages", "more than two pages")
+    b.words = ChangeWords { both: "{q} und {p}", many: "In {p}: {n}" }
+    b.no_restore = true
+    change_bar_begin(&b)
+    change_bar_page(&b, "Bildschirme", 2, false, false)
+    change_bar_page(&b, "Taskleiste", 9, true, true)
+    test_expect(change_bar_end(&b) && b.item_count == 3 && b.items[0].part == CommandPart.Status, "no Restore defaults beside the list of pages")
+    text_is(b.items[0].name, "In Bildschirme und Taskleiste: 11", "words in another order")
+    b.busy = "Applying the changes."
+    test_expect(change_bar_end(&b), "busy")
+    text_is(b.items[2].reason, "Applying the changes.", "every button waits")
+    b.key.part = 1
+    test_expect(!change_bar_end(&b), "the bar needs a whole key")
+}
+
+// Restore is on this page, Discard and Apply are on all of them.
+fn bar_commands() {
+    setup(826, 690, 100, false)
+    fresh()
+    elsewhere = 1
+    lay()
+    test_expect(click(cell(APPLY).box.device).command == APPLY, "a click applies")
+    test_expect(rows()[1].saved == 1 && rows()[5].saved == 0 && setting_rows_changed(rows()) == 0, "the values are saved")
+    turned(true, false, "after Apply the defaults still differ")
+    test_expect(same_key(p.page.input.focus, change_key(&p.bar, RESTORE)), "focus stays in the window")
+    test_expect(click(cell(APPLY).box.device).command == ChangeCommand.None, "Apply is off now")
+    setting_rows_revert(rows())
+    lay()
+    test_expect(rows()[1].saved == 0 && rows()[1].current == 0 && rows()[5].current == 1, "Go back brings the old values")
+    turned(false, false, "the old values are the saved ones")
+
+    fresh()
+    test_expect(click(cell(RESTORE).box.device).command == RESTORE, "a click restores")
+    test_expect(rows()[1].current == 0 && rows()[5].current == 1 && setting_rows_changed(rows()) == 0, "default values")
+    test_expect(valid_key(p.page.input.focus) && input_target(&p.page.input, change_nodes(&p), p.page.input.focus) >= 0,
+        "focus goes to a row when the whole bar is off")
+    rows()[1].preset = 1
+    lay()
+    test_expect(works(RESTORE) && tap(TAB, 0).command == ChangeCommand.None, "a default that differs from the saved value")
+    click(cell(RESTORE).box.device)
+    test_expect(rows()[1].current == 1 && rows()[1].saved == 0, "a default waits for Apply")
+    turned(false, true, "restored values are changes")
+
+    fresh()
+    rows()[1].reason = "Managed"
+    lay()
+    test_expect(click(cell(DISCARD).box.device).command == DISCARD, "a click discards")
+    test_expect(rows()[1].current == 0 && rows()[5].current == 1, "also in a row that became unavailable")
+
+    fresh()
+    p.bar.busy = "Applying the changes."
+    lay()
+    turned(false, false, "busy")
+    test_expect(down(ENTER, CTRL).command == ChangeCommand.None && rows()[1].saved == 0, "Ctrl+Enter waits too")
+}
+
+fn keyboard() {
+    setup(826, 690, 100, false)
+    for sym in [ENTER, KEYPAD] {
+        fresh()
+        focus_row(2)
+        let r = tap(sym, CTRL)
+        test_expect(r.command == APPLY && rows()[1].saved == 1 && !r.row.open, "Ctrl+Enter applies from a row")
+        test_expect(same_key(p.page.input.focus, rows()[2].key), "and the row keeps the focus")
+        test_expect(tap(sym, CTRL).command == ChangeCommand.None, "nothing more to apply")
+    }
+    fresh()
+    test_expect(tap(ENTER, CTRL).command == APPLY, "Ctrl+Enter without a focus")
+    // Enter belongs to the control.
+    for i in 1..rows().len {
+        fresh()
+        focus_row(i)
+        let r = tap(ENTER, 0)
+        test_expect(r.command == ChangeCommand.None && rows()[1].saved == 0 && rows()[5].saved == 1, "Enter in a row does not apply")
+        test_expect(r.row.open == (rows()[i].kind == SettingRowKind.Dropdown), "it opens a dropdown's list")
+    }
+    fresh()
+    // A text field on the page is another node of the same list.
+    let field = ControlKey { surface: 1, page: 1, object: 70, generation: 1, name: 70 }
+    p.arena[p.count] = InputNode { key: field, scope: 1 }
+    p.count += 1
+    test_expect(focus_input(&p.page.input, change_nodes(&p), field), "a text field")
+    test_expect(down(ENTER, 0).command == ChangeCommand.None && rows()[1].saved == 0, "Enter in a field does not apply")
+    test_expect(send(InputEvent { kind: InputKind.KeyDown, sym: ENTER, repeat: true }, 0, 0, CTRL).command == ChangeCommand.None, "a held key does not apply")
+    for mods in [0u32, SHIFT, CTRL|SHIFT, CTRL|8] {
+        test_expect(down(ENTER, mods).command == ChangeCommand.None, "only Ctrl+Enter applies")
+    }
+    p.page.input.capture = rows()[1].key
+    test_expect(down(ENTER, CTRL).command == ChangeCommand.None, "not while the pointer is down")
+    p.page.input.capture = ControlKey {}
+    p.page.input.scope = 5
+    test_expect(down(ENTER, CTRL).command == ChangeCommand.None && rows()[1].saved == 0, "not behind a dialog")
+    p.page.input.scope = 1
+
+    // The bar comes after the page, in reading order.
+    fresh()
+    focus_input(&p.page.input, change_nodes(&p), setting_focus_key(&rows()[rows().len-1]))
+    for command in [RESTORE, DISCARD, APPLY] {
+        tap(TAB, 0)
+        test_expect(same_key(p.page.input.focus, change_key(&p.bar, command)), "Tab order")
+    }
+    test_expect(tap(ENTER, 0).command == APPLY, "Enter on Apply applies")
+}
+
+fn covered() {
+    // Rows whose owner does not clip them run on below the bar. A click there must
+    // not reach them.
+    setup(826, 400, 100, false)
+    fresh()
+    test_expect(arrange_page(&c, &t, view, 826, false, &p.page), "a page as high as the window")
+    let bar = p.view.footer.device
+    let frames = p.page.frames[..p.page.count]
+    var hidden: i64
+    for x in 0..82 {
+        for y in 0..12 {
+            let px = x*10
+            let py = bar.y+2+y*5
+            if valid_key(command_hit(&p.view, px, py)) { continue }
+            if setting_rows_hit(rows(), frames, px, py).index >= 0 { hidden += 1 }
+            for kind in [InputKind.Down, InputKind.Up] {
+                dispatch_change_page(&p.bar, &p.view, rows(), frames, &p.page.input, change_nodes(&p), InputEvent { kind: kind }, px, py, 0)
+            }
+        }
+    }
+    test_expect(hidden > 0, "a row lies below the bar")
+    test_expect(rows()[3].current == 1 && rows()[4].current == 0 && setting_rows_changed(rows()) == 2, "the bar shields the rows")
+    // Above the bar the same loop does reach a row.
+    let q = p.page.frames[1].control.device
+    for kind in [InputKind.Down, InputKind.Up] {
+        dispatch_change_page(&p.bar, &p.view, rows(), frames, &p.page.input, change_nodes(&p), InputEvent { kind: kind }, q.x+q.w/2, q.y+q.h/2, 0)
+    }
+    test_expect(rows()[1].current == 0, "a row above the bar")
+}
+
+// The same height and place on every page, with every text and at every size.
+fn places() {
+    for percent in [100, 125, 150, 200] {
+        for w in [1200, 826, 640, 560, 480, 400, 360, 320] {
+            let small = w < 600
+            setup(w, 700, percent, small)
+            var height = 62
+            if small { height = 58 }
+            var right = Box {}
+            for n in 0..5 {
+                fresh()
+                if n == 0 { setting_rows_discard(rows()) }
+                if n == 1 { elsewhere = 1 }
+                if n == 2 { elsewhere = 40 }
+                if n == 3 { p.bar.busy = "Applying the changes." }
+                if n == 4 { setting_rows_discard(rows()); p.bar.idle = "Changes on this page happen at once." }
+                lay()
+                let f = p.view.footer.logical
+                test_expect(f.h == height && f.y+f.h == 700 && f.w == w && p.view.content.logical.h == 700-height, "bar place")
+                let apply = cell(APPLY)
+                let now = apply.box.logical
+                if n == 0 { right = now }
+                test_expect(now.x == right.x && now.w == right.w && now.y == right.y && now.h == right.h, "Apply does not move")
+                test_expect(now.h == 34 && !apply.overflow, "Apply is whole")
+                // Nothing overlaps, and the text gives way first.
+                var x: i64
+                for i in 0..p.view.count {
+                    if p.view.nodes[i].hidden { continue }
+                    let q = p.view.cells[i].box.logical
+                    test_expect(q.x >= x && q.x+q.w <= w, "parts of the bar in a row")
+                    x = q.x+q.w
+                }
+            }
+        }
+    }
+    setup(826, 690, 100, false)
+    fresh()
+    let a = cell(APPLY).box.logical
+    let r = cell(RESTORE).box.logical
+    test_expect(a.x+a.w == 806 && a.y == 643 && r.x == 20 && r.y == 643, "the concept's places")
+    setup(480, 690, 100, true)
+    fresh()
+    text_is(cell(ChangePart.Status).text, "2 changes", "a narrow window shows the short text")
+    text_is(status(), "2 changes in Taskbar", "a reader still hears the whole one")
+    setup(300, 690, 100, true)
+    fresh()
+    test_expect(cell(RESTORE).symbol && !cell(APPLY).symbol, "Restore defaults becomes its icon")
+    text_is(describe_command(&p.view, &p.page.input, change_key(&p.bar, RESTORE)).name, "Restore defaults", "and keeps its name")
+}
+
+fn counting_down() {
+    test_expect(!open_countdown(&k, 0, 0, KEEP_BODY, null, null) && !open_countdown(&k, 0, 121, KEEP_BODY, null, null) &&
+        !open_countdown(&k, 0, 15, "No number", null, null) && !open_countdown(&k, 0, 15, null, null, null), "refused countdowns")
+    test_expect(open_countdown(&k, 5000, 15, "{n} seconds.", "{n} second.", null), "countdown")
+    text_is(countdown_words(&k), "15 seconds.", "the dialog opens with 15 seconds")
+    var said: i64
+    var changed: i64
+    var wait = 0
+    var now = 5000
+    for guard in 0..100 {
+        let r = countdown_tick(&k, now)
+        if r.changed { changed += 1 }
+        if r.say {
+            said += 1
+            if said == 1 { test_eq_i64(k.left, 10, "first mark"); text_is(countdown_said(&k), "10 seconds left", "said at 10") }
+            if said == 2 { test_eq_i64(k.left, 5, "second mark"); text_is(countdown_said(&k), "5 seconds left", "said at 5") }
+        } else { test_expect(k.left != 10 && k.left != 5 || !r.changed, "a mark is said") }
+        if k.left == 1 { text_is(&k.shown, "1 second.", "the last second") }
+        if r.up { break }
+        wait = r.wait_ms
+        test_expect(wait > 0 && wait <= 1000, "time to the next tick")
+        now += wait
+    }
+    test_expect(now == 20000 && changed == 15 && said == 2 && k.left == 0, "fifteen steps in fifteen seconds")
+    // A late or backward clock.
+    open_countdown(&k, 5000, 15, "{n} s", null, null)
+    test_expect(!countdown_tick(&k, 4000).changed && k.left == 15, "a clock that went back")
+    let late = countdown_tick(&k, 16300)
+    test_expect(late.say && k.left == 4 && late.wait_ms == 700, "a late tick says the time once")
+    text_is(countdown_said(&k), "4 seconds left", "with the true number")
+    test_expect(!countdown_tick(&k, 9000).changed && k.left == 4, "the number never grows")
+    test_expect(countdown_tick(&k, 90000).up && !countdown_tick(&k, 90001).changed, "time is up once")
+}
+
+fn same_box(a: Box, b: Box) -> bool { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h }
+// The seconds change and nothing else moves.
+fn steady() {
+    for percent in [100, 200] {
+        for w in [460, 400, 340, 300, 260] {
+            setup(w, 500, percent, false)
+            test_expect(open_countdown(&k, 0, 120, KEEP_BODY, KEEP_LAST, null) && keep_dialog(&c, &t, view, &k, null, &d), "dialog")
+            let first = d
+            let ends = k.break_count
+            for second in 1..120 {
+                countdown_tick(&k, second*1000)
+                test_expect(keep_dialog(&c, &t, view, &k, null, &d), "each second has room")
+                var same = same_box(d.bounds, first.bounds) && k.break_count == ends && same_box(d.progress.logical, first.progress.logical)
+                for i in 0..d.strip.count { same = same && same_box(d.strip.cells[i].box.logical, first.strip.cells[i].box.logical) }
+                for i in 0..DIALOG_BUTTONS+3 { same = same && same_box(d.lines[i].box.logical, first.lines[i].box.logical) }
+                test_expect(same, "no step moves the layout")
+            }
+        }
+    }
+}
+
+struct Stage { stack: PopupStack, s: InputState, nodes: [8]InputNode, count: i64, state: DialogState }
+var g: Stage
+fn owner_key(i: i64) -> ControlKey { return ControlKey { surface: 1, page: 3, object: i, generation: 1, name: i } }
+fn stage() {
+    g = Stage { stack: PopupStack { owner: 1, generation: 1 }, s: InputState { scope: 0, focus: owner_key(2) } }
+    g.nodes[0] = InputNode { key: owner_key(1), space: true, enter: true }
+    g.nodes[1] = InputNode { key: owner_key(2), space: true, enter: true }
+    for i in 0..d.strip.count { g.nodes[2+i] = d.strip.nodes[i] }
+    g.count = 2+d.strip.count
+    let m = PopupMeasure { work: Box { w: 1200, h: 800 }, monitor: 1, topology: 1, anchor: Box { x: 10, y: 10, w: 40, h: 34 } }
+    test_expect(open_dialog(&d, &g.stack, &g.s, g.nodes[..g.count], 1, owner_key(2), m).opened, "dialog opens")
+    test_expect(same_key(g.s.focus, dialog_key(2)), "the safe button has the focus")
+}
+fn key(sym: u32, mods: u32) -> DialogResult {
+    let r = dispatch_dialog(&d, &g.state, &g.stack, &g.s, g.nodes[..g.count],
+        InputEvent { kind: InputKind.KeyDown, sym: sym, backwards: mods == SHIFT }, mods, 0, 0, 0)
+    if r.action != DialogAction.None { return r }
+    let up = dispatch_dialog(&d, &g.state, &g.stack, &g.s, g.nodes[..g.count], InputEvent { kind: InputKind.KeyUp, sym: sym }, mods, 0, 0, 0)
+    if up.request.serial != 0 || up.action != DialogAction.None { return up }
+    return r
+}
+fn closed(name: *const u8) { test_expect(g.stack.count == 0 && g.s.scope == 0 && same_key(g.s.focus, owner_key(2)), name) }
+
+fn answers() {
+    setup(460, 500, 100, false)
+    test_expect(leave_dialog(&c, &t, view, "Apply 3 changes before closing?", &d) && d.strip.count == 3, "three buttons")
+    let keep = d.strip.cells[0].box.logical
+    let main = d.strip.cells[2].box.logical
+    test_expect(keep.x == 25 && main.x+main.w == 435 && d.strip.cells[2].item.primary, "the safe button left, the main one last")
+    stage()
+    test_expect(key(ESC, 0).action == DialogAction.Cancel, "Escape is the safe choice")
+    closed("Escape gives the focus back")
+    stage()
+    test_expect(key(ENTER, 0).action == DialogAction.Cancel, "Enter at once is the safe choice")
+    closed("Enter gives the focus back")
+    stage()
+    for name in [3,4,2,3] {
+        key(TAB, 0)
+        test_expect(same_key(g.s.focus, dialog_key(name)), "Tab stays in the dialog")
+    }
+    for name in [2,4,3] {
+        key(TAB, SHIFT)
+        test_expect(same_key(g.s.focus, dialog_key(name)), "Shift+Tab stays in the dialog")
+    }
+    let q = key(ENTER, 0).request
+    test_expect(q.action == DialogAction.Choose && same_key(q.target, dialog_key(3)) && g.stack.count == 1, "Discard asks its owner")
+    test_expect(finish_dialog(&d, &g.state, &g.stack, &g.s, g.nodes[..g.count], q, true).action == DialogAction.Choose, "and closes")
+    closed("the answer gives the focus back")
+
+    let a = DialogButton { key: dialog_key(2), name: "Cancel", action: DialogAction.Cancel }
+    let b = DialogButton { key: dialog_key(3), name: "Apply", action: DialogAction.Choose, primary: true }
+    let more = DialogButton { key: dialog_key(4), name: "Other", action: DialogAction.Choose }
+    let last = DialogButton { key: dialog_key(5), name: "More", action: DialogAction.Choose }
+    let spec = DialogSpec { key: dialog_key(1), token: 9, title: "Title", body: "Text" }
+    let four = [a, more, last, b]
+    let wrong = [b, a]
+    var faint = b
+    faint.plain = true
+    let odd = [a, faint]
+    let right = [a, b]
+    var v: DialogView
+    test_expect(!arrange_dialog(&c, &t, view, false, spec, four[..], &v), "at most three buttons")
+    test_expect(!arrange_dialog(&c, &t, view, false, spec, wrong[..], &v), "the main button is last")
+    test_expect(!arrange_dialog(&c, &t, view, false, spec, odd[..], &v), "the main button has a surface")
+    test_expect(arrange_dialog(&c, &t, view, false, spec, right[..], &v), "two buttons")
+    // Long names stand below each other, whole and with the main one last.
+    setup(300, 600, 100, false)
+    let long = [DialogButton { key: dialog_key(2), name: "Weiter bearbeiten", action: DialogAction.Cancel, plain: true },
+        DialogButton { key: dialog_key(3), name: "Verwerfen", action: DialogAction.Choose },
+        DialogButton { key: dialog_key(4), name: "Änderungen übernehmen", action: DialogAction.Choose, primary: true }]
+    test_expect(preferred_dialog(&c, &t, view, false, spec, long[..], &v), "long names")
+    for i in 1..3 {
+        let above = v.strip.cells[i-1].box.logical
+        let below = v.strip.cells[i].box.logical
+        test_expect(below.y >= above.y+above.h && below.w == above.w && !v.strip.cells[i].overflow, "stacked buttons")
+    }
+}
+
+fn open_keep(seconds: i64) {
+    test_expect(open_countdown(&k, 0, seconds, KEEP_BODY, KEEP_LAST, null) && keep_dialog(&c, &t, view, &k, null, &d), "countdown dialog")
+    stage()
+}
+fn tick_at(now: i64) -> DialogTick { return tick_dialog(&d, &g.state, &g.stack, &g.s, g.nodes[..g.count], now) }
+
+fn time_up() {
+    setup(460, 500, 100, false)
+    open_keep(15)
+    test_expect(!tick_at(14999).time.up && g.stack.count == 1, "still open just before the end")
+    let r = tick_at(15000)
+    test_expect(r.result.action == DialogAction.Cancel && r.result.expired && r.time.wait_ms == 0, "no answer is the safe choice")
+    closed("the end gives the focus back")
+    test_expect(tick_at(16000).result.action == DialogAction.None, "it happens once")
+
+    open_keep(15)
+    tick_at(3000)
+    let early = key(ESC, 0)
+    test_expect(early.action == DialogAction.Cancel && !early.expired, "Escape before the end")
+
+    // An attempt that is still running may finish, and a failed one falls back.
+    open_keep(15)
+    key(TAB, 0)
+    let q = key(ENTER, 0).request
+    test_expect(q.action == DialogAction.Choose && tick_at(15500).result.action == DialogAction.None && g.stack.count == 1, "Keep is on its way")
+    finish_dialog(&d, &g.state, &g.stack, &g.s, g.nodes[..g.count], q, false)
+    test_expect(tick_at(15600).result.expired, "a failed Keep goes back")
+    closed("after the failed attempt")
+    open_keep(15)
+    key(TAB, 0)
+    let done = key(ENTER, 0).request
+    tick_at(15500)
+    test_expect(finish_dialog(&d, &g.state, &g.stack, &g.s, g.nodes[..g.count], done, true).action == DialogAction.Choose &&
+        tick_at(15600).result.action == DialogAction.None, "a late success keeps the change")
+
+    // The reader's text changes at a mark only.
+    open_keep(15)
+    let text = describe_dialog(&d).description
+    tick_at(1000)
+    test_expect(describe_dialog(&d).description == text, "no new description each second")
+    test_expect(tick_at(5000).time.say && describe_dialog(&d).description != text, "a new one at 10 seconds")
+}
+
+fn phrases() {
+    var out: [12]u8
+    phrase_fill(out[..], "{n}/{p}/{q}/{x}", PhraseParts { number: 7, name: "a", other: "b" })
+    text_is(&out, "7/a/b/{x}", "unknown marks stay")
+    phrase_fill(out[..], "{p}", PhraseParts { name: "ääääääää" })
+    var n: i64
+    while out[n] != 0 { n += 1 }
+    test_expect(n < 12 && n%2 == 0, "a long name ends at a whole letter")
+}
+
+fn main() -> i64 {
+    phrases()
+    counting()
+    bar_commands()
+    keyboard()
+    covered()
+    places()
+    counting_down()
+    steady()
+    answers()
+    time_up()
+    if c.cr != null { finish(&c) }
+    return test_finish()
+}
