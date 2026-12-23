@@ -1,6 +1,6 @@
 import lopix.service.bus
+import lopix.service.patience as pt
 import std.mem
-import std.os
 
 enum State { Closed, Discovering, Absent, Ready, Pending, Complete, Failed }
 enum Error { None, Unavailable, Denied, Timeout, Cancelled, Remote, Protocol, Transport, Busy, Invalid }
@@ -9,30 +9,20 @@ struct Client {
     state: State, error: Error, generation: u64, reply: *void,
     bus: *void, watch: *void, lookup: *void, pending: *void,
     name: *const u8, owner: [256]u8, expected: *const u8,
-    due_us: u64, overdue: i64,
+    patience: pt.Patience,
 }
 struct Interest { fd: i32, events: i16, deadline_us: u64 }
 const DRIVER = "org.freedesktop.DBus"
 const DRIVER_PATH = "/org/freedesktop/DBus"
 const DISCOVERY_US = 3000000u64
-// sd_bus_process expires calls before it reads. A program that was held up
-// would lose replies that already wait in its socket. So the library gets no
-// deadline: due_us counts, and only once nothing is left to read. Endless
-// other traffic cannot put it off for more than MAX_OVERDUE steps.
-const NEVER_US = 0xffffffffffffffffu64
-const MAX_OVERDUE = 4096
 const OWNER_RULE = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='"
 
 fn available(c: *const Client) -> bool {
     return c.state == State.Ready || c.state == State.Pending || c.state == State.Complete
 }
 
-fn expect_by(c: *Client, us: u64) {
-    c.due_us = (os_clock_ns()/1000) as u64 + us
-    c.overdue = 0
-}
 fn discard(c: *Client) {
-    c.due_us = 0
+    pt.settled(&c.patience)
     // Removing the slot unregisters this particular serial, even on reuse.
     c.pending = sd_bus_slot_unref(c.pending)
     c.reply = sd_bus_message_unref(c.reply)
@@ -118,8 +108,8 @@ fn installed(m: *void, data: *void, err: *void) -> i32 {
     }
     defer sd_bus_message_unref(query)
     if sd_bus_message_append_basic(query, 's', c.name) < 0 ||
-       sd_bus_call_async(c.bus, &c.lookup, query, discovered, data, NEVER_US) < 0 { fail(c, Error.Transport); return 1 }
-    expect_by(c, DISCOVERY_US)
+       sd_bus_call_async(c.bus, &c.lookup, query, discovered, data, pt.NEVER_US) < 0 { fail(c, Error.Transport); return 1 }
+    pt.wait_for(&c.patience, DISCOVERY_US)
     return 1
 }
 
@@ -135,21 +125,21 @@ fn open(c: *Client, name: *const u8, system: bool) -> Error {
     rule[prefix+n] = 39
     var rc: i32
     if system { rc = sd_bus_open_system(&c.bus) } else { rc = sd_bus_open_user(&c.bus) }
-    if rc < 0 || sd_bus_set_method_call_timeout(c.bus, NEVER_US) < 0 ||
+    if rc < 0 || sd_bus_set_method_call_timeout(c.bus, pt.NEVER_US) < 0 ||
        sd_bus_add_match_async(c.bus, &c.watch, &rule, changed, installed, c) < 0 {
         close(c); return Error.Transport
     }
     c.name = name
     c.state = State.Discovering
     // The first deadline covers connecting, Hello and the subscription.
-    expect_by(c, 2*DISCOVERY_US)
+    pt.wait_for(&c.patience, 2*DISCOVERY_US)
     return Error.None
 }
 
 fn completed(m: *void, data: *void, err: *void) -> i32 {
     let c = data as *Client
     c.pending = sd_bus_slot_unref(c.pending)
-    c.due_us = 0
+    pt.settled(&c.patience)
     c.error = classify(m)
     let sender = sd_bus_message_get_sender(m)
     if c.error == Error.None && (sender == null || !str_equal(sender, &c.owner) ||
@@ -175,14 +165,14 @@ fn request(c: *Client, method: Method, timeout_ms: i64) -> Error {
     }
     defer sd_bus_message_unref(m)
     if method.encode != null && !method.encode(m, method.data) { return Error.Invalid }
-    if sd_bus_call_async(c.bus, &c.pending, m, completed, c, NEVER_US) < 0 {
+    if sd_bus_call_async(c.bus, &c.pending, m, completed, c, pt.NEVER_US) < 0 {
         return Error.Transport
     }
     c.reply = sd_bus_message_unref(c.reply)
     c.expected = method.signature
     c.error = Error.None
     c.state = State.Pending
-    expect_by(c, timeout_ms as u64 * 1000)
+    pt.wait_for(&c.patience, timeout_ms as u64 * 1000)
     return Error.None
 }
 fn cancel(c: *Client) -> bool {
@@ -199,8 +189,7 @@ fn dispatch(c: *Client) -> i32 {
     let rc = sd_bus_process(c.bus, null)
     if rc < 0 { fail(c, Error.Transport) }
     if c.state == State.Failed { return -1 }
-    if c.due_us == 0 || (os_clock_ns()/1000) as u64 < c.due_us { return rc }
-    if rc > 0 && c.overdue < MAX_OVERDUE { c.overdue += 1; return rc }
+    if !pt.is_over(&c.patience, rc) { return rc }
     if c.state != State.Pending { fail(c, Error.Timeout); return -1 }
     // Dropping the slot also drops the answer, should it still arrive.
     discard(c)
@@ -216,7 +205,6 @@ fn interest(c: *Client, out: *Interest) -> bool {
     if fd < 0 || events < 0 || sd_bus_get_timeout(c.bus, &deadline) < 0 {
         fail(c, Error.Transport); return false
     }
-    if c.due_us != 0 && c.due_us < deadline { deadline = c.due_us }
-    *out = Interest { fd: fd, events: events as i16, deadline_us: deadline }
+    *out = Interest { fd: fd, events: events as i16, deadline_us: pt.sooner(&c.patience, deadline) }
     return true
 }
