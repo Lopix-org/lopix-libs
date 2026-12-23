@@ -25,6 +25,8 @@ toolkit-core:
 	$(MAKE) -j1 -f command-cues.mk command-cues
 	$(MAKE) -j1 -f popup-owner.mk popup-owner
 	$(MAKE) -j1 -f menu.mk menu
+	$(MAKE) -j1 -f menu-gallery.mk menu-gallery
+	$(MAKE) -j1 -f menu-window.mk gallery-plain-1024x768
 	$(MAKE) -j1 -f dialog.mk dialog
 	$(MAKE) -j1 -f combo.mk combo
 	$(MAKE) -j1 -f setting-rows.mk setting-rows
@@ -37,6 +39,7 @@ toolkit-core:
 	$(MAKE) -j1 -f accessible-selection.mk accessible-selection
 	$(MAKE) -j1 -f editor.mk editor editor-owner editor-offline
 	$(MAKE) -j1 -f popup-bounds.mk popup-bounds
+	$(MAKE) -j1 -f menu-access.mk menu-access
 	$(MAKE) -j1 -f sheet-access.mk sheet-access sheet-offline
 
 toolkit-readers:
@@ -48,6 +51,7 @@ toolkit-readers:
 toolkit-matrix:
 	$(MAKE) -j1 -f gallery-runner.mk gallery-matrix GALLERY_CLIENT=tests/combo/live
 	$(MAKE) -j1 -f gallery-runner.mk gallery-matrix GALLERY_CLIENT=tests/menu/live
+	$(MAKE) -j1 -f gallery-runner.mk gallery-matrix GALLERY_CLIENT=tests/menu_window/live
 	$(MAKE) -j1 -f gallery-runner.mk gallery-matrix GALLERY_CLIENT=tests/popup_owner/live
 	$(MAKE) -j1 -f gallery-runner.mk gallery-matrix GALLERY_CLIENT=tests/dialog/live
 	$(MAKE) -j1 -f gallery-runner.mk gallery-matrix GALLERY_CLIENT=tests/choice/gallery

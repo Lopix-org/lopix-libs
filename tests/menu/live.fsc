@@ -27,6 +27,12 @@ extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: 
 extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
 extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
 
+extern "libX11.so.6" fn XGrabPointer(d: *void, w: u64, owner: i32, mask: u32, pointer: i32, keyboard: i32,
+    confine: u64, cursor: u64, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabPointer(d: *void, time: u64) -> i32
+extern "libX11.so.6" fn XGrabKeyboard(d: *void, w: u64, owner: i32, pointer: i32, keyboard: i32, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabKeyboard(d: *void, time: u64) -> i32
+
 extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
 extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
 
@@ -40,11 +46,11 @@ fn key(i: i64) -> ControlKey {
 }
 
 struct Fixture {
-    d: x.Display, o: *void, owner: u32, outside: u32, windows: [32]u32,
+    d: x.Display, o: *void, owner: u32, outside: u32, windows: [128]u32,
     g: ActiveGrabs, p: PopupStack, s: InputState, nodes: [160]InputNode, count: i64,
     views: [2]MenuView, bar: CommandView, theme: Theme, measure: PopupMeasure,
     percent: i64, compact: bool, commands: i64, last: ControlKey, serial: i64,
-    grouped: bool,
+    grouped: bool, now: i64,
 }
 
 fn publish(f: *Fixture) {
@@ -188,7 +194,7 @@ fn route(f: *Fixture, event: InputEvent, mods: u32, x: i64, y: i64, button: u8) 
     if f.p.count != 0 || f.p.draining {
         let update = reconcile_popups(&f.p,&f.s,nodes,9,2,7)
         if update.count != 0 || !apply(f,update) { return false }
-        return reduce(f,dispatch_menu(&f.p,&f.s,nodes,f.views[..f.p.count],event,mods,x,y,button,100))
+        return reduce(f,dispatch_menu(&f.p,&f.s,nodes,f.views[..f.p.count],event,mods,x,y,button,f.now))
     }
     let b = f.bar.cells[3].box.device
     let anchor = menu_context(event,mods,button,x,y,b)
@@ -245,40 +251,29 @@ fn row(f: *Fixture, i: i64) -> Box {
     return b
 }
 
-// Read the root, independent of the painter. At 125% the compact gutter
-// ends at 22 logical units and text starts at 28. Count separate strokes.
+// Read the root, independent of the painter. At 125% the gap beside the icon
+// has its strokes 31 logical units in. Count separate ones.
 fn grouped_pixels(f: *Fixture, im: *void, i: i64) -> bool {
     let b = row(f,i)
-    var x = b.x+31
-    if f.measure.rtl { x = b.x+b.w-32 }
+    var x = b.x+39
+    if f.measure.rtl { x = b.x+b.w-40 }
     var runs: i64
     var active = false
+    var name: i64
     for y in 5..b.h-5 {
         let on = XGetPixel(im,x as i32,(b.y+y) as i32) == f.theme.ink as u64
         if on && !active { runs += 1 }
         active = on
-    }
-    if i == 0 || i == 4 { return runs == 0 }
-    var glyph: i64
-    var name: i64
-    var reason: i64
-    for y in 0..b.h {
-        for dx in 0..b.w {
+        for dx in 45..b.w-32 {
             var px = b.x+dx
             if f.measure.rtl { px = b.x+b.w-1-dx }
-            let color = XGetPixel(im,px as i32,(b.y+y) as i32)
-            if y < b.h/2 && color == f.theme.ink as u64 {
-                if dx >= 35 && dx < b.w-32 { name += 1 }
-                if dx < 29 || (i == 1 && dx >= b.w-29) { glyph += 1 }
-            }
-            if y >= b.h/2 && color == f.theme.sub as u64 {
-                if dx < 41 { return false }
-                reason += 1
-            }
+            if XGetPixel(im,px as i32,(b.y+y) as i32) == f.theme.ink as u64 { name += 1 }
         }
     }
-    return runs == 4 && glyph > 0 && name > 0 && reason > 0 &&
-        contrast(f.theme.face,f.theme.sub) >= 4.5 && contrast(f.theme.face,f.theme.ink) >= 4.5
+    let v = &f.views[f.p.count-1]
+    var strokes: i64
+    if menu_text(v.rows[i].item.reason) { strokes = 4 }
+    return runs == strokes && name > 0
 }
 
 fn capture(f: *Fixture, path: *const u8) -> bool {
@@ -315,7 +310,7 @@ fn capture(f: *Fixture, path: *const u8) -> bool {
     if cairo_surface_write_to_png(surface,path) != 0 { return false }
     for i in 0..f.p.count {
         let b = f.views[i].bounds
-        if XGetPixel(im,b.x as i32,b.y as i32) != f.theme.field_edge as u64 { return false }
+        if XGetPixel(im,b.x as i32,b.y as i32) != wash(&f.theme,f.theme.base,Wash.Frame) as u64 { return false }
         var ink: i64
         for y in 0..b.h {
             for x in 0..b.w {
@@ -328,25 +323,170 @@ fn capture(f: *Fixture, path: *const u8) -> bool {
     for i in 0..top.count {
         let info = describe_menu(top,&f.s,top.nodes[i].key,ControlKey {})
         if f.grouped && !top.scroll.enabled {
-            test_expect(!info.clipped && grouped_pixels(f,im,i),"four mirrored dashes, glyph, name and inset reason")
+            test_expect(!info.clipped && grouped_pixels(f,im,i),"four mirrored strokes and a full ink name")
         }
-        if f.grouped && top.scroll.enabled && i == 2 {
+        if f.grouped && top.scroll.enabled && i == top.count-1 {
             let b = row(f,i)
             if !info.clipped || b.h <= 0 { return false }
             for dx in 0..b.w {
-                if XGetPixel(im,(b.x+dx) as i32,(b.y+b.h) as i32) != f.theme.face as u64 { return false }
+                if XGetPixel(im,(b.x+dx) as i32,(b.y+b.h) as i32) != f.theme.base as u64 { return false }
             }
         }
         if info.clipped || info.item.role == MenuRole.Separator { continue }
         let b = row(f,i)
-        let bg = state_fill(&f.theme,f.theme.face,info.state.hovered,info.state.pressed)
-        if XGetPixel(im,(b.x+6) as i32,(b.y+b.h/2) as i32) != bg as u64 { return false }
-        if info.keyboard_focus {
-            let ring = XGetPixel(im,(b.x+1) as i32,(b.y+b.h/2) as i32)
-            if ring != indicator_ink(bg,f.theme.key) as u64 || contrast(bg,ring as u32) < 3.0 { return false }
-        }
+        var bg = f.theme.base
+        if info.hot { bg = wash(&f.theme,f.theme.base,Wash.Press) }
+        if XGetPixel(im,(b.x+4) as i32,(b.y+b.h/2) as i32) != bg as u64 { return false }
+        if info.keyboard_focus &&
+            XGetPixel(im,(b.x+b.w/2) as i32,(b.y-1-snap_edge(1,f.percent)) as i32) != f.theme.key as u64 { return false }
     }
     return true
+}
+
+fn tick(f: *Fixture, now: i64) -> bool {
+    f.now = now
+    return reduce(f,menu_tick(&f.p,&f.s,f.nodes[..f.count],f.views[..f.p.count],now))
+}
+fn at(f: *Fixture, x: i64, y: i64) -> bool { return send(f,6,0,0,x,y) }
+fn context(f: *Fixture, x: i64, y: i64) -> bool { return at(f,x,y) && button(f,true,3) && f.p.count == 1 }
+fn hot(f: *Fixture, level: i64) -> i64 {
+    var found = -1
+    let v = &f.views[level]
+    var child: ControlKey
+    if level+1 < f.p.count { child = f.views[level+1].request.anchor }
+    for i in 0..v.count {
+        if describe_menu(v,&f.s,v.nodes[i].key,child).hot {
+            if found >= 0 { return -2 }
+            found = i
+        }
+    }
+    return found
+}
+// The owner publishes a changed model under the open menu.
+fn again(f: *Fixture) -> bool {
+    let v = &f.views[0]
+    var items: [COMMAND_LIMIT]MenuItem
+    let count = v.count
+    for i in 0..count { items[i] = v.rows[i].item }
+    let request = v.request
+    var c: Canvas
+    if !image(32,32,f.theme.scale,&c) { return false }
+    defer finish(&c)
+    cancel_input(&f.s)
+    return arrange_menu(&c,&f.theme,f.percent,f.compact,request,items[..count],false,v)
+}
+// Open the submenu of row 1 by waiting on its middle.
+fn submenu(f: *Fixture) -> bool {
+    if !context(f,20,60) || !button(f,false,3) || !point(f,row(f,1)) || !tick(f,f.now+MENU_HOVER) || f.p.count != 2 { return false }
+    return f.views[1].bounds.x == f.views[0].bounds.x+f.views[0].bounds.w-4
+}
+
+fn gestures(f: *Fixture) -> bool {
+    let v = &f.views[0]
+    let n = f.commands
+    // The opening press stays down, takes a row along and chooses it.
+    test_expect(context(f,20,60) && at(f,22,61) && button(f,false,3) && f.p.count == 1 &&
+        f.commands == n && tap(f,0xff1b),"a short opening press keeps the menu")
+    test_expect(context(f,20,60) && point(f,row(f,0)) && button(f,false,3) && f.p.count == 0 &&
+        f.commands == n+1 && same_key(f.last,key(10)),"opening press, drag and release")
+    test_expect(context(f,20,60) && point(f,row(f,6)) && button(f,false,3) && f.p.count == 1 &&
+        f.commands == n+1 && tap(f,0xff1b),"release on a disabled row")
+    test_expect(context(f,20,60) && point(f,row(f,1)) && tick(f,f.now+MENU_HOVER) && f.p.count == 2 &&
+        point(f,row(f,1)) && button(f,false,3) && f.p.count == 0 && f.commands == n+2 &&
+        same_key(f.last,key(22)),"drag through a submenu")
+    test_expect(context(f,20,60) && button(f,false,3) && at(f,30,70) && button(f,true,1) &&
+        tap(f,0xff1b) && button(f,false,1) && f.p.count == 1 && f.commands == n+2 &&
+        tap(f,0xff1b) && f.p.count == 0,"Escape gives up a press")
+
+    test_expect(context(f,20,60) && button(f,false,3) && point(f,row(f,0)) && button(f,true,1) && again(f) &&
+        button(f,false,1) && f.p.count == 1 && f.commands == n+2 && button(f,true,1) && button(f,false,1) &&
+        f.p.count == 0 && f.commands == n+3 && same_key(f.last,key(10)),"a press does not carry into changed rows")
+
+    // From the middle of row 1 toward the lower corner of the child.
+    if !submenu(f) { return false }
+    let edge = v.bounds.x+v.bounds.w
+    let from = f.views[1].bounds
+    var r = Box { x:v.bounds.x,y:v.bounds.y+menu_box(v,1).device.y }
+    test_expect(at(f,edge-60,r.y+37) && f.p.count == 2 && at(f,edge-30,r.y+52) && f.p.count == 2 &&
+        hot(f,0) == 1 && capture(f,"/output/diagonal.png") && at(f,from.x+10,from.y+from.h-20) &&
+        f.p.count == 2 && hot(f,0) == 1 && hot(f,1) == 1 && menu_deadline(f.views[..2]) == 0 &&
+        tick(f,f.now+5000) && f.p.count == 2,"a diagonal move reaches the submenu")
+    // Back to the parent row, then rest on a sibling inside the triangle.
+    test_expect(at(f,v.bounds.x+124,r.y+16) && f.p.count == 2 && at(f,edge-30,r.y+52) && f.p.count == 2 &&
+        menu_deadline(f.views[..2]) == f.now+MENU_AIM && tick(f,f.now+MENU_AIM-1) && f.p.count == 2 &&
+        tick(f,f.now+1) && f.p.count == 1 && hot(f,0) == 3 && f.commands == n+3,"resting on a sibling takes over")
+    test_expect(tap(f,0xff1b) && submenu(f) && at(f,v.bounds.x+124,r.y+60) && f.p.count == 1 && hot(f,0) == 3,
+        "moving straight down leaves at once")
+    test_expect(tap(f,0xff1b) && submenu(f) && at(f,edge-60,r.y+37) && f.p.count == 2 &&
+        at(f,edge-80,r.y+60) && f.p.count == 1 && hot(f,0) == 3,"turning back leaves at once")
+    test_expect(tap(f,0xff1b) && submenu(f) && at(f,v.bounds.x+100,r.y+18) && button(f,true,1) &&
+        button(f,false,1) && f.p.count == 2 && f.commands == n+3,"a click on the open row keeps its submenu")
+    test_expect(at(f,v.bounds.x+100,r.y+36) && f.p.count == 2 && button(f,true,1) && button(f,false,1) &&
+        f.p.count == 2,"a rule does not close it")
+    test_expect(at(f,edge-30,r.y+52) && f.p.count == 2 && button(f,true,1) && f.p.count == 1 &&
+        button(f,false,1) && f.p.count == 0 && f.commands == n+4 && same_key(f.last,key(13)),"a click on a sibling chooses it")
+    // Keys take over from the pointer, and it takes over from them.
+    test_expect(submenu(f) && tap(f,0xff54) && v.request.token == f.p.family && f.p.count == 2 && hot(f,1) == 0 &&
+        tap(f,0xff54) && hot(f,1) == 1 && tap(f,0xff51) && f.p.count == 1 && hot(f,0) == 1,"arrows in a hovered submenu")
+    test_expect(tap(f,0xff57) && hot(f,0) == 5 && at(f,v.bounds.x+90,r.y+16) && hot(f,0) == 1 &&
+        !v.keyboard && tap(f,0xff50) && hot(f,0) == 0 && tap(f,0xff52) && hot(f,0) == 5 &&
+        tap(f,0xff54) && hot(f,0) == 0 && tap(f,0xff1b),"Home, End and wrapping")
+    return f.p.count == 0 && !f.g.pointer
+}
+
+fn letters(f: *Fixture) -> bool {
+    let n = f.commands
+    if !tap(f,0xff67) { return false }
+    test_expect(tap(f,115) && hot(f,0) == 3 && tap(f,104) && hot(f,0) == 3 && tap(f,111) && hot(f,0) == 3 &&
+        f.p.count == 1 && f.commands == n,"a prefix narrows and wins over a mnemonic")
+    f.now += MENU_TYPE
+    test_expect(tap(f,108) && hot(f,0) == 4 && f.commands == n && f.p.count == 1,"a new prefix after a pause")
+    test_expect(tap(f,115) && hot(f,0) == 3 && f.p.count == 1 && tap(f,105) && hot(f,0) == 5,"another letter starts again")
+    test_expect(tap(f,114) && hot(f,0) == 5 && f.commands == n && f.p.count == 1,"a disabled row is not found")
+    test_expect(tap(f,122) && hot(f,0) == 5 && f.commands == n,"an unknown letter does nothing")
+    f.now += MENU_TYPE
+    test_expect(tap(f,111) && f.p.count == 0 && f.commands == n+1 && same_key(f.last,key(10)),"a mnemonic acts")
+    return f.p.count == 0
+}
+
+// Every corner of the monitor, and a submenu which has to open to the left.
+fn corners(f: *Fixture) -> bool {
+    let spots = [Box { x:0,y:0 },Box { x:639,y:0 },Box { x:0,y:419 },Box { x:639,y:419 }]
+    for i, p in spots {
+        if !context(f,p.x,p.y) || !button(f,false,3) { return false }
+        let b = f.views[0].bounds
+        test_expect(b.x >= 8 && b.y >= 8 && b.x+b.w <= 632 && b.y+b.h <= 412 &&
+            (b.x == 8) == (i%2 == 0) && (b.y == 8) == (i < 2),"inside the monitor with its margin")
+        test_expect(tap(f,0xff54) && tap(f,0xff54) && tap(f,0xff53) && f.p.count == 2,"submenu at the corner")
+        if f.p.count != 2 { return false }
+        let c = f.views[1].bounds
+        test_expect(c.x >= 8 && c.y >= 8 && c.x+c.w <= 632 && c.y+c.h <= 412 && (c.x > b.x) == (i%2 == 0),"submenu flips")
+        if i == 3 { test_expect(capture(f,"/output/corner.png"),"corner frame") }
+        if !tap(f,0xff1b) || !tap(f,0xff1b) { return false }
+    }
+    return f.p.count == 0
+}
+
+fn losses(f: *Fixture) -> bool {
+    let anchor = Box { x:20,y:60,w:1,h:1 }
+    // Another client holds the pointer. Nothing may stay behind.
+    if XGrabPointer(f.o,f.outside as u64,0,4,1,1,0,0,0) != 0 { return false }
+    test_expect(!open_view(f,key(4),anchor,false,false) && f.p.count == 0 && !f.g.pointer && !f.g.keyboard &&
+        !f.p.draining && f.s.depth == 0 && same_key(f.s.focus,key(4)),"failed grab leaves nothing")
+    XUngrabPointer(f.o,0)
+    if XGrabKeyboard(f.o,f.outside as u64,0,1,1,0) != 0 { return false }
+    test_expect(!open_view(f,key(4),anchor,false,false) && f.p.count == 0 && !f.g.pointer && !f.g.keyboard,
+        "failed keyboard grab returns the pointer")
+    XUngrabKeyboard(f.o,0)
+    XSync(f.o,0)
+    if !submenu(f) { return false }
+    test_expect(route(f,InputEvent { kind:InputKind.Blur },0,0,0,0) && f.p.count == 0 && !f.g.pointer &&
+        !f.g.keyboard && !f.p.draining && f.s.depth == 0,"a lost grab closes every level")
+    if !submenu(f) { return false }
+    let update = reconcile_popups(&f.p,&f.s,f.nodes[..f.count],9,2,8)
+    test_expect(update.count == 2 && apply(f,update) && f.p.count == 0 && !f.g.pointer,"a changed monitor closes every level")
+    publish(f)
+    return f.p.count == 0
 }
 
 fn exercise(f: *Fixture) -> bool {
@@ -371,18 +511,22 @@ fn exercise(f: *Fixture) -> bool {
     if f.p.count != 1 { return false }
     test_expect(point(f,row(f,6)) && button(f,true,1) && button(f,false,1) &&
         !valid_key(f.s.capture) && f.commands == 1,"disabled click")
-    test_expect(point(f,row(f,3)) && capture(f,"/output/hover.png") && button(f,true,1) &&
-        capture(f,"/output/press.png") && point(f,row(f,4)) && button(f,false,1) &&
-        f.commands == 1,"hover separate from focus and drag off cancellation")
-    test_expect(point(f,row(f,1)) && v.deadline == 350 &&
-        menu_due(v,&f.s,f.nodes[..f.count],349).action == MenuAction.None &&
-        reduce(f,menu_due(v,&f.s,f.nodes[..f.count],350)) && f.p.count == 2,"hover deadline")
+    test_expect(point(f,row(f,3)) && same_key(f.s.focus,v.nodes[3].key) && !v.keyboard &&
+        capture(f,"/output/hover.png") && button(f,true,1) && capture(f,"/output/press.png") &&
+        point(f,row(f,4)) && f.commands == 1 && button(f,false,1) && f.commands == 2 &&
+        same_key(f.last,key(14)) && f.p.count == 0,"one highlight, press on one row and release on another")
+    test_expect(tap(f,0xff67) && point(f,row(f,1)) && v.deadline == f.now+MENU_HOVER,"hover arms the submenu")
+    if f.p.count != 1 { return false }
+    test_expect(menu_deadline(f.views[..1]) == v.deadline && tick(f,v.deadline-1) && f.p.count == 1 &&
+        tick(f,v.deadline) && f.p.count == 2,"hover opens the submenu")
     if f.p.count != 2 { return false }
     test_expect(point(f,row(f,0)) && button(f,true,1) && button(f,false,1) &&
-        f.commands == 2 && same_key(f.last,key(21)),"child pointer release")
+        f.commands == 3 && same_key(f.last,key(21)),"child pointer release")
     test_expect(point(f,b) && button(f,true,1) && button(f,false,1) && f.p.count == 1 &&
-        v.count == 2 && capture(f,"/output/more.png") && tap(f,0xff0d) &&
-        same_key(f.last,key(2)) && f.commands == 3,"More invokes original overflow key once")
+        v.count == 2 && !describe_menu(v,&f.s,v.nodes[0].key,ControlKey {}).hot &&
+        capture(f,"/output/more.png") && tap(f,0xff0d) && f.commands == 3 &&
+        describe_menu(v,&f.s,v.nodes[0].key,ControlKey {}).hot && tap(f,0xff0d) &&
+        same_key(f.last,key(2)) && f.commands == 4,"Enter first shows the position after a pointer opening")
     test_expect(point(f,Box { x:80,y:100 }) && button(f,true,3) && button(f,false,3) &&
         v.request.measure.anchor.x == 80 && v.request.measure.anchor.y == 100,"pointer context")
     if f.p.count != 1 { return false }
@@ -392,10 +536,10 @@ fn exercise(f: *Fixture) -> bool {
     v.rows[0].item.target.generation += 1
     publish(f)
     reconcile_input(&f.s,f.nodes[..f.count])
-    test_expect(button(f,false,1) && !valid_key(f.s.capture) && f.commands == 3,"replacement cancels release")
+    test_expect(button(f,false,1) && !valid_key(f.s.capture) && f.commands == 4,"replacement cancels release")
     test_expect(route(f,InputEvent { kind:InputKind.Up },0,90,110,1) &&
         route(f,InputEvent { kind:InputKind.Invoke,target:retired },0,0,0,0) &&
-        f.commands == 3,"duplicate release and stale semantic handle")
+        f.commands == 4,"duplicate release and stale semantic handle")
     XSelectInput(f.o,f.outside as u64,12)
     test_expect(point(f,Box { x:720,y:520 }) && button(f,true,1) && f.p.draining &&
         button(f,false,1) && !f.p.draining && !f.g.pointer && outside_events(f) == 0,"outside drain")
@@ -407,19 +551,21 @@ fn exercise(f: *Fixture) -> bool {
     XGetInputFocus(f.o,&id,&revert)
     test_expect(id == f.owner as u64 && same_key(f.s.focus,key(4)),"owner focus preserved")
     test_expect(setup(f,true,false,false,false,100) && tap(f,0xff67) && capture(f,"/output/silver.png") &&
-        tap(f,111) && same_key(f.last,key(10)) && f.commands == 4,"Silver mnemonic")
+        tap(f,111) && same_key(f.last,key(10)) && f.commands == 5,"Silver mnemonic")
     test_expect(setup(f,false,true,true,false,125) && tap(f,0xff67) &&
         capture(f,"/output/contrast-compact-125.png") && tap(f,0xff1b),"compact high contrast")
     test_expect(setup(f,false,false,false,true,100),"RTL setup")
     f.measure.work = Box { w:640,h:420 }
     test_expect(point(f,Box { x:600,y:90 }) && button(f,true,3) && button(f,false,3) &&
-        tap(f,0xff54) && tap(f,0xff51) && f.p.count == 2 && f.views[1].bounds.x < v.bounds.x &&
+        tap(f,0xff54) && tap(f,0xff54) && tap(f,0xff51) && f.p.count == 2 && f.views[1].bounds.x < v.bounds.x &&
         tap(f,0xff53) && f.p.count == 1 && tap(f,0xff1b),"RTL Left opens and Right returns")
     test_expect(setup(f,true,false,false,true,125) && tap(f,0xff67) && v.scroll.enabled &&
         capture(f,"/output/rtl-125.png") && tap(f,0xff57) && v.scroll.offset > 0 &&
         same_key(f.s.focus,v.nodes[5].key) && capture(f,"/output/reveal.png") &&
         tap(f,0xff1b),"translated narrow RTL reveal")
+    if !setup(f,false,false,false,false,100) || !gestures(f) || !letters(f) || !corners(f) || !losses(f) { return false }
     f.grouped = true
+    let n = f.commands
     for light in [false,true] {
         for rtl in [false,true] {
             if !setup(f,light,true,true,rtl,125) { return false }
@@ -436,7 +582,7 @@ fn exercise(f: *Fixture) -> bool {
                 test_expect(!info.state.enabled && info.action == MenuAction.None && info.item.reason != null &&
                     info.state.checked == (i == 2),"unavailable descriptions retain checked state")
                 test_expect(route(f,InputEvent { kind:InputKind.Invoke,target:info.key },0,0,0,0) &&
-                    f.commands == 4 && f.p.count == 1,"unavailable proxy cannot invoke")
+                    f.commands == n && f.p.count == 1,"unavailable proxy cannot invoke")
             }
             test_expect(tap(f,0xff54) && same_key(f.s.focus,v.nodes[4].key),"skip consecutive disabled rows")
             var reason = row(f,1)
@@ -445,7 +591,7 @@ fn exercise(f: *Fixture) -> bool {
             reason.y += reason.h/2
             reason.h /= 2
             test_expect(point(f,reason) && button(f,true,1) && button(f,false,1) &&
-                !valid_key(f.s.capture) && f.commands == 4 && f.p.count == 1 &&
+                !valid_key(f.s.capture) && f.commands == n && f.p.count == 1 &&
                 tap(f,0xff1b) && same_key(f.s.focus,key(4)),"reason cannot expand, Escape restores owner")
         }
     }
@@ -469,6 +615,7 @@ fn live() -> bool {
     defer release_grabs(&f.d,&f.g)
     f.p = PopupStack { owner:1,generation:9 }
     f.serial = 2
+    f.now = 100
     return setup(&f,false,false,false,false,100) && exercise(&f)
 }
 

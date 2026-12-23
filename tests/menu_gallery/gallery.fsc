@@ -1,0 +1,175 @@
+import menu_gallery.page
+import std.testing
+import std.io
+import std.math
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.cue
+import lopix.ui.layout
+import lopix.ui.menu
+import lopix.ui.paint
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+
+fn pixel(c: *const Canvas, x: i64, y: i64) -> u32 {
+    let stride = cairo_image_surface_get_stride(c.surface) as i64/4
+    return cairo_image_surface_get_data(c.surface)[stride*y+x] & 0xffffff
+}
+
+fn draw_page(c: *const Canvas, t: *const Theme, p: i64, composited: bool) -> bool {
+    clear(c,t.deep)
+    let app = app_icon(16*p/100)
+    if app == null { return false }
+    defer cairo_surface_destroy(app)
+    let places = slots()
+    for k in 0..SCENES {
+        var pair: Pair
+        if !build(c,t,p,scene_at(k),app,&pair) { return false }
+        label(c,Box { x:places[k].x,y:places[k].y-34,w:280,h:20 },places[k].name,t.font,13,400,t.sub)
+        cue_key(0xff09)
+        for i in 0..pair.count {
+            if !paint_shown(c,t,&pair.menus[i],on_page(&pair,places[k],i,p),p,composited) { return false }
+        }
+    }
+    return flush(c)
+}
+
+// Sizes read from the pictures at 100 percent.
+fn picture_height(scene: i64) -> i64 {
+    let heights = [258,317,183,258,226]
+    return heights[scene]
+}
+fn picture_rows(scene: i64, i: i64) -> i64 {
+    // Tops of the rows below the panel edge, headings and rules included.
+    let desktop = [6,38,70,102,134,145,177,209,220]
+    let taskbar = [6,33,65,97,108,140,172,183,215,247,279]
+    let panel = [6,38,70,102,134,145]
+    let start = [6,38,70,81,113,145,177,188]
+    if scene == Scene.Taskbar { return taskbar[i] }
+    if scene == Scene.Panel { return panel[i] }
+    if scene == Scene.Start { return start[i] }
+    return desktop[i]
+}
+
+fn count_ink(c: *const Canvas, b: Box, ink: u32) -> i64 {
+    var n: i64
+    for y in 0..b.h { for x in 0..b.w { if pixel(c,b.x+x,b.y+y) == ink { n += 1 } } }
+    return n
+}
+
+fn inspect(c: *const Canvas, t: *const Theme, p: i64, composited: bool) {
+    let places = slots()
+    let app = app_icon(16)
+    defer cairo_surface_destroy(app)
+    for k in 0..SCENES {
+        let scene = scene_at(k)
+        var pair: Pair
+        test_expect(build(c,t,p,scene,app,&pair),"arrange again")
+        for i in 0..pair.count {
+            let m = &pair.menus[i]
+            let b = on_page(&pair,places[k],i,p)
+            if scene <= Scene.Start {
+                var h = picture_height(scene)
+                if i == 1 { h = 204 }
+                test_expect(b.w == snap_edge(248,p) && b.h == snap_edge(h,p),"picture size")
+                let v = m.view.bounds
+                var x = [820,165,1100,760,130][scene]
+                var y = [360,709,843,262,660][scene]
+                if i == 1 { x = 1004; y = 326 }
+                let dx = v.x-snap_edge(x,p); let dy = v.y-snap_edge(y,p)
+                test_expect(dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1,"picture position")
+            }
+            let unit = max_i64(1,snap_edge(m.view.parts.border,p))
+            let frame = wash(t,t.base,Wash.Frame)
+            for d in 0..unit {
+                test_expect(pixel(c,b.x+b.w/2,b.y+d) == frame && pixel(c,b.x+b.w/3,b.y+b.h-1-d) == frame &&
+                    pixel(c,b.x+d,b.y+b.h/2) == frame,"popup frame")
+            }
+            test_expect(pixel(c,b.x+b.w/3,b.y+b.h-1-unit) == t.base,"popup padding")
+            if i == 0 {
+                let corner = pixel(c,b.x,b.y+b.h-1)
+                let below = pixel(c,b.x+b.w/3,b.y+b.h+2)
+                test_expect((corner == frame) == !composited,"round corners only with a compositor")
+                test_expect((below != t.deep) == (composited && t.shadow_alpha > 0),"shadow only with a compositor")
+            }
+            // The child's shadow falls on its parent's trailing side.
+            let clear_side = !composited || t.shadow_alpha == 0 || i+1 == pair.count
+            for j in 0..m.view.count {
+                let info = describe_menu(&m.view,&m.state,m.view.nodes[j].key,m.child)
+                if info.bounds.h == 0 || info.clipped { continue }
+                var r = info.bounds
+                r.x += b.x; r.y += b.y
+                if i == 0 && scene <= Scene.Start {
+                    let y = r.y-b.y-snap_edge(picture_rows(scene,j),p)
+                    test_expect(y >= -1 && y <= 1,"picture row")
+                }
+                let role = info.item.role
+                if role == MenuRole.Separator {
+                    let line = wash(t,t.base,Wash.Line)
+                    let y = r.y+r.h/2
+                    var lines: i64
+                    for d in 0..r.h { if pixel(c,r.x+r.w/3,r.y+d) == line { lines += 1 } }
+                    test_expect(lines == max_i64(1,snap_edge(1,p)) || lines == (p+99)/100,"one sharp rule")
+                    test_expect(pixel(c,r.x+snap_edge(9,p)-2,y) == t.base &&
+                        (!clear_side || pixel(c,r.x+r.w-snap_edge(9,p)+2,y) == t.base),"rule is inset")
+                    continue
+                }
+                var bg = t.base
+                if info.hot { bg = wash(t,t.base,Wash.Press) }
+                if info.hot && info.item.danger { bg = t.danger }
+                // Beside the icon column, clear of any text and of the outline.
+                let side = snap_edge(4,p)
+                test_expect(pixel(c,r.x+side,r.y+r.h/2) == bg &&
+                    (!clear_side || pixel(c,r.x+r.w-1-side,r.y+r.h/2) == bg),"row fill")
+                test_expect(info.hot == (info.item.danger && scene == Scene.Danger && j == 1) || !info.item.danger,"danger is quiet at rest")
+                var ink = t.ink
+                if role == MenuRole.Heading { ink = t.sub }
+                if info.hot && info.item.danger { ink = t.on_danger }
+                if info.state.enabled || role == MenuRole.Heading {
+                    test_expect(contrast(bg,ink) >= 4.5 && contrast(bg,readable_ink(bg,t.sub)) >= 4.5,"text contrast")
+                    test_expect(r.w*r.h-count_ink(c,r,bg) > 40 && count_ink(c,r,ink) > 0,"label drawn")
+                } else {
+                    test_expect((count_ink(c,r,t.ink) > 10) == (t.ring >= 3),"dimmed, or marked in high contrast")
+                }
+                if info.keyboard_focus {
+                    let gap = max_i64(1,snap_edge(1,p))
+                    test_expect(scene == Scene.States && pixel(c,r.x+r.w/2,r.y-1-gap) == t.key &&
+                        pixel(c,r.x+r.w/2,r.y+r.h+gap) == t.key,"focus outline")
+                }
+            }
+            test_expect(m.view.scroll.enabled == (scene == Scene.Tall),"only the tall menu scrolls")
+            if m.view.scroll.enabled {
+                let thumb = m.view.scroll.thumb
+                test_expect(pixel(c,b.x+thumb.x+thumb.w/2,b.y+thumb.y+thumb.h/2) == wash(t,t.base,Wash.Frame) &&
+                    pixel(c,b.x+thumb.x+thumb.w/2,b.y+b.h-snap_edge(20,p)) == t.base,"thumb without a track")
+            }
+        }
+    }
+}
+
+fn main() -> i64 {
+    let files = ["graphite-100.png","silver-100.png","contrast-graphite-100.png","contrast-silver-100.png",
+        "graphite-125.png","silver-125.png","contrast-graphite-125.png","contrast-silver-125.png",
+        "graphite-200.png","silver-200.png","contrast-graphite-200.png","contrast-silver-200.png",
+        "graphite-plain-100.png","silver-plain-100.png","contrast-graphite-plain-100.png","contrast-silver-plain-100.png"]
+    let scales = [100,125,200,100]
+    for k in 0..4 {
+        let p = scales[k]
+        for mode in 0..4 {
+            var t: Theme
+            if !resolve(Appearance { scale:p,light:mode%2 == 1,high_contrast:mode >= 2 },&t) { return 1 }
+            var c: Canvas
+            if !image((PAGE_WIDTH*p/100) as i32,(PAGE_HEIGHT*p/100) as i32,t.scale,&c) { return 2 }
+            defer finish(&c)
+            if !draw_page(&c,&t,p,k < 3) { return 3 }
+            io_println(files[k*4+mode])
+            inspect(&c,&t,p,k < 3)
+            if cairo_surface_write_to_png(c.surface,files[k*4+mode]) != 0 { return 4 }
+        }
+    }
+    return test_finish()
+}

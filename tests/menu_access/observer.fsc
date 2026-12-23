@@ -1,0 +1,168 @@
+// Independent libatspi client: what a screen reader learns about a menu.
+import keyed_access.reader
+import std.env
+import std.io
+import std.mem
+
+extern "libatspi.so.0" fn atspi_action_get_key_binding(a: *void, i: i32, e: *void) -> *u8
+extern "libatspi.so.0" fn atspi_accessible_get_attributes(o: *void, e: *void) -> *void
+extern "libatspi.so.0" fn atspi_accessible_get_description(o: *void, e: *void) -> *u8
+extern "libglib-2.0.so.0" fn g_hash_table_lookup(t: *void, k: *const u8) -> *const u8
+extern "libglib-2.0.so.0" fn g_hash_table_unref(t: *void)
+extern "libc.so.6" fn dup2(old: i32, new_fd: i32) -> i32
+
+const CHECKED = 4
+const ENABLED = 8
+const EXPANDABLE = 9
+const EXPANDED = 10
+const FOCUSED = 12
+const SHOWING = 25
+const CHECKABLE = 41
+const HAS_POPUP = 42
+const CHECK = "object:state-changed:checked"
+
+struct Row {
+    name: *const u8, role: i32, checked: bool, disabled: bool, submenu: bool,
+    shortcut: *const u8, reason: *const u8,
+}
+struct Heard { check: *void, name: *void, on: bool, off: bool, focused: bool }
+fn observe(event: *Event, data: *void) {
+    defer g_boxed_free(atspi_event_get_type(),event)
+    let s = data as *Heard
+    if event.source == s.check && str_equal(event.kind,CHECK) {
+        if event.detail == 1 { s.on = true } else { s.off = true }
+    }
+    if event.source == s.name && str_equal(event.kind,FOCUS) && event.detail == 1 { s.focused = true }
+}
+fn same(text: *u8, want: *const u8) -> bool {
+    if text == null { return want == null || want[0] == 0 }
+    defer g_free(text)
+    if want == null { return text[0] == 0 }
+    return str_equal(text,want)
+}
+fn cue(o: *void, want: *const u8) -> bool {
+    let attrs = atspi_accessible_get_attributes(o,null)
+    if attrs == null { return false }
+    defer g_hash_table_unref(attrs)
+    let text = g_hash_table_lookup(attrs,"keyshortcuts")
+    if want == null { return text == null }
+    return text != null && str_equal(text,want)
+}
+fn binding(o: *void, want: *const u8) -> bool {
+    let a = atspi_accessible_get_action_iface(o)
+    if a == null { return false }
+    defer g_object_unref(a)
+    let text = atspi_action_get_key_binding(a,0,null)
+    if text == null { return false }
+    defer g_free(text)
+    if want == null { return text[0] == 0 }
+    return str_equal(text,want)
+}
+fn invoke(o: *void) -> bool {
+    let a = atspi_accessible_get_action_iface(o)
+    if a == null { return false }
+    defer g_object_unref(a)
+    return atspi_action_do_action(a,0,null) != 0
+}
+// libatspi keeps states until their event arrives.
+fn becomes(o: *void, flag: i32, on: bool) -> bool {
+    for i in 0..300 {
+        tick()
+        if state(o,flag) == on { return true }
+    }
+    return false
+}
+fn row_ok(menu: *void, i: i32, r: Row) -> i64 {
+    let o = atspi_accessible_get_child_at_index(menu,i,null)
+    if o == null { return 1 }
+    defer g_object_unref(o)
+    let checkable = r.role == 8 || r.role == 45
+    if !named(o,r.name) || !under(o,menu,i) { return 2 }
+    if atspi_accessible_get_role(o,null) != r.role { return 3 }
+    if state(o,CHECKED) != r.checked || state(o,CHECKABLE) != checkable { return 4 }
+    if state(o,ENABLED) == r.disabled || !state(o,SHOWING) { return 5 }
+    if state(o,HAS_POPUP) != r.submenu || state(o,EXPANDABLE) != r.submenu || state(o,EXPANDED) { return 6 }
+    if !same(atspi_accessible_get_description(o,null),r.reason) { return 7 }
+    if !cue(o,r.shortcut) { return 8 }
+    if r.role == 83 {
+        let a = atspi_accessible_get_action_iface(o)
+        if a != null { g_object_unref(a); return 9 }
+        return 0
+    }
+    if !binding(o,r.shortcut) { return 10 }
+    return 0
+}
+fn rows_ok(menu: *void, rows: []const Row) -> bool {
+    for i, r in rows {
+        let why = row_ok(menu,i as i32,r)
+        if why != 0 { io_print(r.name); io_print(" failed check "); io_print_i64(why); io_println(""); return false }
+    }
+    return true
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("AT_SPI_BUS_ADDRESS") || atspi_init() != 0 { return 1 }
+    defer atspi_exit()
+    let desktop = atspi_get_desktop(0)
+    if desktop == null { return 2 }
+    defer g_object_unref(desktop)
+    var s: Heard
+    let listener = atspi_event_listener_new(observe,&s,null)
+    if listener == null { return 3 }
+    defer g_object_unref(listener)
+    if atspi_event_listener_register(listener,CHECK,null) == 0 || atspi_event_listener_register(listener,FOCUS,null) == 0 { return 4 }
+    io_print("R")
+    if dup2(2,1) < 0 || !count(desktop,1) { return 5 }
+    let app = atspi_accessible_get_child_at_index(desktop,0,null)
+    if app == null { return 6 }
+    defer g_object_unref(app)
+    let frame = atspi_accessible_get_child_at_index(app,0,null)
+    if frame == null { return 7 }
+    defer g_object_unref(frame)
+    if !count(frame,1) { return 8 }
+    let menu = atspi_accessible_get_child_at_index(frame,0,null)
+    if menu == null { return 9 }
+    defer g_object_unref(menu)
+    // The two rules are left out.
+    if !named(menu,"Menu") || atspi_accessible_get_role(menu,null) != 33 || !count(menu,9) { return 10 }
+    if !rows_ok(menu,[Row { name:"View",role:83 },
+        Row { name:"Show hidden files",role:8,checked:true,shortcut:"Ctrl+H" },
+        Row { name:"Show sizes",role:8 },
+        Row { name:"Follow links",role:8,checked:true,disabled:true,reason:"Not here" },
+        Row { name:"Sort by",role:83 },
+        Row { name:"Name",role:45,checked:true },
+        Row { name:"Type",role:45 },
+        Row { name:"More",role:35,submenu:true },
+        Row { name:"Close window",role:35,shortcut:"Alt+F4" }][..]) { return 11 }
+    let first = atspi_accessible_get_child_at_index(menu,1,null)
+    let off = atspi_accessible_get_child_at_index(menu,3,null)
+    let name = atspi_accessible_get_child_at_index(menu,5,null)
+    let more = atspi_accessible_get_child_at_index(menu,7,null)
+    if first == null || off == null || name == null || more == null { return 12 }
+    defer g_object_unref(first)
+    defer g_object_unref(off)
+    defer g_object_unref(name)
+    defer g_object_unref(more)
+    // The keyboard opened it, so the first command has the focus.
+    if !state(first,FOCUSED) { return 13 }
+    s.check = first; s.name = name
+    if !invoke(first) || !becomes(first,CHECKED,false) || !invoke(first) || !becomes(first,CHECKED,true) { return 14 }
+    if invoke(off) || !state(off,CHECKED) { return 15 }
+    let part = atspi_accessible_get_component_iface(name)
+    if part == null { return 16 }
+    defer g_object_unref(part)
+    if atspi_component_grab_focus(part,null) == 0 || !becomes(name,FOCUSED,true) || !becomes(first,FOCUSED,false) { return 17 }
+    for i in 0..200 { tick(); if s.on && s.off && s.focused { break } }
+    if !s.on || !s.off || !s.focused { return 18 }
+    if !invoke(more) || !becomes(more,EXPANDED,true) || !count(more,1) { return 19 }
+    let child = atspi_accessible_get_child_at_index(more,0,null)
+    if child == null { return 20 }
+    defer g_object_unref(child)
+    if !named(child,"More") || atspi_accessible_get_role(child,null) != 33 || !count(child,2) ||
+        !rows_ok(child,[Row { name:"Projects",role:35 },Row { name:"Downloads",role:35,shortcut:"Ctrl+J" }][..]) { return 21 }
+    let last = atspi_accessible_get_child_at_index(child,1,null)
+    if last == null { return 22 }
+    defer g_object_unref(last)
+    if !invoke(last) || !count(frame,0) || invoke(last) { return 23 }
+    io_eprintln("Menu roles, checks, shortcuts, reasons, focus, submenu and dismissal passed")
+    return 0
+}

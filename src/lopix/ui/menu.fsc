@@ -2,34 +2,64 @@
 import std.math
 import lopix.draw.canvas
 import lopix.draw.icons as icons
+import lopix.draw.paths as paths
 import lopix.draw.text
 import lopix.theme.index
 import lopix.theme.metrics
 import lopix.theme.roles
 import lopix.ui.commands
 import lopix.ui.control
+import lopix.ui.cue
 import lopix.ui.layout
+import lopix.ui.paint
 import lopix.ui.popup
 import lopix.ui.scroll
 import lopix.ui.state
 
-enum MenuRole { Command, Check, Radio, Submenu, Separator }
+extern "libxkbcommon.so.0" fn xkb_keysym_to_utf32(sym: u32) -> u32
+extern "libglib-2.0.so.0" fn g_unichar_tolower(ch: u32) -> u32
+extern "libglib-2.0.so.0" fn g_utf8_get_char(s: *const u8) -> u32
+extern "libcairo.so.2" fn cairo_set_source_surface(cr: *void, s: *void, x: f64, y: f64)
+extern "libcairo.so.2" fn cairo_paint_with_alpha(cr: *void, alpha: f64)
+extern "libcairo.so.2" fn cairo_image_surface_get_width(s: *void) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_get_height(s: *void) -> i32
+
+// Heading is a small caption over the rows below it.
+enum MenuRole { Command, Check, Radio, Submenu, Separator, Heading }
 enum MenuAction { None, Invoke, Expand }
 struct MenuItem {
     target: ControlKey, role: i64, name: *const u8, reason: *const u8,
     mnemonic: *const u8, sym: u32, shortcut: *const u8, icon: i64, checked: bool,
+    // Red while the pointer or keyboard is on it. Closes or deletes something.
+    danger: bool,
+    // Borrowed ARGB32 image surface in place of icon, for application icons.
+    picture: *void,
 }
-struct MenuRow { item: MenuItem, top: i64, height: i64 }
+struct MenuRow { item: MenuItem, top: i64, height: i64, shortcut: i64 }
+const MENU_HOVER = 250
+// The child stays this long after the pointer stops moving toward it.
+const MENU_AIM = 300
+const MENU_TYPE = 1000
+const MENU_PREFIX = 32
 struct MenuView {
-    request: PopupRequest, bounds: Box, view: Viewport, metrics: NativeMetrics,
+    request: PopupRequest, bounds: Box, view: Viewport, metrics: NativeMetrics, parts: MenuMetrics,
     count: i64, rows: [COMMAND_LIMIT]MenuRow, nodes: [COMMAND_LIMIT+1]InputNode,
-    node_count: i64, ascent: i64, line: i64, mnemonic: i64, shortcut: i64, arrow: i64,
+    node_count: i64,
     scroll: ScrollView, drag: ScrollView, dx: i64, dy: i64,
     keyboard: bool, pending: ControlKey, deadline: i64,
+    // A row has been current, so arrows continue from it.
+    placed: bool,
+    // The pointer has been here since the rows were arranged.
+    pointed: bool,
+    // Last pointer position, and where it left the open child's row.
+    at_x: i64, at_y: i64, aiming: bool, exit_x: i64, exit_y: i64, reach: i64, hold: i64,
+    typed: [MENU_PREFIX]u32, typed_count: i64, typed_until: i64,
 }
 struct MenuInfo {
     key: ControlKey, item: MenuItem, bounds: Box, state: InputSemantics,
     action: i64, expanded: bool, clipped: bool, keyboard_focus: bool,
+    // The one highlighted row of its level.
+    hot: bool,
 }
 struct MenuResult { change: PopupChange, intent: InputIntent, action: i64, target: ControlKey, anchor: Box }
 
@@ -37,6 +67,7 @@ fn menu_context(event: InputEvent, mods: u32, button: u8, x: i64, y: i64, focuse
     if event.kind == InputKind.Down && button == 3 { return Box { x:x,y:y,w:1,h:1 } }
     if event.kind == InputKind.KeyDown && !event.repeat &&
         ((event.sym == 0xff67 && mods == 0) || (event.sym == 0xffc7 && mods == COMMAND_SHIFT)) {
+        cue_key(event.sym)
         return focused
     }
     return Box {}
@@ -57,12 +88,11 @@ fn menu_overflow(bar: *const CommandView, out: []MenuItem) -> i64 {
 
 fn menu_text(a: *const u8) -> bool { return a != null && a[0] != 0 }
 
-fn menu_width(c: *const Canvas, style: TextStyle, v: *MenuView, name: *const u8) -> i64 {
+fn menu_passive(role: i64) -> bool { return role == MenuRole.Separator || role == MenuRole.Heading }
+
+fn menu_width(c: *const Canvas, v: *const MenuView, style: TextStyle, name: *const u8) -> i64 {
     if !menu_text(name) { return 0 }
-    let r = measure_text(c,name,style,TextOptions { rtl:v.view.rtl })
-    v.ascent = max_i64(v.ascent,ascent_of(r))
-    v.line = max_i64(v.line,descent_of(r))
-    return r.logical.w
+    return measure_text(c,name,style,TextOptions { rtl:v.view.rtl }).logical.w
 }
 
 fn menu_scroll(v: *MenuView, offset: i64) {
@@ -80,34 +110,40 @@ fn menu_reveal(v: *MenuView, key: ControlKey) -> bool {
     return true
 }
 
+// The logical size which covers no more than these device pixels.
+fn menu_extent(n: i64, percent: i64) -> i64 {
+    let w = (n*100+49)/percent
+    if snap_edge(w,percent) > n { return w-1 }
+    return w
+}
+
 fn arrange_menu(c: *const Canvas, t: *const Theme, percent: i64, compact: bool,
                 request: PopupRequest, items: []const MenuItem, keyboard: bool, out: *MenuView) -> bool {
     *out = MenuView {}
     if items.len < 1 || items.len > COMMAND_LIMIT || request.token <= 0 ||
         request.policy != PopupPolicy.Cascade || !valid_key(request.anchor) ||
         percent < 75 || percent > 400 { return false }
-    var v = MenuView { request:request,count:items.len,node_count:items.len,keyboard:keyboard,
+    var v = MenuView { request:request,count:items.len,node_count:items.len,keyboard:keyboard,placed:keyboard,
         view:Viewport { percent:percent,rtl:request.measure.rtl } }
-    let style = text_style(t,TypeRole.Body)
-    var label_width: i64
-    var branch = false
+    let body = text_style(t,TypeRole.Body)
+    let small = text_style(t,TypeRole.Auxiliary)
+    let caption = text_style(t,TypeRole.Heading)
+    var line: i64
     var named = false
     v.request.initial = ControlKey {}
     for i, a in items {
-        if !valid_key(a.target) || a.role < 0 || a.role > MenuRole.Separator { return false }
+        if !valid_key(a.target) || a.role < 0 || a.role > MenuRole.Heading { return false }
         var key = a.target
         key.surface = request.token
         if input_index(v.nodes[..i],key) >= 0 { return false }
-        let separator = a.role == MenuRole.Separator
-        let disabled = separator || menu_text(a.reason)
-        if !separator {
-            if !menu_text(a.name) || (a.sym != 0) != menu_text(a.mnemonic) { return false }
+        let passive = menu_passive(a.role)
+        let disabled = passive || menu_text(a.reason)
+        if a.role != MenuRole.Separator && !menu_text(a.name) { return false }
+        if !passive {
+            if (a.sym != 0) != menu_text(a.mnemonic) { return false }
             named = true
-            label_width = max_i64(label_width,menu_width(c,style,&v,a.name))
-            label_width = max_i64(label_width,menu_width(c,style,&v,a.reason))
-            v.mnemonic = max_i64(v.mnemonic,menu_width(c,style,&v,a.mnemonic))
-            v.shortcut = max_i64(v.shortcut,menu_width(c,style,&v,a.shortcut))
-            if a.role == MenuRole.Submenu { branch = true }
+            let r = measure_text(c,a.name,body,TextOptions { rtl:v.view.rtl })
+            line = max_i64(line,ascent_of(r)+descent_of(r))
         }
         v.rows[i].item = a
         v.nodes[i] = InputNode { key:key,scope:request.token,disabled:disabled,enter:true,space:true,
@@ -124,49 +160,74 @@ fn arrange_menu(c: *const Canvas, t: *const Theme, percent: i64, compact: bool,
         v.node_count += 1
         v.request.initial = stop
     }
-    v.line += v.ascent
-    let m = native_metrics(t,v.line,compact)
-    v.metrics = m
-    let pad = m.mark_gap
-    let gap = m.inline_gap
-    if branch { v.arrow = m.toolbar_icon+gap }
-    if v.mnemonic > 0 { v.mnemonic += gap }
-    if v.shortcut > 0 { v.shortcut += m.label_gap }
-    let fixed = 2*pad+3*gap+m.mark+v.arrow
+    let m = menu_metrics(t,line,compact)
+    v.parts = m
+    v.metrics = native_metrics(t,line,compact)
+    let edge = m.border+m.pad
+    let lead = m.inset+m.icon+m.gap
+    var width = m.min_width-2*edge
+    var least: i64
     var height: i64
     for i in 0..v.count {
         let row = &v.rows[i]
+        let a = row.item
         row.top = height
-        row.height = m.list_pitch
-        if menu_text(row.item.reason) { row.height += v.line }
-        if row.item.role == MenuRole.Separator { row.height = 2*pad+1 }
+        row.height = m.row
+        if a.role == MenuRole.Separator { row.height = 2*m.rule_gap+1 }
+        else if a.role == MenuRole.Heading {
+            // The concept sets text at 1.35 times its size.
+            row.height = m.heading_top+m.heading_bottom+(caption.size*135+50)/100
+            width = max_i64(width,2*m.inset+menu_width(c,&v,caption,a.name))
+        } else {
+            let name = menu_width(c,&v,body,a.name)
+            row.shortcut = menu_width(c,&v,small,a.shortcut)
+            var tail = m.inset
+            if a.role == MenuRole.Submenu { tail += m.gap+m.arrow }
+            least = max_i64(least,lead+tail+min_i64(name,4*m.icon))
+            if row.shortcut > 0 { tail += m.gap+m.shortcut_gap+row.shortcut }
+            width = max_i64(width,lead+name+tail)
+        }
         height += row.height
     }
     let measure = &v.request.measure
-    measure.height = snap_edge(height+2*pad,percent)
-    let natural = fixed+max_i64(m.min_target,label_width)+v.mnemonic+v.shortcut
-    measure.width = snap_edge(natural,percent)
-    let bar = m.inline_gap+pad
-    if place_popup(*measure).scroll_y { measure.width = snap_edge(natural+bar,percent) }
-    let placement = place_popup(*measure)
-    if !placement.ok { return false }
-    v.bounds = placement.bounds
-    // Largest integral logical edge which snaps inside the assigned pixels.
-    let w = (v.bounds.w*100+49)/percent
-    let h = (v.bounds.h*100+49)/percent
-    var area = Box { x:pad,y:pad,w:w-2*pad,h:h-2*pad }
-    var track = Box { x:w-pad-bar,y:pad,w:bar,h:area.h }
-    if area.h < m.list_pitch { return false }
-    if height > area.h {
-        area.w -= bar
-        if v.view.rtl { track.x = pad; area.x += bar }
+    measure.margin = max_i64(measure.margin,snap_edge(m.margin,percent))
+    if measure.edge <= PopupEdge.Above && measure.anchor.h > 1 {
+        measure.gap = max_i64(measure.gap,snap_edge(m.anchor_gap,percent))
     }
-    let room = area.w+2*pad-fixed
-    if room < m.min_target { return false }
-    if room < v.mnemonic+v.shortcut+min_i64(label_width,4*m.min_target) { v.shortcut = 0 }
-    if room < v.mnemonic+m.min_target { v.mnemonic = 0 }
+    measure.shift = true
+    measure.height = snap_edge(height+2*edge,percent)
+    measure.width = snap_edge(width+2*edge,percent)
+    let scrolls = place_popup(*measure).scroll_y
+    if scrolls { measure.width = snap_edge(width+2*edge+m.scroll,percent) }
+    var placement = place_popup(*measure)
+    if !placement.ok { return false }
+    let w = menu_extent(placement.bounds.w,percent)
+    let h = menu_extent(placement.bounds.h,percent)
+    if snap_edge(w,percent) != placement.bounds.w || snap_edge(h,percent) != placement.bounds.h {
+        // Whole logical units paint every pixel of the window.
+        measure.width = snap_edge(w,percent)
+        measure.height = snap_edge(h,percent)
+        placement = place_popup(*measure)
+    }
+    v.bounds = placement.bounds
+    var area = Box { x:edge,y:edge,w:w-2*edge,h:h-2*edge }
+    if area.h < m.row { return false }
+    var track = Box { x:w-m.border-m.scroll,y:edge,w:m.scroll,h:area.h }
+    if height > area.h {
+        area.w -= m.scroll
+        if v.view.rtl { track.x = m.border; area.x += m.scroll }
+    }
+    if area.w < least { return false }
+    // Give a narrow menu's room to the names.
+    if area.w < width {
+        for i in 0..v.count {
+            let row = &v.rows[i]
+            let tail = lead+m.inset+m.gap+m.shortcut_gap+row.shortcut
+            if tail+menu_width(c,&v,body,row.item.name) > area.w { row.shortcut = 0 }
+        }
+    }
     v.view.clip = area
-    v.scroll = arrange_scroll(Viewport { clip:track,percent:percent },track,height,0,m.min_target,false)
+    v.scroll = arrange_scroll(Viewport { clip:track,percent:percent },track,height,0,v.metrics.min_target,false)
     if !v.scroll.ok { return false }
     if keyboard { menu_reveal(&v,v.request.initial) }
     *out = v
@@ -181,9 +242,22 @@ fn menu_box(v: *const MenuView, i: i64) -> Placement {
     return place_box(v.view,b)
 }
 
+// A child overlaps its parent's edge, and its first row lines up with this one.
+fn menu_anchor(v: *const MenuView, i: i64) -> Box {
+    let p = v.view.percent
+    let over = snap_edge(v.parts.overlap,p)
+    let b = menu_box(v,i).device
+    return Box { x:v.bounds.x+over,w:v.bounds.w-2*over,
+        y:v.bounds.y+b.y-snap_edge(v.parts.border+v.parts.pad,p),h:b.h }
+}
+
+// Separators and headings are not targets.
 fn menu_hit(v: *const MenuView, x: i64, y: i64) -> ControlKey {
     for i in 0..v.count {
-        if contains(menu_box(v,i).device,x,y) { return v.nodes[i].key }
+        if contains(menu_box(v,i).device,x,y) {
+            if menu_passive(v.rows[i].item.role) { break }
+            return v.nodes[i].key
+        }
     }
     return ControlKey {}
 }
@@ -200,8 +274,10 @@ fn describe_menu(v: *const MenuView, s: *const InputState, key: ControlKey, chil
         action = MenuAction.Invoke
         if a.role == MenuRole.Submenu { action = MenuAction.Expand }
     }
+    let expanded = a.role == MenuRole.Submenu && same_key(child,key)
+    let keyed = v.keyboard && state.focused
     return MenuInfo { key:key,item:a,bounds:b.device,state:state,action:action,
-        expanded:a.role == MenuRole.Submenu && same_key(child,key),keyboard_focus:v.keyboard && state.focused,
+        expanded:expanded,keyboard_focus:keyed,hot:state.enabled && (state.hovered || keyed || expanded),
         clipped:b.device.h != snapped(b.logical,v.view.percent).h }
 }
 
@@ -231,14 +307,13 @@ fn menu_result(v: *MenuView, s: *InputState, nodes: []const InputNode, intent: I
     if a.role == MenuRole.Submenu {
         action = MenuAction.Expand
         focus_input(s,nodes,intent.target)
+        v.placed = true
+        // Aim from the pointer only while it is on the row that opens.
+        v.aiming = same_key(menu_hit(v,v.at_x-v.bounds.x,v.at_y-v.bounds.y),intent.target)
+        v.exit_x = v.at_x; v.exit_y = v.at_y; v.hold = 0
         menu_reveal(v,intent.target)
     }
-    var b = menu_box(v,i).device
-    // Attach to the outside edge, including the parent's frame and scroll track.
-    b.x = v.bounds.x
-    b.w = v.bounds.w
-    b.y += v.bounds.y
-    return MenuResult { change:used.change,intent:intent,action:action,target:a.target,anchor:b }
+    return MenuResult { change:used.change,intent:intent,action:action,target:a.target,anchor:menu_anchor(v,i) }
 }
 
 fn menu_due(v: *MenuView, s: *InputState, nodes: []const InputNode, now: i64) -> MenuResult {
@@ -248,13 +323,72 @@ fn menu_due(v: *MenuView, s: *InputState, nodes: []const InputNode, now: i64) ->
     if !same_key(s.hover,v.pending) || s.scope != v.request.token || i < 0 ||
         v.rows[i].item.role != MenuRole.Submenu { return MenuResult {} }
     v.keyboard = false
+    // A press held on the row goes on into the child.
+    if s.held == 0 { cancel_input(s) }
     return menu_result(v,s,nodes,dispatch_input(s,nodes,InputEvent { kind:InputKind.Invoke,target:v.pending }))
+}
+
+// Whether the pointer, now over another row, still heads for the open child. It
+// may cross the triangle between where it left the row and the child's near edge.
+fn menu_aims(v: *MenuView, child: Box, x: i64, y: i64, now: i64) -> bool {
+    if !v.aiming { return false }
+    let slack = snap_edge(v.parts.slack,v.view.percent)
+    var side = 1
+    var near = child.x
+    if 2*child.x+child.w < 2*v.bounds.x+v.bounds.w { side = -1; near = child.x+child.w }
+    let start = v.exit_x-side*slack
+    let total = (near-start)*side
+    let part = (x-start)*side
+    let above = (child.y-slack-v.exit_y)*part
+    let below = (child.y+child.h+slack-v.exit_y)*part
+    let rise = (y-v.exit_y)*total
+    if total <= 0 || part <= 0 || rise < above || rise > below { return false }
+    if v.hold == 0 || part > v.reach { v.reach = part; v.hold = now+MENU_AIM }
+    return now < v.hold
+}
+
+// Close the child of view i. Its row is no longer current.
+fn menu_leave(p: *PopupStack, s: *InputState, nodes: []const InputNode, views: []MenuView, i: i64) -> PopupChange {
+    views[i].aiming = false
+    views[i].hold = 0
+    var close = close_popup(p,s,nodes,views[i+1].request.token)
+    close.consumed = true
+    return close
+}
+
+// The next time menu_tick has something to do, or zero.
+fn menu_deadline(views: []const MenuView) -> i64 {
+    var next: i64
+    for i in 0..views.len {
+        let due = views[i].hold
+        if due != 0 && i+1 < views.len && (next == 0 || due < next) { next = due }
+    }
+    if views.len > 0 {
+        let due = views[views.len-1].deadline
+        if due != 0 && (next == 0 || due < next) { next = due }
+    }
+    return next
+}
+
+// Timers of the whole cascade. Reduce the result like that of dispatch_menu.
+fn menu_tick(p: *PopupStack, s: *InputState, nodes: []const InputNode, views: []MenuView, now: i64) -> MenuResult {
+    if views.len == 0 || p.pending || p.draining || views[0].request.token != p.family ||
+        s.scope != views[views.len-1].request.token { return MenuResult {} }
+    for i in 0..views.len-1 {
+        let v = &views[i]
+        if v.hold == 0 || now < v.hold { continue }
+        let close = menu_leave(p,s,nodes,views,i)
+        menu_pointer(v,s,nodes,InputEvent { kind:InputKind.Move },
+            v.at_x-v.bounds.x,v.at_y-v.bounds.y,0,now)
+        return MenuResult { change:close }
+    }
+    return menu_due(&views[views.len-1],s,nodes,now)
 }
 
 fn menu_step(v: *MenuView, s: *InputState, nodes: []const InputNode, sym: u32) {
     var i = input_index(v.nodes[..v.count],s.focus)
     let back = sym == 0xff52 || sym == 0xff57 || sym == 0xff55
-    if sym == 0xff50 || sym == 0xff57 { i = -1 }
+    if sym == 0xff50 || sym == 0xff57 || !v.placed { i = -1 }
     let page = sym == 0xff55 || sym == 0xff56
     var distance = v.metrics.list_pitch
     if page { distance = v.scroll.page }
@@ -269,10 +403,67 @@ fn menu_step(v: *MenuView, s: *InputState, nodes: []const InputNode, sym: u32) {
             if distance <= 0 || !page { break }
         }
     }
-    if next >= 0 {
-        focus_input(s,nodes,v.nodes[next].key)
-        menu_reveal(v,s.focus)
+    if next >= 0 { menu_place(v,s,nodes,next) }
+}
+
+// Make one row current from the keyboard.
+fn menu_place(v: *MenuView, s: *InputState, nodes: []const InputNode, i: i64) {
+    focus_input(s,nodes,v.nodes[i].key)
+    s.hover = ControlKey {}
+    v.keyboard = true
+    v.placed = true
+    menu_reveal(v,s.focus)
+}
+
+// Focus from a screen reader.
+fn menu_focus(v: *MenuView, s: *InputState, nodes: []const InputNode, key: ControlKey) -> bool {
+    let i = input_target(s,v.nodes[..v.count],key)
+    if i < 0 || input_target(s,nodes,key) < 0 { return false }
+    menu_place(v,s,nodes,i)
+    return true
+}
+
+fn menu_starts(name: *const u8, typed: []const u32) -> bool {
+    var at = name
+    for want in typed {
+        if at[0] == 0 || g_unichar_tolower(g_utf8_get_char(at)) != want { return false }
+        at += 1
+        while (at[0] & 0xc0) == 0x80 { at += 1 }
     }
+    return true
+}
+
+fn menu_find(v: *const MenuView, s: *const InputState, typed: []const u32, skip: i64) -> i64 {
+    var from = max_i64(0,input_index(v.nodes[..v.count],s.focus))
+    if v.placed { from += skip }
+    for k in 0..v.count {
+        let i = (from+k)%v.count
+        if !v.nodes[i].disabled && menu_starts(v.rows[i].item.name,typed) { return i }
+    }
+    return -1
+}
+
+// First letters: a longer prefix narrows, one letter again goes to the next
+// match. False leaves the key to a mnemonic or to activation.
+fn menu_type(v: *MenuView, s: *InputState, nodes: []const InputNode, sym: u32, now: i64) -> bool {
+    let ch = g_unichar_tolower(xkb_keysym_to_utf32(sym))
+    if ch < 32 || ch == 127 { return false }
+    if now >= v.typed_until { v.typed_count = 0 }
+    if (ch == 32 && v.typed_count == 0) || v.typed_count == MENU_PREFIX { return false }
+    v.typed[v.typed_count] = ch
+    var next = menu_find(v,s,v.typed[..v.typed_count+1],0)
+    if v.typed_count == 0 { next = menu_find(v,s,v.typed[..1],1) }
+    else if next < 0 {
+        if ch == 32 { return false }
+        v.typed[0] = ch
+        v.typed_count = 0
+        next = menu_find(v,s,v.typed[..1],1)
+    }
+    if next < 0 { v.typed_count = 0; return false }
+    v.typed_count += 1
+    v.typed_until = now+MENU_TYPE
+    menu_place(v,s,nodes,next)
+    return true
 }
 
 fn menu_pointer(v: *MenuView, s: *InputState, nodes: []const InputNode,
@@ -280,6 +471,9 @@ fn menu_pointer(v: *MenuView, s: *InputState, nodes: []const InputNode,
     let used = MenuResult { change:PopupChange { consumed:true } }
     let down = event.kind == InputKind.Down
     let move = event.kind == InputKind.Move
+    v.at_x = x+v.bounds.x
+    v.at_y = y+v.bounds.y
+    v.pointed = v.pointed || down || move
     if v.drag.enabled {
         if move { menu_scroll(v,scroll_drag(v.drag,v.dx,v.dy,y,false)) }
         if event.kind == InputKind.Up && button == 1 { v.drag = ScrollView {} }
@@ -290,7 +484,11 @@ fn menu_pointer(v: *MenuView, s: *InputState, nodes: []const InputNode,
             var delta = v.metrics.list_pitch
             if button == 4 { delta = -delta }
             menu_scroll(v,scroll_by(v.scroll,delta).preferred)
+            // The row now under the pointer becomes current.
+            let hit = menu_hit(v,x,y)
             s.hover = ControlKey {}
+            if focus_input(s,nodes,hit) { s.hover = hit; v.placed = true }
+            v.keyboard = false
         }
         return used
     }
@@ -310,21 +508,54 @@ fn menu_pointer(v: *MenuView, s: *InputState, nodes: []const InputNode,
     var local = event
     local.target = menu_hit(v,x,y)
     if down { v.keyboard = false }
+    if move && s.held == 0 {
+        // Dragging takes the press along. The release chooses the row below it.
+        if !same_key(local.target,s.capture) { cancel_input(s) }
+        if focus_input(s,nodes,local.target) { v.placed = true; v.keyboard = false }
+        else if v.keyboard && !valid_key(s.hover) {
+            // Moving beside the rows does not take over from the keyboard.
+            return used
+        }
+    }
     let intent = dispatch_input(s,nodes,local)
+    if down && valid_key(s.hover) { v.placed = true }
     if !move || !same_key(v.pending,s.hover) { v.deadline = 0 }
     let i = input_target(s,v.nodes[..v.count],s.hover)
-    if move && !valid_key(s.capture) && i >= 0 && v.rows[i].item.role == MenuRole.Submenu &&
-        v.deadline == 0 && now >= 0 && now < 9223372036854775557 {
+    if move && s.held == 0 && i >= 0 && v.rows[i].item.role == MenuRole.Submenu &&
+        v.deadline == 0 && now >= 0 && now < 9223372036854775807-MENU_HOVER {
         v.pending = s.hover
-        v.deadline = now+250
+        v.deadline = now+MENU_HOVER
     }
     return menu_result(v,s,nodes,intent)
+}
+
+// A release without its own press: the one that opened the menu, or one which
+// was dragged across rows. It chooses the row the pointer moved to. Rows which
+// were arranged again below a held button are not what was aimed at.
+fn menu_release(v: *MenuView, s: *InputState, nodes: []const InputNode, origin: PopupMeasure,
+                x: i64, y: i64, button: u8, own: bool) -> MenuResult {
+    let used = MenuResult { change:PopupChange { consumed:true } }
+    v.deadline = 0
+    let hit = menu_hit(v,x-v.bounds.x,y-v.bounds.y)
+    if !v.pointed || !valid_key(hit) || !same_key(hit,s.hover) || input_target(s,v.nodes[..v.count],hit) < 0 { return used }
+    if own {
+        if button != 1 { return used }
+    } else {
+        // Keep a quick click open even if the menu had to cover its anchor.
+        let near = inset(origin.anchor,-snap_edge(v.parts.slack,v.view.percent))
+        if (button != 1 && button != 3) || contains(near,x,y) { return used }
+    }
+    return menu_result(v,s,nodes,dispatch_input(s,nodes,InputEvent { kind:InputKind.Invoke,target:hit }))
 }
 
 // Pass the active cascade in parent-first order, excluding any underlying modal.
 // Empty views are valid while draining the final release.
 fn dispatch_menu(p: *PopupStack, s: *InputState, nodes: []const InputNode, views: []MenuView,
                  event: InputEvent, mods: u32, x: i64, y: i64, button: u8, now: i64) -> MenuResult {
+    let down = event.kind == InputKind.Down
+    let move = event.kind == InputKind.Move
+    if event.kind == InputKind.KeyDown { cue_key(event.sym) }
+    if down { cue_pointer() }
     if views.len > 0 && event.kind == InputKind.KeyDown && event.sym == 0xff1b {
         let top = &views[views.len-1]
         if top.drag.enabled && top.request.token == s.scope {
@@ -332,7 +563,41 @@ fn dispatch_menu(p: *PopupStack, s: *InputState, nodes: []const InputNode, views
             top.drag = ScrollView {}
             return MenuResult { change:PopupChange { consumed:true } }
         }
+        // A press given up with Escape does not choose on its release.
+        if valid_key(s.capture) && s.held == 0 { s.hover = ControlKey {} }
     }
+    // Parents of the open child, before outside presses are considered.
+    if (move || (down && button == 1)) && views.len > 1 && !p.pending && !p.draining &&
+        views[0].request.token == p.family && s.scope == views[views.len-1].request.token &&
+        s.held == 0 && !views[views.len-1].drag.enabled {
+        for i in 0..views.len rev {
+            let v = &views[i]
+            if !contains(v.bounds,x,y) { continue }
+            for k in 0..i { views[k].hold = 0; views[k].aiming = false }
+            if i+1 == views.len { break }
+            if down { popup_down(p,button) }
+            let used = MenuResult { change:PopupChange { consumed:true } }
+            v.at_x = x; v.at_y = y
+            let hit = menu_hit(v,x-v.bounds.x,y-v.bounds.y)
+            if same_key(hit,views[i+1].request.anchor) {
+                v.aiming = true
+                v.exit_x = x; v.exit_y = y
+                v.hold = 0
+                s.hover = ControlKey {}
+                return used
+            }
+            let row = input_index(v.nodes[..v.count],hit)
+            if row < 0 || v.nodes[row].disabled ||
+                (move && menu_aims(v,views[i+1].bounds,x,y,now)) {
+                s.hover = ControlKey {}
+                return used
+            }
+            let close = menu_leave(p,s,nodes,views,i)
+            menu_pointer(v,s,nodes,event,x-v.bounds.x,y-v.bounds.y,button,now)
+            return MenuResult { change:close }
+        }
+    }
+    let own = p.fresh[button]
     var change = route_popup(p,s,nodes,event,x,y,button)
     if change.consumed || p.family == 0 { return MenuResult { change:change } }
     change.consumed = true
@@ -347,30 +612,19 @@ fn dispatch_menu(p: *PopupStack, s: *InputState, nodes: []const InputNode, views
         result.change.consumed = true
         return result
     }
-    if event.kind == InputKind.Move || event.kind == InputKind.Down || event.kind == InputKind.Up {
-        // Crossing back onto a sibling retires descendants without replaying a press.
-        if event.kind == InputKind.Move && !valid_key(s.capture) && !v.drag.enabled {
-            for i in 0..views.len rev {
-                let parent = &views[i]
-                let b = parent.bounds
-                if !contains(b,x,y) { continue }
-                if i+1 == views.len { break }
-                let hit = menu_hit(parent,x-b.x,y-b.y)
-                if !valid_key(hit) || same_key(hit,views[i+1].request.anchor) { break }
-                var close = close_popup(p,s,nodes,views[i+1].request.token)
-                close.consumed = true
-                menu_pointer(parent,s,nodes,event,x-b.x,y-b.y,button,now)
-                return MenuResult { change:close }
-            }
+    if move || down || event.kind == InputKind.Up {
+        if event.kind == InputKind.Up && s.held == 0 && !valid_key(s.capture) && !v.drag.enabled {
+            return menu_release(v,s,nodes,views[0].request.measure,x,y,button,own)
         }
         return menu_pointer(v,s,nodes,event,x-v.bounds.x,y-v.bounds.y,button,now)
     }
     v.deadline = 0
     if v.drag.enabled { return used }
     var local = event
-    if event.kind == InputKind.KeyDown && !valid_key(s.capture) {
+    if event.kind == InputKind.KeyDown && !valid_key(s.capture) && !modifier_key(event.sym) {
         let sym = event.sym
-        v.keyboard = true
+        let shown = v.keyboard || valid_key(s.hover)
+        for k in 0..views.len-1 { views[k].hold = 0; views[k].aiming = false }
         if mods == 0 && (sym == 0xff51 || sym == 0xff53) {
             if (sym == 0xff51) != v.view.rtl {
                 if views.len == 1 || event.repeat { return used }
@@ -380,116 +634,168 @@ fn dispatch_menu(p: *PopupStack, s: *InputState, nodes: []const InputNode, views
                 return MenuResult { change:close }
             }
             let i = input_target(s,v.nodes[..v.count],s.focus)
-            if i < 0 || v.rows[i].item.role != MenuRole.Submenu || event.repeat { return used }
+            if i < 0 || !shown || v.rows[i].item.role != MenuRole.Submenu || event.repeat { return used }
+            menu_place(v,s,nodes,i)
             local = InputEvent { kind:InputKind.Invoke,target:s.focus }
         } else if mods == 0 && (sym == 0xff50 || sym == 0xff52 || sym == 0xff54 ||
             sym == 0xff55 || sym == 0xff56 || sym == 0xff57) {
             menu_step(v,s,nodes,sym)
             return used
-        } else if sym != 0 && (mods == 0 || mods == COMMAND_ALT) {
-            for i in 0..v.count {
-                if v.rows[i].item.sym == sym && !v.nodes[i].disabled {
-                    if event.repeat { return used }
-                    local = InputEvent { kind:InputKind.Invoke,target:v.nodes[i].key }
-                    break
+        } else {
+            var mnemonic = -1
+            if sym != 0 && (mods == 0 || mods == COMMAND_ALT) {
+                for i in 0..v.count {
+                    if v.rows[i].item.sym == sym && !v.nodes[i].disabled { mnemonic = i; break }
                 }
             }
-        } else if mods != COMMAND_SHIFT || sym != 0xff09 { return used }
+            // An explicit mnemonic acts at once, unless it continues a prefix.
+            if mnemonic < 0 || (mods == 0 && v.typed_count > 0 && now < v.typed_until) {
+                if mods <= COMMAND_SHIFT && sym != 0 && menu_type(v,s,nodes,sym,now) { return used }
+            }
+            if mnemonic >= 0 {
+                if event.repeat { return used }
+                v.keyboard = true
+                local = InputEvent { kind:InputKind.Invoke,target:v.nodes[mnemonic].key }
+            } else if mods != 0 && (mods != COMMAND_SHIFT || sym != 0xff09) { return used }
+            else if sym != 0xff09 && sym != 0xfe20 && !shown {
+                // Nothing is highlighted yet. Show the position before acting on it.
+                let i = input_target(s,v.nodes[..v.count],s.focus)
+                if i >= 0 && accepts_key(v.nodes[i],sym) { menu_place(v,s,nodes,i) }
+                return used
+            }
+            v.keyboard = true
+        }
         if mods == COMMAND_SHIFT { local.backwards = true }
-        if mods == COMMAND_ALT && local.kind != InputKind.Invoke { return used }
     }
     if local.kind == InputKind.Invoke && input_target(s,v.nodes[..v.count],local.target) < 0 { return used }
+    let before = s.focus
     let intent = dispatch_input(s,nodes,local)
-    if event.kind == InputKind.KeyDown { menu_reveal(v,s.focus) }
+    if event.kind == InputKind.KeyDown {
+        if !same_key(before,s.focus) { s.hover = ControlKey {}; v.placed = true }
+        menu_reveal(v,s.focus)
+    }
     return menu_result(v,s,nodes,intent)
 }
 
 fn menu_label(c: *const Canvas, v: *const MenuView, style: TextStyle, row: Box,
-              offset: i64, width: i64, baseline: i64, text: *const u8, align: i64, ink: u32) {
+              offset: i64, width: i64, text: *const u8, align: i64, ink: u32) {
     if width <= 0 || !menu_text(text) { return }
     let b = leading_part(v.view,row,offset,row.y,width,row.h).logical
-    paint_text(c,b,b.x,baseline,text,style,TextOptions { width:width,rtl:v.view.rtl,align:align },ink)
+    paint_text_centered(c,b,b.x,text,style,TextOptions { width:width,rtl:v.view.rtl,align:align },ink)
 }
 
-fn paint_menu(c: *const Canvas, t: *const Theme, v: *const MenuView, s: *const InputState, child: ControlKey) {
-    let m = v.metrics
-    let gap = m.inline_gap
+fn menu_picture(c: *const Canvas, picture: *void, b: Box, alpha: f64) {
+    let w = cairo_image_surface_get_width(picture) as f64
+    let h = cairo_image_surface_get_height(picture) as f64
+    if w <= 0.0 || h <= 0.0 { return }
+    cairo_save(c.cr)
+    paths.cairo_translate(c.cr,b.x as f64,b.y as f64)
+    cairo_scale(c.cr,b.w as f64/w,b.h as f64/h)
+    cairo_set_source_surface(c.cr,picture,0.0,0.0)
+    cairo_paint_with_alpha(c.cr,alpha)
+    cairo_restore(c.cr)
+}
+
+fn paint_menu_row(c: *const Canvas, t: *const Theme, v: *const MenuView, i: i64, info: *const MenuInfo) {
+    let m = v.parts
     let scale = v.view.percent
-    let style = text_style(t,TypeRole.Body)
-    let outer = Box { w:v.bounds.w,h:v.bounds.h }
-    device_fill(c,outer,scale,t.field_edge)
-    device_fill(c,inset(outer,max_i64(1,snap_edge(m.border,scale))),scale,t.face)
+    let b = menu_box(v,i).logical
+    let a = info.item
+    if a.role == MenuRole.Separator {
+        let line = snapped(Box { x:b.x+m.rule_inset,y:b.y+m.rule_gap,w:b.w-2*m.rule_inset,h:1 },scale)
+        device_fill(c,Box { x:line.x,y:line.y,w:line.w,h:max_i64(1,line.h) },scale,wash(t,t.base,Wash.Line))
+        return
+    }
+    if a.role == MenuRole.Heading {
+        let text = Box { x:b.x,y:b.y+m.heading_top,w:b.w,h:b.h-m.heading_top-m.heading_bottom }
+        menu_label(c,v,text_style(t,TypeRole.Heading),text,m.inset,b.w-2*m.inset,a.name,TextAlign.Leading,t.sub)
+        return
+    }
+    var bg = t.base
+    var fg = t.ink
+    var sub = t.sub
+    if info.hot {
+        bg = wash(t,t.base,Wash.Press)
+        if a.danger { bg = t.danger; fg = t.on_danger; sub = t.on_danger }
+        edge_fill(c,b,scale,t.radius,0,bg,bg)
+    }
+    if !info.state.enabled {
+        fg = disabled_row_ink(t,bg,fg)
+        sub = disabled_row_ink(t,bg,sub)
+    }
+    sub = readable_sub(info.state.enabled,bg,sub)
+    let mark = leading_part(v.view,b,m.inset,b.y+(b.h-m.icon)/2,m.icon,m.icon).logical
+    var icon = a.icon
+    if info.state.checked { icon = icons.Icon.Check }
+    if a.picture != null && !info.state.checked {
+        var alpha = 1.0
+        if !info.state.enabled { alpha = 0.45 }
+        menu_picture(c,a.picture,mark,alpha)
+    } else if icon != 0 {
+        icons.paint_icon(c,icon,icons.measure_icon(mark.x,mark.y,m.icon,scale),sub,v.view.rtl)
+    }
+    var end = b.w-m.inset
+    if a.role == MenuRole.Submenu {
+        let box = snapped(leading_part(v.view,b,end-m.arrow,b.y+(b.h-m.arrow)/2,m.arrow,m.arrow).logical,scale)
+        // Icons need 12 device pixels, more than 14 units have below 86 percent.
+        let grow = max_i64(0,(13-min_i64(box.w,box.h))/2)
+        let slot = icons.IconSlot { device:inset(box,-grow),master:16 }
+        icons.paint_icon(c,icons.Icon.Disclosure,slot,sub,v.view.rtl)
+        end -= m.arrow+m.gap
+    }
+    let shortcut = v.rows[i].shortcut
+    if shortcut > 0 {
+        menu_label(c,v,text_style(t,TypeRole.Auxiliary),b,end-shortcut,shortcut,a.shortcut,TextAlign.Trailing,sub)
+        end -= shortcut+m.shortcut_gap+m.gap
+    }
+    let start = m.inset+m.icon+m.gap
+    menu_label(c,v,text_style(t,TypeRole.Body),b,start,end-start,a.name,TextAlign.Leading,fg)
+    if !info.state.enabled && t.ring >= 3 {
+        // Full ink cannot show an unavailable row. Break a line beside its name.
+        let box = snapped(b,scale)
+        let offset = snap_edge(start-m.gap/2,scale)
+        let pen = max_i64(1,snap_edge(1,scale))
+        var x = box.x+offset
+        if v.view.rtl { x = box.x+box.w-offset-pen }
+        let dash = snap_edge(3,scale)
+        let run = snap_edge(17,scale)
+        for j in 0..4 {
+            device_fill(c,Box { x:x,y:box.y+(box.h-run-dash)/2+j*run/3,w:pen,h:dash },scale,fg)
+        }
+    }
+}
+
+fn readable_sub(enabled: bool, bg: u32, sub: u32) -> u32 {
+    if enabled { return readable_ink(bg,sub) }
+    return sub
+}
+
+// Local coordinates start at the surface, inside any shadow margin.
+fn paint_menu_rows(c: *const Canvas, t: *const Theme, v: *const MenuView, s: *const InputState, child: ControlKey) {
+    let scale = v.view.percent
+    var ring = -1
     for i in 0..v.count {
         let info = describe_menu(v,s,v.nodes[i].key,child)
         if info.bounds.h == 0 { continue }
         device_clip(c,info.bounds,scale)
         defer restore(c)
-        let b = menu_box(v,i).logical
-        let a = info.item
-        if a.role == MenuRole.Separator {
-            let line = snapped(inset(b,m.mark_gap),scale)
-            device_fill(c,Box { x:line.x,y:line.y,w:line.w,h:1 },scale,t.line)
-            continue
-        }
-        let bg = state_fill(t,t.face,info.state.hovered || info.expanded,info.state.pressed)
-        var fg = t.ink
-        if !info.state.enabled { fg = t.disabled_ink }
-        fg = readable_ink(bg,fg)
-        var sub = readable_ink(bg,t.sub)
-        if !info.state.enabled { sub = fg }
-        var border: i64
-        if info.state.pressed { border = 1; fill(c,b,0,t.field_edge) }
-        if info.keyboard_focus { border = m.focus; fill(c,b,0,indicator_ink(bg,t.key)) }
-        fill(c,inset(b,border),0,bg)
-        let y = b.y+(m.list_pitch-m.mark)/2
-        let mark = leading_part(v.view,b,gap,y,m.mark,m.mark).logical
-        var icon = a.icon
-        if a.role == MenuRole.Check || a.role == MenuRole.Radio {
-            icon = 0
-            if info.state.checked {
-                icon = icons.Icon.Check
-                if a.role == MenuRole.Radio { icon = icons.Icon.Radio }
-            } else {
-                var radius: i64
-                if a.role == MenuRole.Radio { radius = m.mark/2 }
-                fill(c,inset(mark,1),radius,indicator_ink(bg,t.field_edge))
-                fill(c,inset(mark,2),radius,bg)
-            }
-        }
-        if icon != 0 {
-            icons.paint_icon(c,icon,icons.measure_icon(mark.x,y,m.mark,scale),fg,v.view.rtl)
-        }
-        if a.role == MenuRole.Submenu {
-            let arrow = leading_part(v.view,b,b.w-gap-m.mark,y,m.mark,m.mark).logical
-            icons.paint_icon(c,icons.Icon.Disclosure,icons.measure_icon(arrow.x,y,m.mark,scale),fg,v.view.rtl)
-        }
-        let start = 2*gap+m.mark
-        let end = b.w-gap-v.arrow-v.shortcut
-        let base = b.y+(m.list_pitch-v.line)/2+v.ascent
-        menu_label(c,v,style,b,start,end-start-v.mnemonic,base,a.name,TextAlign.Leading,fg)
-        var reason_start = start
-        var reason_ink = sub
-        if !info.state.enabled && t.ring >= 3 && menu_text(a.reason) {
-            // Turn the toolbar's broken hairline down the gap between
-            // glyph and text. Span both line centers inside the row clip.
-            let box = snapped(b,scale)
-            let offset = snap_edge(start-gap/2,scale)
-            let pen = snap_edge(1,scale)
-            var x = box.x+offset
-            if v.view.rtl { x = box.x+box.w-offset-pen }
-            let dash = snap_edge(3,scale)
-            for j in 0..4 {
-                let center = b.y+m.list_pitch/2+j*v.line/3
-                device_fill(c,Box { x:x,y:snap_edge(center,scale)-dash/2,w:pen,h:dash },scale,fg)
-            }
-            // Preserve a fitting explanation even when it sets the popup width.
-            let r = measure_text(c,a.reason,style,TextOptions { rtl:v.view.rtl })
-            if r.logical.w <= b.w-gap-start-gap { reason_start += gap }
-            reason_ink = readable_ink(bg,t.sub)
-        }
-        menu_label(c,v,style,b,reason_start,b.w-gap-reason_start,base+v.line,a.reason,TextAlign.Leading,reason_ink)
-        menu_label(c,v,style,b,end-v.mnemonic+gap,v.mnemonic-gap,base,a.mnemonic,TextAlign.Center,sub)
-        menu_label(c,v,style,b,end+m.label_gap,v.shortcut-m.label_gap,base,a.shortcut,TextAlign.Trailing,sub)
+        paint_menu_row(c,t,v,i,&info)
+        if info.keyboard_focus && info.state.ring && !info.clipped { ring = i }
     }
-    if v.scroll.enabled { paint_scroll(c,t,v.scroll,v.drag.enabled) }
+    // On top of the neighbors, since rows touch.
+    if ring >= 0 { focus_outline(c,t,menu_box(v,ring).logical,t.radius,t.base) }
+    if v.scroll.enabled { popup_thumb(c,t,v.scroll.thumb,v.parts.thumb,v.drag.enabled,t.base) }
+}
+
+// An opaque window of exactly view.bounds, with a square edge.
+fn paint_menu(c: *const Canvas, t: *const Theme, v: *const MenuView, s: *const InputState, child: ControlKey) {
+    paint_menu_window(c,t,v,s,child,false)
+}
+
+// The window from popup_window. Composited, it holds an alpha channel.
+fn paint_menu_window(c: *const Canvas, t: *const Theme, v: *const MenuView, s: *const InputState,
+                     child: ControlKey, composited: bool) {
+    popup_begin(c,t,v.bounds,composited,t.base)
+    defer popup_end(c)
+    paint_menu_rows(c,t,v,s,child)
 }

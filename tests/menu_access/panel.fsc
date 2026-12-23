@@ -1,0 +1,136 @@
+// A menu with one submenu, published for a screen reader and driven only by its
+// requests. No windows: the observer reads the bus. See popup_bounds for those.
+import menu_gallery.page
+import lopix.access.bridge as at
+import lopix.access.menu_rows
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.theme.index
+import lopix.ui.layout
+import lopix.ui.menu
+import lopix.ui.popup
+import lopix.ui.state
+import std.env
+import std.os
+
+const LEVELS = 2
+struct Model {
+    bridge: at.Bridge, stack: PopupStack, input: InputState, views: [LEVELS]MenuView,
+    nodes: [40]InputNode, count: i64, levels: i64, shown: i64,
+    canvas: Canvas, theme: Theme, rows: Rows, more: Rows,
+    invoked: ControlKey, calls: i64, refused: i64,
+}
+
+fn arena(m: *Model) -> []const InputNode {
+    m.nodes[0] = InputNode { key:page_key(1) }
+    m.count = 1
+    for i in 0..m.levels {
+        let v = &m.views[i]
+        for j in 0..v.node_count { m.nodes[m.count] = v.nodes[j]; m.count += 1 }
+    }
+    return m.nodes[..m.count]
+}
+fn level_key(m: *const Model, i: i64) -> ControlKey {
+    return ControlKey { surface:m.views[i].request.token,page:9,object:9,generation:1,name:9 }
+}
+fn refresh(m: *Model) -> bool {
+    let b = &m.bridge
+    // Child first.
+    while m.shown > m.levels {
+        m.shown -= 1
+        if !at.remove_key(b,level_key(m,m.shown)) { return false }
+    }
+    m.shown = m.levels
+    for i in 0..m.levels {
+        let v = &m.views[i]
+        var parent: ControlKey
+        var child: ControlKey
+        var name = "Menu"
+        if i > 0 { parent = v.request.anchor; name = "More" }
+        if i+1 < m.levels { child = m.views[i+1].request.anchor }
+        if !at.publish_key(b,at.Publication { key:level_key(m,i),parent:parent,role:at.NativeRole.Menu,name:name,
+            state:InputSemantics { visible:true,enabled:true },device:v.bounds }) ||
+            !publish_menu_rows(b,v,&m.input,child,level_key(m,i),v.bounds) { return false }
+    }
+    return true
+}
+fn enter(m: *Model, items: []const MenuItem, r: PopupRequest) -> bool {
+    let v = &m.views[m.levels]
+    if !arrange_menu(&m.canvas,&m.theme,100,false,r,items,true,v) { return false }
+    m.levels += 1
+    let change = open_popup(&m.stack,&m.input,arena(m),1,v.request)
+    if !change.opened { return false }
+    if change.acquire { popup_acquired(&m.stack,&m.input,arena(m),v.request.token,true) }
+    return true
+}
+fn activate(m: *Model, key: ControlKey) -> bool {
+    let i = m.levels-1
+    let v = &m.views[i]
+    let nodes = arena(m)
+    if input_target(&m.input,v.nodes[..v.count],key) < 0 { return false }
+    let r = menu_result(v,&m.input,nodes,dispatch_input(&m.input,nodes,InputEvent { kind:InputKind.Invoke,target:key }))
+    if !current_menu(v,&m.input,nodes,r) { return false }
+    if r.action == MenuAction.Expand {
+        var place = v.request.measure
+        place.anchor = r.anchor
+        place.edge = PopupEdge.Trailing
+        return enter(m,m.more.items[..m.more.count],PopupRequest { token:v.request.token+1,anchor:key,measure:place })
+    }
+    m.invoked = r.target
+    if i > 0 {
+        // The model takes the choice, then the whole family goes.
+        close_popup(&m.stack,&m.input,nodes,m.views[0].request.token)
+        m.levels = 0
+        return true
+    }
+    // A check menu that stays open, so its change can be heard.
+    for j in 0..m.rows.count {
+        let a = &m.rows.items[j]
+        if same_key(a.target,r.target) && a.role == MenuRole.Check {
+            a.checked = !a.checked
+            v.rows[j].item.checked = a.checked
+            v.nodes[j].checked = a.checked
+        }
+    }
+    return true
+}
+fn request(context: *void, key: ControlKey, r: at.Request) -> bool {
+    let m = context as *Model
+    m.calls += 1
+    if m.levels == 0 { m.refused += 1; return false }
+    var done = false
+    if r == at.Request.Focus { done = menu_focus(&m.views[m.levels-1],&m.input,arena(m),key) }
+    if r == at.Request.Activate { done = activate(m,key) }
+    if !done { m.refused += 1; return false }
+    return refresh(m)
+}
+fn main() -> i64 {
+    var address: [256]u8
+    if !env_has("LOPIX_ISOLATED") || !env_has("LOPIX_PRIVATE_FIXTURE") ||
+        env_get("AT_SPI_BUS_ADDRESS",address[..]) <= 0 { return 1 }
+    var m: Model
+    if !resolve(Appearance { scale:100 },&m.theme) || !image(16,16,1.0,&m.canvas) { return 2 }
+    defer finish(&m.canvas)
+    rows_of(Scene.States,null,&m.rows)
+    put(&m.rows,MenuItem { name:"Close window",icon:icons.Icon.Close,shortcut:"Alt+F4",danger:true })
+    row(&m.more,icons.Icon.Files,"Projects")
+    put(&m.more,MenuItem { name:"Downloads",icon:icons.Icon.Files,shortcut:"Ctrl+J" })
+    m.stack = PopupStack { owner:1,generation:1 }
+    m.input.focus = page_key(1)
+    if !enter(&m,m.rows.items[..m.rows.count],PopupRequest { token:3,anchor:page_key(1),
+        measure:PopupMeasure { monitor:1,topology:1,work:Box { w:1024,h:768 },anchor:Box { x:100,y:100 } } }) { return 3 }
+    var slots: [24]at.Node
+    let b = &m.bridge
+    if !at.open_keyed(b,&address,"Menus",slots[..],request,&m) { return 4 }
+    if !at.geometry(b,0,0,1.0) || !at.frame(b,"Files",1024,768,true,true) || !refresh(&m) { at.close(b); return 5 }
+    loop {
+        let result = at.pump(b)
+        if result < 0 { break }
+        if result == 0 { os_sleep_ms(1) }
+    }
+    at.close(b)
+    // The bridge itself turns away the disabled row and the retired one.
+    if m.levels != 0 || !same_key(m.invoked,m.more.items[1].target) || !same_key(m.input.focus,page_key(1)) ||
+        m.refused != 0 { return 6 }
+    return 0
+}

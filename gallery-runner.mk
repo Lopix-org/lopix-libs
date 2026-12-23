@@ -1,8 +1,9 @@
 include Makefile
 
-frame_clients := $(addprefix $(BUILD)/tests/,combo/live menu/live dialog/live popup_owner/live)
+frame_clients := $(addprefix $(BUILD)/tests/,combo/live menu/live menu_window/live dialog/live popup_owner/live)
 $(frame_clients): COMPILE += -I tests
 $(frame_clients): tests/gallery_runner/frame.fsc
+$(BUILD)/tests/menu_window/live: tests/menu_gallery/page.fsc
 
 # Only an existing library test module, never a command line or host path.
 GALLERY_CLIENT ?= tests/choice/gallery
