@@ -3,7 +3,7 @@
 include Makefile
 
 $(BUILD)/tests/menu_gallery/gallery: COMPILE += -I tests
-$(BUILD)/tests/menu_gallery/gallery: tests/menu_gallery/page.fsc
+$(BUILD)/tests/menu_gallery/gallery: tests/menu_gallery/page.fsc tests/gallery_runner/app.fsc
 
 .PHONY: menu-gallery
 menu-gallery: $(BUILD)/tests/menu_gallery/gallery

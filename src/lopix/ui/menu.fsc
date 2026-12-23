@@ -2,7 +2,6 @@
 import std.math
 import lopix.draw.canvas
 import lopix.draw.icons as icons
-import lopix.draw.paths as paths
 import lopix.draw.text
 import lopix.theme.index
 import lopix.theme.metrics
@@ -19,10 +18,6 @@ import lopix.ui.state
 extern "libxkbcommon.so.0" fn xkb_keysym_to_utf32(sym: u32) -> u32
 extern "libglib-2.0.so.0" fn g_unichar_tolower(ch: u32) -> u32
 extern "libglib-2.0.so.0" fn g_utf8_get_char(s: *const u8) -> u32
-extern "libcairo.so.2" fn cairo_set_source_surface(cr: *void, s: *void, x: f64, y: f64)
-extern "libcairo.so.2" fn cairo_paint_with_alpha(cr: *void, alpha: f64)
-extern "libcairo.so.2" fn cairo_image_surface_get_width(s: *void) -> i32
-extern "libcairo.so.2" fn cairo_image_surface_get_height(s: *void) -> i32
 
 // Heading is a small caption over the rows below it.
 enum MenuRole { Command, Check, Radio, Submenu, Separator, Heading }
@@ -110,13 +105,6 @@ fn menu_reveal(v: *MenuView, key: ControlKey) -> bool {
     return true
 }
 
-// The logical size which covers no more than these device pixels.
-fn menu_extent(n: i64, percent: i64) -> i64 {
-    let w = (n*100+49)/percent
-    if snap_edge(w,percent) > n { return w-1 }
-    return w
-}
-
 fn arrange_menu(c: *const Canvas, t: *const Theme, percent: i64, compact: bool,
                 request: PopupRequest, items: []const MenuItem, keyboard: bool, out: *MenuView) -> bool {
     *out = MenuView {}
@@ -190,33 +178,11 @@ fn arrange_menu(c: *const Canvas, t: *const Theme, percent: i64, compact: bool,
         height += row.height
     }
     let measure = &v.request.measure
-    measure.margin = max_i64(measure.margin,snap_edge(m.margin,percent))
-    if measure.edge <= PopupEdge.Above && measure.anchor.h > 1 {
-        measure.gap = max_i64(measure.gap,snap_edge(m.anchor_gap,percent))
-    }
     measure.shift = true
-    measure.height = snap_edge(height+2*edge,percent)
-    measure.width = snap_edge(width+2*edge,percent)
-    let scrolls = place_popup(*measure).scroll_y
-    if scrolls { measure.width = snap_edge(width+2*edge+m.scroll,percent) }
-    var placement = place_popup(*measure)
-    if !placement.ok { return false }
-    let w = menu_extent(placement.bounds.w,percent)
-    let h = menu_extent(placement.bounds.h,percent)
-    if snap_edge(w,percent) != placement.bounds.w || snap_edge(h,percent) != placement.bounds.h {
-        // Whole logical units paint every pixel of the window.
-        measure.width = snap_edge(w,percent)
-        measure.height = snap_edge(h,percent)
-        placement = place_popup(*measure)
-    }
-    v.bounds = placement.bounds
-    var area = Box { x:edge,y:edge,w:w-2*edge,h:h-2*edge }
-    if area.h < m.row { return false }
-    var track = Box { x:w-m.border-m.scroll,y:edge,w:m.scroll,h:area.h }
-    if height > area.h {
-        area.w -= m.scroll
-        if v.view.rtl { track.x = m.border; area.x += m.scroll }
-    }
+    let fit = fit_popup(measure,&m,percent,width,height,0,LAYOUT_LIMIT)
+    if !fit.ok || fit.area.h < m.row { return false }
+    v.bounds = fit.bounds
+    let area = fit.area
     if area.w < least { return false }
     // Give a narrow menu's room to the names.
     if area.w < width {
@@ -227,7 +193,7 @@ fn arrange_menu(c: *const Canvas, t: *const Theme, percent: i64, compact: bool,
         }
     }
     v.view.clip = area
-    v.scroll = arrange_scroll(Viewport { clip:track,percent:percent },track,height,0,v.metrics.min_target,false)
+    v.scroll = arrange_scroll(Viewport { clip:fit.track,percent:percent },fit.track,height,0,v.metrics.min_target,false)
     if !v.scroll.ok { return false }
     if keyboard { menu_reveal(&v,v.request.initial) }
     *out = v
@@ -677,25 +643,6 @@ fn dispatch_menu(p: *PopupStack, s: *InputState, nodes: []const InputNode, views
     return menu_result(v,s,nodes,intent)
 }
 
-fn menu_label(c: *const Canvas, v: *const MenuView, style: TextStyle, row: Box,
-              offset: i64, width: i64, text: *const u8, align: i64, ink: u32) {
-    if width <= 0 || !menu_text(text) { return }
-    let b = leading_part(v.view,row,offset,row.y,width,row.h).logical
-    paint_text_centered(c,b,b.x,text,style,TextOptions { width:width,rtl:v.view.rtl,align:align },ink)
-}
-
-fn menu_picture(c: *const Canvas, picture: *void, b: Box, alpha: f64) {
-    let w = cairo_image_surface_get_width(picture) as f64
-    let h = cairo_image_surface_get_height(picture) as f64
-    if w <= 0.0 || h <= 0.0 { return }
-    cairo_save(c.cr)
-    paths.cairo_translate(c.cr,b.x as f64,b.y as f64)
-    cairo_scale(c.cr,b.w as f64/w,b.h as f64/h)
-    cairo_set_source_surface(c.cr,picture,0.0,0.0)
-    cairo_paint_with_alpha(c.cr,alpha)
-    cairo_restore(c.cr)
-}
-
 fn paint_menu_row(c: *const Canvas, t: *const Theme, v: *const MenuView, i: i64, info: *const MenuInfo) {
     let m = v.parts
     let scale = v.view.percent
@@ -708,7 +655,7 @@ fn paint_menu_row(c: *const Canvas, t: *const Theme, v: *const MenuView, i: i64,
     }
     if a.role == MenuRole.Heading {
         let text = Box { x:b.x,y:b.y+m.heading_top,w:b.w,h:b.h-m.heading_top-m.heading_bottom }
-        menu_label(c,v,text_style(t,TypeRole.Heading),text,m.inset,b.w-2*m.inset,a.name,TextAlign.Leading,t.sub)
+        paint_row_text(c,v.view,text_style(t,TypeRole.Heading),text,m.inset,b.w-2*m.inset,a.name,TextAlign.Leading,t.sub)
         return
     }
     var bg = t.base
@@ -728,41 +675,24 @@ fn paint_menu_row(c: *const Canvas, t: *const Theme, v: *const MenuView, i: i64,
     var icon = a.icon
     if info.state.checked { icon = icons.Icon.Check }
     if a.picture != null && !info.state.checked {
-        var alpha = 1.0
-        if !info.state.enabled { alpha = 0.45 }
-        menu_picture(c,a.picture,mark,alpha)
+        paint_picture(c,a.picture,mark,info.state.enabled)
     } else if icon != 0 {
         icons.paint_icon(c,icon,icons.measure_icon(mark.x,mark.y,m.icon,scale),sub,v.view.rtl)
     }
     var end = b.w-m.inset
     if a.role == MenuRole.Submenu {
-        let box = snapped(leading_part(v.view,b,end-m.arrow,b.y+(b.h-m.arrow)/2,m.arrow,m.arrow).logical,scale)
-        // Icons need 12 device pixels, more than 14 units have below 86 percent.
-        let grow = max_i64(0,(13-min_i64(box.w,box.h))/2)
-        let slot = icons.IconSlot { device:inset(box,-grow),master:16 }
-        icons.paint_icon(c,icons.Icon.Disclosure,slot,sub,v.view.rtl)
+        paint_arrow(c,v.view,leading_part(v.view,b,end-m.arrow,b.y+(b.h-m.arrow)/2,m.arrow,m.arrow).logical,
+            icons.Icon.Disclosure,sub)
         end -= m.arrow+m.gap
     }
     let shortcut = v.rows[i].shortcut
     if shortcut > 0 {
-        menu_label(c,v,text_style(t,TypeRole.Auxiliary),b,end-shortcut,shortcut,a.shortcut,TextAlign.Trailing,sub)
+        paint_row_text(c,v.view,text_style(t,TypeRole.Auxiliary),b,end-shortcut,shortcut,a.shortcut,TextAlign.Trailing,sub)
         end -= shortcut+m.shortcut_gap+m.gap
     }
     let start = m.inset+m.icon+m.gap
-    menu_label(c,v,text_style(t,TypeRole.Body),b,start,end-start,a.name,TextAlign.Leading,fg)
-    if !info.state.enabled && t.ring >= 3 {
-        // Full ink cannot show an unavailable row. Break a line beside its name.
-        let box = snapped(b,scale)
-        let offset = snap_edge(start-m.gap/2,scale)
-        let pen = max_i64(1,snap_edge(1,scale))
-        var x = box.x+offset
-        if v.view.rtl { x = box.x+box.w-offset-pen }
-        let dash = snap_edge(3,scale)
-        let run = snap_edge(17,scale)
-        for j in 0..4 {
-            device_fill(c,Box { x:x,y:box.y+(box.h-run-dash)/2+j*run/3,w:pen,h:dash },scale,fg)
-        }
-    }
+    paint_row_text(c,v.view,text_style(t,TypeRole.Body),b,start,end-start,a.name,TextAlign.Leading,fg)
+    if !info.state.enabled && t.ring >= 3 { paint_row_mark(c,v.view,b,start-m.gap/2,fg) }
 }
 
 fn readable_sub(enabled: bool, bg: u32, sub: u32) -> u32 {
