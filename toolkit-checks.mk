@@ -38,6 +38,7 @@ toolkit-core:
 	$(MAKE) -j1 -f accessible-selection.mk accessible-selection
 	$(MAKE) -j1 -f editor.mk editor editor-owner editor-offline
 	$(MAKE) -j1 -f popup-bounds.mk popup-bounds
+	$(MAKE) -j1 -f menu-access.mk menu-access
 	$(MAKE) -j1 -f sheet-access.mk sheet-access sheet-offline
 
 toolkit-readers:
