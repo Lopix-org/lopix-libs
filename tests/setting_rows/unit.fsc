@@ -1,0 +1,409 @@
+// Input, the one value path, layout and pixels of setting rows. No window needed.
+import std.io
+import std.mem
+import std.testing
+import lopix.draw.canvas
+import lopix.access.bridge as at
+import lopix.access.setting_rows
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.combo
+import lopix.ui.cue
+import lopix.ui.image_view
+import lopix.ui.layout
+import lopix.ui.popup
+import lopix.ui.collection
+import lopix.ui.setting_row
+import lopix.ui.setting_row_paint
+import lopix.ui.slider
+import lopix.ui.state
+import setting_pages
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+
+const TAB = 0xff09u32
+const ESC = 0xff1bu32
+const LEFT = 0xff51u32
+const UP = 0xff52u32
+const RIGHT = 0xff53u32
+const DOWN = 0xff54u32
+const PAGE_UP = 0xff55u32
+const PAGE_DOWN = 0xff56u32
+const HOME = 0xff50u32
+const END = 0xff57u32
+const SPACE = 0x20u32
+
+struct Bench { c: Canvas, t: Theme, view: Viewport, width: i64, narrow: bool, lives: i64, finals: i64, last: SettingRowEvent }
+var p: SettingPage
+var b: Bench
+var looks: [2]Theme
+
+fn lay() -> bool { return arrange_page(&b.c, &b.t, b.view, b.width, b.narrow, &p) }
+fn setup(a: Appearance, width: i64, narrow: bool, rtl: bool) -> bool {
+    if b.c.cr != null { finish(&b.c) }
+    b = Bench { width: width, narrow: narrow, view: Viewport { clip: Box { w: width, h: 1400 }, percent: a.scale, rtl: rtl } }
+    return resolve(a, &b.t) && image((width*a.scale/100) as i32, (1400*a.scale/100) as i32, b.t.scale, &b.c)
+}
+fn send(e: InputEvent, x: i64, y: i64, mods: u32) -> SettingRowEvent {
+    let r = dispatch_setting_rows(p.rows[..p.count], p.frames[..p.count], &p.input, page_nodes(&p), e, x, y, mods)
+    if r.change == SettingChange.Live { b.lives += 1 }
+    if r.change == SettingChange.Final { b.finals += 1 }
+    b.last = r
+    test_expect(lay(), "layout after an event")
+    reconcile_setting_rows(p.rows[..p.count], &p.input, page_nodes(&p))
+    return r
+}
+fn mouse(kind: InputKind, x: i64, y: i64) -> SettingRowEvent { return send(InputEvent { kind: kind }, x, y, 0) }
+fn click(q: Box) -> SettingRowEvent {
+    mouse(InputKind.Move, q.x+q.w/2, q.y+q.h/2)
+    mouse(InputKind.Down, q.x+q.w/2, q.y+q.h/2)
+    return mouse(InputKind.Up, q.x+q.w/2, q.y+q.h/2)
+}
+fn press(sym: u32) -> SettingRowEvent { return send(InputEvent { kind: InputKind.KeyDown, sym: sym }, 0, 0, 0) }
+fn tap(sym: u32) -> SettingRowEvent {
+    press(sym)
+    return send(InputEvent { kind: InputKind.KeyUp, sym: sym }, 0, 0, 0)
+}
+fn focus(i: i64, part: i64) -> bool { return same_key(p.input.focus, setting_part_key(p.rows[i].key, part)) }
+fn count_from_here() { b.lives = 0; b.finals = 0 }
+fn text_is(a: *const u8, want: *const u8, name: *const u8) {
+    let ok = str_equal(a, want)
+    if !ok { io_eprintln(a) }
+    test_expect(ok, name)
+}
+fn pixel(x: i64, y: i64) -> u32 {
+    let stride = cairo_image_surface_get_stride(b.c.surface) as i64/4
+    return cairo_image_surface_get_data(b.c.surface)[stride*y+x] & 0xffffff
+}
+
+// The value, the undo arrow, the text and what a screen reader gets agree.
+fn agree(i: i64, value: i64, name: *const u8) {
+    let r = &p.rows[i]
+    test_expect(r.current == value, name)
+    var want: [96]u8
+    setting_value_text(r, value, want[..])
+    text_is(setting_row_value(r), &want, name)
+    let info = describe_setting_row(r, &p.frames[i], &p.input, page_nodes(&p), 0)
+    let q = setting_publication(r, info, false, null)
+    if r.kind == SettingRowKind.Slider {
+        test_expect(q.adjustment.current == value && q.adjustment.revision == r.revision, name)
+        text_is(q.value, &want, name)
+        test_expect(p.frames[i].slider.spec.value == value, name)
+    }
+    if r.kind == SettingRowKind.Switch { test_expect(q.state.checked == (value != 0), name) }
+    if r.kind == SettingRowKind.Dropdown { text_is(p.frames[i].combo.value, &want, name); text_is(q.value, &want, name) }
+    if setting_has_options(r.kind) {
+        for j in 0..r.options.len {
+            let o = describe_setting_row(r, &p.frames[i], &p.input, page_nodes(&p), j+1)
+            test_expect(o.role == SettingRole.Option && o.state.checked == (j == value), name)
+        }
+    }
+    let last = describe_setting_row(r, &p.frames[i], &p.input, page_nodes(&p), setting_info_count(r)-1)
+    test_expect((last.role == SettingRole.Undo) == (value != r.saved), name)
+    test_expect((input_index(page_nodes(&p), setting_part_key(r.key, SETTING_UNDO)) >= 0) == (value != r.saved), name)
+}
+
+fn taskbar() {
+    test_expect(setup(Appearance { scale: 100 }, 826, false, false) && taskbar_page(&p) && lay(), "taskbar page")
+    // The rules and controls sit where the concept's picture has them, 159 down.
+    let rules = [275,372,424,476,528,625]
+    var n: i64
+    for i in 0..p.count {
+        if p.frames[i].rule.h > 0 { test_eq_i64(p.frames[i].rule.y+159, rules[n], "rule position"); n += 1 }
+        let q = p.frames[i].control.logical
+        test_eq_i64(q.x+q.w, 798, "controls share the right edge")
+        test_eq_i64(p.frames[i].name.x, 28, "labels share the left edge")
+    }
+    test_eq_i64(n, 6, "six rules and none below the last row")
+    let u = p.frames[1].undo.logical
+    test_expect(u.x+u.w/2+663 == 1384 && u.w == 30 && u.h == 30, "undo arrow of a switch")
+    test_eq_i64(p.frames[5].undo.logical.x+15+663, 1176, "undo arrow of a dropdown")
+    text_is(setting_undo_text(&p.rows[1]), "Put back off", "undo names the old state")
+    text_is(setting_undo_text(&p.rows[5]), "Put back Open a new window", "undo names the old choice")
+
+    // Labels
+    count_from_here()
+    click(p.frames[3].text.device)
+    agree(3, 0, "a click on the label toggles the switch")
+    test_expect(b.finals == 1 && focus(3, 0), "one report and the focus")
+    mouse(InputKind.Down, p.frames[3].text.device.x+2, p.frames[3].text.device.y+2)
+    mouse(InputKind.Up, 5, 5)
+    agree(3, 0, "a release outside does nothing")
+    click(p.frames[2].text.device)
+    test_expect(focus(2, 0) && !b.last.open, "a click on the label focuses the dropdown")
+    click(p.frames[0].text.device)
+    test_expect(focus(0, 0) && !b.last.run, "a click on the label focuses the button")
+    test_expect(click(p.frames[0].control.device).run, "the button runs")
+    test_expect(click(p.frames[2].control.device).open, "the dropdown opens")
+    test_expect(!focus_shown(), "no outline after the pointer")
+    tap(SPACE)
+    test_expect(b.last.open && focus_shown(), "Space opens it")
+    test_expect(send(InputEvent { kind: InputKind.KeyDown, sym: DOWN }, 0, 0, 8).open, "Alt and Down open it")
+
+    // Undo
+    count_from_here()
+    click(p.frames[1].undo.device)
+    agree(1, 0, "undo puts the saved value back")
+    test_expect(b.finals == 1 && focus(1, 0), "undo reports once and the switch gets the focus")
+    mouse(InputKind.Move, u.x+15, u.y+15)
+    test_expect(!valid_key(p.input.hover), "no hit where the arrow was")
+    tap(SPACE)
+    agree(1, 1, "Space toggles")
+    send(InputEvent { kind: InputKind.KeyDown, sym: TAB, backwards: true }, 0, 0, 0)
+    test_expect(focus(1, SETTING_UNDO), "Shift and Tab reach the arrow")
+    tap(0xff0d)
+    agree(1, 0, "Enter on the arrow")
+    test_expect(focus(1, 0), "the focus returns to the switch")
+    // Two answers before the next layout.
+    let q = InputEvent { kind: InputKind.Invoke, target: setting_part_key(p.rows[5].key, SETTING_UNDO) }
+    dispatch_setting_rows(p.rows[..p.count], p.frames[..p.count], &p.input, page_nodes(&p), q, 0, 0, 0)
+    let again = dispatch_setting_rows(p.rows[..p.count], p.frames[..p.count], &p.input, page_nodes(&p), q, 0, 0, 0)
+    test_expect(again.change == SettingChange.None && lay(), "a second undo has no effect")
+    agree(5, 1, "undo of a dropdown")
+
+    // The dropdown's list
+    let r = &p.rows[2]
+    let old = r.revision
+    let model = setting_combo_model(r)
+    test_expect(model.items.len == 2 && model.items[0].checked && !model.items[1].checked, "the list checks the value")
+    test_expect(setting_row_choose(r, model.items[1].key, old).change == SettingChange.Final && lay(), "choose")
+    agree(2, 1, "the list changes the value")
+    test_expect(setting_row_choose(r, model.items[0].key, old).change == SettingChange.None && r.current == 1, "an old list is refused")
+    setting_row_save(r)
+    test_expect(lay(), "saved")
+    agree(2, 1, "after Apply the arrow is gone")
+    test_expect(setting_row_load(r, 0) && r.current == 0 && lay(), "another program's change")
+    agree(2, 0, "it shows")
+    setting_row_write(r, 1, SettingChange.Final)
+    test_expect(setting_row_load(r, 1) && lay(), "load")
+    agree(2, 1, "a saved value equal to the draft clears the arrow")
+    test_expect(!setting_row_load(r, 7) && setting_row_write(r, 9, SettingChange.Final).change == SettingChange.None, "bounds")
+}
+
+fn sliders(percent: i64, rtl: bool) {
+    test_expect(setup(Appearance { scale: percent }, 826, false, rtl) && parts_page(&p), "parts page")
+    for i in 0..2 { p.options[7][i].theme = &looks[i] }
+    test_expect(lay(), "parts layout")
+    let f = &p.frames[0]
+    let tr = snapped(f.slider.track, percent)
+    let y = tr.y+tr.h/2
+    let r = &p.rows[0]
+    // 62 lies between two steps. Taking the handle off center must not move it.
+    count_from_here()
+    let grip = f.slider.thumb_x*percent/100+snap_edge(5, percent)
+    mouse(InputKind.Down, grip, y)
+    mouse(InputKind.Up, grip, y)
+    agree(0, 62, "a press on the handle keeps the value")
+    test_expect(b.lives == 0 && b.finals == 1, "and ends with one final value")
+    // Drag from the track's start past its end.
+    count_from_here()
+    var from = tr.x
+    var to = tr.x+tr.w
+    if rtl { from = to; to = tr.x }
+    mouse(InputKind.Down, from, y)
+    agree(0, 0, "a click on the track")
+    test_expect(b.lives == 1 && b.finals == 0, "is live")
+    var before = r.current
+    for step in 1..11 {
+        mouse(InputKind.Move, from+(to-from)*step/10, y+80)
+        test_expect(r.current >= before && b.last.change != SettingChange.Final, "live values follow the pointer")
+        before = r.current
+        agree(0, r.current, "while dragging")
+    }
+    mouse(InputKind.Move, to+(to-from), y)
+    agree(0, 100, "the end of the track")
+    let lives = b.lives
+    mouse(InputKind.Move, to+(to-from), y+2)
+    test_expect(b.lives == lives, "no report without a change")
+    test_expect(press(RIGHT).change == SettingChange.None && r.current == 100, "keys wait during a drag")
+    let end = mouse(InputKind.Up, to, y)
+    test_expect(end.change == SettingChange.Final && end.value == 100 && b.finals == 1 && !r.drag.active, "one final value on release")
+    mouse(InputKind.Move, from, y)
+    agree(0, 100, "the pointer is free again")
+    // Escape
+    count_from_here()
+    mouse(InputKind.Down, from, y)
+    press(ESC)
+    agree(0, 100, "Escape restores the value before the drag")
+    test_expect(b.finals == 1 && b.last.value == 100, "and reports it")
+    mouse(InputKind.Up, from, y)
+    test_expect(b.finals == 1 && r.current == 100, "the release after Escape is silent")
+    // The window loses the focus.
+    count_from_here()
+    mouse(InputKind.Down, from, y)
+    send(InputEvent { kind: InputKind.Blur }, 0, 0, 0)
+    test_expect(b.finals == 1 && b.last.value == 0 && !r.drag.active, "leaving the window ends the drag")
+    // The setting is taken away.
+    mouse(InputKind.Down, to, y)
+    r.reason = "Managed"
+    test_expect(lay(), "disabled")
+    let lost = reconcile_setting_rows(p.rows[..p.count], &p.input, page_nodes(&p))
+    test_expect(lost.change == SettingChange.Final && lost.value == 100 && !r.drag.active, "disabling ends the drag")
+    test_expect(mouse(InputKind.Down, from, y).change == SettingChange.None && r.current == 100, "no press while disabled")
+    mouse(InputKind.Up, from, y)
+    r.reason = null
+    test_expect(lay(), "enabled")
+
+    // Keys
+    click(p.frames[0].text.device)
+    test_expect(focus(0, 0) && r.current == 100, "a click on the label focuses the slider")
+    var more = RIGHT
+    var less = LEFT
+    if rtl { more = LEFT; less = RIGHT }
+    press(HOME); agree(0, 0, "Home")
+    press(more); agree(0, 5, "forward")
+    press(UP); agree(0, 10, "Up")
+    press(PAGE_UP); agree(0, 30, "Page Up")
+    press(PAGE_DOWN); agree(0, 10, "Page Down")
+    press(less); agree(0, 5, "back")
+    press(DOWN); agree(0, 0, "Down")
+    count_from_here()
+    press(DOWN)
+    test_expect(b.last.handled && b.finals == 0, "nothing below the start")
+    press(END); agree(0, 100, "End")
+    // An assistive program may set a value between two steps.
+    let nodes = page_nodes(&p)
+    let set = setting_row_set(r, &p.input, nodes, r.key, r.revision, 63)
+    test_expect(set.change == SettingChange.Final && lay(), "set")
+    agree(0, 63, "exact value")
+    test_expect(!setting_row_set(r, &p.input, nodes, r.key, r.revision-1, 50).handled &&
+        !setting_row_set(r, &p.input, nodes, r.key, r.revision, 101).handled && r.current == 63, "refused writes")
+    press(more); agree(0, 65, "the next step")
+    setting_row_set(r, &p.input, nodes, r.key, r.revision, 63)
+    press(less); agree(0, 60, "the step before")
+    text_is(setting_undo_text(r), "Put back 40%", "undo names the old number")
+    click(p.frames[0].undo.device)
+    agree(0, 40, "undo of a slider")
+    press(PAGE_UP)
+    text_is(setting_row_value(&p.rows[1]), "Off", "a text of its own")
+
+    // Options
+    click(p.frames[2].parts[2].box.device)
+    agree(2, 2, "a segment")
+    press(more); agree(2, 0, "arrows wrap")
+    test_expect(focus(2, SETTING_OPTION), "and move the focus")
+    p.options[2][1].reason = "Missing"
+    test_expect(lay(), "layout")
+    press(more); agree(2, 2, "arrows skip what is unavailable")
+    click(p.frames[2].parts[1].box.device)
+    agree(2, 2, "an unavailable segment")
+    click(p.frames[4].text.device)
+    test_expect(focus(4, SETTING_OPTION+4), "the label focuses the chosen color")
+    click(p.frames[4].parts[6].box.device)
+    agree(4, 6, "a color")
+    text_is(setting_row_note(&p.rows[4]), "Leaf", "the note names it")
+    press(HOME); agree(4, 0, "Home in a group")
+    click(p.frames[7].parts[0].box.device)
+    agree(7, 0, "a card")
+    // One Tab stop per group.
+    var stops: i64
+    for n in page_nodes(&p) { if setting_same_row(n.key, p.rows[4].key) && !n.skip_tab { stops += 1 } }
+    test_eq_i64(stops, 1, "one stop per group")
+}
+
+fn ranges() {
+    let spec = SliderSpec { key: page_key(0), name: "Odd", minimum: 0, maximum: 100, step: 30, page: 30, value: 90 }
+    test_expect(slider_clamp_step(spec, 100) == 100 && slider_clamp_step(spec, 92) == 90 && slider_clamp_step(spec, 46) == 60, "the bound is a step")
+    test_expect(slider_step(spec, true) == 100, "arrows reach the bound")
+    var full = spec
+    full.value = 100
+    test_expect(slider_step(full, false) == 90 && slider_step(full, true) == 100, "and leave it")
+    var bad = SettingRow { key: page_key(0), kind: SettingRowKind.Slider, name: "Bad", low: 5, high: 5, step: 1, page: 1 }
+    test_expect(!open_setting_row(&bad, 5, 5), "an empty range")
+    bad = SettingRow { key: page_key(0), kind: SettingRowKind.Switch, name: "Bad" }
+    test_expect(!open_setting_row(&bad, 0, 2), "a value outside")
+    // A long translated name is cut between letters.
+    let long = "ÄÖÜÄÖÜÄÖÜÄÖÜÄÖÜÄÖÜÄÖÜÄÖÜÄÖÜÄÖÜÄÖÜÄÖÜÄÖÜÄÖÜÄÖÜÄÖÜÄÖÜÄÖÜÄÖÜÄÖÜ"
+    let names = [SettingOption { name: long }, SettingOption { name: "B" }]
+    var items: [2]CollectionItem
+    var row = SettingRow { key: page_key(0), kind: SettingRowKind.Dropdown, name: "Long", options: names[..], items: items[..],
+        words: SettingWords { put_back: "„{}“ zurückholen" } }
+    test_expect(open_setting_row(&row, 1, 0), "long name")
+    text_is(setting_undo_text(&row), "„B“ zurückholen", "translated undo")
+    let n = str_len(setting_row_value(&row))
+    test_expect(n%2 == 0 && n <= 95, "whole letters")
+}
+
+// Every width and scale: nothing overlaps or leaves the page.
+fn widths() {
+    for percent in [100,125,150,200] {
+        for width in [232,260,320,400,558,826] {
+            for mode in 0..4 {
+                let narrow = width < 700
+                test_expect(setup(Appearance { scale: percent, large_text: mode >= 2 }, width, narrow, mode%2 == 1), "bench")
+                test_expect(parts_page(&p), "page")
+                for i in 0..2 { p.options[7][i].theme = &looks[i] }
+                test_expect(lay(), "narrow layout")
+                for i in 0..p.count {
+                    let f = &p.frames[i]
+                    let q = f.control.logical
+                    let row = f.box.logical
+                    test_expect(q.x >= row.x && q.x+q.w <= row.x+row.w && q.y >= row.y && q.y+q.h <= row.y+row.h, "control inside its row")
+                    test_expect(clear_of(f.text.logical, q) && clear_of(f.undo.logical, q) && clear_of(f.undo.logical, f.text.logical), "no overlap")
+                    test_expect(f.name.y >= row.y && f.note.y+f.note.h <= row.y+row.h, "text inside its row")
+                    for j in 0..f.count {
+                        let o = f.parts[j].box.logical
+                        test_expect(o.x >= q.x && o.x+o.w <= q.x+q.w && o.y+o.h <= q.y+q.h, "option inside the control")
+                        for k in 0..j { test_expect(clear_of(o, f.parts[k].box.logical), "options apart") }
+                    }
+                }
+            }
+        }
+    }
+}
+fn clear_of(a: Box, c: Box) -> bool {
+    return a.x+a.w <= c.x || c.x+c.w <= a.x || a.y+a.h <= c.y || c.y+c.h <= a.y
+}
+
+fn colors() {
+    for percent in [100,200] {
+        for mode in 0..4 {
+            let a = Appearance { scale: percent, light: mode%2 == 1, high_contrast: mode >= 2 }
+            test_expect(setup(a, 826, false, false) && parts_page(&p) && lay(), "color page")
+            cue_pointer()
+            paint_page(&b.c, &b.t, &p)
+            test_expect(flush(&b.c), "paint")
+            let t = &b.t
+            let tr = snapped(p.frames[0].slider.track, percent)
+            let y = tr.y+tr.h/2
+            test_expect(pixel(tr.x+6, y) == t.action && pixel(tr.x+tr.w-6, y) == wash(t, t.base, Wash.Frame), "rail")
+            test_expect(pixel(snap_edge(p.frames[0].slider.thumb_x, percent), y) == t.thumb, "handle")
+            let s = snapped(p.frames[5].control.logical, percent)
+            test_expect(s.w == 42*percent/100 && s.h == 24*percent/100, "switch size")
+            test_expect(pixel(s.x+s.w/4, s.y+s.h/2) == t.action && pixel(s.x+s.w-12*percent/100, s.y+s.h/2) == t.on_action, "switch on")
+            let rule = snapped(p.frames[0].rule, percent)
+            for d in 0..rule.h { test_expect(pixel(rule.x+20, rule.y+d) == t.line, "sharp rule") }
+            test_expect(pixel(rule.x+20, rule.y-1) == t.base && pixel(rule.x+20, rule.y+rule.h) == t.base, "no blur beside a rule")
+            let g = snapped(p.frames[2].parts[1].box.logical, percent)
+            test_expect(pixel(g.x+g.w/2, g.y+snap_edge(3, percent)) == t.control, "chosen segment")
+            let o = snapped(p.frames[4].parts[4].box.logical, percent)
+            let ring = o.x-snap_edge(3, percent)
+            test_expect(pixel(ring, o.y+o.h/2) == t.ink && pixel(o.x-snap_edge(1, percent), o.y+o.h/2) == t.base, "ring of the chosen color")
+            test_expect(contrast(t.sub, t.control) >= 3.0 && contrast(t.sub, t.deep) >= 4.5, "off switch and segment contrast")
+            // The outline belongs to the keyboard.
+            let k = p.frames[5].control.logical
+            let edge = snapped(k, percent)
+            let at = edge.y-snap_edge(2, percent)
+            test_expect(pixel(edge.x+edge.w/2, at) == t.base, "no outline")
+            p.input.focus = p.rows[5].key
+            cue_key(TAB)
+            paint_page(&b.c, &b.t, &p)
+            test_expect(flush(&b.c) && pixel(edge.x+edge.w/2, at) == t.key, "keyboard outline")
+        }
+    }
+}
+
+fn main() -> i64 {
+    if !resolve(Appearance { scale: 100 }, &looks[0]) || !resolve(Appearance { scale: 100, light: true }, &looks[1]) { return 2 }
+    taskbar()
+    sliders(100, false)
+    sliders(200, false)
+    sliders(125, true)
+    ranges()
+    widths()
+    colors()
+    finish(&b.c)
+    return test_finish()
+}
