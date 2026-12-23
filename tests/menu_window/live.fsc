@@ -1,0 +1,135 @@
+// A mapped menu window with and without a compositor. Reads the root through
+// a second connection, so the shadow and corners are what a person sees.
+import gallery_runner.frame
+import menu_gallery.page
+import std.env
+import std.math
+import std.mem
+import std.os
+import std.testing
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.draw.xcb
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.layout
+import lopix.ui.menu
+import lopix.ui.popup
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.grabs
+import lopix.x11.popups
+import lopix.x11.windows as win
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8, format: i32, w: i32, h: i32, stride: i32) -> *void
+
+const W = 800
+const H = 600
+
+struct Desk { d: x.Display, o: *void, owner: u32, visual: PopupVisual, windows: [4]u32, composited: bool }
+
+fn show(k: *Desk, t: *const Theme, m: *const Shown, i: i64, p: i64) -> bool {
+    let v = &m.view
+    let b = popup_window(v.bounds,p,k.composited)
+    let id = create_popup(&k.d,&k.visual,k.composited,b.x,b.y,b.w,b.h,t.base,ev.KEYBOARD|ev.POINTER)
+    if id == 0 || !x.map_window(&k.d,id) { return false }
+    k.windows[i] = id
+    var visual = k.d.screen.visual
+    if k.composited { visual = k.visual.visual }
+    var c: Canvas
+    if !visual_target(&k.d,id,visual,b.w as i32,b.h as i32,t.scale,&c) { return false }
+    defer finish(&c)
+    paint_menu_window(&c,t,v,&m.state,m.child,k.composited)
+    return present(&k.d,&c)
+}
+
+fn look(im: *void, px: i64, py: i64) -> u32 { return (XGetPixel(im,px as i32,py as i32) & 0xffffff) as u32 }
+fn brightness(c: u32) -> i64 { return ((c >> 16) & 255) as i64+((c >> 8) & 255) as i64+(c & 255) as i64 }
+
+// Every distinctive part of the surface is on the root.
+fn arrived(im: *void, k: *const Desk, t: *const Theme, m: *const Shown, field: u32) -> bool {
+    let b = m.view.bounds
+    let frame = wash(t,t.base,Wash.Frame)
+    let below = look(im,b.x+b.w/3,b.y+b.h+1)
+    let corner = look(im,b.x,b.y+b.h-1)
+    if look(im,b.x+b.w/3,b.y+b.h-1) != frame || look(im,b.x,b.y+b.h/2) != frame ||
+        look(im,b.x+b.w/3,b.y+b.h-1-m.view.parts.border*t.scale as i64) != t.base { return false }
+    if !k.composited { return corner == frame && below == field }
+    return corner != frame && (t.shadow_alpha == 0) == (below == field) && brightness(below) <= brightness(field)
+}
+
+fn wait_root(k: *const Desk, t: *const Theme, m: *const Shown, field: u32, path: *const u8) -> bool {
+    let deadline = os_clock_ns()+2000000000
+    while true {
+        let im = read_image(k.o,k.d.screen.root,0,0,W,H)
+        if im == null { return false }
+        defer XDestroyImage(im)
+        var done = false
+        if m != null { done = arrived(im,k,t,m,field) }
+        else {
+            // Nothing of the window or its shadow stays behind.
+            done = true
+            for py in 0..H/8 { for px in 0..W/8 { if look(im,px*8,py*8) != field { done = false } } }
+        }
+        if done && path != null {
+            let s = cairo_image_surface_create_for_data(im.data,1,W,H,im.stride)
+            defer cairo_surface_destroy(s)
+            return cairo_surface_write_to_png(s,path) == 0
+        }
+        if done { return true }
+        if os_clock_ns() >= deadline { return false }
+        os_sleep_ms(2)
+    }
+    return false
+}
+
+fn scene(k: *Desk, light: bool, p: i64, path: *const u8) -> bool {
+    var t: Theme
+    if !resolve(Appearance { scale:p,light:light },&t) { return false }
+    var field: Canvas
+    if !target(&k.d,k.owner,W,H,t.scale,&field) { return false }
+    defer finish(&field)
+    clear(&field,t.control)
+    if !present(&k.d,&field) || !wait_root(k,&t,null,t.control,null) { return false }
+    var rows: Rows
+    rows_of(Scene.Desktop,null,&rows)
+    var m: Shown
+    let measure = PopupMeasure { monitor:1,topology:1,work:Box { w:W,h:H },anchor:Box { x:60,y:50 } }
+    if !arrange_menu(&field,&t,p,false,PopupRequest { token:3,anchor:page_key(1),measure:measure },
+        rows.items[..rows.count],false,&m.view) { return false }
+    m.state = InputState { scope:3,hover:m.view.nodes[8].key }
+    if !show(k,&t,&m,0,p) { return false }
+    let seen = wait_root(k,&t,&m,t.control,path)
+    test_expect(seen,"menu window on the root")
+    test_expect(x.destroy(&k.d,k.windows[0]) && wait_root(k,&t,null,t.control,null),"nothing stays behind")
+    return seen
+}
+
+fn main() -> i64 {
+    var mode: [16]u8
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || env_get("LOPIX_GALLERY_MODE",mode[..]) <= 0 { return 1 }
+    var k: Desk
+    if !x.connect(null,&k.d) { return 2 }
+    defer x.disconnect(&k.d)
+    k.o = XOpenDisplay(null)
+    if k.o == null { return 3 }
+    defer XCloseDisplay(k.o)
+    test_expect(popup_visual(&k.d,&k.visual),"32 bit visual")
+    defer close_popup_visual(&k.d,&k.visual)
+    k.composited = popup_composited(&k.d,&k.visual)
+    test_expect(k.composited == !str_equal(&mode,"plain"),"compositor found")
+    k.owner = x.window(&k.d,k.d.screen.root,0,0,W,H,0,ev.KEYBOARD|ev.POINTER,true)
+    if k.owner == 0 || !x.map_window(&k.d,k.owner) { return 4 }
+    test_expect(create_popup(&k.d,&k.visual,k.composited,0,0,0,10,0,0) == 0 &&
+        create_popup(&k.d,&k.visual,k.composited,40000,0,10,10,0,0) == 0,"impossible windows")
+    scene(&k,false,100,"/output/graphite-100.png")
+    scene(&k,true,100,"/output/silver-100.png")
+    scene(&k,false,200,"/output/graphite-200.png")
+    scene(&k,true,200,"/output/silver-200.png")
+    return test_finish()
+}
