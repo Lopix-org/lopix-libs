@@ -30,6 +30,94 @@ fn k(obj: i64) -> ControlKey {
     return ControlKey { surface: 1, page: 1, object: obj, generation: 1, name: obj }
 }
 
+// The message with Undo, with the clock in the test's hands.
+fn message_clock() {
+    var s: MessageState
+    expect(message_due(&s) == -1 && !message_tick(&s, 9000) && !message_undo(&s, 0), "message starts empty")
+    let a = message_show(&s, 1000, true)
+    expect(a != 0 && message_visible(&s) && message_due(&s) == 7000, "message lasts six seconds")
+    expect(!message_tick(&s, 6999) && message_visible(&s), "message still there at 5999 ms")
+    expect(message_tick(&s, 7000) && !message_visible(&s) && !message_tick(&s, 9000), "message goes once at 6000 ms")
+    expect(!message_undo(&s, a), "no undo after the time is up")
+
+    // Pointed at after four seconds. Two are left, which is also the least rest.
+    let b = message_show(&s, 10000, true)
+    expect(b != a && !message_undo(&s, a), "an old token never undoes a new message")
+    message_hold(&s, 14000, true, false)
+    expect(message_due(&s) == -1 && !message_tick(&s, 90000) && message_visible(&s), "pointed at, it stays")
+    message_hold(&s, 90000, false, false)
+    expect(message_due(&s) == 92000 && !message_tick(&s, 91999) && message_tick(&s, 92000), "rest after the pointer leaves")
+
+    // A short visit early on does not shorten the time.
+    message_show(&s, 0, true)
+    message_hold(&s, 1000, true, false)
+    message_hold(&s, 1500, false, false)
+    expect(message_due(&s) == 6500, "the visit is added to the time")
+    message_hold(&s, 6400, false, true)
+    message_hold(&s, 7000, true, true)
+    message_hold(&s, 7500, true, false)
+    expect(message_due(&s) == -1 && !message_tick(&s, 99000), "either one holds it")
+    message_hold(&s, 99000, false, false)
+    expect(message_due(&s) == 101000, "both gone gives two seconds")
+
+    // Replaced while pointed at.
+    message_hold(&s, 99500, true, false)
+    let old = s.token
+    let c = message_show(&s, 100000, true)
+    expect(c != old && message_due(&s) == 106000 && !s.pointed, "a new message starts afresh")
+    expect(!message_undo(&s, old) && message_visible(&s), "the replaced change stays done")
+    expect(message_undo(&s, c) && !message_undo(&s, c) && !message_visible(&s), "undo once")
+    expect(!message_tick(&s, 200000), "an undone message does not also expire")
+    let d = message_show(&s, 0, false)
+    expect(!message_undo(&s, d) && message_visible(&s) && message_dismiss(&s) && !message_dismiss(&s), "plain message has no undo")
+}
+
+fn message_layout(c: *const Canvas) {
+    for percent in [75, 100, 125, 150, 200, 400] {
+        for large in [false, true] {
+            var t: Theme
+            expect(resolve(Appearance { scale: percent, large_text: large }, &t), "message theme")
+            let view = Viewport { clip: Box { w: 2000, h: 400 }, percent: percent }
+            let spec = MessageSpec { key: k(200), text: "Web Browser unpinned. It is still in All apps.", undo: "Undo" }
+            var f: MessageFrame
+            expect(arrange_message(c, &t, view, Box { x: 30, y: 20, w: 900 }, spec, &f) && !f.clipped, "message fits")
+            let o = f.outer.logical
+            let b = f.button.logical
+            expect(large || (o.h == 46 && b.h == 34), "concept height")
+            expect(b.y-o.y >= t.ring+2 && o.x+o.w-b.x-b.w == 9 && f.text_box.x == o.x+19 &&
+                b.x-f.text_box.x-f.text_box.w == 16, "concept insets")
+            var mirror = view
+            mirror.rtl = true
+            var r: MessageFrame
+            expect(arrange_message(c, &t, mirror, Box { x: 30, y: 20, w: 900 }, spec, &r) &&
+                r.button.logical.x-r.outer.logical.x == 9, "mirrored message")
+            var n: MessageFrame
+            expect(arrange_message(c, &t, view, Box { w: 260 }, spec, &n) && n.clipped &&
+                n.outer.logical.w == 260 && n.text_box.x+n.text_box.w < n.button.logical.x, "long text keeps its button")
+            expect(!arrange_message(c, &t, view, Box { w: 90 }, spec, &n), "no room")
+            var bare = spec
+            bare.undo = null
+            var nodes: [2]InputNode
+            expect(arrange_message(c, &t, view, Box { w: 900 }, bare, &n) && n.button.device.w == 0 &&
+                message_nodes(&n, 1, nodes[..]) == 1, "no button without undo")
+            expect(message_nodes(&f, 1, nodes[..]) == 2 && nodes[0].skip_tab && !nodes[1].skip_tab, "undo is the one stop")
+            let d = f.button.device
+            expect(same_key(message_hit(&f, d.x, d.y), nodes[1].key) && same_key(message_hit(&f, d.x-1, d.y), nodes[0].key) &&
+                !valid_key(message_hit(&f, f.outer.device.x-1, d.y)), "message hits")
+        }
+    }
+    let work = [Box { w: 1920, h: 1032 }, Box { y: 48, w: 1920, h: 1032 }, Box { x: 48, w: 1872, h: 1080 },
+        Box { w: 1872, h: 1080 }, Box { x: -1280, y: 200, w: 1280, h: 976 }]
+    for w in work {
+        let b = place_message(w, 400, 46, 100, 24)
+        expect(b.x == w.x+(w.w-400)/2 && b.y+b.h == w.y+w.h-24, "centered above the edge of the work area")
+        let small = place_message(Box { x: w.x, y: w.y, w: 300, h: 40 }, 400, 46, 100, 24)
+        expect(small.x == w.x && small.y == w.y, "tiny work area")
+    }
+    let twice = place_message(Box { x: 1920, w: 3840, h: 2064 }, 800, 92, 200, 24)
+    expect(twice.x == 1920+1520 && twice.y == 2064-48-92, "second monitor at 200 percent")
+}
+
 fn main() -> i64 {
     var c: Canvas
     if !image(640, 480, 1.0, &c) { return 1 }
@@ -189,6 +277,9 @@ fn main() -> i64 {
     var tis = InputState { scope: 1 }
     let ti = toast_intent(&tf2, &tis, tn[..tnc], invoke_input(&tis, toast_action_key(k(70))))
     expect(ti.handled && ti.action == ToastAction.Action, "toast action intent")
+
+    message_clock()
+    message_layout(&c)
 
     // --- 9. Reorder list ---
     let ritems = [

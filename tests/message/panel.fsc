@@ -1,0 +1,69 @@
+// Shows three messages to the accessibility observer. Undo on one brings the
+// next. The last has no Undo and goes by itself.
+import std.env
+import std.os
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.platform.message
+import lopix.theme.index as look
+import lopix.ui.state
+import lopix.ui.toast
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+
+struct Panel { m: MessageHost, now: i64, undone: i64 }
+
+fn on_key(context: *void, key: ControlKey, request: at.Request) -> bool {
+    let p = context as *Panel
+    let r = message_request(&p.m,key,request,p.now)
+    if r.undone != 0 { p.undone += 1 }
+    return r.handled
+}
+
+fn main() -> i64 {
+    var address: [256]u8
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || env_get("AT_SPI_BUS_ADDRESS",address[..]) <= 0 { return 1 }
+    var d: x.Display
+    if !x.connect(null,&d) { return 2 }
+    defer x.disconnect(&d)
+    var keys: kb.Keyboard
+    if !kb.open(&d,"C.UTF-8",&keys) { return 3 }
+    defer kb.close(&keys)
+    var t: look.Theme
+    var p: Panel
+    if !look.resolve(look.Appearance { scale: 100 },&t) || !open_message(&p.m,&d,3) { return 4 }
+    defer close_message(&p.m)
+    var slots: [4]at.Node
+    var b: at.Bridge
+    if !at.open_keyed(&b,&address,"MessageDemo",slots[..],on_key,&p) { return 5 }
+    defer at.close(&b)
+    if !publish_message(&p.m,&b) { return 6 }
+    let texts = ["Web Browser unpinned. It is still in All apps.","Files unpinned. It is still in All apps.","Copied the address."]
+    var stage: i64
+    var end = os_clock_ns()+12000000000
+    while os_clock_ns() < end {
+        p.now = os_clock_ns()/1000000
+        // The first message comes before a reader is connected.
+        if stage < 3 && stage == p.undone && !message_shown(&p.m) {
+            var undo = "Undo"
+            if stage == 2 { undo = null }
+            if show_message(&p.m,MessageRequest { text: texts[stage], undo: undo, theme: &t,
+                work: Box { w: 1024, h: 720 } },p.now) == 0 { return 7 }
+            stage += 1
+        }
+        var e: ev.Event
+        while ev.next(&d,false,&e) == 1 {
+            kb.observe(&keys,&e)
+            message_event(&p.m,&keys,&e,p.now)
+        }
+        message_time(&p.m,p.now)
+        let rc = at.pump(&b)
+        // The fixture stops the bus once the observer is content.
+        if rc < 0 { break }
+        if !publish_message(&p.m,&b) { return 8 }
+        if rc == 0 { os_sleep_ms(2) }
+    }
+    if p.undone != 2 || stage != 3 { return 9 }
+    return 0
+}
