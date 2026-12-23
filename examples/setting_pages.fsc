@@ -1,0 +1,176 @@
+// The settings pages of the concept, built from setting rows. The gallery and the
+// tests share them. A page keeps its own storage, so do not copy an open one.
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.collection
+import lopix.ui.image_view
+import lopix.ui.layout
+import lopix.ui.setting_row
+import lopix.ui.setting_row_paint
+import lopix.ui.state
+
+const PAGE_ROWS = 10
+const PAGE_HEADS = 5
+const PAGE_NODES = 128
+const PICTURE_W = 392
+const PICTURE_H = 220
+const NONE: [1]*const u8 = [null]
+struct SettingPage {
+    title: *const u8, rows: [PAGE_ROWS]SettingRow, frames: [PAGE_ROWS]SettingRowFrame, count: i64,
+    // Heading i stands above row at[i].
+    names: [PAGE_HEADS]*const u8, at: [PAGE_HEADS]i64, heads: [PAGE_HEADS]SettingHeadFrame, head_count: i64,
+    options: [PAGE_ROWS][8]SettingOption, items: [PAGE_ROWS][8]CollectionItem,
+    nodes: [PAGE_NODES]InputNode, node_count: i64, input: InputState,
+    title_box: Box, height: i64, inset: i64, view: Viewport,
+}
+
+fn page_key(i: i64) -> ControlKey { return ControlKey { surface: 1, page: 1, object: i+1, generation: 1, name: i+1 } }
+
+fn page_head(p: *SettingPage, name: *const u8) {
+    p.names[p.head_count] = name
+    p.at[p.head_count] = p.count
+    p.head_count += 1
+}
+fn page_row(p: *SettingPage, row: SettingRow, names: []const *const u8, saved: i64, current: i64) -> bool {
+    let i = p.count
+    if i >= PAGE_ROWS || names.len > 8 { return false }
+    for j, name in names { p.options[i][j].name = name }
+    p.rows[i] = row
+    let r = &p.rows[i]
+    r.key = page_key(i)
+    r.options = p.options[i][..names.len]
+    r.items = p.items[i][..names.len]
+    p.count += 1
+    return open_setting_row(r, saved, current)
+}
+fn page_end(p: *SettingPage) { p.rows[p.count-1].last = true; p.input.scope = 1 }
+
+fn taskbar_page(p: *SettingPage) -> bool {
+    *p = SettingPage { title: "Taskbar" }
+    var ok = page_row(p, SettingRow { kind: SettingRowKind.Action, name: "Layout and widgets",
+        note: "Move, resize and add widgets on the taskbar itself.", action: "Edit taskbar…",
+        icon: icons.Icon.Sliders }, NONE[..0], 0, 0)
+    page_head(p, "Open apps")
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Switch, name: "Show window titles" }, NONE[..0], 0, 1) && ok
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Dropdown, name: "Group windows" },
+        ["By app","Never"][..], 0, 0) && ok
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Switch, name: "Show a preview when pointing at an app" }, NONE[..0], 1, 1) && ok
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Switch, name: "Show windows from every virtual desktop" }, NONE[..0], 0, 0) && ok
+    page_head(p, "Mouse")
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Dropdown, name: "Middle-click an app" },
+        ["Close the window","Open a new window","Nothing"][..], 1, 0) && ok
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Switch, name: "Scroll over the taskbar to switch windows" }, NONE[..0], 0, 0) && ok
+    page_end(p)
+    return ok
+}
+
+fn appearance_page(p: *SettingPage, looks: []const Theme, pictures: []const ImageBuffer, light: bool) -> bool {
+    *p = SettingPage { title: "Appearance" }
+    var chosen: i64
+    if light { chosen = 1 }
+    var ok = page_row(p, SettingRow { kind: SettingRowKind.Cards, name: "Color scheme", first: true }, ["Graphite","Silver"][..], chosen, chosen)
+    for i in 0..2 { p.options[0][i].theme = &looks[i]; p.options[0][i].picture = &pictures[i] }
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Swatches, name: "Accent color", note_value: true },
+        ["Amber","Coral","Orchid","Iris","Sky","Lagoon","Leaf"][..], 0, 0) && ok
+    for i in 0..7 {
+        p.options[1][i].color = DARK_ACTIONS[i]
+        if light { p.options[1][i].color = LIGHT_ACTIONS[i] }
+    }
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Switch, name: "Match the wallpaper to the color scheme" }, NONE[..0], 1, 1) && ok
+    page_head(p, "Windows and text")
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Dropdown, name: "Window corners" }, ["Rounded","Square"][..], 0, 0) && ok
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Dropdown, name: "Window title" }, ["Left","Center"][..], 0, 0) && ok
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Dropdown, name: "Interface font" }, ["Adwaita Sans","DejaVu Sans"][..], 0, 0) && ok
+    page_end(p)
+    return ok
+}
+
+fn animation_text(value: i64, out: []u8) -> i64 {
+    var n = setting_append(out, 0, "Off")
+    if value > 0 { n = 0; var number: [24]u8; setting_number(value, number[..]); n = setting_append(out, 0, &number); n = setting_append(out, n, " ms") }
+    return n
+}
+fn setting_number(value: i64, out: []u8) {
+    var digits: [20]u8
+    var n: i64
+    var v = value
+    loop { digits[n] = (48+v%10) as u8; n += 1; v /= 10; if v == 0 { break } }
+    for i in 0..n { out[i] = digits[n-1-i] }
+    out[n] = 0
+}
+
+// Every kind, with a changed value where the kind has one.
+fn parts_page(p: *SettingPage) -> bool {
+    *p = SettingPage { title: "Every control" }
+    var ok = page_row(p, SettingRow { kind: SettingRowKind.Slider, name: "Volume", low: 0, high: 100, step: 5, page: 20, unit: "%" }, NONE[..0], 40, 62)
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Slider, name: "Animation time", note: "How long windows take to open.",
+        low: 0, high: 400, step: 25, page: 100, format: animation_text }, NONE[..0], 0, 0) && ok
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Segments, name: "Taskbar size" }, ["Small","Normal","Large"][..], 1, 1) && ok
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Segments, name: "Taskbar edge" }, ["Bottom","Top"][..], 0, 1) && ok
+    p.options[3][0].icon = icons.Icon.Panel
+    p.options[3][1].icon = icons.Icon.Display
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Swatches, name: "Accent color", note_value: true },
+        ["Amber","Coral","Orchid","Iris","Sky","Lagoon","Leaf"][..], 0, 4) && ok
+    for i in 0..7 { p.options[4][i].color = DARK_ACTIONS[i] }
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Switch, name: "Night light" }, NONE[..0], 0, 1) && ok
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Dropdown, name: "Group windows",
+        note: "Windows of one app share a button once the taskbar has no more room for every title." }, ["By app","Never"][..], 0, 1) && ok
+    ok = page_row(p, SettingRow { kind: SettingRowKind.Cards, name: "Color scheme" }, ["Graphite","Silver"][..], 0, 1) && ok
+    page_end(p)
+    return ok
+}
+fn disable_page(p: *SettingPage) {
+    for i in 0..p.count { p.rows[i].reason = "Managed by this computer's owner." }
+}
+
+// Lay out from the top and publish the nodes. Call it again after every change.
+fn arrange_page(c: *const Canvas, t: *const Theme, view: Viewport, width: i64, narrow: bool, p: *SettingPage) -> bool {
+    p.view = view
+    p.inset = 28
+    if narrow { p.inset = 16 }
+    let area = Box { x: p.inset, y: 62, w: width-2*p.inset }
+    var y = area.y
+    var head: i64
+    p.title_box = Box { x: area.x, y: 15, w: area.w, h: 36 }
+    p.node_count = 0
+    for i in 0..p.count {
+        if head < p.head_count && p.at[head] == i {
+            if !arrange_setting_head(c, t, view, Box { x: area.x, y: y, w: area.w }, p.names[head], i == 0, &p.heads[head]) { return false }
+            y += p.heads[head].height
+            head += 1
+        }
+        let f = &p.frames[i]
+        if !arrange_setting_row(c, t, view, Box { x: area.x, y: y, w: area.w }, 1, narrow, &p.rows[i], f) { return false }
+        y += f.height
+        p.node_count += setting_row_nodes(&p.rows[i], f, p.input.focus, 1, p.nodes[p.node_count..])
+    }
+    p.height = y+16
+    return true
+}
+fn page_nodes(p: *const SettingPage) -> []const InputNode { return p.nodes[..p.node_count] }
+
+fn paint_page(c: *const Canvas, t: *const Theme, p: *const SettingPage) {
+    clear(c, t.base)
+    paint_text_centered(c, p.title_box, p.title_box.x, p.title, TextStyle { family: t.font, size: 21, weight: 700 },
+        TextOptions { width: p.title_box.w, rtl: p.view.rtl }, t.ink)
+    for i in 0..p.head_count { paint_setting_head(c, t, &p.heads[i], p.names[i], t.base) }
+    for i in 0..p.count { paint_setting_row(c, t, &p.rows[i], &p.frames[i], &p.input, page_nodes(p), t.base, false) }
+}
+
+// A stand-in for the wallpaper: soft bands, darker or lighter to the bottom.
+fn draw_picture(pixels: []u32, light: bool) -> ImageBuffer {
+    for y in 0..PICTURE_H {
+        for x in 0..PICTURE_W {
+            let bend = (x-196)*(x-196)/420
+            let band = (y*3+bend+x/3)%24
+            var g = 24+y/7
+            if band < 3 { g += 14 }
+            if light { g = 236-y/5; if band < 3 { g -= 16 } }
+            pixels[y*PICTURE_W+x] = 0xff000000 | (g as u32) << 16 | (g as u32) << 8 | (g+2) as u32
+        }
+    }
+    return ImageBuffer { width: PICTURE_W, height: PICTURE_H, stride_pixels: PICTURE_W, pixels: pixels }
+}

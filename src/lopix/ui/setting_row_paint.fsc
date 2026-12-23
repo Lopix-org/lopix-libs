@@ -1,0 +1,293 @@
+// Paint for setting rows. All values come from the row and its frame. Surface is
+// the color behind the page: the window's base, or the face of a popup.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.availability
+import lopix.ui.combo
+import lopix.ui.image_view
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.setting_row
+import lopix.ui.slider
+import lopix.ui.state
+import lopix.ui.switch
+
+// The concept draws a hooked arrow here. Replace this when the icon set has one.
+const SETTING_UNDO_ICON = icons.Icon.Reset
+
+fn setting_text(c: *const Canvas, t: *const Theme, v: Viewport, b: Box, baseline: i64, text: *const u8,
+                role: i64, wrap: bool, align: i64, ink: u32) {
+    if b.w <= 0 || text == null { return }
+    // Wrapped text is measured by its lines. Give the last one room for its tail.
+    paint_text(c, Box { x: b.x-2, y: b.y-2, w: b.w+4, h: b.h+4 }, b.x, baseline, text, text_style(t, role),
+        TextOptions { width: b.w, wrap: wrap, rtl: v.rtl, align: align }, ink)
+}
+fn setting_center(c: *const Canvas, t: *const Theme, v: Viewport, b: Box, text: *const u8, role: i64, ink: u32) {
+    if b.w <= 0 || b.h <= 0 { return }
+    paint_text_centered(c, Box { x: b.x-1, y: b.y, w: b.w+2, h: b.h }, b.x, text, text_style(t, role),
+        TextOptions { width: b.w, rtl: v.rtl }, ink)
+}
+fn setting_icon(c: *const Canvas, v: Viewport, b: Box, id: i64, ink: u32) {
+    icons.paint_icon(c, id, icons.measure_icon(b.x, b.y, b.w, v.percent), ink, v.rtl)
+}
+fn setting_page_clip(c: *const Canvas, v: Viewport) { device_clip(c, snapped(v.clip, v.percent), v.percent) }
+
+fn paint_setting_head(c: *const Canvas, t: *const Theme, f: *const SettingHeadFrame, name: *const u8, surface: u32) {
+    if f.box.device.h == 0 { return }
+    setting_page_clip(c, f.view)
+    defer restore(c)
+    setting_text(c, t, f.view, f.text, f.baseline, name, TypeRole.Emphasis, true, TextAlign.Leading, readable_ink(surface, t.ink))
+}
+
+fn paint_setting_button(c: *const Canvas, t: *const Theme, r: *const SettingRow, f: *const SettingRowFrame,
+                        state: InputSemantics, surface: u32) {
+    let v = f.view
+    let m = f.metrics
+    let b = f.control.logical
+    var bg = state_fill(t, t.control, state.hovered, state.pressed)
+    var ink = t.ink
+    if !state.enabled { bg = disabled_fill(t, surface); ink = t.disabled_ink }
+    edge_fill(c, b, v.percent, t.radius, max_i64(1, t.border), wash(t, surface, Wash.Line), bg)
+    if !state.enabled { paint_unavailable(c, v, snapped(b, v.percent), CueSpace.Regular, surface, ink) }
+    var start = m.button_pad
+    if r.icon != 0 {
+        setting_icon(c, v, leading_part(v, b, start, b.y+(b.h-m.icon)/2, m.icon, m.icon).logical, r.icon, indicator_ink(bg, ink))
+        start += m.icon+m.icon_gap
+    }
+    let text = leading_part(v, b, start, b.y, b.w-start-m.button_pad, b.h).logical
+    setting_center(c, t, v, text, r.action, TypeRole.Emphasis, readable_ink(bg, ink))
+    if state.ring { focus_outline(c, t, b, t.radius, surface) }
+}
+
+fn paint_setting_segments(c: *const Canvas, t: *const Theme, r: *const SettingRow, f: *const SettingRowFrame,
+                          s: *const InputState, nodes: []const InputNode, surface: u32) {
+    let v = f.view
+    let p = v.percent
+    let width = max_i64(1, t.border)
+    edge_fill(c, f.control.logical, p, t.radius, width, wash(t, surface, Wash.Line), t.deep)
+    let radius = max_i64(0, t.radius-1)
+    for i in 0..f.count {
+        let part = &f.parts[i]
+        let b = part.box.logical
+        let state = describe_input(s, nodes, setting_part_key(r.key, SETTING_OPTION+i))
+        var bg = t.deep
+        var ink = t.sub
+        var role = TypeRole.Body
+        if state.checked {
+            bg = t.control
+            ink = t.ink
+            role = TypeRole.Emphasis
+            if !state.enabled { bg = disabled_fill(t, t.deep) }
+            else if t.contact_alpha > 0 { shadow_layer(c, t, b, radius, 1, 2, 0x55) }
+            var edge: i64
+            if t.frame == t.ink { edge = 2 }
+            edge_fill(c, b, p, radius, edge, t.ink, bg)
+        } else if state.pressed {
+            bg = state_fill(t, bg, true, true)
+            edge_fill(c, b, p, radius, 0, bg, bg)
+        }
+        if state.hovered { ink = t.ink }
+        if !state.enabled {
+            ink = t.disabled_ink
+            if t.frame == t.ink { paint_unavailable(c, v, snapped(b, p), CueSpace.Tab, bg, indicator_ink(bg, ink)) }
+        }
+        if part.icon.w > 0 { setting_icon(c, v, part.icon, r.options[i].icon, indicator_ink(bg, ink)) }
+        // The cell has room for the bold name. Keep the regular one in its middle.
+        var text = part.text
+        let spare = part.text.w-measure_text(c, r.options[i].name, text_style(t, role), TextOptions { rtl: v.rtl }).logical.w
+        if part.icon.w == 0 && spare > 1 { text.x += spare/2; text.w -= spare/2*2 }
+        setting_center(c, t, v, text, r.options[i].name, role, readable_ink(bg, ink))
+        if state.ring { focus_outline(c, t, b, radius, t.deep) }
+    }
+}
+
+fn paint_setting_swatches(c: *const Canvas, t: *const Theme, r: *const SettingRow, f: *const SettingRowFrame,
+                          s: *const InputState, nodes: []const InputNode, surface: u32) {
+    let v = f.view
+    let p = v.percent
+    let m = f.metrics
+    for i in 0..f.count {
+        let part = &f.parts[i]
+        let b = part.box.logical
+        let round = b.w/2
+        let state = describe_input(s, nodes, setting_part_key(r.key, SETTING_OPTION+i))
+        var face = r.options[i].color
+        if !state.enabled { face = tint(surface, face, 107) }
+        var edge: i64
+        // A color close to the page, or high contrast, needs a rim to be seen.
+        if contrast(r.options[i].color, surface) < 1.3 || t.frame == t.ink { edge = max_i64(1, t.border) }
+        if state.hovered || state.pressed {
+            // The gray ring of the pointer sits where the chosen one has its own.
+            var wide = m.swatch_ring
+            if state.pressed { wide += 1 }
+            let halo = wash(t, surface, Wash.Frame)
+            if !state.checked { edge_fill(c, inset(b, -2-wide), p, round+2+wide, wide, halo, surface) }
+        }
+        if state.checked {
+            let far = 2+m.swatch_ring
+            var ink = t.ink
+            if !state.enabled { ink = t.disabled_ink }
+            edge_fill(c, inset(b, -far), p, round+far, m.swatch_ring, ink, surface)
+        }
+        edge_fill(c, b, p, round, edge, indicator_ink(surface, t.sub), face)
+        if state.checked { setting_icon(c, v, part.icon, icons.Icon.Check, readable_ink(face, t.on_action)) }
+        // Muted colors show it. High contrast has none, so it gets the dashes.
+        if !state.enabled && t.frame == t.ink { paint_unavailable(c, v, snapped(b, p), CueSpace.Tab, face, indicator_ink(face, t.disabled_ink)) }
+        if state.ring {
+            var outline = b
+            if state.checked { outline = inset(b, -2-m.swatch_ring) }
+            focus_outline(c, t, outline, outline.w/2, surface)
+        }
+    }
+}
+
+// Cover the box and keep the concept's focal point, 60 percent across and 70 down.
+fn paint_card_picture(c: *const Canvas, b: Box, picture: *const ImageBuffer) -> bool {
+    if picture == null || !image_buffer_valid(picture) { return false }
+    var format = 1i32
+    if picture.premultiplied_argb { format = 0i32 }
+    let data = cairo_image_surface_create_for_data(&picture.pixels[0] as *u8, format, picture.width as i32,
+        picture.height as i32, (picture.stride_pixels*4) as i32)
+    if data == null { return false }
+    defer cairo_surface_destroy(data)
+    if cairo_surface_status(data) != 0 { return false }
+    var scale = b.w as f64/picture.width as f64
+    let tall = b.h as f64/picture.height as f64
+    if tall > scale { scale = tall }
+    let left = (b.w as f64-picture.width as f64*scale)*0.6
+    let top = (b.h as f64-picture.height as f64*scale)*0.7
+    cairo_save(c.cr)
+    defer cairo_restore(c.cr)
+    cairo_translate(c.cr, b.x as f64+left, b.y as f64+top)
+    cairo_scale(c.cr, scale, scale)
+    cairo_set_source_surface(c.cr, data, 0.0, 0.0)
+    cairo_paint(c.cr)
+    return true
+}
+
+fn round_clip(c: *const Canvas, b: Box, percent: i64, radius: i64) {
+    let unit = 100.0/percent as f64
+    let q = snapped(b, percent)
+    cairo_save(c.cr)
+    round_path(c, q.x as f64*unit, q.y as f64*unit, q.w as f64*unit, q.h as f64*unit, radius as f64)
+    cairo_clip(c.cr)
+}
+
+fn paint_setting_cards(c: *const Canvas, t: *const Theme, r: *const SettingRow, f: *const SettingRowFrame,
+                       s: *const InputState, nodes: []const InputNode, surface: u32) {
+    let v = f.view
+    let p = v.percent
+    let m = f.metrics
+    for i in 0..f.count {
+        let part = &f.parts[i]
+        let o = &r.options[i]
+        let b = part.icon
+        let state = describe_input(s, nodes, setting_part_key(r.key, SETTING_OPTION+i))
+        var look = o.theme
+        if look == null { look = t }
+        // The concept's edge is a wash over the picture, so it follows the card.
+        var edge = wash(t, look.deep, Wash.Line)
+        if state.hovered { edge = wash(t, look.deep, Wash.Frame) }
+        if state.pressed { edge = t.sub }
+        if state.checked {
+            edge = t.key
+            if !state.enabled { edge = t.disabled_ink }
+        }
+        edge_fill(c, b, p, m.card_radius, m.card_edge, edge, look.deep)
+        let view = inset(b, m.card_edge)
+        round_clip(c, view, p, max_i64(0, m.card_radius-m.card_edge))
+        paint_card_picture(c, view, o.picture)
+        // A small window over a taskbar: 98 by 56 at 28, 20, with a title of 12.
+        var window = leading_part(v, view, 28, view.y+20, min_i64(98, view.w-32), 56).logical
+        if look.contact_alpha > 0 { shadow_layer(c, look, window, look.radius, 3, 9, 0x77) }
+        device_round(c, snapped(window, p), p, look.radius, look.face)
+        clip(c, Box { x: window.x, y: window.y+12, w: window.w, h: window.h-12 })
+        device_round(c, snapped(window, p), p, look.radius, look.base)
+        restore(c)
+        let bar = Box { x: view.x, y: view.y+view.h-13, w: view.w, h: 13 }
+        device_fill(c, snapped(bar, p), p, look.panel)
+        if !state.enabled {
+            cairo_set_source_rgba(c.cr, ((surface >> 16) & 255) as f64/255.0, ((surface >> 8) & 255) as f64/255.0,
+                (surface & 255) as f64/255.0, 0.58)
+            cairo_paint(c.cr)
+        }
+        restore(c)
+        var role = TypeRole.Body
+        var ink = t.ink
+        if state.checked { role = TypeRole.Emphasis }
+        if !state.enabled { ink = t.disabled_ink }
+        let line = measure_text(c, o.name, text_style(t, TypeRole.Emphasis), TextOptions { rtl: v.rtl })
+        let whole = measure_text(c, o.name, text_style(t, TypeRole.Emphasis), TextOptions { width: part.text.w, wrap: true, rtl: v.rtl })
+        setting_text(c, t, v, part.text, part.text.y+(part.text.h-whole.logical.h+1)/2+line.baseline, o.name, role, true,
+            TextAlign.Leading, readable_ink(surface, ink))
+        if state.ring { focus_outline(c, t, b, m.card_radius, surface) }
+    }
+}
+
+fn paint_setting_undo(c: *const Canvas, t: *const Theme, r: *const SettingRow, f: *const SettingRowFrame,
+                      s: *const InputState, nodes: []const InputNode, surface: u32) {
+    if !setting_undo_shown(r) { return }
+    let state = describe_input(s, nodes, setting_part_key(r.key, SETTING_UNDO))
+    let v = f.view
+    let b = f.undo.logical
+    let bg = state_fill(t, surface, state.hovered, state.pressed)
+    if bg != surface { edge_fill(c, b, v.percent, t.radius, 0, bg, bg) }
+    let n = f.metrics.undo_icon
+    setting_icon(c, v, Box { x: b.x+(b.w-n)/2, y: b.y+(b.h-n)/2, w: n, h: n }, SETTING_UNDO_ICON, indicator_ink(bg, t.key))
+    if state.ring { focus_outline(c, t, b, t.radius, surface) }
+}
+
+// Expanded is true while the dropdown's list is open.
+fn paint_setting_row(c: *const Canvas, t: *const Theme, r: *const SettingRow, f: *const SettingRowFrame,
+                     s: *const InputState, nodes: []const InputNode, surface: u32, expanded: bool) {
+    if f.box.device.w == 0 || f.box.device.h == 0 { return }
+    let v = f.view
+    setting_page_clip(c, v)
+    defer restore(c)
+    var ink = t.ink
+    if r.reason != null { ink = t.disabled_ink }
+    var role = TypeRole.Body
+    if r.kind == SettingRowKind.Cards { role = TypeRole.Emphasis }
+    setting_text(c, t, v, f.name, f.name_baseline, r.name, role, true, TextAlign.Leading, readable_ink(surface, ink))
+    if f.note.h > 0 {
+        setting_text(c, t, v, f.note, f.note_baseline, setting_row_note(r), TypeRole.Auxiliary, true, TextAlign.Leading,
+            readable_ink(surface, t.sub))
+    }
+    if f.rule.h > 0 {
+        var line = snapped(f.rule, v.percent)
+        line.h = max_i64(1, line.h)
+        device_fill(c, line, v.percent, wash(t, surface, Wash.Line))
+    }
+    paint_setting_undo(c, t, r, f, s, nodes, surface)
+    let state = describe_input(s, nodes, r.key)
+    match r.kind {
+        SettingRowKind.Action => { paint_setting_button(c, t, r, f, state, surface) }
+        SettingRowKind.Switch => {
+            let b = f.control.logical
+            paint_switch_track(c, t, v, b, f.metrics.switch_knob, state, surface)
+            if state.ring { focus_outline(c, t, b, b.h/2, surface) }
+        }
+        SettingRowKind.Dropdown => { paint_combo(c, t, &f.combo, s, nodes, expanded) }
+        SettingRowKind.Slider => {
+            let g = &f.slider
+            paint_slider_rail(c, t, g, state, surface)
+            paint_slider_thumb(c, t, g, state, surface)
+            if state.ring {
+                let n = g.thumb_r
+                focus_outline(c, t, Box { x: g.thumb_x-n, y: g.track.y+g.track.h/2-n, w: 2*n, h: 2*n }, n, surface)
+            }
+            var text = t.sub
+            if !state.enabled { text = t.disabled_ink }
+            setting_text(c, t, v, f.amount, f.amount_baseline, setting_row_value(r), TypeRole.Numeric, false,
+                TextAlign.Trailing, readable_ink(surface, text))
+        }
+        SettingRowKind.Segments => { paint_setting_segments(c, t, r, f, s, nodes, surface) }
+        SettingRowKind.Swatches => { paint_setting_swatches(c, t, r, f, s, nodes, surface) }
+        SettingRowKind.Cards => { paint_setting_cards(c, t, r, f, s, nodes, surface) }
+    }
+}
