@@ -1,0 +1,213 @@
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.testing
+import lopix.i18n.catalog as cat
+import lopix.i18n.locale as loc
+import lopix.service.client as svc
+import lopix.platform.ime_client as ime
+import lopix.platform.field_input as fi
+import lopix.platform.field_selection as bridge
+import lopix.x11.keyboard as kb
+import lopix.x11.selection as clip
+import lopix.ui.fields
+import lopix.ui.state
+import lopix.ui.layout
+import lopix.draw.canvas
+
+fn eq(a: *const u8, b: *const u8) -> bool { return str_equal(a, b) }
+
+fn test_catalog() {
+    test_expect(cat.plural_category("en", 1) == cat.PluralCategory.One, "en 1 = one")
+    test_expect(cat.plural_category("en", 0) == cat.PluralCategory.Other, "en 0 = other")
+    test_expect(cat.plural_category("fr", 0) == cat.PluralCategory.One, "fr 0 = one")
+    test_expect(cat.plural_category("fr", 2) == cat.PluralCategory.Other, "fr 2 = other")
+    test_expect(cat.plural_category("ja", 1) == cat.PluralCategory.Other, "ja 1 = other")
+    test_expect(cat.plural_category("ru", 1) == cat.PluralCategory.One, "ru 1 = one")
+    test_expect(cat.plural_category("ru", 2) == cat.PluralCategory.Few, "ru 2 = few")
+    test_expect(cat.plural_category("ru", 11) == cat.PluralCategory.Many, "ru 11 = many")
+    test_expect(cat.plural_category("ru", 21) == cat.PluralCategory.One, "ru 21 = one")
+    test_expect(cat.plural_category("pl", 1) == cat.PluralCategory.One, "pl 1 = one")
+    test_expect(cat.plural_category("pl", 2) == cat.PluralCategory.Few, "pl 2 = few")
+    test_expect(cat.plural_category("pl", 22) == cat.PluralCategory.Few, "pl 22 = few")
+    test_expect(cat.plural_category("pl", 5) == cat.PluralCategory.Many, "pl 5 = many")
+    test_expect(cat.plural_category("ar", 0) == cat.PluralCategory.Zero, "ar 0 = zero")
+    test_expect(cat.plural_category("ar", 1) == cat.PluralCategory.One, "ar 1 = one")
+    test_expect(cat.plural_category("ar", 2) == cat.PluralCategory.Two, "ar 2 = two")
+    test_expect(cat.plural_category("ar", 5) == cat.PluralCategory.Few, "ar 5 = few")
+    test_expect(cat.plural_category("ar", 15) == cat.PluralCategory.Many, "ar 15 = many")
+    test_expect(cat.plural_category("ar", 100) == cat.PluralCategory.Other, "ar 100 = other")
+
+    let en_entries = [
+        cat.msg_simple("app.title", "Settings"),
+        cat.msg_plural("app.files", "{n} file", "{n} files"),
+    ]
+    let fr_entries = [
+        cat.msg_plural("app.files", "{n} fichier", "{n} fichiers"),
+    ]
+    var en_cat: cat.Catalog
+    var fr_cat: cat.Catalog
+    cat.catalog_init(&en_cat, "en_US.UTF-8", en_entries[..], null)
+    cat.catalog_init(&fr_cat, "fr_CA.UTF-8", fr_entries[..], &en_cat)
+
+    test_expect(eq(cat.catalog_lookup(&fr_cat, "app.title"), "Settings"), "fallback lookup to en")
+    test_expect(eq(cat.catalog_lookup(&fr_cat, "missing.id"), "missing.id"), "missing returns stable ID")
+    test_expect(eq(cat.catalog_plural(&fr_cat, "app.files", 0), "{n} fichier"), "fr plural 0")
+    test_expect(eq(cat.catalog_plural(&fr_cat, "app.files", 2), "{n} fichiers"), "fr plural 2")
+    test_expect(eq(cat.catalog_plural(&en_cat, "app.files", 1), "{n} file"), "en plural 1")
+    test_expect(eq(cat.catalog_plural(&en_cat, "app.files", 3), "{n} files"), "en plural 3")
+
+    test_expect(cat.catalog_lang_match("fr_CA.UTF-8", "fr-CA") == 2, "exact BCP-47 match")
+    test_expect(cat.catalog_lang_match("fr_CA.UTF-8", "fr-FR") == 1, "primary language match")
+    test_expect(cat.catalog_lang_match("de-DE", "fr-FR") == 0, "unrelated lang mismatch")
+
+    var buf: [32]u8
+    let n = cat.catalog_format_count(&fr_cat, "app.files", 12, buf[..])
+    test_expect(n > 0 && eq(&buf[0], "12 fichiers"), "format count placeholder")
+    var tiny: [4]u8
+    test_expect(cat.catalog_format_count(&fr_cat, "app.files", 12, tiny[..]) == -1 && tiny[0] == 0, "small buf fails cleanly")
+
+    // Cycle safety in fallback chain.
+    en_cat.fallback = &fr_cat
+    test_expect(eq(cat.catalog_lookup(&fr_cat, "cycle.missing"), "cycle.missing"), "fallback cycle bounded")
+}
+
+fn test_locale() {
+    let us = loc.locale_style_for("en_US.UTF-8")
+    let gb = loc.locale_style_for("en-GB")
+    let de = loc.locale_style_for("de_DE.UTF-8")
+    let fr = loc.locale_style_for("fr-FR")
+    let ja = loc.locale_style_for("ja-JP")
+    let posix = loc.locale_style_for("C")
+    var buf: [64]u8
+
+    test_expect(loc.format_i64(&us, 1234567, buf[..]) > 0 && eq(&buf[0], "1,234,567"), "us i64")
+    test_expect(loc.format_i64(&de, -987654, buf[..]) > 0 && eq(&buf[0], "-987.654"), "de i64")
+    test_expect(loc.format_i64(&fr, 1000000, buf[..]) > 0 && eq(&buf[0], "1 000 000"), "fr i64")
+    test_expect(loc.format_i64(&posix, 12345, buf[..]) > 0 && eq(&buf[0], "12345"), "C i64 no group")
+    test_expect(loc.format_i64(&posix, -9223372036854775807 - 1, buf[..]) > 0 && eq(&buf[0], "-9223372036854775808"), "INT64_MIN")
+
+    test_expect(loc.format_fixed(&us, 123456, 2, buf[..]) > 0 && eq(&buf[0], "1,234.56"), "us fixed")
+    test_expect(loc.format_fixed(&de, 123456, 2, buf[..]) > 0 && eq(&buf[0], "1.234,56"), "de fixed")
+
+    test_expect(loc.format_date(&us, 2026, 12, 23, buf[..]) > 0 && eq(&buf[0], "12/23/2026"), "us MDY")
+    test_expect(loc.format_date(&gb, 2026, 12, 23, buf[..]) > 0 && eq(&buf[0], "23/12/2026"), "gb DMY")
+    test_expect(loc.format_date(&ja, 2026, 12, 23, buf[..]) > 0 && eq(&buf[0], "2026-12-23"), "ja YMD")
+    test_expect(loc.format_date(&gb, 2024, 2, 29, buf[..]) > 0 && eq(&buf[0], "29/02/2024"), "leap day ok")
+    test_expect(loc.format_date(&gb, 2025, 2, 29, buf[..]) == -1, "non-leap feb 29 rejected")
+
+    test_expect(loc.format_time(&us, 0, 5, buf[..]) > 0 && eq(&buf[0], "12:05 AM"), "us midnight")
+    test_expect(loc.format_time(&us, 15, 7, buf[..]) > 0 && eq(&buf[0], "3:07 PM"), "us pm")
+    test_expect(loc.format_time(&de, 15, 7, buf[..]) > 0 && eq(&buf[0], "15:07"), "de 24h")
+    test_expect(loc.format_time(&de, 24, 0, buf[..]) == -1, "hour 24 rejected")
+
+    test_expect(loc.format_bytes(&us, 512, buf[..]) > 0 && eq(&buf[0], "512 B"), "bytes B")
+    test_expect(loc.format_bytes(&us, 1536, buf[..]) > 0 && eq(&buf[0], "1.5 KiB"), "us KiB")
+    test_expect(loc.format_bytes(&de, 1572864, buf[..]) > 0 && eq(&buf[0], "1,5 MiB"), "de MiB")
+    test_expect(loc.format_percent(&us, 450, buf[..]) > 0 && eq(&buf[0], "45%"), "whole percent")
+    test_expect(loc.format_percent(&de, 455, buf[..]) > 0 && eq(&buf[0], "45,5%"), "de fractional percent")
+}
+
+fn pump_until_ready(ic: *ime.ImeClient) -> bool {
+    let deadline = os_clock_ns() + 3000000000
+    while os_clock_ns() < deadline {
+        let rc = ime.ime_dispatch(ic)
+        if rc < 0 { return false }
+        if svc.available(&ic.bus) { return true }
+        if rc == 0 { os_sleep_ms(5) }
+    }
+    return false
+}
+
+fn pump_until_idle(ic: *ime.ImeClient) -> bool {
+    let deadline = os_clock_ns() + 3000000000
+    while os_clock_ns() < deadline {
+        let rc = ime.ime_dispatch(ic)
+        if rc < 0 { return false }
+        if ic.pending_op == ime.ImeOp.None && ic.bus.state == svc.State.Ready { return true }
+        if rc == 0 { os_sleep_ms(5) }
+    }
+    return false
+}
+
+fn pump_for_event(ic: *ime.ImeClient, want: i64) -> bool {
+    let deadline = os_clock_ns() + 3000000000
+    while os_clock_ns() < deadline {
+        let rc = ime.ime_dispatch(ic)
+        if rc < 0 { return false }
+        if ic.ev_count >= want { return true }
+        if rc == 0 { os_sleep_ms(5) }
+    }
+    return false
+}
+
+fn test_ime() {
+    let argv = ["/suite/tests/i18n_ime/mock_ibus"]
+    let proc = proc_spawn(argv[..], null)
+    test_expect(proc != null, "spawn mock ibus")
+    if proc == null { return }
+
+    var ic: ime.ImeClient
+    test_expect(ime.ime_open(&ic, null) == svc.Error.None, "ime_open default")
+    defer ime.ime_close(&ic)
+    test_expect(pump_until_ready(&ic), "mock ibus discovered")
+    test_expect(ime.ime_create_context(&ic, "lopix-test") == svc.Error.None, "create context request")
+    test_expect(pump_until_idle(&ic) && ic.has_context, "context created and match rules installed")
+
+    // Caret rect dedup: second identical call is a no-op (verified by mock expecting caret_calls == 1).
+    let rect = ime.CaretRect { x: 120, y: 48, w: 2, h: 18 }
+    test_expect(ime.ime_set_caret(&ic, rect) == svc.Error.None, "set caret")
+    test_expect(pump_until_idle(&ic), "set caret replied")
+    test_expect(ime.ime_set_caret(&ic, rect) == svc.Error.None && ic.pending_op == ime.ImeOp.None, "identical caret deduped")
+    test_expect(ime.ime_set_caret(&ic, ime.CaretRect { x: 0, y: 0, w: -1, h: 10 }) == svc.Error.Invalid, "negative caret rejected")
+
+    // Wire up a minimal field_input.Stream to verify end-to-end preedit/commit/cancel.
+    var state = FieldState {}
+    let k = ControlKey { surface: 1, page: 1, object: 1, generation: 1, name: 1 }
+    var nodes = [InputNode { key: k, scope: 0, enter: true }]
+    var input = InputState { scope: 0, focus: k }
+    let spec = FieldSpec { key: k, role: FieldRole.Search, name: "Search" }
+    let frame = FieldFrame { spec: spec }
+    var transfer = bridge.Transfer {}
+    var keys = kb.Keyboard {}
+    var exchange = clip.Exchange {}
+    var stream = fi.Stream { keys: &keys, exchange: &exchange }
+    let site = fi.Site { window: 99, target: bridge.Target { frame: &frame, state: &state, input: &input, nodes: nodes[..], generation: 1 }, transfer: &transfer }
+    test_expect(fi.bind(&stream, site), "field_input stream bound")
+
+    test_expect(ime.ime_focus_in(&ic, stream.epoch) == svc.Error.None && pump_until_idle(&ic), "ime focus in")
+    test_expect(ime.ime_process_key(&ic, 'a', 38, 0) == svc.Error.None && pump_for_event(&ic, 1) && pump_until_idle(&ic), "preedit event received")
+    test_expect(ic.last_key_handled && ic.has_key_reply, "key handled reply true")
+    test_expect(ime.ime_drain_to_field(&ic, &stream, site, 1, 1) == 1, "drain preedit to field")
+    test_expect(state.edit.composing, "field is composing")
+
+    test_expect(ime.ime_process_key(&ic, 0xff0d, 36, 0) == svc.Error.None && pump_for_event(&ic, 1) && pump_until_idle(&ic), "commit event received")
+    test_expect(ime.ime_drain_to_field(&ic, &stream, site, 2, 2) == 1, "drain commit to field")
+    test_expect(!state.edit.composing && state.edit.line.text.len > 0 && eq(&state.edit.line.text.bytes[0], "愛"), "committed UTF-8 matches")
+
+    // Trigger preedit followed by daemon release -> owner change emits Cancel.
+    test_expect(ime.ime_process_key(&ic, 0xff1b, 9, 0) == svc.Error.None, "trigger preedit + daemon exit")
+    let deadline = os_clock_ns() + 3000000000
+    while os_clock_ns() < deadline && ic.bus.state != svc.State.Absent {
+        let rc = ime.ime_dispatch(&ic)
+        if rc < 0 { break }
+        if rc == 0 { os_sleep_ms(5) }
+    }
+    test_expect(ic.bus.state == svc.State.Absent && !ic.has_context, "owner drop clears context")
+    test_expect(ic.ev_count >= 1, "owner drop queued cancel after preedit")
+    var status: ProcStatus
+    test_expect(proc_wait(proc, &status) == 0 && status.exited && status.exit_code == 0, "mock ibus exited 0 (verified caret dedup + focus_in)")
+}
+
+fn main() -> i64 {
+    test_catalog()
+    test_locale()
+    test_ime()
+    io_print("Tests passed: ")
+    io_print_i64(g_test_pass)
+    io_print(", failed: ")
+    io_print_i64(g_test_fail)
+    io_println("")
+    return g_test_fail
+}

@@ -1,0 +1,256 @@
+import std.mem
+
+// Translation message catalogue with stable IDs, CLDR plural categories,
+// and bounded fallback chains. Zero heap allocation, zero global state.
+
+enum PluralCategory { Zero = 0, One = 1, Two = 2, Few = 3, Many = 4, Other = 5 }
+const PLURAL_COUNT = 6
+const MAX_FALLBACK_DEPTH = 8
+
+struct MessageEntry {
+    id: *const u8,
+    forms: [PLURAL_COUNT]*const u8,
+}
+
+struct Catalog {
+    lang: [16]u8,
+    lang_len: i64,
+    entries: []const MessageEntry,
+    fallback: *const Catalog,
+}
+
+fn msg_simple(id: *const u8, text: *const u8) -> MessageEntry {
+    var e = MessageEntry { id: id }
+    e.forms[PluralCategory.Other] = text
+    return e
+}
+
+fn msg_plural(id: *const u8, one: *const u8, other: *const u8) -> MessageEntry {
+    var e = MessageEntry { id: id }
+    e.forms[PluralCategory.One] = one
+    e.forms[PluralCategory.Other] = other
+    return e
+}
+
+fn msg_forms(id: *const u8, zero: *const u8, one: *const u8, two: *const u8,
+             few: *const u8, many: *const u8, other: *const u8) -> MessageEntry {
+    var e = MessageEntry { id: id }
+    e.forms[PluralCategory.Zero] = zero
+    e.forms[PluralCategory.One] = one
+    e.forms[PluralCategory.Two] = two
+    e.forms[PluralCategory.Few] = few
+    e.forms[PluralCategory.Many] = many
+    e.forms[PluralCategory.Other] = other
+    return e
+}
+
+fn cat_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { return (b + 32) as u8 }
+    return b
+}
+
+fn extract_primary_lang(tag: *const u8, out: *u8, cap: i64) -> i64 {
+    if tag == null || cap <= 1 { return 0 }
+    var n: i64 = 0
+    while n < cap - 1 && tag[n] != 0 {
+        let b = tag[n]
+        if b == '-' || b == '_' || b == '.' || b == '@' { break }
+        out[n] = cat_lower(b)
+        n += 1
+    }
+    out[n] = 0
+    return n
+}
+
+fn lang_is(lang: *const u8, code: *const u8) -> bool {
+    var p: [16]u8
+    let n = extract_primary_lang(lang, &p[0], 16)
+    let cn = str_len(code)
+    if n != cn { return false }
+    for i in 0..n { if p[i] != code[i] { return false } }
+    return true
+}
+
+fn abs_mod(count: i64, m: i64) -> i64 {
+    var r = count % m
+    if r < 0 { r = -r }
+    return r
+}
+
+fn plural_category(lang: *const u8, count: i64) -> i64 {
+    if lang == null || lang[0] == 0 {
+        if count == 1 || count == -1 { return PluralCategory.One }
+        return PluralCategory.Other
+    }
+    if lang_is(lang, "ja") || lang_is(lang, "ko") || lang_is(lang, "zh") {
+        return PluralCategory.Other
+    }
+    if lang_is(lang, "fr") {
+        if count == 0 || count == 1 { return PluralCategory.One }
+        return PluralCategory.Other
+    }
+    let m10 = abs_mod(count, 10)
+    let m100 = abs_mod(count, 100)
+    if lang_is(lang, "ru") || lang_is(lang, "uk") || lang_is(lang, "be") ||
+       lang_is(lang, "hr") || lang_is(lang, "sr") {
+        if m10 == 1 && m100 != 11 { return PluralCategory.One }
+        if m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14) { return PluralCategory.Few }
+        return PluralCategory.Many
+    }
+    if lang_is(lang, "pl") {
+        if count == 1 { return PluralCategory.One }
+        if m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14) { return PluralCategory.Few }
+        return PluralCategory.Many
+    }
+    if lang_is(lang, "ar") {
+        if count == 0 { return PluralCategory.Zero }
+        if count == 1 { return PluralCategory.One }
+        if count == 2 { return PluralCategory.Two }
+        if m100 >= 3 && m100 <= 10 { return PluralCategory.Few }
+        if m100 >= 11 && m100 <= 99 { return PluralCategory.Many }
+        return PluralCategory.Other
+    }
+    if count == 1 || count == -1 { return PluralCategory.One }
+    return PluralCategory.Other
+}
+
+fn catalog_init(cat: *Catalog, lang: *const u8, entries: []const MessageEntry,
+                fallback: *const Catalog) {
+    if cat == null { return }
+    *cat = Catalog { entries: entries, fallback: fallback }
+    if lang != null {
+        var n: i64 = 0
+        while n < 15 && lang[n] != 0 {
+            let b = lang[n]
+            if b == '.' || b == '@' { break }
+            if b == '_' { cat.lang[n] = '-' } else { cat.lang[n] = b }
+            n += 1
+        }
+        cat.lang[n] = 0
+        cat.lang_len = n
+    }
+}
+
+fn find_entry(cat: *const Catalog, id: *const u8) -> *const MessageEntry {
+    if cat == null || id == null { return null }
+    for i in 0..cat.entries.len {
+        let e = &cat.entries[i]
+        if e.id != null && str_equal(e.id, id) { return e }
+    }
+    return null
+}
+
+fn catalog_lookup(cat: *const Catalog, id: *const u8) -> *const u8 {
+    if id == null { return "" }
+    var cur = cat
+    for depth in 0..MAX_FALLBACK_DEPTH {
+        if cur == null { break }
+        let e = find_entry(cur, id)
+        if e != null && e.forms[PluralCategory.Other] != null {
+            return e.forms[PluralCategory.Other]
+        }
+        cur = cur.fallback
+    }
+    return id
+}
+
+fn catalog_plural(cat: *const Catalog, id: *const u8, count: i64) -> *const u8 {
+    if id == null { return "" }
+    var cur = cat
+    for depth in 0..MAX_FALLBACK_DEPTH {
+        if cur == null { break }
+        let e = find_entry(cur, id)
+        if e != null {
+            let form = plural_category(&cur.lang[0], count)
+            if form >= 0 && form < PLURAL_COUNT && e.forms[form] != null {
+                return e.forms[form]
+            }
+            if e.forms[PluralCategory.Other] != null {
+                return e.forms[PluralCategory.Other]
+            }
+        }
+        cur = cur.fallback
+    }
+    return id
+}
+
+fn catalog_lang_match(requested: *const u8, available: *const u8) -> i64 {
+    if requested == null || available == null { return 0 }
+    var req: [32]u8
+    var av: [32]u8
+    var rn: i64 = 0
+    while rn < 31 && requested[rn] != 0 && requested[rn] != '.' && requested[rn] != '@' {
+        if requested[rn] == '_' { req[rn] = '-' } else { req[rn] = cat_lower(requested[rn]) }
+        rn += 1
+    }
+    var an: i64 = 0
+    while an < 31 && available[an] != 0 && available[an] != '.' && available[an] != '@' {
+        if available[an] == '_' { av[an] = '-' } else { av[an] = cat_lower(available[an]) }
+        an += 1
+    }
+    if rn == 0 || an == 0 { return 0 }
+    if rn == an {
+        var eq = true
+        for i in 0..rn { if req[i] != av[i] { eq = false; break } }
+        if eq { return 2 }
+    }
+    var rp: [16]u8
+    var ap: [16]u8
+    let rpn = extract_primary_lang(requested, &rp[0], 16)
+    let apn = extract_primary_lang(available, &ap[0], 16)
+    if rpn == apn && rpn > 0 {
+        var eq = true
+        for i in 0..rpn { if rp[i] != ap[i] { eq = false; break } }
+        if eq { return 1 }
+    }
+    return 0
+}
+
+fn write_u64_digits(v: u64, out: []u8, pos: *i64) -> bool {
+    var tmp: [24]u8
+    var len: i64 = 0
+    var x = v
+    if x == 0 { tmp[0] = '0'; len = 1 }
+    else {
+        while x > 0 {
+            tmp[len] = (48 + (x % 10u64)) as u8
+            x /= 10u64
+            len += 1
+        }
+    }
+    if *pos + len >= out.len { return false }
+    for i in 0..len rev {
+        out[*pos] = tmp[i]
+        *pos += 1
+    }
+    return true
+}
+
+fn catalog_format_count(cat: *const Catalog, id: *const u8, count: i64, out: []u8) -> i64 {
+    if out.len == 0 { return -1 }
+    let tmpl = catalog_plural(cat, id, count)
+    var pos: i64 = 0
+    var i: i64 = 0
+    while tmpl[i] != 0 {
+        if tmpl[i] == '{' && tmpl[i + 1] == 'n' && tmpl[i + 2] == '}' {
+            var mag: u64
+            if count < 0 {
+                if pos + 1 >= out.len { out[0] = 0; return -1 }
+                out[pos] = '-'
+                pos += 1
+                mag = (0u64 - count as u64)
+            } else {
+                mag = count as u64
+            }
+            if !write_u64_digits(mag, out, &pos) { out[0] = 0; return -1 }
+            i += 3
+            continue
+        }
+        if pos + 1 >= out.len { out[0] = 0; return -1 }
+        out[pos] = tmpl[i]
+        pos += 1
+        i += 1
+    }
+    out[pos] = 0
+    return pos
+}

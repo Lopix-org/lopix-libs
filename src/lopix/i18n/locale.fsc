@@ -1,0 +1,299 @@
+import std.mem
+
+// Thin thread-safe locale-aware number, date, time, percent, and unit
+// formatting helpers. Never mutates process global setlocale() state.
+
+enum DateOrder { YMD = 0, DMY = 1, MDY = 2 }
+
+struct LocaleStyle {
+    decimal_sep: u8,
+    group_sep: u8,
+    group_size: i64,
+    date_order: i64,
+    use_24h: bool,
+    metric: bool,
+}
+
+fn loc_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { return (b + 32) as u8 }
+    return b
+}
+
+fn loc_prefix(tag: *const u8, code: *const u8) -> bool {
+    if tag == null { return false }
+    let cn = str_len(code)
+    for i in 0..cn {
+        if tag[i] == 0 || loc_lower(tag[i]) != code[i] { return false }
+    }
+    let next = tag[cn]
+    return next == 0 || next == '-' || next == '_' || next == '.' || next == '@'
+}
+
+fn loc_region(tag: *const u8, region: *const u8) -> bool {
+    if tag == null { return false }
+    var i: i64 = 0
+    while tag[i] != 0 && tag[i] != '-' && tag[i] != '_' {
+        if tag[i] == '.' || tag[i] == '@' { return false }
+        i += 1
+    }
+    if tag[i] == 0 { return false }
+    i += 1
+    let rn = str_len(region)
+    for j in 0..rn {
+        if tag[i + j] == 0 || loc_lower(tag[i + j]) != region[j] { return false }
+    }
+    let next = tag[i + rn]
+    return next == 0 || next == '.' || next == '@' || next == '-' || next == '_'
+}
+
+fn locale_style_for(tag: *const u8) -> LocaleStyle {
+    var st = LocaleStyle {
+        decimal_sep: '.', group_sep: 0, group_size: 3,
+        date_order: DateOrder.YMD, use_24h: true, metric: true,
+    }
+    if tag == null || tag[0] == 0 || loc_prefix(tag, "c") || loc_prefix(tag, "posix") {
+        return st
+    }
+    if loc_prefix(tag, "en") {
+        st.group_sep = ','
+        if loc_region(tag, "us") {
+            st.date_order = DateOrder.MDY
+            st.use_24h = false
+            st.metric = false
+        } else {
+            st.date_order = DateOrder.DMY
+            st.use_24h = true
+        }
+        return st
+    }
+    if loc_prefix(tag, "fr") {
+        st.decimal_sep = ','
+        st.group_sep = ' '
+        st.date_order = DateOrder.DMY
+        return st
+    }
+    if loc_prefix(tag, "de") || loc_prefix(tag, "es") || loc_prefix(tag, "it") ||
+       loc_prefix(tag, "pt") || loc_prefix(tag, "nl") || loc_prefix(tag, "ru") ||
+       loc_prefix(tag, "uk") || loc_prefix(tag, "pl") {
+        st.decimal_sep = ','
+        st.group_sep = '.'
+        st.date_order = DateOrder.DMY
+        return st
+    }
+    if loc_prefix(tag, "ja") || loc_prefix(tag, "zh") || loc_prefix(tag, "ko") {
+        st.group_sep = ','
+        st.date_order = DateOrder.YMD
+        return st
+    }
+    st.group_sep = ','
+    return st
+}
+
+fn append_byte(out: []u8, pos: *i64, b: u8) -> bool {
+    if *pos + 1 >= out.len { return false }
+    out[*pos] = b
+    *pos += 1
+    return true
+}
+
+fn append_str(out: []u8, pos: *i64, s: *const u8) -> bool {
+    var i: i64 = 0
+    while s[i] != 0 {
+        if !append_byte(out, pos, s[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn append_grouped_u64(loc: *const LocaleStyle, val: u64, out: []u8, pos: *i64) -> bool {
+    var rev: [40]u8
+    var rlen: i64 = 0
+    var x = val
+    var digits: i64 = 0
+    if x == 0 {
+        rev[0] = '0'
+        rlen = 1
+    } else {
+        while x > 0 {
+            if loc != null && loc.group_sep != 0 && loc.group_size > 0 &&
+               digits > 0 && (digits % loc.group_size) == 0 {
+                rev[rlen] = loc.group_sep
+                rlen += 1
+            }
+            rev[rlen] = (48 + (x % 10u64)) as u8
+            x /= 10u64
+            digits += 1
+            rlen += 1
+        }
+    }
+    for i in 0..rlen rev {
+        if !append_byte(out, pos, rev[i]) { return false }
+    }
+    return true
+}
+
+fn append_padded(out: []u8, pos: *i64, val: i64, width: i64) -> bool {
+    if val < 0 || width < 1 || width > 8 { return false }
+    var buf: [8]u8
+    var x = val
+    for i in 0..width rev {
+        buf[i] = (48 + (x % 10)) as u8
+        x /= 10
+    }
+    for i in 0..width {
+        if !append_byte(out, pos, buf[i]) { return false }
+    }
+    return true
+}
+
+fn format_i64(loc: *const LocaleStyle, value: i64, out: []u8) -> i64 {
+    if out.len == 0 { return -1 }
+    var pos: i64 = 0
+    var mag: u64
+    if value < 0 {
+        if !append_byte(out, &pos, '-') { out[0] = 0; return -1 }
+        mag = 0u64 - value as u64
+    } else {
+        mag = value as u64
+    }
+    if !append_grouped_u64(loc, mag, out, &pos) { out[0] = 0; return -1 }
+    out[pos] = 0
+    return pos
+}
+
+fn format_fixed(loc: *const LocaleStyle, scaled: i64, decimals: i64, out: []u8) -> i64 {
+    if out.len == 0 || decimals < 0 || decimals > 6 { return -1 }
+    var pos: i64 = 0
+    var mag: u64
+    if scaled < 0 {
+        if !append_byte(out, &pos, '-') { out[0] = 0; return -1 }
+        mag = 0u64 - scaled as u64
+    } else {
+        mag = scaled as u64
+    }
+    var div: u64 = 1
+    for i in 0..decimals { div *= 10u64 }
+    let whole = mag / div
+    let frac = mag % div
+    if !append_grouped_u64(loc, whole, out, &pos) { out[0] = 0; return -1 }
+    if decimals > 0 {
+        var sep: u8 = '.'
+        if loc != null && loc.decimal_sep != 0 { sep = loc.decimal_sep }
+        if !append_byte(out, &pos, sep) || !append_padded(out, &pos, frac as i64, decimals) {
+            out[0] = 0; return -1
+        }
+    }
+    out[pos] = 0
+    return pos
+}
+
+fn is_leap_year(year: i64) -> bool {
+    return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1, 3, 5, 7, 8, 10, 12 => { return 31 }
+        4, 6, 9, 11 => { return 30 }
+        2 => { if is_leap_year(year) { return 29 }; return 28 }
+        _ => { return 0 }
+    }
+}
+
+fn format_date(loc: *const LocaleStyle, year: i64, month: i64, day: i64, out: []u8) -> i64 {
+    if out.len == 0 || year < 0 || year > 9999 || month < 1 || month > 12 { return -1 }
+    let dim = days_in_month(year, month)
+    if day < 1 || day > dim { return -1 }
+    var order: i64 = DateOrder.YMD
+    if loc != null { order = loc.date_order }
+    var pos: i64 = 0
+    var ok = false
+    if order == DateOrder.DMY {
+        ok = append_padded(out, &pos, day, 2) && append_byte(out, &pos, '/') &&
+             append_padded(out, &pos, month, 2) && append_byte(out, &pos, '/') &&
+             append_padded(out, &pos, year, 4)
+    } else if order == DateOrder.MDY {
+        ok = append_padded(out, &pos, month, 2) && append_byte(out, &pos, '/') &&
+             append_padded(out, &pos, day, 2) && append_byte(out, &pos, '/') &&
+             append_padded(out, &pos, year, 4)
+    } else {
+        ok = append_padded(out, &pos, year, 4) && append_byte(out, &pos, '-') &&
+             append_padded(out, &pos, month, 2) && append_byte(out, &pos, '-') &&
+             append_padded(out, &pos, day, 2)
+    }
+    if !ok { out[0] = 0; return -1 }
+    out[pos] = 0
+    return pos
+}
+
+fn format_time(loc: *const LocaleStyle, hour: i64, minute: i64, out: []u8) -> i64 {
+    if out.len == 0 || hour < 0 || hour > 23 || minute < 0 || minute > 59 { return -1 }
+    var pos: i64 = 0
+    var use_24 = true
+    if loc != null { use_24 = loc.use_24h }
+    if use_24 {
+        if !append_padded(out, &pos, hour, 2) || !append_byte(out, &pos, ':') ||
+           !append_padded(out, &pos, minute, 2) { out[0] = 0; return -1 }
+    } else {
+        var h12 = hour % 12
+        if h12 == 0 { h12 = 12 }
+        var suffix = " AM"
+        if hour >= 12 { suffix = " PM" }
+        var ok = true
+        if h12 >= 10 { ok = append_padded(out, &pos, h12, 2) }
+        else { ok = append_byte(out, &pos, (48 + h12) as u8) }
+        if !ok || !append_byte(out, &pos, ':') || !append_padded(out, &pos, minute, 2) ||
+           !append_str(out, &pos, suffix) { out[0] = 0; return -1 }
+    }
+    out[pos] = 0
+    return pos
+}
+
+fn format_bytes(loc: *const LocaleStyle, bytes: u64, out: []u8) -> i64 {
+    if out.len == 0 { return -1 }
+    let units = [" B", " KiB", " MiB", " GiB", " TiB"]
+    var unit: i64 = 0
+    var thresh: u64 = 1024
+    if bytes < 1024 {
+        var pos: i64 = 0
+        if !append_grouped_u64(loc, bytes, out, &pos) || !append_str(out, &pos, units[0]) {
+            out[0] = 0; return -1
+        }
+        out[pos] = 0
+        return pos
+    }
+    var scaled: u64 = bytes
+    var denom: u64 = 1024
+    unit = 1
+    while unit < 4 && bytes >= thresh * 1024u64 {
+        thresh *= 1024u64
+        denom *= 1024u64
+        unit += 1
+    }
+    let tenths = (scaled * 10u64 + denom / 2u64) / denom
+    var num_buf: [48]u8
+    let n = format_fixed(loc, tenths as i64, 1, num_buf[..])
+    if n < 0 { out[0] = 0; return -1 }
+    var pos: i64 = 0
+    if !append_str(out, &pos, &num_buf[0]) || !append_str(out, &pos, units[unit]) {
+        out[0] = 0; return -1
+    }
+    out[pos] = 0
+    return pos
+}
+
+fn format_percent(loc: *const LocaleStyle, permille: i64, out: []u8) -> i64 {
+    if out.len == 0 { return -1 }
+    var pos: i64 = 0
+    var n: i64
+    if permille % 10 == 0 {
+        n = format_i64(loc, permille / 10, out)
+    } else {
+        n = format_fixed(loc, permille, 1, out)
+    }
+    if n < 0 { out[0] = 0; return -1 }
+    pos = n
+    if !append_byte(out, &pos, '%') { out[0] = 0; return -1 }
+    out[pos] = 0
+    return pos
+}

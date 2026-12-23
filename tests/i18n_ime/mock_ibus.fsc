@@ -1,0 +1,136 @@
+import lopix.service.bus
+import std.env
+import std.os
+import std.mem
+
+extern "libsystemd.so.0" fn sd_bus_request_name(bus: *void, name: *const u8, flags: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_release_name(bus: *void, name: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_wait(bus: *void, us: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_flush(bus: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_is_method_call(m: *void, interface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_method_return(m: *void, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_signal(bus: *void, m: **void, path: *const u8, interface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
+
+const NAME = "org.freedesktop.IBus"
+const IC_PATH = "/org/freedesktop/IBus/InputContext_1"
+const IC_IFACE = "org.freedesktop.IBus.InputContext"
+
+fn append_ibus_text(m: *void, text: *const u8) -> bool {
+    let tag = "IBusText"
+    let empty_attr = ""
+    return sd_bus_message_open_container(m, 'v', "(sa{sv}sv)") >= 0 &&
+           sd_bus_message_open_container(m, 'r', "sa{sv}sv") >= 0 &&
+           sd_bus_message_append_basic(m, 's', tag) >= 0 &&
+           sd_bus_message_open_container(m, 'a', "{sv}") >= 0 &&
+           sd_bus_message_close_container(m) >= 0 &&
+           sd_bus_message_append_basic(m, 's', text) >= 0 &&
+           sd_bus_message_open_container(m, 'v', "s") >= 0 &&
+           sd_bus_message_append_basic(m, 's', empty_attr) >= 0 &&
+           sd_bus_message_close_container(m) >= 0 &&
+           sd_bus_message_close_container(m) >= 0 &&
+           sd_bus_message_close_container(m) >= 0
+}
+
+fn emit_preedit(bus: *void, text: *const u8, cursor: u32, visible: i32) -> bool {
+    var sig: *void
+    if sd_bus_message_new_signal(bus, &sig, IC_PATH, IC_IFACE, "UpdatePreeditText") < 0 { return false }
+    defer sd_bus_message_unref(sig)
+    return append_ibus_text(sig, text) &&
+           sd_bus_message_append_basic(sig, 'u', &cursor) >= 0 &&
+           sd_bus_message_append_basic(sig, 'b', &visible) >= 0 &&
+           sd_bus_send(bus, sig, null) >= 0
+}
+
+fn emit_commit(bus: *void, text: *const u8) -> bool {
+    var sig: *void
+    if sd_bus_message_new_signal(bus, &sig, IC_PATH, IC_IFACE, "CommitText") < 0 { return false }
+    defer sd_bus_message_unref(sig)
+    return append_ibus_text(sig, text) && sd_bus_send(bus, sig, null) >= 0
+}
+
+fn reply_empty(m: *void) -> bool {
+    var r: *void
+    if sd_bus_message_new_method_return(m, &r) < 0 { return false }
+    defer sd_bus_message_unref(r)
+    return sd_bus_send(null, r, null) >= 0
+}
+
+fn main() -> i64 {
+    if !env_has("DBUS_SESSION_BUS_ADDRESS") { return 1 }
+    var bus: *void
+    if sd_bus_open_user(&bus) < 0 { return 2 }
+    defer sd_bus_close_unref(bus)
+    if sd_bus_request_name(bus, NAME, 2) <= 0 { return 3 }
+    var caret_calls: i64 = 0
+    var last_x: i32 = -1
+    var last_y: i32 = -1
+    var focus_in_calls: i64 = 0
+    let deadline = os_clock_ns() + 8000000000
+    loop {
+        let left = deadline - os_clock_ns()
+        if left <= 0 { return 4 }
+        var m: *void
+        let rc = sd_bus_process(bus, &m)
+        if rc < 0 { return 5 }
+        if rc == 0 {
+            if sd_bus_wait(bus, (left / 1000) as u64) < 0 { return 6 }
+            continue
+        }
+        if m == null { continue }
+        defer sd_bus_message_unref(m)
+        if sd_bus_message_is_method_call(m, NAME, "CreateInputContext") > 0 {
+            var r: *void
+            if sd_bus_message_new_method_return(m, &r) < 0 { return 7 }
+            defer sd_bus_message_unref(r)
+            let p = IC_PATH
+            if sd_bus_message_append_basic(r, 'o', p) < 0 || sd_bus_send(null, r, null) < 0 { return 8 }
+        } else if sd_bus_message_is_method_call(m, IC_IFACE, "SetCursorLocation") > 0 {
+            var x: i32; var y: i32; var w: i32; var h: i32
+            if sd_bus_message_read_basic(m, 'i', &x) <= 0 ||
+               sd_bus_message_read_basic(m, 'i', &y) <= 0 ||
+               sd_bus_message_read_basic(m, 'i', &w) <= 0 ||
+               sd_bus_message_read_basic(m, 'i', &h) <= 0 { return 9 }
+            caret_calls += 1
+            last_x = x; last_y = y
+            if !reply_empty(m) { return 10 }
+        } else if sd_bus_message_is_method_call(m, IC_IFACE, "FocusIn") > 0 {
+            focus_in_calls += 1
+            if !reply_empty(m) { return 11 }
+        } else if sd_bus_message_is_method_call(m, IC_IFACE, "ProcessKeyEvent") > 0 {
+            var kv: u32; var kc: u32; var st: u32
+            if sd_bus_message_read_basic(m, 'u', &kv) <= 0 ||
+               sd_bus_message_read_basic(m, 'u', &kc) <= 0 ||
+               sd_bus_message_read_basic(m, 'u', &st) <= 0 { return 12 }
+            var handled: i32 = 0
+            if kv == 'a' {
+                handled = 1
+                if !emit_preedit(bus, "あ", 1, 1) { return 13 }
+            } else if kv == 0xff0d {
+                handled = 1
+                if !emit_commit(bus, "愛") { return 14 }
+            } else if kv == 0xff1b {
+                // Trigger a restart test: emit preedit then release name.
+                handled = 1
+                if !emit_preedit(bus, "か", 1, 1) { return 15 }
+                var r: *void
+                if sd_bus_message_new_method_return(m, &r) < 0 { return 16 }
+                defer sd_bus_message_unref(r)
+                if sd_bus_message_append_basic(r, 'b', &handled) < 0 ||
+                   sd_bus_send(null, r, null) < 0 ||
+                   sd_bus_flush(bus) < 0 { return 17 }
+                let _ = sd_bus_release_name(bus, NAME)
+                let _ = sd_bus_flush(bus)
+                if caret_calls != 1 || last_x != 120 || last_y != 48 || focus_in_calls != 1 { return 18 }
+                return 0
+            }
+            var r: *void
+            if sd_bus_message_new_method_return(m, &r) < 0 { return 19 }
+            defer sd_bus_message_unref(r)
+            if sd_bus_message_append_basic(r, 'b', &handled) < 0 || sd_bus_send(null, r, null) < 0 { return 20 }
+        } else if sd_bus_message_is_method_call(m, IC_IFACE, "FocusOut") > 0 ||
+                  sd_bus_message_is_method_call(m, IC_IFACE, "Reset") > 0 {
+            if !reply_empty(m) { return 21 }
+        }
+    }
+}
