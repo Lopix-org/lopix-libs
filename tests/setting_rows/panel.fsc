@@ -2,11 +2,14 @@
 import std.env
 import std.os
 import lopix.access.bridge as at
+import lopix.access.combo_rows
 import lopix.access.setting_rows
 import lopix.draw.canvas
 import lopix.theme.index
+import lopix.ui.collection
 import lopix.ui.combo
 import lopix.ui.layout
+import lopix.ui.popup
 import lopix.ui.setting_row
 import lopix.ui.state
 import setting_pages
@@ -14,6 +17,8 @@ import setting_pages
 struct Model {
     bridge: at.Bridge, p: SettingPage, c: Canvas, t: Theme, view: Viewport,
     undo: [PAGE_ROWS]bool, finals: i64, lives: i64, refused: i64, opened: i64,
+    // The one open list. Its nodes follow those of the page.
+    list: ComboList, open: bool, owner: i64, stack: PopupStack, rows: [4]CollectionRow, order: [4]i64,
 }
 var m: Model
 
@@ -28,10 +33,44 @@ fn refresh() -> bool {
         m.undo[i] = undo
         for j in 0..setting_info_count(r) {
             let info = describe_setting_row(r, &p.frames[i], &p.input, nodes, j)
-            if !at.publish_key(&m.bridge, setting_publication(r, info, false, write_value)) { return false }
+            if !at.publish_key(&m.bridge, setting_publication(r, info, m.open && i == m.owner, write_value)) { return false }
         }
     }
+    return !m.open || publish_combo_rows(&m.bridge, &m.list, &p.input, p.rows[m.owner].key, m.list.bounds)
+}
+fn nodes() -> []const InputNode {
+    if m.open { return m.p.nodes[..m.p.node_count+m.list.list.count] }
+    return page_nodes(&m.p)
+}
+fn open_list(i: i64) -> bool {
+    let p = &m.p
+    let token = m.stack.last_token+2
+    if !arrange_combo_list(&m.c, &m.t, &p.frames[i].combo, token, PopupMeasure { monitor: 1, topology: 1, work: m.view.clip }, 0, 0,
+        m.rows[..], p.nodes[p.node_count..], m.order[..], &m.list) { return false }
+    m.open = true
+    m.owner = i
+    m.opened += 1
+    return open_popup(&m.stack, &p.input, nodes(), 1, m.list.request).acquire &&
+        popup_acquired(&m.stack, &p.input, nodes(), token, true).count == 0
+}
+fn close_list() -> bool {
+    m.open = false
+    for i in 0..m.list.list.count { if !at.remove_key(&m.bridge, m.rows[i].item.key) { return false } }
     return true
+}
+// A request on a row of the open list.
+fn choose(key: ControlKey, request: at.Request) -> bool {
+    let p = &m.p
+    if !combo_focus(&m.list, &p.input, nodes(), key) { return false }
+    if request == at.Request.Focus { return refresh() }
+    if request != at.Request.Activate { return false }
+    let e = InputEvent { kind: InputKind.Invoke, target: key }
+    let got = dispatch_combo(&m.list, &m.stack, &p.input, nodes(), e, 0, 0, 0, 0, ""[..], 0)
+    let r = &p.rows[m.owner]
+    if got.intent.kind != IntentKind.Invoke || !current_combo(&m.list, &p.input, nodes(), setting_combo_model(r), got) { return false }
+    close_popup(&m.stack, &p.input, nodes(), m.list.request.token)
+    note(setting_row_choose(r, got.intent.target, got.revision))
+    return close_list() && refresh()
 }
 fn note(e: SettingRowEvent) {
     if e.change == SettingChange.Final { m.finals += 1 }
@@ -50,6 +89,7 @@ fn write_value(ctx: *void, key: ControlKey, revision: i64, value: i64) -> bool {
 }
 fn dispatch(ctx: *void, key: ControlKey, request: at.Request) -> bool {
     let p = &m.p
+    if m.open { for i in 0..m.list.list.count { if same_key(m.rows[i].item.key, key) { return choose(key, request) } } }
     if request == at.Request.Focus { return focus_input(&p.input, page_nodes(p), key) && refresh() }
     if request != at.Request.Activate { return false }
     let e = dispatch_setting_rows(p.rows[..p.count], p.frames[..p.count], &p.input, page_nodes(p),
@@ -57,12 +97,7 @@ fn dispatch(ctx: *void, key: ControlKey, request: at.Request) -> bool {
     note(e)
     if !e.handled { return false }
     if e.open {
-        // Stand in for the combo's list: answer with the first choice.
-        m.opened += 1
-        for i in 0..p.count {
-            let r = &p.rows[i]
-            if same_key(r.key, e.key) { note(setting_row_choose(r, setting_combo_model(r).items[0].key, e.revision)) }
-        }
+        for i in 0..p.count { if same_key(p.rows[i].key, e.key) && !open_list(i) { return false } }
     }
     return refresh()
 }
@@ -72,7 +107,11 @@ fn main() -> i64 {
     m.view = Viewport { clip: Box { w: 826, h: 1200 }, percent: 100 }
     if !resolve(Appearance { scale: 100 }, &m.t) || !image(826, 1200, 1.0, &m.c) || !parts_page(&m.p) { return 2 }
     defer finish(&m.c)
+    m.stack = PopupStack { owner: 1, generation: 1 }
     m.p.rows[1].reason = "Managed"
+    m.p.options[6][0].note = "Recommended"
+    // Nothing else opens folders, so there is nothing to choose.
+    if !page_row(&m.p, SettingRow { kind: SettingRowKind.Dropdown, name: "File manager" }, ["Files"][..], 0, 0) { return 2 }
     var slots: [64]at.Node
     let b = &m.bridge
     if !at.open_keyed(b, &address, "Rows", slots[..], dispatch, &m) { return 3 }
