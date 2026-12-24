@@ -1,7 +1,10 @@
-// Independent Xlib readback for quiescent, opaque, borderless gallery scenes.
+// Independent Xlib readback for quiescent, borderless gallery scenes. Opaque
+// windows must match exactly. One popup on top may have a shadow.
 import std.io
+import std.math
 import std.mem
 import std.os
+import lopix.draw.canvas as draw
 import lopix.x11.core as x
 import lopix.x11.windows as win
 
@@ -14,10 +17,13 @@ struct ImageHeader {
 }
 
 fn read_image(o: *void, id: u32, left: i32, top: i32, w: i32, h: i32) -> *ImageHeader {
+    return read_depth(o,id,left,top,w,h,24)
+}
+fn read_depth(o: *void, id: u32, left: i32, top: i32, w: i32, h: i32, depth: i32) -> *ImageHeader {
     let im = XGetImage(o,id as u64,left,top,w as u32,h as u32,0xffffffff,2) as *ImageHeader
     if im == null { return null }
     if im.w == w && im.h == h && im.offset == 0 && im.data != null && im.stride >= w*4 &&
-        im.bits == 32 && im.order == 0 && im.depth == 24 { return im }
+        im.bits == 32 && im.order == 0 && im.depth == depth { return im }
     XDestroyImage(im)
     return null
 }
@@ -50,10 +56,127 @@ fn rejects_partial() -> bool {
     return !matches(&a,&b,&diff) && diff.col == 1 && diff.row == 1 && diff.expected == 4 && diff.actual == 0
 }
 
+// Rounding of a compositor, for each channel and only under the popup.
+const ROUNDING = 1
+fn channel(p: u32, shift: i64) -> i64 { return (p as i64 >> shift) & 255 }
+fn near(a: u32, b: u32) -> bool {
+    for shift in [0,8,16] { if abs_i64(channel(a,shift)-channel(b,shift)) > ROUNDING { return false } }
+    return true
+}
+fn within(b: draw.Box, px: i64, py: i64) -> bool {
+    return px >= b.x && py >= b.y && px < b.x+b.w && py < b.y+b.h
+}
+// As matches, but the pixels in soft may differ by the rounding.
+fn matches_soft(a: *ImageHeader, b: *ImageHeader, soft: draw.Box, diff: *Difference) -> bool {
+    for row in 0..a.h as i64 {
+        let left = (a.data+row*a.stride as i64) as *u32
+        let right = (b.data+row*b.stride as i64) as *u32
+        for col in 0..a.w as i64 {
+            let expected = left[col] & 0xffffff
+            let actual = right[col] & 0xffffff
+            if expected == actual || (within(soft,col,row) && near(expected,actual)) { continue }
+            *diff = Difference { col:col,row:row,expected:expected,actual:actual }
+            return false
+        }
+    }
+    return true
+}
+// The popup is one finished picture: opaque over its whole body but for the
+// round corners, only a shadow around it, and premultiplied. Body and the
+// layer's origin share one coordinate space.
+fn finished(layer: *ImageHeader, at: draw.Box, body: draw.Box, radius: i64) -> bool {
+    for row in 0..layer.h as i64 {
+        let line = (layer.data+row*layer.stride as i64) as *u32
+        for col in 0..layer.w as i64 {
+            let p = line[col]
+            let alpha = channel(p,24)
+            for shift in [0,8,16] { if channel(p,shift) > alpha { return false } }
+            let px = at.x+col-body.x
+            let py = at.y+row-body.y
+            let inside = px >= 0 && py >= 0 && px < body.w && py < body.h
+            let dx = min_i64(px,body.w-1-px)
+            let dy = min_i64(py,body.h-1-py)
+            if inside && dx == 0 && dy == 0 && alpha == 255 { return false }
+            if inside && (dx >= radius || dy >= radius) && alpha != 255 { return false }
+            if !inside && alpha == 255 { return false }
+        }
+    }
+    return true
+}
+// Premultiplied source over the opaque base at dx, dy.
+fn blend(base: *ImageHeader, layer: *ImageHeader, dx: i64, dy: i64) {
+    for row in 0..layer.h as i64 {
+        let from = (layer.data+row*layer.stride as i64) as *u32
+        let to = (base.data+(dy+row)*base.stride as i64) as *u32
+        for col in 0..layer.w as i64 {
+            let p = from[col]
+            let rest = 255-channel(p,24)
+            var out: u32
+            for shift in [0,8,16] {
+                let v = channel(p,shift)+(channel(to[dx+col],shift)*rest+127)/255
+                out = out | ((min_i64(v,255) << shift) as u32)
+            }
+            to[dx+col] = out
+        }
+    }
+}
+
+// A body of 6 by 6 with cut corners in a shadow of one pixel. Everything a
+// wrong or half drawn popup can show must fail, and only rounding may pass.
+fn rejects_popup() -> bool {
+    var pixels: [64]u32
+    var under: [100]u32
+    var shown: [100]u32
+    let body = draw.Box { x:2,y:2,w:6,h:6 }
+    let at = draw.Box { x:1,y:1,w:8,h:8 }
+    var layer = ImageHeader { w:8,h:8,stride:32,data:&pixels as *u8 }
+    var base = ImageHeader { w:10,h:10,stride:40,data:&under as *u8 }
+    var root = ImageHeader { w:10,h:10,stride:40,data:&shown as *u8 }
+    for i in 0..64 {
+        let px = i%8
+        let py = i/8
+        pixels[i] = 0xff202020
+        if px == 0 || py == 0 || px == 7 || py == 7 { pixels[i] = 0x40000000 }
+        if (px == 1 || px == 6) && (py == 1 || py == 6) { pixels[i] = 0x80101010 }
+    }
+    for i in 0..100 { under[i] = 0xc0c0c0 }
+    if !finished(&layer,at,body,1) { return false }
+    blend(&base,&layer,1,1)
+    // 192*191/255 under the shadow, 16+192*127/255 in a corner.
+    if under[0] != 0xc0c0c0 || under[11] != 0x909090 || under[22] != 0x707070 || under[33] != 0x202020 { return false }
+    for i in 0..100 { shown[i] = under[i] }
+    var diff: Difference
+    if !matches_soft(&base,&root,at,&diff) { return false }
+    shown[33] += 0x010001
+    if !matches_soft(&base,&root,at,&diff) || matches(&base,&root,&diff) { return false }
+    shown[33] += 0x000001
+    if matches_soft(&base,&root,at,&diff) || diff.col != 3 || diff.row != 3 { return false }
+    shown[33] = under[33]
+    // Outside the popup one step is a difference.
+    shown[9] += 1
+    if matches_soft(&base,&root,at,&diff) || diff.col != 9 { return false }
+    // The last row of the body missing, a square corner, a solid shadow, and
+    // color without its alpha.
+    let wrong = [[6*8+3,0],[1*8+1,0xff202020],[3,0xff000000],[3,0x40414040]]
+    for w in wrong {
+        let saved = pixels[w[0]]
+        pixels[w[0]] = w[1] as u32
+        if finished(&layer,at,body,1) { return false }
+        pixels[w[0]] = saved
+    }
+    return finished(&layer,at,body,1)
+}
+
 // QueryTree fences drawing on the producer connection. Require the caller's
 // bottom-to-top order and fully contained popups. Only the comparison buffer
 // is overlaid. The returned image belongs to the caller (XDestroyImage).
 fn wait_opaque(d: *const x.Display, o: *void, ids: []const u32, path: *const u8) -> *ImageHeader {
+    return wait_layers(d,o,ids,draw.Box {},0,path)
+}
+// With a body the last window may be a depth 32 popup, clipped at the base. The
+// body is its surface without the shadow in root pixels, radius its corners.
+// An empty body allows opaque windows only.
+fn wait_layers(d: *const x.Display, o: *void, ids: []const u32, body: draw.Box, radius: i64, path: *const u8) -> *ImageHeader {
     var children: [128]u32
     var tree: win.Tree
     let root = d.screen.root
@@ -61,13 +184,15 @@ fn wait_opaque(d: *const x.Display, o: *void, ids: []const u32, path: *const u8)
     var next: i64
     var base: win.Geometry
     var expected: *ImageHeader
+    var soft: draw.Box
     defer { if expected != null { XDestroyImage(expected) } }
     for i, id in ids {
         while next < tree.count && children[next] != id { next += 1 }
         var attr: win.Attributes
         var g: win.Geometry
+        let popup = i > 0 && i+1 == ids.len && body.w > 0
         if next == tree.count || win.attributes(d,id,&attr) != 0 || attr.map_state != 2 ||
-            win.geometry(d,id,&g) != 0 || g.border != 0 || g.depth != 24 {
+            win.geometry(d,id,&g) != 0 || g.border != 0 || (g.depth != 24 && !(popup && g.depth == 32)) {
             io_print("Invalid layer or stacking for "); io_println(path)
             return null
         }
@@ -75,6 +200,24 @@ fn wait_opaque(d: *const x.Display, o: *void, ids: []const u32, path: *const u8)
         if i == 0 { base = g }
         let dx = g.x as i64-base.x as i64
         let dy = g.y as i64-base.y as i64
+        if g.depth == 32 {
+            // The server reads only the part of a window that is on the screen.
+            let left = max_i64(dx,0)
+            let top = max_i64(dy,0)
+            soft = draw.Box { x:left,y:top,w:min_i64(dx+g.width as i64,base.width as i64)-left,
+                h:min_i64(dy+g.height as i64,base.height as i64)-top }
+            if soft.w <= 0 || soft.h <= 0 { return null }
+            let layer = read_depth(o,id,(left-dx) as i32,(top-dy) as i32,soft.w as i32,soft.h as i32,32)
+            if layer == null { return null }
+            var at = soft
+            at.x += base.x as i64
+            at.y += base.y as i64
+            let whole = finished(layer,at,body,radius)
+            if whole { blend(expected,layer,left,top) }
+            XDestroyImage(layer)
+            if !whole { io_print("Unfinished popup for "); io_println(path); return null }
+            continue
+        }
         if dx < 0 || dy < 0 || dx+g.width as i64 > base.width as i64 || dy+g.height as i64 > base.height as i64 { return null }
         let layer = read_image(o,id,0,0,g.width as i32,g.height as i32)
         if layer == null { return null }
@@ -90,7 +233,7 @@ fn wait_opaque(d: *const x.Display, o: *void, ids: []const u32, path: *const u8)
     while true {
         let actual = read_image(o,root,base.x as i32,base.y as i32,base.width as i32,base.height as i32)
         if actual == null { return null }
-        if matches(expected,actual,&diff) { return actual }
+        if matches_soft(expected,actual,soft,&diff) { return actual }
         XDestroyImage(actual)
         if os_clock_ns() >= deadline { break }
         os_sleep_ms(2)

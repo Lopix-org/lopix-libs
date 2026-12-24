@@ -23,4 +23,4 @@ override comparisons := $(addprefix compare-,$(reference_modes))
 sheet-references: $(comparisons)
 $(comparisons): compare-%: gallery-%-800x600 gallery-%-1024x768 gallery-%-1920x1080
 	$(ISOLATE) --ro-bind "$(abspath tests/references)" /approved \
-		--ro-bind "$(abspath $(reference_run)/$*)" /actual --chdir /tmp/home /suite/tests/references/check
+		--ro-bind "$(abspath $(reference_run)/$*)" /actual --chdir /tmp/home /suite/tests/references/check $*
