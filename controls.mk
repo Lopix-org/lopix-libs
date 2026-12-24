@@ -3,8 +3,8 @@ COMPILE += -I tests
 unexport AT_SPI_BUS_ADDRESS
 
 CONTROLS_PROGRAMS := examples/controls_gallery tests/controls/unit tests/controls/access_panel tests/controls/access_observer tests/controls/access_run \
-	tests/message/gallery tests/message/live tests/message/panel tests/message/observer
-.PHONY: message-gallery message-access message-live controls-check controls-gallery controls-unit controls-access controls-test $(addprefix check-,$(CONTROLS_PROGRAMS))
+	tests/password/gallery tests/message/gallery tests/message/live tests/message/panel tests/message/observer
+.PHONY: password-gallery message-gallery message-access message-live controls-check controls-gallery controls-unit controls-access controls-test $(addprefix check-,$(CONTROLS_PROGRAMS))
 
 $(addprefix check-,$(CONTROLS_PROGRAMS)): check-%: %.fsc
 	$(COMPILE) --check $<
@@ -14,6 +14,11 @@ controls-check: $(addprefix check-,$(CONTROLS_PROGRAMS))
 controls-gallery: $(BUILD)/examples/controls_gallery
 	mkdir -p $(BUILD)/controls
 	$(ISOLATE) --bind $(abspath $(BUILD))/controls /output --chdir /output /suite/examples/controls_gallery
+
+# The password field in every state, compared with a normal field.
+password-gallery: $(BUILD)/tests/password/gallery
+	mkdir -p $(BUILD)/password
+	$(ISOLATE) --bind $(abspath $(BUILD))/password /output --chdir /output /suite/tests/password/gallery
 
 message-gallery: $(BUILD)/tests/message/gallery
 	mkdir -p $(BUILD)/message
@@ -36,4 +41,4 @@ message-access: $(BUILD)/tests/message/panel $(BUILD)/tests/message/observer $(B
 message-live:
 	$(MAKE) -f message.mk message-live
 
-controls-test: controls-check controls-gallery message-gallery controls-unit controls-access message-access message-live
+controls-test: controls-check controls-gallery password-gallery message-gallery controls-unit controls-access message-access message-live

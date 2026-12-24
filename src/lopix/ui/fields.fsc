@@ -137,14 +137,12 @@ fn arrange_field(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, spec
     g.outer = place_box(v,b)
     var start = b.x+lead
     var mark_x = b.x+pad
-    var clear_x = b.x+b.w-m.min_target-m.clear_end
     if v.rtl {
         start = b.x+tail
         mark_x = b.x+b.w-pad-m.toolbar_icon
-        clear_x = b.x+m.clear_end
     }
     g.mark = Box { x: mark_x, y: b.y+(b.h-m.toolbar_icon)/2, w: m.toolbar_icon, h: m.toolbar_icon }
-    if clearable { g.clear_part = place_box(v, Box { x: clear_x, y: b.y, w: m.min_target, h: b.h }) }
+    if clearable { g.clear_part = place_box(v,field_end(&m,b,v.rtl)) }
     let inside = max_i64(1,m.border)+3
     let text = Box { x: start, y: b.y+inside, w: b.w-lead-tail, h: b.h-2*inside }
     g.content = place_box(v,text)
@@ -197,28 +195,79 @@ fn field_range_clip(c: *const Canvas, f: *const FieldFrame, a: i64, b: i64, unde
     cairo_clip(c.cr)
 }
 
+// Fields and password fields share these parts. Keep_error lets a wrong value
+// stay red while the field has the focus.
+struct FieldLook { focused: bool, hovered: bool, disabled: bool, error: bool, keep_error: bool }
+struct FieldInk { bg: u32, fg: u32 }
+
+fn field_well(c: *const Canvas, t: *const Theme, v: Viewport, m: *const NativeMetrics, b: Box, s: FieldLook) -> FieldInk {
+    var edge = t.field_edge
+    var ink = FieldInk { bg: t.deep, fg: t.ink }
+    var border = max_i64(1,m.border)
+    if s.hovered { edge = t.sub }
+    if s.disabled { ink = FieldInk { bg: t.control, fg: t.disabled_ink } }
+    if s.error { edge = t.error }
+    if s.focused {
+        // Color alone, except in high contrast.
+        if !s.error || !s.keep_error { edge = t.key }
+        if m.focus >= 3 { border = max_i64(border,m.focus) }
+    }
+    edge_fill(c,b,v.percent,m.field_radius,border,indicator_ink(ink.bg,edge),ink.bg)
+    if s.disabled { paint_unavailable(c,v,snapped(b,v.percent),CueSpace.Regular,ink.bg,ink.fg) }
+    return ink
+}
+
+// The target of the button at the end of a field, and its round face.
+fn field_end(m: *const NativeMetrics, b: Box, rtl: bool) -> Box {
+    var x = b.x+b.w-m.min_target-m.clear_end
+    if rtl { x = b.x+m.clear_end }
+    return Box { x: x, y: b.y, w: m.min_target, h: b.h }
+}
+fn field_face(m: *const NativeMetrics, part: Box) -> Box {
+    let size = m.min_target-4
+    return Box { x: part.x+2, y: part.y+(part.h-size)/2, w: size, h: size }
+}
+
+// Glyphs, selection, preedit and caret of an arranged line.
+fn paint_field_value(c: *const Canvas, t: *const Theme, f: *const FieldFrame, focused: bool, bg: u32, fg: u32) {
+    let p = f.view.percent
+    if !f.empty { field_glyphs(c,f,readable_ink(bg,fg)) }
+    var selection = indicator_ink(bg,t.action)
+    if !focused { selection = indicator_ink(bg,t.field_edge) }
+    if f.metrics.focus >= 3 { selection = strongest_ink(bg) }
+    if f.anchor != f.caret {
+        field_range_clip(c,f,f.anchor,f.caret,false)
+        clear(c,selection)
+        field_glyphs(c,f,readable_ink(selection,t.on_tint))
+        restore(c)
+    }
+    if f.composing {
+        field_range_clip(c,f,f.start,f.end,true)
+        clear(c,t.ink)
+        if f.anchor != f.caret {
+            field_range_clip(c,f,f.anchor,f.caret,false)
+            clear(c,readable_ink(selection,t.on_tint))
+            restore(c)
+        }
+        restore(c)
+    }
+    if focused {
+        if f.anchor != f.caret { device_fill(c,inset(f.geo.caret,-1),p,bg) }
+        device_fill(c,f.geo.caret,p,t.ink)
+    }
+}
+
 fn paint_field(c: *const Canvas, t: *const Theme, f: *const FieldFrame, state: *const FieldState, input: *const InputState) {
     let s = describe_field(f,state,input)
     let p = f.view.percent
     let g = &f.geo
     let m = &f.metrics
-    let b = snapped(g.outer.logical,p)
     device_clip(c,g.outer.device,p)
     defer restore(c)
-    var edge = t.field_edge
-    var bg = t.deep
-    var fg = t.ink
-    var border = max_i64(1,m.border)
-    if s.hovered || s.clear_hover { edge = t.sub }
-    if s.spec.reason != null { bg = t.control; fg = t.disabled_ink }
-    if s.spec.error != null { edge = t.error }
-    if s.focused {
-        // Color alone, except in high contrast.
-        edge = t.key
-        if m.focus >= 3 { border = max_i64(border,m.focus) }
-    }
-    edge_fill(c,g.outer.logical,p,m.field_radius,border,indicator_ink(bg,edge),bg)
-    if !s.enabled { paint_unavailable(c,f.view,b,CueSpace.Regular,bg,fg) }
+    let look = field_well(c,t,f.view,m,g.outer.logical,FieldLook { focused: s.focused,
+        hovered: s.hovered || s.clear_hover, disabled: s.spec.reason != null, error: s.spec.error != null })
+    let bg = look.bg
+    let fg = look.fg
     let slot = icons.measure_icon(g.mark.x,g.mark.y,g.mark.w,p)
     if s.spec.error != null {
         icons.paint_icon(c,icons.Icon.Warning,slot,indicator_ink(bg,t.error),f.view.rtl)
@@ -236,9 +285,7 @@ fn paint_field(c: *const Canvas, t: *const Theme, f: *const FieldFrame, state: *
         var ink = t.sub
         if s.focused { ink = t.key }
         if surface != bg {
-            let size = m.min_target-4
-            let face = Box { x: part.x+2, y: part.y+(part.h-size)/2, w: size, h: size }
-            device_round(c,snapped(face,p),p,m.field_radius,surface)
+            device_round(c,snapped(field_face(m,part),p),p,m.field_radius,surface)
         }
         paint_arrow(c,f.view,cross,icons.Icon.Close,indicator_ink(surface,ink))
     }
@@ -248,32 +295,8 @@ fn paint_field(c: *const Canvas, t: *const Theme, f: *const FieldFrame, state: *
         let box = g.content.logical
         paint_text(c,box,box.x,g.baseline,s.spec.placeholder,text_style(t,TypeRole.Body),
             TextOptions { width: box.w, rtl: f.view.rtl },readable_ink(bg,t.sub))
-    } else { field_glyphs(c,f,readable_ink(bg,fg)) }
-    var selection = indicator_ink(bg,t.action)
-    if !s.focused { selection = indicator_ink(bg,t.field_edge) }
-    if m.focus >= 3 { selection = strongest_ink(bg) }
-    if f.anchor != f.caret {
-        field_range_clip(c,f,f.anchor,f.caret,false)
-        clear(c,selection)
-        field_glyphs(c,f,readable_ink(selection,t.on_tint))
-        restore(c)
     }
-    if f.composing {
-        field_range_clip(c,f,f.start,f.end,true)
-        clear(c,t.ink)
-        if f.anchor != f.caret {
-            field_range_clip(c,f,f.anchor,f.caret,false)
-            clear(c,readable_ink(selection,t.on_tint))
-            restore(c)
-        }
-        restore(c)
-    }
-    if s.focused {
-        if f.anchor != f.caret {
-            device_fill(c,inset(g.caret,-1),p,bg)
-        }
-        device_fill(c,g.caret,p,t.ink)
-    }
+    paint_field_value(c,t,f,s.focused,bg,fg)
 }
 
 enum FieldEventKind { Move, Down, Up, Context, Key, Insert, Stage, Commit, Cancel, Clear, Blur }

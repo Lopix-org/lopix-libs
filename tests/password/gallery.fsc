@@ -1,0 +1,189 @@
+// The password field beside a normal field, and what must stay hidden. No display needed.
+import std.io
+import std.math
+import std.mem
+import std.testing
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.edit
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.password
+import lopix.ui.state
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(surface: *void) -> *u8
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(surface: *void) -> i32
+
+const SECRET = "hëllo wörld"
+const OTHER = "0123456789a"
+const DOTS = "•••••••••••"
+enum State { Plain, Hover, Focus, Selected, Error, ErrorFocus, Disabled, Empty }
+
+fn key(i: i64) -> ControlKey { return ControlKey { surface: 1, page: 1, object: i, generation: 1, name: i } }
+
+fn same_picture(a: *const Canvas, b: *const Canvas, left: i64, top: i64, w: i64, h: i64) -> bool {
+    if !flush(a) || !flush(b) { return false }
+    let stride = cairo_image_surface_get_stride(a.surface) as i64
+    if stride != cairo_image_surface_get_stride(b.surface) as i64 { return false }
+    let x = cairo_image_surface_get_data(a.surface)
+    let y = cairo_image_surface_get_data(b.surface)
+    for row in top..(top+h) {
+        for i in (row*stride+4*left)..(row*stride+4*(left+w)) {
+            if x[i] != y[i] { return false }
+        }
+    }
+    return true
+}
+
+struct Look { p: i64, light: bool, hc: bool, rtl: bool, compact: bool, state: i64 }
+
+fn arrange(c: *const Canvas, t: *const Theme, a: Look, area: Box, caps: bool, revealed: bool,
+           s: *const FieldState, f: *PasswordFrame) -> bool {
+    var spec = PasswordSpec { key: key(1), name: "Password", placeholder: "Password", compact: a.compact,
+        caps_lock: caps, revealed: revealed }
+    if a.state == State.Error || a.state == State.ErrorFocus { spec.error = "Wrong password" }
+    if a.state == State.Disabled { spec.reason = "Wait" }
+    return arrange_password(c,t,Viewport { clip: Box { w: 1000, h: 1000 }, percent: a.p, rtl: a.rtl },area,spec,s,f)
+}
+fn input_for(state: i64) -> InputState {
+    var s: InputState
+    s.scope = 1
+    if state == State.Hover { s.hover = key(1) }
+    if state == State.Focus || state == State.ErrorFocus || state == State.Selected || state == State.Empty { s.focus = key(1) }
+    return s
+}
+fn draw_one(c: *const Canvas, t: *const Theme, a: Look, area: Box, text: *const u8, caps: bool, revealed: bool) -> bool {
+    var s: FieldState
+    if a.state != State.Empty { edit_paste(&s.edit,text[..str_len(text)]) }
+    if a.state == State.Selected { edit_select_all(&s.edit) }
+    let before = s.edit.line
+    var f: PasswordFrame
+    if !arrange(c,t,a,area,caps,revealed,&s,&f) { return false }
+    let nodes = password_nodes(&f,1)
+    let input = input_for(a.state)
+    paint_password(c,t,&f,&s,&input,nodes[..])
+    password_secure_clear(&s)
+    return before.text.len == f.text_len
+}
+
+fn compare(a: Look) -> bool {
+    let w = snap_edge(280,a.p)
+    let h = snap_edge(56,a.p)
+    var one: Canvas
+    var two: Canvas
+    var three: Canvas
+    if !image(w as i32,h as i32,a.p as f64/100.0,&one) { return false }
+    defer finish(&one)
+    if !image(w as i32,h as i32,a.p as f64/100.0,&two) { return false }
+    defer finish(&two)
+    if !image(w as i32,h as i32,a.p as f64/100.0,&three) { return false }
+    defer finish(&three)
+    var t: Theme
+    if !resolve(Appearance { scale: a.p, light: a.light, high_contrast: a.hc },&t) { return false }
+    clear(&one,t.base); clear(&two,t.base); clear(&three,t.base)
+    let area = Box { x: 8, y: 8, w: 264, h: 40 }
+    if !draw_one(&one,&t,a,area,SECRET,false,false) || !draw_one(&two,&t,a,area,OTHER,false,false) { return false }
+    test_expect(same_picture(&one,&two,0,0,w,h),"the picture tells nothing but the number of characters")
+
+    var s: FieldState
+    if a.state != State.Empty { edit_paste(&s.edit,DOTS[..]) }
+    if a.state == State.Selected { edit_select_all(&s.edit) }
+    var spec = FieldSpec { key: key(1), name: "Password", placeholder: "Password", compact: a.compact }
+    if a.state == State.Error || a.state == State.ErrorFocus { spec.error = "Wrong password" }
+    if a.state == State.Disabled { spec.reason = "Wait" }
+    var f: FieldFrame
+    if !arrange_field(&three,&t,Viewport { clip: Box { w: 1000, h: 1000 }, percent: a.p, rtl: a.rtl },area,spec,&s,&f) { return false }
+    let input = input_for(a.state)
+    paint_field(&three,&t,&f,&s,&input)
+    close_field(&f)
+    // All but the button at the end. A wrong password keeps its red edge in focus.
+    var left = 0
+    var width = snap_edge(272-37,a.p)
+    if a.rtl { left = snap_edge(8+37,a.p); width = w-left }
+    var top = 0
+    var height = h
+    if a.state == State.ErrorFocus {
+        left += snap_edge(14,a.p); width -= 2*snap_edge(14,a.p); top = snap_edge(19,a.p); height = snap_edge(18,a.p)
+        test_expect(!same_picture(&one,&three,0,0,w,h),"a wrong password looks wrong in focus")
+    }
+    if !same_picture(&one,&three,left,top,width,height) {
+        io_print("scale "); io_print_i64(a.p); io_print(" state "); io_print_i64(a.state)
+        if a.light { io_print(" light") }
+        if a.hc { io_print(" contrast") }
+        if a.rtl { io_print(" rtl") }
+        if a.compact { io_print(" compact") }
+        io_println("")
+        test_expect(false,"same look as a normal field")
+    }
+    return true
+}
+
+fn hidden() -> bool {
+    var c: Canvas
+    if !image(280,56,1.0,&c) { return false }
+    defer finish(&c)
+    var t: Theme
+    if !resolve(Appearance { scale: 100 },&t) { return false }
+    let area = Box { x: 8, y: 8, w: 264, h: 40 }
+    let look = Look { p: 100, state: State.Focus }
+    var s: FieldState
+    edit_paste(&s.edit,SECRET[..])
+    var f: PasswordFrame
+    if !arrange(&c,&t,look,area,true,false,&s,&f) { return false }
+    let nodes = password_nodes(&f,1)
+    var input = input_for(State.Focus)
+    edit_select_all(&s.edit)
+    for sym in ['c','C','x','X'] {
+        let r = dispatch_password(&f,&s,&input,nodes[..],FieldEvent { kind: FieldEventKind.Key, ctrl: true, sym: sym as u32 })
+        test_expect(r.action == PasswordAction.Rejected && !r.changed && r.payload.len == 0,"nothing for the clipboard")
+    }
+    let info = describe_password(&f,&input,nodes[..])
+    test_expect(info.text_len == s.edit.line.text.len && !info.revealed && info.caps_lock &&
+        str_equal(info.reveal_name,"Show password"),"speech data as before")
+    paint_password(&c,&t,&f,&s,&input,nodes[..])
+    test_expect(str_equal(&s.edit.line.text.bytes,SECRET) && s.edit.line.anchor == 0,"painting leaves the text alone")
+    edit_paste(&s.edit,OTHER[..])
+    edit_stage(&s.edit,SECRET[..],0,0)
+    password_secure_clear(&s)
+    // Every byte that ever held a character, and the undo history too.
+    var left: i64
+    for i in 0..(EDIT_LIMIT+1) {
+        left += s.edit.line.text.bytes[i] as i64+s.edit.preedit.text.bytes[i] as i64
+        for j in 0..EDIT_HISTORY { left += s.edit.history[j].text.bytes[i] as i64 }
+    }
+    test_expect(left == 0 && s.edit.past == 0 && s.edit.future == 0 && !s.edit.composing,"clear leaves no byte")
+    return true
+}
+
+fn sheet(light: bool, hc: bool, rtl: bool, p: i64, path: *const u8) -> bool {
+    var c: Canvas
+    if !image(snap_edge(320,p) as i32,snap_edge(404,p) as i32,p as f64/100.0,&c) { return false }
+    defer finish(&c)
+    var t: Theme
+    if !resolve(Appearance { scale: p, light: light, high_contrast: hc },&t) { return false }
+    clear(&c,t.base)
+    let states = [State.Plain,State.Focus,State.ErrorFocus,State.Error,State.Disabled,State.Empty,State.Focus,State.Selected]
+    for i,kind in states {
+        let a = Look { p: p, light: light, hc: hc, rtl: rtl, state: kind as i64 }
+        if !draw_one(&c,&t,a,Box { x: 12, y: 12+i*48, w: 296, h: 40 },SECRET,i == 2 || i == 5,i == 6) { return false }
+    }
+    return flush(&c) && cairo_surface_write_to_png(c.surface,path) == 0
+}
+
+fn main() -> i64 {
+    for p in [100,125,150,200] {
+        for bits in 0..16 {
+            for kind in 0..8 {
+                test_expect(compare(Look { p: p, light: (bits & 1) != 0, hc: (bits & 2) != 0,
+                    rtl: (bits & 4) != 0, compact: (bits & 8) != 0, state: kind }),"compare")
+            }
+        }
+    }
+    test_expect(hidden(),"hidden")
+    test_expect(sheet(false,false,false,100,"password-graphite.png") && sheet(true,false,false,100,"password-silver.png") &&
+        sheet(false,true,false,150,"password-contrast.png") && sheet(true,true,true,125,"password-rtl.png") &&
+        sheet(false,false,false,200,"password-double.png"),"pictures")
+    return test_finish()
+}
