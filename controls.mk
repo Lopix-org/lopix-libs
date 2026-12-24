@@ -3,8 +3,8 @@ COMPILE += -I tests
 unexport AT_SPI_BUS_ADDRESS
 
 CONTROLS_PROGRAMS := examples/controls_gallery tests/controls/unit tests/controls/access_panel tests/controls/access_observer tests/controls/access_run \
-	tests/password/gallery tests/message/gallery tests/message/live tests/message/panel tests/message/observer
-.PHONY: password-gallery message-gallery message-access message-live controls-check controls-gallery controls-unit controls-access controls-test $(addprefix check-,$(CONTROLS_PROGRAMS))
+	tests/password/gallery tests/password/outside tests/message/gallery tests/message/live tests/message/panel tests/message/observer
+.PHONY: password-gallery password-outside message-gallery message-access message-live controls-check controls-gallery controls-unit controls-access controls-test $(addprefix check-,$(CONTROLS_PROGRAMS))
 
 $(addprefix check-,$(CONTROLS_PROGRAMS)): check-%: %.fsc
 	$(COMPILE) --check $<
@@ -19,6 +19,10 @@ controls-gallery: $(BUILD)/examples/controls_gallery
 password-gallery: $(BUILD)/tests/password/gallery
 	mkdir -p $(BUILD)/password
 	$(ISOLATE) --bind $(abspath $(BUILD))/password /output --chdir /output /suite/tests/password/gallery
+
+# A password that the field never holds: every edit, and a search of the memory.
+password-outside: $(BUILD)/tests/password/outside
+	$(ISOLATE) /suite/tests/password/outside
 
 message-gallery: $(BUILD)/tests/message/gallery
 	mkdir -p $(BUILD)/message
@@ -41,4 +45,4 @@ message-access: $(BUILD)/tests/message/panel $(BUILD)/tests/message/observer $(B
 message-live:
 	$(MAKE) -f message.mk message-live
 
-controls-test: controls-check controls-gallery password-gallery message-gallery controls-unit controls-access message-access message-live
+controls-test: controls-check controls-gallery password-gallery password-outside message-gallery controls-unit controls-access message-access message-live

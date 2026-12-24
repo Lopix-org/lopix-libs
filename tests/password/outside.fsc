@@ -1,0 +1,240 @@
+// A password that is kept outside the field: every way to change it, and a
+// search of our own memory for what was typed. No display needed.
+import std.mem
+import std.os
+import std.testing
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.edit
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.password
+import lopix.ui.state
+
+struct Span { base: *u8, len: u64 }
+struct Far { base: i64, len: u64 }
+extern "libc.so.6" fn process_vm_readv(pid: i32, here: *const Span, n: u64, there: *const Far, m: u64, flags: u64) -> i64
+extern "libc.so.6" fn getpid() -> i32
+
+// Constants are in memory that nobody can write, which the search leaves out.
+const TYPED = "zq7vïolet-marmot"
+const PASTED = "kw4-lantern-öcher"
+const STAGED = "yx9-composing"
+const PIECE = 65536
+var g_maps: [262144]u8
+var g_piece: [PIECE+64]u8
+
+fn hex(i: *i64) -> i64 {
+    var v: i64
+    loop {
+        let c = g_maps[*i]
+        if c >= '0' && c <= '9' { v = v << 4 | (c-'0') as i64 }
+        else if c >= 'a' && c <= 'f' { v = v << 4 | (c-'a') as i64+10 }
+        else { return v }
+        *i += 1
+    }
+    return v
+}
+
+// How often the text is in the memory we can write, without the search's own.
+fn copies(text: *const u8) -> i64 {
+    let maps = os_open("/proc/self/maps",0,0)
+    if maps < 0 { return -1 }
+    var size: i64
+    loop {
+        let n = os_read(maps,&g_maps[size],262143-size)
+        if n <= 0 { break }
+        size += n
+    }
+    os_close(maps)
+    g_maps[size] = 0
+    let len = str_len(text)
+    let own = &g_piece[0] as i64
+    var found: i64
+    var seen: i64
+    var i: i64
+    while i < size {
+        let low = hex(&i)
+        i += 1
+        let high = hex(&i)
+        i += 1
+        if g_maps[i] == 'r' && g_maps[i+1] == 'w' {
+            var at = low
+            while at < high {
+                // Overlap, so that a text across two pieces is found once.
+                let want = min_i64(high-at,PIECE+len-1)
+                let here = Span { base:&g_piece[0],len:want as u64 }
+                let there = Far { base:at,len:want as u64 }
+                let n = process_vm_readv(getpid(),&here,1,&there,1,0)
+                seen += max_i64(0,n)
+                for j in 0..n-len+1 {
+                    if g_piece[j] != text[0] || (at+j >= own-len && at+j < own+g_piece[..].len) { continue }
+                    var same = true
+                    for k in 1..len { if g_piece[j+k] != text[k] { same = false; break } }
+                    if same { found += 1 }
+                }
+                at += PIECE
+            }
+        }
+        while i < size && g_maps[i] != '\n' { i += 1 }
+        i += 1
+    }
+    for &b in g_piece { *b = 0 }
+    if seen == 0 { return -1 }
+    return found
+}
+// Also the middle alone: a piece of a password is one too.
+fn traces(text: *const u8, middle: *const u8) -> i64 { return max_i64(copies(text),copies(middle)) }
+
+fn min_i64(a: i64, b: i64) -> i64 { if a < b { return a }; return b }
+fn max_i64(a: i64, b: i64) -> i64 { if a > b { return a }; return b }
+
+fn key(i: i64) -> ControlKey { return ControlKey { surface: 1, page: 1, object: i, generation: 1, name: i } }
+
+struct Desk {
+    c: Canvas, t: Theme, s: FieldState, f: PasswordFrame, input: InputState,
+    outside: bool, revealed: bool, store: [40]u8, len: i64,
+}
+var g: Desk
+
+fn arrange() -> bool {
+    var spec = PasswordSpec { key: key(1), name: "Password", outside: g.outside, revealed: g.revealed }
+    if g.outside && g.revealed { spec.shown = g.store[..g.len] }
+    return arrange_password(&g.c,&g.t,Viewport { clip: Box { w: 400, h: 60 }, percent: 100 },
+        Box { x: 8, y: 8, w: 380, h: 38 },spec,&g.s,&g.f)
+}
+// One turn of a program: event, the change in its own buffer, new picture.
+fn turn(e: FieldEvent) -> PasswordResult {
+    let nodes = password_nodes(&g.f,1)
+    let r = dispatch_password(&g.f,&g.s,&g.input,nodes[..],e)
+    if g.outside && r.changed && !password_apply(&g.s,r.edit,e.bytes,g.store[..],&g.len) {
+        return PasswordResult { handled: true, action: PasswordAction.Rejected }
+    }
+    if arrange() { paint_password(&g.c,&g.t,&g.f,&g.s,&g.input,nodes[..]) }
+    return r
+}
+fn insert(text: []const u8) -> PasswordResult { return turn(FieldEvent { kind: FieldEventKind.Insert, bytes: text }) }
+fn press(sym: u32, shift: bool, ctrl: bool) -> PasswordResult {
+    return turn(FieldEvent { kind: FieldEventKind.Key, sym: sym, shift: shift, ctrl: ctrl })
+}
+fn type_text(text: *const u8) {
+    var i: i64
+    while text[i] != 0 {
+        var n = 1
+        while (text[i+n] & 0xc0) == 0x80 { n += 1 }
+        insert(text[i..i+n])
+        i += n
+    }
+}
+fn holds(text: *const u8, what: *const u8) {
+    let n = str_len(text)
+    test_expect(g.len == n && mem_cmp_bytes(&g.store[0],text,n) == 0,what)
+    let line = &g.s.edit.line
+    test_eq_i64(line.text.len,password_count_scalars(text[..n]),"as many stars as characters")
+    for i in 0..line.text.len { test_expect(line.text.bytes[i] == '*',"nothing but stars in the field") }
+    for i in g.len..g.store[..].len { test_expect(g.store[i] == 0,"nothing behind the text") }
+}
+fn start(outside: bool) {
+    password_secure_clear(&g.s)
+    password_wipe(g.store[..])
+    g.len = 0
+    g.outside = outside
+    g.revealed = false
+    g.input = InputState { scope: 1, focus: key(1) }
+    test_expect(arrange(),"room for the field")
+}
+
+fn edits() {
+    start(true)
+    type_text("hëllo")
+    holds("hëllo","typed")
+    press(0xff08,false,false)
+    holds("hëll","backspace")
+    press(0xff51,false,false); press(0xff51,false,false); press(0xff51,false,false)
+    press(0xff08,false,false)
+    holds("ëll","backspace in the middle")
+    press(0xffff,false,false)
+    holds("ll","delete a character of two bytes")
+    insert("wörd"[..])
+    holds("wördll","typed at the caret")
+    press(0xff57,true,false)
+    insert("ß"[..])
+    holds("wördß","typed over a selection")
+    press(0xff51,true,false)
+    let same = insert("ï"[..])
+    test_expect(same.changed,"as many characters as before are still a change")
+    holds("wördï","one character over another")
+    press('a',false,true)
+    insert("newer and longer"[..])
+    holds("newer and longer","everything replaced")
+    press(0xff50,false,false)
+    press(0xff53,true,false); press(0xff53,true,false)
+    press(0xff08,false,false)
+    holds("wer and longer","a selection removed")
+    for sym in ['c','x'] {
+        let r = press(sym as u32,false,true)
+        test_expect(r.action == PasswordAction.Rejected && r.payload.len == 0,"nothing for the clipboard")
+    }
+    let paste = press('v',false,true)
+    test_expect(paste.action == PasswordAction.Paste,"asks for the clipboard")
+    let submit = press(0xff0d,false,false)
+    test_expect(submit.action == PasswordAction.Submit && submit.payload.len == 0 && !submit.changed,"Enter gives no text")
+    let bad = insert("a\nb"[..])
+    test_expect(bad.action == PasswordAction.Rejected && !bad.changed,"no second line")
+    holds("wer and longer","unchanged")
+    let much = insert("0123456789012345678901234567890"[..])
+    test_expect(much.action == PasswordAction.Rejected,"no more than the buffer holds")
+    holds("wer and longer","and the field shows what the buffer holds")
+    turn(FieldEvent { kind: FieldEventKind.Stage, bytes: "né"[..], anchor: 3, caret: 3 })
+    holds("wer and longer","composing adds nothing")
+    let early = press(0xff0d,false,false)
+    test_expect(early.action == PasswordAction.Rejected,"no Enter while composing")
+    turn(FieldEvent { kind: FieldEventKind.Commit, bytes: "né"[..] })
+    holds("wer and longerné","composed")
+    let gone = turn(FieldEvent { kind: FieldEventKind.Clear })
+    test_expect(gone.changed,"cleared")
+    holds("","cleared")
+    password_marks(&g.s,3)
+    test_expect(g.s.edit.line.text.len == 3 && g.s.edit.line.caret == 3,"stars for keys of the caller")
+    password_marks(&g.s,0)
+    test_expect(g.s.edit.line.text.len == 0,"and none")
+}
+
+// The control: in the field's own keeping the text is in memory many times.
+// It runs last, because it leaves traces behind.
+fn kept_inside() {
+    start(false)
+    type_text(TYPED)
+    test_expect(copies(TYPED) > 0,"the search finds a password in the field")
+}
+fn kept_outside() {
+    start(true)
+    test_eq_i64(traces(TYPED,"olet-marm"),0,"nothing before")
+    type_text(TYPED)
+    test_eq_i64(traces(TYPED,"olet-marm"),1,"typed: only in the caller's buffer")
+    press(0xff08,false,false)
+    insert("t"[..])
+    press(0xff51,true,false)
+    press(0xff0d,false,false)
+    test_eq_i64(traces(TYPED,"olet-marm"),1,"edited, painted and submitted")
+    turn(FieldEvent { kind: FieldEventKind.Stage, bytes: STAGED[..], anchor: 0, caret: 0 })
+    test_eq_i64(traces(STAGED,"9-compos"),0,"nothing of what is being composed")
+    turn(FieldEvent { kind: FieldEventKind.Cancel })
+    press('a',false,true)
+    insert(PASTED[..])
+    test_eq_i64(traces(TYPED,"olet-marm"),0,"nothing of the text before it, not even to undo")
+    test_eq_i64(traces(PASTED,"4-lanter"),1,"pasted: only in the caller's buffer")
+    password_wipe(g.store[..])
+    g.len = 0
+    test_eq_i64(traces(PASTED,"4-lanter"),0,"nothing after the caller wiped it")
+}
+
+fn main() -> i64 {
+    if !image(400,60,1.0,&g.c) || !resolve(Appearance { scale: 100 },&g.t) { return 1 }
+    defer finish(&g.c)
+    edits()
+    kept_outside()
+    kept_inside()
+    return test_finish()
+}
