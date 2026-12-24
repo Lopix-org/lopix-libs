@@ -1,0 +1,334 @@
+// A whole display setup: which outputs are on, how, and where. This is the way
+// to turn an output on or off and to show the same picture on two of them.
+// Snapshots come from outputs.read_all.
+import lopix.x11.core
+import lopix.x11.windows
+import lopix.x11.outputs as rr
+import std.mem
+
+// Mode 0 means off.
+struct Place { id: u32, mode: u32, rotation: u16, x: i64, y: i64 }
+struct Setup { width: i64, height: i64, primary: u32, count: i64, items: [16]Place }
+struct Area { x: i64, y: i64, w: i64, h: i64 }
+
+fn of(s: *const rr.State) -> Setup {
+    var g = Setup { width: s.width, height: s.height, primary: s.primary, count: s.count }
+    for i in 0..s.count {
+        let o = &s.outputs[i]
+        g.items[i] = Place { id:o.id,mode:o.mode,rotation:o.rotation,x:o.x,y:o.y }
+        if o.crtc == 0 { g.items[i] = Place { id:o.id,rotation:1 } }
+    }
+    return g
+}
+
+fn find(g: *const Setup, id: u32) -> i64 {
+    for i in 0..g.count { if g.items[i].id == id { return i } }
+    return -1
+}
+
+fn is_on(g: *const Setup, id: u32) -> bool {
+    let i = find(g,id)
+    return i >= 0 && g.items[i].mode != 0
+}
+
+fn lit(g: *const Setup) -> i64 {
+    var n = 0
+    for i in 0..g.count { if g.items[i].mode != 0 { n += 1 } }
+    return n
+}
+
+fn same_place(a: *const Place, b: *const Place) -> bool {
+    if a.id != b.id || a.mode != b.mode { return false }
+    return a.mode == 0 || (a.rotation == b.rotation && a.x == b.x && a.y == b.y)
+}
+
+// The order and the framebuffer do not matter.
+fn same(a: *const Setup, b: *const Setup) -> bool {
+    if a.count != b.count || a.primary != b.primary { return false }
+    for i in 0..a.count {
+        let j = find(b,a.items[i].id)
+        if j < 0 || !same_place(&a.items[i],&b.items[j]) { return false }
+    }
+    return true
+}
+
+// What an output covers with its turn. Empty when it is off or unknown.
+fn area(s: *const rr.State, p: *const Place) -> Area {
+    let i = rr.index_of(s,p.id)
+    if i < 0 || p.mode == 0 { return Area {} }
+    let k = rr.mode_index(&s.outputs[i],p.mode)
+    if k < 0 { return Area {} }
+    let m = &s.outputs[i].modes[k]
+    if (p.rotation & 10) != 0 { return Area { x:p.x,y:p.y,w:m.height,h:m.width } }
+    return Area { x:p.x,y:p.y,w:m.width,h:m.height }
+}
+
+fn meets(a: *const Area, b: *const Area) -> bool {
+    return a.x < b.x+b.w && b.x < a.x+a.w && a.y < b.y+b.h && b.y < a.y+a.h
+}
+
+fn equal(a: *const Area, b: *const Area) -> bool {
+    return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
+}
+
+// Whether two outputs show the same picture.
+fn mirrored(s: *const rr.State, g: *const Setup) -> bool {
+    for i in 0..g.count {
+        let a = area(s,&g.items[i])
+        for j in 0..i {
+            let b = area(s,&g.items[j])
+            if a.w > 0 && equal(&a,&b) { return true }
+        }
+    }
+    return false
+}
+
+// Outputs may lie beside each other or show exactly the same part. The size of
+// the framebuffer follows from them.
+fn fit(s: *const rr.State, g: *Setup) -> bool {
+    g.width = s.minw
+    g.height = s.minh
+    for i in 0..g.count {
+        let p = &g.items[i]
+        if p.mode == 0 { continue }
+        let a = area(s,p)
+        if a.w < 1 || p.x < 0 || p.y < 0 || p.x > 32767 || p.y > 32767 { return false }
+        g.width = rr.larger(g.width,a.x+a.w)
+        g.height = rr.larger(g.height,a.y+a.h)
+        for j in 0..i {
+            let b = area(s,&g.items[j])
+            if meets(&a,&b) && !equal(&a,&b) { return false }
+        }
+    }
+    return g.width <= s.maxw && g.height <= s.maxh
+}
+
+fn valid(s: *const rr.State, g: *const Setup) -> bool {
+    if s.count < 1 || s.count > 16 || g.count != s.count || lit(g) < 1 { return false }
+    if g.primary != 0 && !is_on(g,g.primary) { return false }
+    for i in 0..g.count {
+        let p = &g.items[i]
+        let k = rr.index_of(s,p.id)
+        if p.id == 0 || k < 0 || find(g,p.id) != i { return false }
+        if p.mode != 0 && !rr.supported(&s.outputs[k],p.mode,p.rotation) { return false }
+    }
+    var copy = *g
+    return fit(s,&copy)
+}
+
+// Only the outputs that are on, as the functions of lopix.x11.outputs want it.
+fn active(s: *const rr.State, out: *rr.State) {
+    *out = *s
+    out.count = 0
+    for i in 0..s.count {
+        if s.outputs[i].crtc == 0 { continue }
+        if out.count != i { out.outputs[out.count] = s.outputs[i] }
+        out.count += 1
+    }
+    for i in out.count..s.count { out.outputs[i] = rr.Output {} }
+}
+
+// The same outputs stay on and none of them overlap, before and after.
+fn plain(s: *const rr.State, a: *const Setup, b: *const Setup) -> bool {
+    if a.count != b.count || mirrored(s,a) || mirrored(s,b) { return false }
+    for i in 0..a.count {
+        if (a.items[i].mode != 0) != is_on(b,a.items[i].id) { return false }
+    }
+    return true
+}
+
+extern "libxcb-randr.so.0" fn xcb_randr_set_crtc_config(c: *void, id: u32, time: u32,
+    config: u32, x: i16, y: i16, mode: u32, rotation: u16, n: u32, ids: *const u32) -> u32
+extern "libxcb-randr.so.0" fn xcb_randr_set_crtc_config_reply(c: *void, s: u32, e: **u8) -> *Reply
+extern "libxcb-randr.so.0" fn xcb_randr_set_output_primary_checked(c: *void, root: u32, id: u32) -> u32
+extern "libxcb-randr.so.0" fn xcb_randr_get_output_info(c: *void, id: u32, t: u32) -> u32
+extern "libxcb-randr.so.0" fn xcb_randr_get_output_info_reply(c: *void, s: u32, e: **u8) -> *Reply
+
+fn configure(d: *const Display, config: u32, crtc: u32, p: *const Place) -> bool {
+    var n = 1u32
+    var rotation = p.rotation
+    if p.mode == 0 { n = 0; rotation = 1 }
+    let r = xcb_randr_set_crtc_config_reply(d.conn,xcb_randr_set_crtc_config(d.conn,crtc,0,config,
+        p.x as i16,p.y as i16,p.mode,rotation,n,&p.id),null)
+    if r == null { return false }
+    defer d.release(r as *void)
+    return r.bytes[1] == 0
+}
+
+// A CRTC that can drive the output and drives nothing now, or 0.
+fn spare(d: *const Display, used: []const u32, id: u32, config: u32) -> u32 {
+    let r = xcb_randr_get_output_info_reply(d.conn,xcb_randr_get_output_info(d.conn,id,config),null)
+    if r == null { return 0 }
+    defer d.release(r as *void)
+    let n = r.shorts[13] as i64
+    if r.bytes[1] != 0 || r.words[1] as i64 < 1+n { return 0 }
+    let ids = (r as *u32)+9
+    for i in 0..n {
+        var free = true
+        for k in used { if k == ids[i] { free = false } }
+        if free { return ids[i] }
+    }
+    return 0
+}
+
+// The physical diagonal in tenths of an inch, or 0 when the display does not say.
+fn diagonal(d: *const Display, s: *const rr.State, id: u32) -> i64 {
+    let r = xcb_randr_get_output_info_reply(d.conn,xcb_randr_get_output_info(d.conn,id,s.config),null)
+    if r == null { return 0 }
+    defer d.release(r as *void)
+    let w = r.words[4] as i64
+    let h = r.words[5] as i64
+    if r.bytes[1] != 0 || w < 1 || h < 1 || w > 65535 || h > 65535 { return 0 }
+    // In tenths of an inch: 25.4 mm is 10 of them, and 645.16 is its square.
+    let square = (w*w+h*h)*10000/64516
+    var root = 0
+    while (root+1)*(root+1) <= square { root += 1 }
+    return root
+}
+
+// Caller holds the grab. A failure may leave a part of the steps done.
+fn commit(d: *const Display, live: *const rr.State, goal: *const Setup) -> bool {
+    let w = rr.larger(live.width,goal.width)
+    let h = rr.larger(live.height,goal.height)
+    var config = live.config
+    if w != live.width || h != live.height {
+        var grown: rr.State
+        if !rr.resize(d,w,h) || !rr.read_all(d,&grown) || grown.count != live.count { return false }
+        config = grown.config
+    }
+    var crtcs: [16]u32
+    var done: [16]bool
+    for i in 0..live.count { crtcs[i] = live.outputs[i].crtc }
+    // New outputs first, so that a picture stays somewhere. Again after the
+    // others went off, when they had to give up their CRTC.
+    for pass in 0..3 {
+        for i in 0..live.count {
+            let o = &live.outputs[i]
+            let p = &goal.items[find(goal,o.id)]
+            if done[i] || (p.mode == 0) != (pass == 1) { continue }
+            if p.mode == 0 && crtcs[i] == 0 { done[i] = true; continue }
+            if p.mode != 0 && crtcs[i] == 0 { crtcs[i] = spare(d,crtcs[..],o.id,config) }
+            if crtcs[i] == 0 { if pass == 2 { return false }; continue }
+            let now = Place { id:o.id,mode:o.mode,rotation:o.rotation,x:o.x,y:o.y }
+            if (o.crtc == 0 || !same_place(&now,p)) && !configure(d,config,crtcs[i],p) { return false }
+            if p.mode == 0 { crtcs[i] = 0 }
+            done[i] = true
+        }
+    }
+    var g: Geometry
+    if geometry(d,d.screen.root,&g) != 0 { return false }
+    if (g.width as i64 != goal.width || g.height as i64 != goal.height) &&
+        !rr.resize(d,goal.width,goal.height) { return false }
+    if check(d,xcb_randr_set_output_primary_checked(d.conn,d.screen.root,goal.primary)) != 0 { return false }
+    var after: rr.State
+    if !rr.read_all(d,&after) { return false }
+    let result = of(&after)
+    return same(&result,goal)
+}
+
+fn change(d: *const Display, before: *const rr.State, wanted: *const Setup, after: *rr.State) -> bool {
+    var goal = *wanted
+    if !valid(before,&goal) || !fit(before,&goal) { return false }
+    let start = of(before)
+    if plain(before,&start,&goal) {
+        var live: rr.State
+        active(before,&live)
+        var desired = live
+        desired.primary = goal.primary
+        for i in 0..live.count {
+            let o = &desired.outputs[i]
+            let p = &goal.items[find(&goal,o.id)]
+            o.x = p.x
+            o.y = p.y
+            o.mode = p.mode
+            o.rotation = p.rotation
+        }
+        var result: rr.State
+        return rr.arrange(d,&live,&desired,&result) && rr.read_all(d,after)
+    }
+    if check(d,xcb_grab_server_checked(d.conn)) != 0 { return false }
+    defer check(d,xcb_ungrab_server_checked(d.conn))
+    var live: rr.State
+    if !rr.read_all(d,&live) || !rr.same_resources(&live,before) || !rr.same(&live,before) { return false }
+    if commit(d,&live,&goal) { return rr.read_all(d,after) }
+    if rr.read_all(d,&live) && live.count == before.count { commit(d,&live,&start) }
+    return false
+}
+
+// One beside the other from the left, for when old places no longer agree.
+fn line_up(s: *const rr.State, g: *Setup) {
+    var x = 0
+    for i in 0..g.count {
+        let p = &g.items[i]
+        if p.mode == 0 { continue }
+        p.x = x
+        p.y = 0
+        x += area(s,p).w
+    }
+}
+
+fn kept_mode(old: *const rr.Output, now: *const rr.Output, mode: u32) -> bool {
+    if mode == 0 { return true }
+    let i = rr.mode_index(old,mode)
+    let j = rr.mode_index(now,mode)
+    return i >= 0 && j >= 0 && rr.same_mode(&old.modes[i],&now.modes[j])
+}
+
+// Take back what the change did and leave what others did since. An output
+// that is gone cannot come back, and one display always stays on.
+fn undo(before: *const rr.State, applied: *const rr.State, live: *const rr.State) -> Setup {
+    let old = of(before)
+    let done = of(applied)
+    var goal = of(live)
+    for i in 0..goal.count {
+        let p = &goal.items[i]
+        let a = find(&old,p.id)
+        let b = find(&done,p.id)
+        if a < 0 || b < 0 || !same_place(p,&done.items[b]) { continue }
+        let o = &before.outputs[rr.index_of(before,p.id)]
+        let n = &live.outputs[rr.index_of(live,p.id)]
+        if mem_cmp_bytes(o.name[..].ptr,n.name[..].ptr,128) == 0 && kept_mode(o,n,old.items[a].mode) { *p = old.items[a] }
+    }
+    if lit(&goal) == 0 {
+        goal = of(live)
+        if lit(&goal) == 0 && live.count > 0 {
+            goal.items[0].mode = live.outputs[0].modes[0].id
+            goal.items[0].rotation = 1
+        }
+    }
+    if !fit(live,&goal) { line_up(live,&goal); fit(live,&goal) }
+    if goal.primary == done.primary || !is_on(&goal,goal.primary) {
+        goal.primary = old.primary
+        if goal.primary != 0 && !is_on(&goal,goal.primary) {
+            goal.primary = 0
+            for i in 0..goal.count {
+                if goal.items[i].mode != 0 { goal.primary = goal.items[i].id; break }
+            }
+        }
+    }
+    // Margins of the old framebuffer.
+    if same(&goal,&old) { goal.width = old.width; goal.height = old.height }
+    return goal
+}
+
+fn restore(d: *const Display, before: *const rr.State, applied: *const rr.State) -> bool {
+    var live: rr.State
+    if !rr.read_all(d,&live) { return false }
+    let old = of(before)
+    let done = of(applied)
+    let now = of(&live)
+    if live.count == before.count && plain(&live,&old,&done) && plain(&live,&done,&now) {
+        var a: rr.State
+        var b: rr.State
+        active(before,&a)
+        active(applied,&b)
+        return rr.restore(d,&a,&b)
+    }
+    if check(d,xcb_grab_server_checked(d.conn)) != 0 { return false }
+    defer check(d,xcb_ungrab_server_checked(d.conn))
+    if !rr.read_all(d,&live) { return false }
+    let goal = undo(before,applied,&live)
+    let start = of(&live)
+    if same(&start,&goal) && start.width == goal.width && start.height == goal.height { return true }
+    return commit(d,&live,&goal)
+}

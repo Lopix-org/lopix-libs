@@ -1,0 +1,158 @@
+// Two private displays, HDMI-1 1920 x 1080 and eDP-1 1280 x 800. Checked
+// through a separate Xlib and libXrandr connection, never through the library.
+import lopix.x11.outputs as rr
+import lopix.x11.setups as set
+import lopix.x11.core
+import std.env
+import std.process
+import std.testing
+
+struct Crtc {
+    time: u64, x: i32, y: i32, width: u32, height: u32, mode: u64,
+    rotation: u16, count: i32, outputs: *u64, rotations: u16, possible: i32, ids: *u64,
+}
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(c: *void) -> i32
+extern "libX11.so.6" fn XGetGeometry(c: *void, id: u64, root: *u64, x: *i32, y: *i32,
+    w: *u32, h: *u32, border: *u32, depth: *u32) -> i32
+extern "libXrandr.so.2" fn XRRGetScreenResourcesCurrent(c: *void, root: u64) -> *Resources
+extern "libXrandr.so.2" fn XRRFreeScreenResources(r: *Resources)
+extern "libXrandr.so.2" fn XRRGetCrtcInfo(c: *void, r: *Resources, id: u64) -> *Crtc
+extern "libXrandr.so.2" fn XRRFreeCrtcInfo(t: *Crtc)
+extern "libXrandr.so.2" fn XRRGetOutputPrimary(c: *void, root: u64) -> u64
+struct Resources { time: u64, config: u64, ncrtc: i32, crtcs: *u64 }
+
+struct Want { w: i32, h: i32, x: i32, y: i32 }
+var watch: *void
+
+fn observed(root: u32, w: i64, h: i64, primary: u32, a: Want, b: Want) -> bool {
+    var r: u64; var x: i32; var y: i32
+    var width: u32; var height: u32; var border: u32; var depth: u32
+    if XGetGeometry(watch,root as u64,&r,&x,&y,&width,&height,&border,&depth) == 0 ||
+       width as i64 != w || height as i64 != h || XRRGetOutputPrimary(watch,root as u64) != primary as u64 { return false }
+    let list = XRRGetScreenResourcesCurrent(watch,root as u64)
+    if list == null { return false }
+    defer XRRFreeScreenResources(list)
+    if list.ncrtc != 2 { return false }
+    let wants = [a,b]
+    for i in 0..2 {
+        let t = XRRGetCrtcInfo(watch,list,list.crtcs[i])
+        if t == null { return false }
+        defer XRRFreeCrtcInfo(t)
+        let want = &wants[i]
+        if t.width as i32 != want.w || t.height as i32 != want.h || t.x != want.x || t.y != want.y { return false }
+    }
+    return true
+}
+
+fn mode(o: *const rr.Output, w: i64, h: i64) -> u32 {
+    for i in 0..o.count { if o.modes[i].width == w && o.modes[i].height == h { return o.modes[i].id } }
+    return 0
+}
+
+fn undoing(s: *const rr.State) {
+    // Unplugged while a change is on trial.
+    let start = set.of(s)
+    var applied = *s
+    applied.outputs[0].crtc = 0
+    applied.outputs[0].mode = 0
+    applied.primary = s.outputs[1].id
+    var live = applied
+    var goal = set.undo(s,&applied,&live)
+    test_expect(set.same(&goal,&start) && goal.width == s.width,"turn the first display on again")
+    live.count = 1
+    goal = set.undo(s,&applied,&live)
+    test_expect(goal.count == 1 && set.lit(&goal) == 0 || goal.items[0].mode != 0,"one display always stays on")
+    // The remaining display was off before.
+    var before = *s
+    before.outputs[1].crtc = 0
+    before.outputs[1].mode = 0
+    applied = *s
+    applied.outputs[0].crtc = 0
+    applied.outputs[0].mode = 0
+    live = applied
+    live.outputs[0] = applied.outputs[1]
+    live.count = 1
+    goal = set.undo(&before,&applied,&live)
+    test_expect(goal.count == 1 && goal.items[0].mode == s.outputs[1].mode,"never undo into no display")
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("LOPIX_ISOLATED") { return 1 }
+    var d: Display
+    if !connect(null,&d) { return 2 }
+    defer disconnect(&d)
+    watch = XOpenDisplay(null)
+    if watch == null { return 3 }
+    defer XCloseDisplay(watch)
+    let root = d.screen.root
+    var s: rr.State
+    if !rr.read_all(&d,&s) || s.count != 2 { return 4 }
+    let first = s.outputs[0].id
+    let second = s.outputs[1].id
+    let wide = Want { w:1920,h:1080 }
+    let side = Want { w:1280,h:800,x:1920,y:280 }
+    let none = Want {}
+    test_expect(set.diagonal(&d,&s,first) == 269 && set.diagonal(&d,&s,second) == 140,"physical diagonals")
+    undoing(&s)
+    let start = set.of(&s)
+
+    // Off.
+    var goal = start
+    goal.items[1].mode = 0
+    goal.primary = first
+    var a: rr.State
+    test_expect(set.change(&d,&s,&goal,&a) && observed(root,1920,1080,first,wide,none),"turn the second display off")
+    var active: rr.State
+    test_expect(a.count == 2 && a.outputs[1].crtc == 0 && a.outputs[1].mode == 0 && a.outputs[1].count == s.outputs[1].count &&
+        rr.read(&d,&active) && active.count == 1,"an output that is off keeps its name and modes")
+    test_expect(set.restore(&d,&s,&a) && observed(root,3200,1080,0,wide,side),"take it back")
+    test_expect(rr.read_all(&d,&s) && set.change(&d,&s,&goal,&a),"off again")
+    let off = a
+
+    // Neither display.
+    var bad = goal
+    bad.items[0].mode = 0
+    bad.primary = 0
+    test_expect(!set.valid(&a,&bad) && !set.change(&d,&a,&bad,&active) &&
+        observed(root,1920,1080,first,wide,none),"refuse to turn off the last display")
+    bad = goal
+    bad.primary = second
+    test_expect(!set.valid(&a,&bad),"refuse a main display that is off")
+
+    // On, to the left, as the main display.
+    goal.items[1] = set.Place { id:second,mode:s.outputs[1].mode,rotation:1,y:100 }
+    goal.items[0].x = 1280
+    goal.primary = second
+    var b: rr.State
+    test_expect(set.change(&d,&off,&goal,&b) &&
+        observed(root,3200,1080,second,Want { w:1920,h:1080,x:1280 },Want { w:1280,h:800,y:100 }),"turn it on to the left")
+    test_expect(!set.change(&d,&off,&goal,&a),"refuse a stale snapshot")
+
+    // Mirror.
+    let small = mode(&s.outputs[0],1280,720)
+    let same = mode(&s.outputs[1],1280,720)
+    if small == 0 || same == 0 { return 5 }
+    goal.items[0] = set.Place { id:first,mode:small,rotation:1 }
+    goal.items[1] = set.Place { id:second,mode:same,rotation:1 }
+    let half = Want { w:1280,h:720 }
+    test_expect(set.change(&d,&b,&goal,&a) && observed(root,1280,720,second,half,half) &&
+        set.mirrored(&a,&goal),"same picture on both")
+    test_expect(set.restore(&d,&b,&a) &&
+        observed(root,3200,1080,second,Want { w:1920,h:1080,x:1280 },Want { w:1280,h:800,y:100 }),"end the mirror")
+    bad = goal
+    bad.items[1].x = 640
+    test_expect(!set.valid(&b,&bad),"refuse a partial overlap")
+    bad.items[1].x = 1280
+    bad.items[1].rotation = 2
+    test_expect(!set.valid(&b,&bad),"refuse a turn the output cannot do")
+
+    // Others may change a display during a trial.
+    test_expect(rr.read_all(&d,&b) && set.change(&d,&b,&goal,&a),"mirror again")
+    let external = ["/usr/bin/xrandr","--output","eDP-1","--off"]
+    var status: ProcStatus
+    test_expect(proc_run(external[..],null,&status) == 0 && status.exited && status.exit_code == 0 &&
+        set.restore(&d,&b,&a) && observed(root,3200,1080,first,Want { w:1920,h:1080,x:1280 },none),
+        "keep what another program turned off")
+    return test_finish()
+}

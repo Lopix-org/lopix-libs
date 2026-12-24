@@ -194,13 +194,40 @@ fn add_mode(o: *Output, key: u32, table: []const u32) -> bool {
     return false
 }
 
-fn connector(d: *const Display, s: *State, id: u32, table: []const u32) -> bool {
+// A connected output without a CRTC, for a caller that may turn it on. It has
+// no mode and no place. Its turns are those of the first CRTC it can use.
+fn dark(d: *const Display, s: *State, id: u32, r: *Reply, table: []const u32) -> bool {
+    let crtcs = r.shorts[13] as i64
+    let count = r.shorts[14] as i64
+    let end = crtcs+count+(r.shorts[16] as i64)
+    let n = r.shorts[17] as i64
+    if r.bytes[24] != 0 || crtcs < 1 || count < 1 { return true }
+    if s.count >= 16 || id == 0 || index_of(s,id) >= 0 || n < 1 || n > 127 ||
+        1+end+(n+3)/4 != r.words[1] as i64 { return false }
+    let data = (r as *u32)+9
+    let name = (data+end) as *u8
+    if !valid_name(name[0..n]) { return false }
+    let t = xcb_randr_get_crtc_info_reply(d.conn,xcb_randr_get_crtc_info(d.conn,data[0],s.config),null)
+    if t == null { return false }
+    defer d.release(t as *void)
+    if t.bytes[1] != 0 { return false }
+    let o = &s.outputs[s.count]
+    *o = Output { id: id, rotation: 1, rotations: (t.shorts[13] & 15) | 1 }
+    mem_copy_bytes(o.name[..].ptr,name,n)
+    for i in 0..count {
+        if !add_mode(o,data[crtcs+i],table) { return false }
+    }
+    s.count += 1
+    return true
+}
+
+fn connector(d: *const Display, s: *State, id: u32, table: []const u32, all: bool) -> bool {
     let c = d.conn
     let r = xcb_randr_get_output_info_reply(c,xcb_randr_get_output_info(c,id,s.config),null)
     if r == null { return false }
     defer d.release(r as *void)
     if r.bytes[1] != 0 || r.words[1] < 1 { return false }
-    if r.words[3] == 0 { return true }
+    if r.words[3] == 0 { return !all || dark(d,s,id,r,table) }
     if r.bytes[24] != 0 || s.count >= 16 || id == 0 || index_of(s,id) >= 0 { return false }
     let offset = r.shorts[13] as i64
     let count = r.shorts[14] as i64
@@ -243,6 +270,16 @@ fn active_primary(s: *const State) -> u32 {
 }
 
 fn read_state(d: *const Display, out: *State, keep_inactive: bool) -> bool {
+    return read_outputs(d,out,keep_inactive,false)
+}
+
+// Also the connected outputs that are off. Only lopix.x11.setups changes such
+// a snapshot, every other function here expects active outputs.
+fn read_all(d: *const Display, out: *State) -> bool {
+    return read_outputs(d,out,false,true)
+}
+
+fn read_outputs(d: *const Display, out: *State, keep_inactive: bool, all: bool) -> bool {
     let c = d.conn
     let root = d.screen.root
     let ext = xcb_query_extension_reply(c,xcb_query_extension(c,5,"RANDR"),null)
@@ -274,7 +311,7 @@ fn read_state(d: *const Display, out: *State, keep_inactive: bool) -> bool {
     let ids = (r as *u32)+8+nc
     let modes = ids+no
     for i in 0..no {
-        if !connector(d,&s,ids[i],modes[0..8*nm]) { return false }
+        if !connector(d,&s,ids[i],modes[0..8*nm],all) { return false }
     }
     let names = (modes+8*nm) as *u8
     if !mode_names(&s,modes[0..8*nm],names[0..r.shorts[11] as i64]) { return false }
