@@ -1,0 +1,286 @@
+// The edit menu of a mapped text field, with and without a compositor. Input
+// is XTEST. Pixels come from the root through a second connection.
+import gallery_runner.frame as shot
+import std.env
+import std.mem
+import std.os
+import std.testing
+import lopix.draw.canvas as draw
+import lopix.draw.xcb as render
+import lopix.platform.editor as ed
+import lopix.platform.field_input as fi
+import lopix.platform.field_selection as field
+import lopix.theme.index
+import lopix.theme.roles
+import lopix.ui.edit
+import lopix.ui.edit_menu
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.menu
+import lopix.ui.popup
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+import lopix.x11.selection as clip
+import lopix.x11.windows as win
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XGetPixel(im: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XGrabPointer(d: *void, w: u64, owner: i32, mask: u32, p: i32, k: i32, to: u64, cursor: u64, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabPointer(d: *void, time: u64) -> i32
+extern "libX11.so.6" fn XGrabKeyboard(d: *void, w: u64, owner: i32, p: i32, k: i32, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabKeyboard(d: *void, time: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u8, format: i32, w: i32, h: i32, stride: i32) -> *void
+
+const W = 1024
+const H = 768
+
+var d: x.Display
+var peer: *void
+var id: u32
+var exchange: clip.Exchange
+var keys: kb.Keyboard
+var a: ed.Editor
+var spec: FieldSpec
+var frame: FieldFrame
+var model: FieldState
+var input: InputState
+var nodes: [16]InputNode
+var count: i64
+var serial: i64 = 10
+var canvas: draw.Canvas
+var theme: Theme
+var percent: i64
+var labels: EditLabels
+var composited: bool
+// The last thing the field said about opening its menu.
+var opened: bool
+
+fn site() -> fi.Site {
+    return ed.site(&a,id,field.Target { frame:&frame,state:&model,input:&input,
+        nodes:nodes[..count],generation:spec.key.generation })
+}
+
+fn refresh() -> bool {
+    close_field(&frame)
+    let view = Viewport { clip:draw.Box { w:W*100/percent,h:H*100/percent },percent:percent }
+    if !arrange_field(&canvas,&theme,view,draw.Box { x:80,y:30,w:360,h:48 },spec,&model,&frame) { return false }
+    let base = field_nodes(&frame,1)
+    nodes[0] = base[0]
+    nodes[1] = base[1]
+    count = 2
+    for node in ed.menu_nodes(&a) { nodes[count] = node; count += 1 }
+    ed.reconcile(&a,site(),1,1)
+    if a.popup == 0 { count = 2 }
+    draw.clear(&canvas,theme.control)
+    paint_field(&canvas,&theme,&frame,&model,&input)
+    return render.present(&d,&canvas) && (a.popup == 0 || ed.paint(&a,&theme,&input))
+}
+
+fn now() -> i64 { return os_clock_ns()/1000000 }
+
+fn pump() {
+    XSync(peer,0)
+    for pass in 0..4 {
+        var actual: win.Focus
+        test_expect(win.input_focus(&d,&actual) == 0,"XCB barrier")
+        var e: ev.Event
+        for i in 0..96 {
+            if ev.next(&d,false,&e) <= 0 { break }
+            let turn = ed.dispatch(&a,site(),&e,false,false,now())
+            // FocusIn belongs to the owner. NotifyGrab and NotifyUngrab do not count.
+            if e.kind == 9 && e.window == id && e.state == 0 {
+                input.focus = spec.key
+                test_expect(fi.bind(&a.stream,site()),"focus")
+            }
+            if turn.result.action == FieldAction.Context {
+                serial += 1
+                let m = PopupMeasure { monitor:1,topology:1,work:draw.Box { w:W,h:H },anchor:turn.result.anchor }
+                opened = ed.open(&a,site(),&canvas,&theme,&labels,m,serial,e.kind == 2,nodes[..])
+            }
+            if e.kind >= 2 && e.kind <= 10 { test_expect(refresh(),"repaint") }
+        }
+        if ed.complete(&a,site(),now()).handled { test_expect(refresh(),"complete") }
+    }
+}
+
+fn tap(code: u32) {
+    XTestFakeKeyEvent(peer,code,1,0)
+    XTestFakeKeyEvent(peer,code,0,0)
+    pump()
+}
+
+fn click(px: i64, py: i64, button: u32) {
+    XTestFakeMotionEvent(peer,0,px as i32,py as i32,0)
+    XTestFakeButtonEvent(peer,button,1,0)
+    pump()
+    XTestFakeButtonEvent(peer,button,0,0)
+    pump()
+}
+
+// Every window on the root, mapped or not.
+fn windows() -> i64 {
+    var tree: win.Tree
+    var none: [1]u32
+    let rc = win.query_tree(&d,d.screen.root,none[..],&tree)
+    test_expect(rc == 0 || rc == -2,"root windows")
+    return tree.count
+}
+
+fn look(im: *void, px: i64, py: i64) -> u32 { return (XGetPixel(im,px as i32,py as i32) & 0xffffff) as u32 }
+
+fn arrived(im: *void, b: draw.Box) -> bool {
+    let edge = wash(&theme,theme.base,Wash.Frame)
+    let below = look(im,b.x+b.w/3,b.y+b.h+1)
+    let corner = look(im,b.x,b.y+b.h-1)
+    if look(im,b.x+b.w/3,b.y+b.h-1) != edge || look(im,b.x,b.y+b.h/2) != edge { return false }
+    if !composited { return corner == edge && below == theme.control }
+    return corner != edge && below != theme.control
+}
+
+// Below the field the root is all background again.
+fn empty(im: *void) -> bool {
+    let top = frame.geo.outer.device.y+frame.geo.outer.device.h+4
+    for y in top/8+1..H/8 { for px in 0..W/8 { if look(im,px*8,y*8) != theme.control { return false } } }
+    return true
+}
+
+fn root(menu: bool, path: *const u8) -> bool {
+    let b = a.views[0].bounds
+    let end = os_clock_ns()+2000000000
+    while true {
+        let im = shot.read_image(peer,d.screen.root,0,0,W,H)
+        if im == null { return false }
+        defer shot.XDestroyImage(im)
+        if (menu && arrived(im,b)) || (!menu && empty(im)) {
+            if path == null { return true }
+            let s = cairo_image_surface_create_for_data(im.data,1,W,H,im.stride)
+            defer draw.cairo_surface_destroy(s)
+            return draw.cairo_surface_write_to_png(s,path) == 0
+        }
+        if os_clock_ns() >= end { return false }
+        os_sleep_ms(2)
+    }
+    return false
+}
+
+fn closed(before: i64) -> bool {
+    return a.popup == 0 && !a.visual.owned && !a.grabs.pointer && !a.grabs.keyboard && a.stack.count == 0 &&
+        !a.stack.draining && fi.active(&a.stream,site()) && windows() == before && root(false,null)
+}
+
+fn value(s: *const u8) -> bool { return str_equal(&model.edit.line.text.bytes,s) }
+
+fn type_text() -> bool {
+    let text = "one two"[..]
+    for kind in [FieldEventKind.Stage,FieldEventKind.Commit] {
+        if !fi.ime(&a.stream,site(),a.stream.epoch,FieldEvent { kind:kind,bytes:text,
+            caret:text.len,anchor:text.len },0,now()).handled || !refresh() { return false }
+    }
+    return true
+}
+
+fn open(before: i64) -> bool {
+    let f = frame.geo.content.device
+    opened = false
+    click(f.x+4,f.y+f.h/2,3)
+    return opened && a.popup != 0 && a.composited == composited && windows() == before+1
+}
+
+fn refused(before: i64) {
+    opened = true
+    tap(135)
+    test_expect(!opened && closed(before) && value("one two"),"a refused grab leaves nothing behind")
+}
+
+fn scene(light: bool, p: i64, path: *const u8) -> bool {
+    draw.finish(&canvas)
+    percent = p
+    if !index.resolve(Appearance { light:light,scale:p },&theme) ||
+        !render.target(&d,id,W,H,theme.scale,&canvas) || !refresh() { return false }
+    pump()
+    let before = windows()
+    test_expect(root(false,null) && open(before),"right click opens the menu")
+    let b = a.views[0].bounds
+    XTestFakeMotionEvent(peer,0,(b.x+b.w/2) as i32,(b.y+b.h-20*p/100) as i32,0)
+    pump()
+    test_expect(root(true,path),"corners and shadow on the root")
+
+    // The clear button is outside the menu, or under it when it is wide.
+    let clear_box = frame.geo.clear_part.device
+    click(clear_box.x+clear_box.w/2,clear_box.y+clear_box.h/2,1)
+    test_expect(closed(before) && value("one two"),"a press on Clear only closes")
+    test_expect(open(before),"open for the edge")
+    // One pixel outside the surface is inside the window with a shadow.
+    click(b.x+b.w/2,b.y+b.h+1,1)
+    test_expect(closed(before) && value("one two"),"a press on the shadow closes")
+    test_expect(open(before),"open for the corner row")
+    let row = menu_box(&a.views[0],a.views[0].count-1).device
+    click(b.x+row.x+6,b.y+row.y+row.h/2,1)
+    test_expect(closed(before) && value(""),"a press on the last row acts")
+    tap(135)
+    test_expect(a.popup != 0 && root(true,null),"Menu key opens the menu")
+    tap(9)
+    test_expect(closed(before),"Escape closes it")
+    test_expect(type_text() && value("one two"),"text again")
+
+    test_expect(XGrabPointer(peer,id as u64,0,0,1,1,0,0,0) == 0,"another pointer grab")
+    XSync(peer,0)
+    refused(before)
+    XUngrabPointer(peer,0)
+    test_expect(XGrabKeyboard(peer,d.screen.root as u64,1,1,1,0) == 0,"another keyboard grab")
+    XSync(peer,0)
+    // The key would go to the other grab, so ask the field with the mouse.
+    let f = frame.geo.content.device
+    opened = true
+    click(f.x+4,f.y+f.h/2,3)
+    test_expect(!opened && closed(before),"a refused keyboard gives the pointer back")
+    XUngrabKeyboard(peer,0)
+    XSync(peer,0)
+    return true
+}
+
+fn main() -> i64 {
+    var mode: [16]u8
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || env_get("LOPIX_GALLERY_MODE",mode[..]) <= 0 { return 1 }
+    composited = !str_equal(&mode,"plain")
+    if !x.connect(null,&d) { return 2 }
+    defer x.disconnect(&d)
+    if !clip.open_exchange(&exchange,&d) { return 3 }
+    defer clip.close_exchange(&exchange)
+    if !kb.open(&d,"en_US.UTF-8",&keys) { return 4 }
+    defer kb.close(&keys)
+    a.stream = fi.Stream { keys:&keys,exchange:&exchange }
+    peer = XOpenDisplay(null)
+    if peer == null { return 5 }
+    defer XCloseDisplay(peer)
+    id = x.window(&d,d.screen.root,0,0,W as u16,H as u16,d.screen.black,ev.KEYBOARD|ev.POINTER|(1u32<<21),true)
+    if id == 0 || !x.map_window(&d,id) || win.set_input_focus(&d,id,1,0) != 0 { return 6 }
+    defer x.destroy(&d,id)
+    defer draw.finish(&canvas)
+    defer close_field(&frame)
+    spec = FieldSpec { key:ControlKey { surface:1,page:1,name:1,object:1,generation:1 },
+        role:FieldRole.Search,name:"Search files",placeholder:"Search files" }
+    labels = EditLabels { names:["Undo","Redo","Cut","Copy","Paste","Select all","Clear"],
+        shortcuts:["Ctrl+Z","Ctrl+Y","Ctrl+X","Ctrl+C","Ctrl+V","Ctrl+A","Esc"],
+        no_history:"No history",no_selection:"No selection",no_text:"No text",no_clipboard:"Clipboard empty" }
+    input.scope = 1
+    percent = 100
+    if !index.resolve(Appearance { scale:100 },&theme) || !render.target(&d,id,W,H,1.0,&canvas) || !refresh() { return 7 }
+    input.focus = spec.key
+    if !fi.bind(&a.stream,site()) { return 8 }
+    if !type_text() { return 9 }
+    defer ed.retire(&a,site())
+    pump()
+    test_expect(scene(false,100,"/output/graphite-100.png"),"Graphite 100")
+    test_expect(scene(true,100,"/output/silver-100.png"),"Silver 100")
+    test_expect(scene(false,200,"/output/graphite-200.png"),"Graphite 200")
+    test_expect(scene(true,200,"/output/silver-200.png"),"Silver 200")
+    return test_finish()
+}
