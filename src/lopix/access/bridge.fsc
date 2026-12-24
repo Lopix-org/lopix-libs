@@ -74,11 +74,16 @@ struct Node {
     native: Publication,
     info: SettingInfo, parent: *Node, index: i64, count: i64,
     storage: [64]u8, path: *const u8,
+    owed: Owed,
 }
+// What a reader may have missed about a node while the registry had not
+// answered yet: a change of something it could already read, or the whole node.
+enum Owed { Nothing, Change, Node }
 struct Bridge {
     clipboard: tx.ClipboardDispatch, pending: PendingClipboard,
     root_bus: *const u8, root_path: *const u8,
     bus: *void, unique: *const u8, registration: *void, ready: bool, failed: bool,
+    asked: bool,
     patience: pt.Patience,
     root: Node, nodes: []Node, serial: i64, app_id: i32,
     window: Node, active: bool, showing: bool,
@@ -143,7 +148,10 @@ fn send_embed(b: *Bridge) -> bool {
     var m: *void
     if sd_bus_message_new_method_call(b.bus, &m, b.root_bus, ROOT, "org.a11y.atspi.Socket", "Embed") < 0 { return false }
     defer sd_bus_message_unref(m)
-    return reference(m, b.unique, ROOT) && access_ask(b, m, embedded)
+    if !reference(m, b.unique, ROOT) || !access_ask(b, m, embedded) { return false }
+    // From here on somebody can know us and read the tree.
+    b.asked = true
+    return true
 }
 fn registry_query(b: *Bridge, start: bool, callback: Handler) -> bool {
     var m: *void
@@ -202,11 +210,13 @@ fn interest(b: *Bridge, out: *Interest) -> bool {
 fn pump(b: *Bridge) -> i32 {
     if b.bus == null || b.failed { return -1 }
     var m: *void
+    let known = b.ready
     let rc = sd_bus_process(b.bus, &m)
     defer sd_bus_message_unref(m)
     if rc < 0 || b.failed || (b.unique == null && sd_bus_is_ready(b.bus) > 0 && !embed(b)) ||
         (m != null && sd_bus_message_is_method_call(m, null, null) > 0 && !serve(b, m)) ||
-        (b.pending.call != null && !poll_clipboard(b)) || pt.is_over(&b.patience, rc) {
+        (b.pending.call != null && !poll_clipboard(b)) || pt.is_over(&b.patience, rc) ||
+        (!known && b.ready && !introduce(b)) {
         cancel_clipboard(b)
         b.failed = true
         b.ready = false
@@ -330,7 +340,10 @@ fn cache_item(b: *Bridge, m: *void, n: *Node) -> bool {
         string(m, n.info.state.name) && word(m, role(n)) && string(m, description(n)) && states(b, m, n) && end(m)
 }
 fn cache_change(b: *Bridge, n: *Node, add: bool) -> bool {
-    if !b.ready { return true }
+    if !b.ready {
+        if add && b.asked { n.owed = Owed.Node }
+        return true
+    }
     var m: *void
     var member = "RemoveAccessible"
     if add { member = "AddAccessible" }
@@ -405,7 +418,10 @@ fn signal_event(b: *Bridge, n: *Node, iface: *const u8, member: *const u8, detai
 }
 fn access_signal(b: *Bridge, n: *Node, iface: *const u8, member: *const u8, detail: *const u8,
                  first: i64, second: i64, target: *Node, payload: *const u8) -> bool {
-    if !b.ready { return true }
+    if !b.ready {
+        if b.asked && n.owed == Owed.Nothing { n.owed = Owed.Change }
+        return true
+    }
     var m: *void
     if sd_bus_message_new_signal(b.bus, &m, n.path, iface, member) < 0 { return false }
     defer sd_bus_message_unref(m)
@@ -454,7 +470,33 @@ fn update(b: *Bridge, n: *Node, info: SettingInfo) -> bool {
         (!range(n) || previous.value == info.value || emit(b, n, "PropertyChange", "accessible-value", 0, null)) &&
         (!group(n) || previous.value == info.value || emit(b, n, "SelectionChanged", "", 0, null))
 }
-// Opt in before publishing or pumping. Size is in device pixels.
+// Tell what was held back until the registry answered. A cache item carries
+// every current property and state, so one message makes up for many.
+fn introduce(b: *Bridge) -> bool { return settle_node(b, &b.root) && announce_active(b) }
+fn settle_node(b: *Bridge, n: *Node) -> bool {
+    let owed = n.owed
+    n.owed = Owed.Nothing
+    if owed != Owed.Nothing && !cache_change(b, n, true) { return false }
+    if owed == Owed.Node && !emit(b, n.parent, "ChildrenChanged", "add", n.index, n) { return false }
+    for i in 0..n.count {
+        let part = child(b, n, i)
+        if part != null && !settle_node(b, part) { return false }
+    }
+    return true
+}
+// Readers follow a change. A window that is active when they first hear of it
+// has none, so say it once.
+fn announce_active(b: *Bridge) -> bool {
+    if b.window.path == null || !b.active { return true }
+    if !changed(b, &b.window, "active", false, true) ||
+       !signal_event(b, &b.window, "org.a11y.atspi.Event.Window", "Activate", "", 0, null) { return false }
+    for &slot in b.nodes {
+        if slot.path != null && slot.info.state.focused && !changed(b, slot, "focused", false, true) { return false }
+    }
+    return true
+}
+// Opt in before publishing anything else, at any time after open. Size is in
+// device pixels. The window may be active from its first moment.
 fn frame(b: *Bridge, name: *const u8, width: i64, height: i64, active: bool, showing: bool) -> bool {
     if b.bus == null || name == null || width <= 0 || height <= 0 || width > 2147483647 ||
        height > 2147483647 || (active && !showing) { return false }
@@ -462,11 +504,12 @@ fn frame(b: *Bridge, name: *const u8, width: i64, height: i64, active: bool, sho
     let info = SettingInfo { state: Semantics { name: name, enabled: true, bounds: Box { w: width, h: height } } }
     if b.keyed != null && !access_device_box(info.state.bounds,b.screen_x,b.screen_y) { return false }
     if n.path == null {
-        if b.serial != 0 || b.unique != null { return false }
+        if b.serial != 0 { return false }
         *n = Node { kind: Kind.Frame, path: FRAME, parent: &b.root, info: info }
         b.root.count = 1
         b.active = active; b.showing = showing
-        return true
+        return cache_change(b, n, true) && emit(b, &b.root, "ChildrenChanged", "add", 0, n) &&
+            (!b.ready || announce_active(b))
     }
     let was_active = b.active
     let was_showing = b.showing

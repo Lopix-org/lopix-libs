@@ -170,7 +170,7 @@ fn controlled() -> bool {
     if sd_bus_request_name(socket, REG, 0) < 0 || sd_bus_get_unique_name(socket, &owner) < 0 { return false }
     return held(socket, owner, Outcome.Success) && held(socket, owner, Outcome.Reject) &&
         held(socket, owner, Outcome.Malformed) && held(socket, owner, Outcome.Cancel) && held(socket, owner, Outcome.Timeout) &&
-        late(socket, owner)
+        late(socket, owner) && windows(socket, owner)
 }
 fn late(socket: *void, owner: *const u8) -> bool {
     let first = held(socket, owner, Outcome.LateOwner)
@@ -178,6 +178,130 @@ fn late(socket: *void, owner: *const u8) -> bool {
     let second = held(socket, owner, Outcome.LateEmbed)
     if !second { io_println("An Embed answer that waited past the deadline was lost") }
     return first && second
+}
+// What a reader would hear: every signal of the application, in order, as
+// "object member detail value", with objects named by the end of their path.
+struct Ear { bus: *void, slot: *void, text: [4096]u8, len: i64 }
+var ear: Ear
+fn write(text: *const u8) {
+    let n = str_len(text)
+    if text == null || ear.len+n+1 >= ear.text[..].len { return }
+    mem_copy_bytes(&ear.text[ear.len],text,n)
+    ear.len += n
+    ear.text[ear.len] = 0
+}
+fn last_part(path: *const u8) -> *const u8 {
+    var from = 0
+    for i in 0..str_len(path) { if path[i] == '/' { from = i+1 } }
+    return &path[from]
+}
+fn hear(m: *void, data: *void, error: *void) -> i32 {
+    let member = sd_bus_message_get_member(m)
+    if str_equal(member,"AddAccessible") || str_equal(member,"RemoveAccessible") {
+        var bus: *const u8
+        var object: *const u8
+        write(member); write(" ")
+        if str_equal(member,"AddAccessible") { sd_bus_message_enter_container(m,'r',"(so)(so)(so)iiassusau") }
+        if sd_bus_message_enter_container(m,'r',"so") > 0 && sd_bus_message_read_basic(m,'s',&bus) > 0 &&
+           sd_bus_message_read_basic(m,'o',&object) > 0 { write(last_part(object)) }
+    } else if sd_bus_message_has_signature(m,"siiva{sv}") > 0 {
+        var detail: *const u8
+        var first: i32
+        sd_bus_message_read_basic(m,'s',&detail)
+        sd_bus_message_read_basic(m,'i',&first)
+        write(last_part(sd_bus_message_get_path(m))); write(" "); write(member); write(" "); write(detail)
+        if first == 1 { write(" 1") } else { write(" 0") }
+    } else { return 0 }
+    write("\n")
+    return 0
+}
+fn listen() -> bool {
+    ear = Ear {}
+    return sd_bus_open_user(&ear.bus) >= 0 &&
+        sd_bus_add_match_async(ear.bus,&ear.slot,"type='signal',path_namespace='/org/a11y/atspi'",hear,null,null) >= 0
+}
+fn deafen() { sd_bus_slot_unref(ear.slot); sd_bus_close_unref(ear.bus); ear = Ear {} }
+// Everything sent before the answer to this question has arrived with it.
+fn catch_up(b: *at.Bridge) -> bool {
+    var answer: *void
+    defer sd_bus_message_unref(answer)
+    if !query(ear.bus,b.unique,&answer,ROOT,ACC,"GetIndexInParent") { return false }
+    while answer == null {
+        if at.pump(b) < 0 || sd_bus_process(ear.bus,null) < 0 { return false }
+        os_sleep_ms(1)
+    }
+    return true
+}
+fn heard(what: *const u8, expected: *const u8) -> bool {
+    if str_equal(&ear.text,expected) { return true }
+    io_print(what); io_println(": a reader hears")
+    io_println(&ear.text)
+    io_println("and not"); io_println(expected)
+    return false
+}
+// The moment at which the window is published for the first time.
+enum Moment { AtOnce, Connected, Asked, Answered }
+const TELLS_NODES = "AddAccessible root\nAddAccessible frame\nroot ChildrenChanged add 0\nAddAccessible n0000000000000001\nframe ChildrenChanged add 0\nAddAccessible n0000000000000002\nframe ChildrenChanged add 1\n"
+const TELLS_ACTIVE = "frame StateChanged active 1\nframe Activate  0\nn0000000000000001 StateChanged focused 1\n"
+fn active_window(b: *at.Bridge) -> bool {
+    let a = Control { id: 1, name: "One", role: Role.Button, focused: true }
+    let c = Control { id: 2, name: "Two", role: Role.Button }
+    return at.frame(b,"Window",240,120,true,true) && at.publish(b,&a) && at.publish(b,&c)
+}
+fn window_at(socket: *void, owner: *const u8, moment: Moment) -> bool {
+    var b: at.Bridge
+    var nodes: [2]at.Node
+    defer at.close(&b)
+    if !listen() { return false }
+    defer deafen()
+    if !at.open(&b,&address,"Registration",nodes[..],dispatch,null) ||
+       (moment == Moment.AtOnce && !active_window(&b)) { return false }
+    if moment == Moment.Connected {
+        while b.unique == null { if at.pump(&b) < 0 { return false } os_sleep_ms(1) }
+        if !active_window(&b) { io_println("A connected bridge refuses its window"); return false }
+    }
+    var q: *void
+    defer sd_bus_message_unref(q)
+    while q == null || sd_bus_message_is_method_call(q,"org.a11y.atspi.Socket","Embed") <= 0 {
+        sd_bus_message_unref(q); q = null
+        if at.pump(&b) < 0 || sd_bus_process(socket,&q) < 0 || sd_bus_process(ear.bus,null) < 0 { return false }
+        os_sleep_ms(1)
+    }
+    if moment == Moment.Asked && !active_window(&b) { io_println("A waiting bridge refuses its window"); return false }
+    if !catch_up(&b) || !heard("Before the registry has answered","") { return false }
+    if moment == Moment.AtOnce {
+        // A reader may have read the tree by now. It needs to know what changed.
+        let c = Control { id: 2, name: "Other", role: Role.Button }
+        if !at.publish(&b,&c) { return false }
+    }
+    var reply: *void
+    defer sd_bus_message_unref(reply)
+    if sd_bus_message_new_method_return(q,&reply) < 0 || !reference(reply,owner,ROOT) ||
+       sd_bus_send(socket,reply,null) < 0 || !settle(&b,true) { return false }
+    if moment == Moment.Answered && !active_window(&b) { io_println("A registered bridge refuses its window"); return false }
+    if !catch_up(&b) { return false }
+    var text: [1024]u8
+    var before: *const u8 = ""
+    if moment == Moment.AtOnce { before = "AddAccessible n0000000000000002\n" }
+    if moment == Moment.Asked { before = TELLS_NODES }
+    var active: *const u8 = TELLS_ACTIVE
+    if moment == Moment.Answered {
+        // The controls follow into an active window. Focus on a new object is
+        // for the publisher to tell, as before.
+        active = "AddAccessible frame\nroot ChildrenChanged add 0\nframe StateChanged active 1\nframe Activate  0\nAddAccessible n0000000000000001\nframe ChildrenChanged add 0\nAddAccessible n0000000000000002\nframe ChildrenChanged add 1\n"
+    }
+    mem_copy_bytes(&text,before,str_len(before))
+    mem_copy_bytes(&text[str_len(before)],active,str_len(active)+1)
+    if !heard("Once the registry has answered",&text) || !inspect(&b,b.unique,owner) { return false }
+    // Said once. Publishing the same again is silent.
+    if moment == Moment.AtOnce { return at.frame(&b,"Window",240,120,true,true) && catch_up(&b) && heard("Later",&text) }
+    return active_window(&b) && catch_up(&b) && heard("Later",&text)
+}
+fn windows(socket: *void, owner: *const u8) -> bool {
+    for moment in [Moment.AtOnce,Moment.Connected,Moment.Asked,Moment.Answered] {
+        if !window_at(socket,owner,moment) { io_print("The window came "); io_println(["at once","once connected","before the answer","after the answer"][moment as i64]); return false }
+    }
+    return true
 }
 // Only the independent observer makes synchronous calls, to registryd.
 fn members(client: *void) -> *void {
