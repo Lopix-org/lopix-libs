@@ -5,6 +5,7 @@ import std.mem
 import lopix.app.image as images
 import lopix.app.kit as kit
 import lopix.app.layouts as layouts
+import lopix.app.stage
 import lopix.app.trial as trial
 import lopix.draw.canvas
 import lopix.ui.commands
@@ -17,6 +18,8 @@ import lopix.ui.slider
 import lopix.config.file
 
 enum Id { Plants = 1, Name, Add, Remove, Sure, Leave, Tick, Clock, Paste }
+const TAB = 0xff09u32
+struct Page { stage: Stage, width: i64, height: i64, free: [3]bool, error: *const u8 }
 struct Plant { name: [64]u8, water: *const u8, place: *const u8 }
 struct Model { plants: [8]Plant, count: i64, list: LongState, name: FieldState, busy: bool, seconds: i64 }
 
@@ -66,6 +69,29 @@ fn closing(data: *void, w: *kit.Window) -> bool {
     let q = kit.Question { title:"Close now?",body:"The water still runs.",buttons:names[..] }
     kit.ask(w,Id.Leave,&q)
     return false
+}
+fn hear(data: *void, w: *kit.Window, e: *const StageEvent) -> bool {
+    let p = e.data as *Page
+    match e.kind {
+        StageKind.Size => { p.width = e.width; p.height = e.height }        // ask for a picture of this size
+        StageKind.Released => { p.free[e.number] = true }                   // it may be drawn into again
+        StageKind.KeyDown => { return e.sym != TAB }                        // false: the kit goes on with it
+        StageKind.Failed => { p.error = "This page cannot be shown here" }
+        _ => {}
+    }
+    return true
+}
+fn open_page(w: *kit.Window, p: *Page) -> bool {
+    let spec = StageSpec { name:"Page",background:0xffffff,hear:hear,data:p as *void }
+    return kit.open_stage(w,&p.stage,&spec)
+}
+fn add_picture(p: *Page, number: i64, file: i64, width: i64, height: i64) -> bool {
+    let b = StageBuffer { number:number,file:file,width:width,height:height,stride:width*4 }
+    p.free[number] = kit.stage_buffer(&p.stage,&b)
+    return p.free[number]
+}
+fn show_picture(p: *Page, number: i64, changed: []const Box) {
+    p.free[number] = !kit.stage_present(&p.stage,number,p.width,p.height,changed)
 }
 fn view(data: *void, w: *kit.Window) {
     let m = data as *Model
@@ -262,7 +288,7 @@ fn read(name: *const u8, room: []u8, out: *Lines) -> bool {
 fn pages() {
     if !read("/guide.fsc",bytes[0][..],&source) { return }
     var blocks: i64
-    for name in ["/guide/starter.md","/guide/app.md","/guide/app-layouts.md","/guide/shared-parts.md","/guide/long-lists.md","/guide/pictures.md","/guide/quick.md"] {
+    for name in ["/guide/starter.md","/guide/app.md","/guide/app-layouts.md","/guide/shared-parts.md","/guide/long-lists.md","/guide/pictures.md","/guide/surfaces.md","/guide/quick.md"] {
         if !read(name,bytes[1][..],&page) { continue }
         var begin = -1
         for i in 0..page.count {
@@ -275,6 +301,28 @@ fn pages() {
     }
     check(blocks >= 9,"the pages have their examples")
 }
+// Show one picture and return the previous buffer.
+var page_state: Page
+fn page_view(data: *void, w: *kit.Window) { kit.stage(w,1,w.area,&page_state.stage) }
+fn page_act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+fn surfaces() {
+    let p = kit.Program { id:"org.example.Page",name:"Page",width:80,height:60,view:page_view,act:page_act }
+    let w = trial.open(&app,&p,&page_state,80,60)
+    if w == null { check(false,"a window with a page"); return }
+    check(open_page(w,&page_state),"open a page")
+    kit.refresh(w)
+    trial.settle(w)
+    check(page_state.width == 80 && page_state.height == 60,"the page knows its size")
+    for i in 0..2 {
+        let fd = @syscall(319,"page",1)
+        check(@syscall(77,fd,80*60*4) == 0 && add_picture(&page_state,i,fd,80,60),"a buffer")
+        @syscall(3,fd)
+        show_picture(&page_state,i,(null as *const Box)[0..0])
+        trial.settle(w)
+    }
+    check(page_state.free[0] && !page_state.free[1] && page_state.error == null,"the first one is free again")
+    trial.close(w)
+}
 fn main() -> i64 {
     kit.picture_helper()
     let p = kit.Program { id:"org.example.Plants",name:"Plants",width:520,height:400,view:view,act:act,closing:closing }
@@ -284,6 +332,7 @@ fn main() -> i64 {
     more(w)
     trial.close(w)
     pictures()
+    surfaces()
     pages()
     if failures > 0 { return 1 }
     return 0
