@@ -6,30 +6,102 @@ import lopix.x11.windows
 import lopix.draw.boundaries as unicode
 import std.mem
 
-const TEXT_MAX = 65536
+// The longest text in either direction, 16 MiB.
+const TEXT_MAX = 16777216
+// Up to here a text lies in the exchange itself, above in memory of its own.
+const SMALL = 65536
+// One part. A text has about 64 of them, and none is over one X request.
 const CHUNK = 8192
+const PART_MAX = 245760
+const PART_LIMIT = 16384
+// So long may the other program say nothing, and so long may all of it take.
 const LIFETIME_MS = 5000
+const TOTAL_MS = 60000
+const SENDS = 4
 const PRIMARY = 1u32
 const ATOM = 4u32
 const INTEGER = 19u32
 
 enum Paste { Idle, Pending, Ready, Absent, Refused, Unsupported, Invalid, TooLarge, Changed, Cancelled, Expired, Failed }
 
-struct Offer { id: u32, time: u32, size: i64, bytes: [TEXT_MAX]u8 }
+// Read the text with offered and received. Bytes has it only up to SMALL.
+struct Offer { id: u32, time: u32, size: i64, bytes: [SMALL]u8, large: *u8 }
 struct Incoming {
-    serial: i64, status: i64, deadline: i64,
+    serial: i64, status: i64, deadline: i64, last: i64,
     id: u32, source: u32, time: u32, target: u32,
-    incremental: bool, minimum: i64, chunks: i64, size: i64, bytes: [TEXT_MAX]u8,
+    incremental: bool, minimum: i64, chunks: i64, size: i64, bytes: [SMALL]u8, large: *u8,
 }
 struct Channel { atom: u32, offer: Offer, receive: Incoming }
 struct Outgoing {
-    id: u32, key: u32, subscribed: bool, deadline: i64,
-    offset: i64, size: i64, bytes: [TEXT_MAX]u8,
+    id: u32, key: u32, subscribed: bool, deadline: i64, last: i64,
+    offset: i64, size: i64, bytes: *u8,
 }
 struct Exchange {
     display: *const Display, primary: Channel, clipboard: Channel, serial: i64,
     targets: u32, utf8: u32, incr: u32, timestamp: u32, multiple: u32, pairs: u32, key: u32,
-    send: Outgoing,
+    // Texts on their way to other programs, one for each window.
+    sends: [SENDS]Outgoing,
+}
+
+// ---- Memory and parts ----
+// Pages of the system. They come back clean and go at once.
+
+fn pages(size: i64) -> *u8 {
+    let p = @syscall(9,0,size,3,0x4022,-1,0)
+    if p < 0 && p > -4096 { return null }
+    return p as *u8
+}
+fn drop_pages(p: **u8, size: i64) {
+    if *p != null { @syscall(11,*p,size) }
+    *p = null
+}
+fn offered(o: *const Offer) -> []const u8 {
+    if o.large != null { return o.large[..o.size] }
+    return o.bytes[..o.size]
+}
+fn received(r: *const Incoming) -> []const u8 {
+    if r.large != null { return r.large[..r.size] }
+    return r.bytes[..r.size]
+}
+fn part_size(total: i64) -> i64 {
+    let n = (total/64+4095)/4096*4096
+    if n < CHUNK { return CHUNK }
+    if n > PART_MAX { return PART_MAX }
+    return n
+}
+// The part after offset. Empty at the end, which is what INCR sends last.
+fn part_after(total: i64, offset: i64) -> i64 {
+    let n = part_size(total)
+    if total-offset < n { return total-offset }
+    return n
+}
+// One more part of a text that arrives. False when it is too long.
+fn append_part(r: *Incoming, data: []const u8) -> bool {
+    r.chunks += 1
+    if r.chunks > PART_LIMIT || data.len > TEXT_MAX-r.size { return false }
+    if r.large == null && r.size+data.len > SMALL {
+        // Only pages that are written take memory.
+        r.large = pages(TEXT_MAX)
+        if r.large == null { return false }
+        if r.size > 0 { mem_copy_bytes(r.large,&r.bytes,r.size) }
+        mem_set_bytes(&r.bytes,0,r.size)
+    }
+    if data.len > 0 {
+        if r.large != null { mem_copy_bytes(r.large+r.size,data.ptr,data.len) }
+        else { mem_copy_bytes(&r.bytes[r.size],data.ptr,data.len) }
+    }
+    r.size += data.len
+    return true
+}
+fn clear_received(r: *Incoming) {
+    if r.large != null { drop_pages(&r.large,TEXT_MAX) }
+    else { mem_set_bytes(&r.bytes,0,r.size) }
+    r.size = 0
+}
+// Later with each part, but never after the end of the whole.
+fn extend(now: i64, last: i64) -> i64 {
+    if now+LIFETIME_MS < last { return now+LIFETIME_MS }
+    return last
 }
 
 fn open_exchange(x: *Exchange, d: *const Display) -> bool {
@@ -66,7 +138,8 @@ fn release_text(x: *Exchange, name: u32) {
     if c == null || c.offer.id == 0 { return }
     // Destroying only our own window cannot clear a successor's ownership.
     destroy(x.display, c.offer.id)
-    mem_set_bytes(&c.offer.bytes, 0, c.offer.size)
+    if c.offer.large != null { drop_pages(&c.offer.large,c.offer.size) }
+    else { mem_set_bytes(&c.offer.bytes, 0, c.offer.size) }
     c.offer.id = 0
     c.offer.size = 0
 }
@@ -75,30 +148,37 @@ fn copy_text(x: *Exchange, name: u32, time: u32, text: []const u8) -> bool {
     let c = channel(x, name)
     if c == null || time == 0 || !valid_text(text) { return false }
     let d = x.display
+    var large: *u8
+    if text.len > SMALL {
+        large = pages(text.len)
+        if large == null { return false }
+    }
     let id = window(d, d.screen.root, 0, 0, 1, 1, 0, 0, true)
-    if id == 0 { return false }
+    if id == 0 { drop_pages(&large,text.len); return false }
     var current: u32
     if check(d, xcb_set_selection_owner_checked(d.conn, id, name, time)) != 0 ||
        !owner(d, name, &current) || current != id {
         destroy(d, id)
+        drop_pages(&large,text.len)
         return false
     }
     release_text(x, name)
     c.offer.id = id
     c.offer.time = time
     c.offer.size = text.len
-    if text.len > 0 { mem_copy_bytes(&c.offer.bytes, text.ptr, text.len) }
+    c.offer.large = large
+    if large != null { mem_copy_bytes(large,text.ptr,text.len) }
+    else if text.len > 0 { mem_copy_bytes(&c.offer.bytes, text.ptr, text.len) }
     return true
 }
 
 fn finish(x: *Exchange, r: *Incoming, status: i64) {
-    if r.id != 0 && r.id == x.send.id { stop_send(x) }
+    if r.id != 0 { for &s in x.sends { if s.id == r.id { end_send(x,s) } } }
     if r.id != 0 { destroy(x.display, r.id) }
     r.id = 0
     r.status = status
     if status != Paste.Ready {
-        mem_set_bytes(&r.bytes, 0, r.size)
-        r.size = 0
+        clear_received(r)
     }
 }
 
@@ -121,6 +201,7 @@ fn paste(x: *Exchange, name: u32, time: u32, now: i64) -> i64 {
     r.serial = x.serial
     r.time = time
     r.deadline = now + LIFETIME_MS
+    r.last = now + TOTAL_MS
     r.status = Paste.Pending
     r.incremental = false
     r.minimum = 0
@@ -157,14 +238,14 @@ fn result(x: *Exchange, name: u32, serial: i64, out: *[]const u8) -> i64 {
     if r.status == Paste.Ready {
         var current: u32
         if !owner(x.display, name, &current) || current != r.source { finish(x, r, Paste.Changed) }
-        else { *out = r.bytes[..r.size] }
+        else { *out = received(r) }
     }
     return r.status
 }
 
 // GetProperty(delete=True) acknowledges exactly the bytes inspected, even for
 // an empty terminator. A partial read is never acknowledged as a complete chunk.
-fn receive_property(x: *Exchange, c: *Channel) {
+fn receive_property(x: *Exchange, c: *Channel, now: i64) {
     let d = x.display
     let r = &c.receive
     var current: u32
@@ -194,6 +275,7 @@ fn receive_property(x: *Exchange, c: *Channel) {
         r.minimum = words[0] as i64
         if r.minimum > TEXT_MAX { finish(x, r, Paste.TooLarge); return }
         r.incremental = true
+        r.deadline = extend(now,r.last)
         return
     }
     if p.kind != x.utf8 || p.format != 8 || (n+3)/4 != p.length as i64 {
@@ -201,52 +283,56 @@ fn receive_property(x: *Exchange, c: *Channel) {
     }
     if n > limit { finish(x, r, Paste.TooLarge); return }
     if n != 0 {
-        r.chunks += 1
-        if r.chunks > 256 { finish(x, r, Paste.TooLarge); return }
-        mem_copy_bytes(&r.bytes[r.size], data, n)
-        r.size += n
+        if !append_part(r,data[..n]) { finish(x, r, Paste.TooLarge); return }
+        r.deadline = extend(now,r.last)
         if r.incremental { return }
     }
-    if r.size < r.minimum || !valid_text(r.bytes[..r.size]) { finish(x, r, Paste.Invalid) }
+    if r.size < r.minimum || !valid_text(received(r)) { finish(x, r, Paste.Invalid) }
     else if !owner(d, c.atom, &current) || current != r.source { finish(x, r, Paste.Changed) }
     else { finish(x, r, Paste.Ready) }
 }
 
-fn stop_send(x: *Exchange) {
-    let s = &x.send
+fn end_send(x: *Exchange, s: *Outgoing) {
     if s.id == 0 { return }
     var a: Attributes
     if s.subscribed && attributes(x.display, s.id, &a) == 0 {
         select_events(x.display, s.id, a.your_events & ~PROPERTY)
     }
-    mem_set_bytes(&s.bytes, 0, s.size)
-    s.id = 0
-    s.size = 0
+    drop_pages(&s.bytes,s.size)
+    *s = Outgoing {}
 }
+fn stop_send(x: *Exchange) { for &s in x.sends { end_send(x,s) } }
 
-fn send_chunk(x: *Exchange) {
-    let s = &x.send
+fn send_chunk(x: *Exchange, s: *Outgoing, now: i64) {
     // A queued deletion from an older conversion on the same window/key
     // must not overwrite an unread header or chunk.
     let d = x.display
     let seq = xcb_get_property(d.conn, 0, s.id, s.key, 0, 0, 0)
     let p = xcb_get_property_reply(d.conn, seq, null)
-    if p == null { stop_send(x); return }
+    if p == null { end_send(x,s); return }
     defer d.release(p as *void)
     if p.kind != 0 { return }
-    var end = s.offset + CHUNK
-    if end > s.size { end = s.size }
+    let end = s.offset+part_after(s.size,s.offset)
     if !put8(x.display, s.id, s.key, x.utf8, s.bytes[s.offset..end]) || end == s.offset {
-        stop_send(x)
+        end_send(x,s)
         return
     }
     s.offset = end
+    s.deadline = extend(now,s.last)
 }
 
 fn provide(x: *Exchange, o: *const Offer, id: u32, key: u32, target: u32, now: i64) -> bool {
     let d = x.display
-    let s = &x.send
-    if key == 0 || (id == s.id && key == s.key) { return false }
+    var s: *Outgoing
+    var busy = false
+    for &q in x.sends {
+        if q.id == id {
+            if q.key == key { return false }
+            busy = true
+        }
+        if q.id == 0 && s == null { s = q }
+    }
+    if key == 0 { return false }
     if target == x.targets {
         let list = [x.targets, x.timestamp, x.multiple, x.utf8]
         return put32(d, id, key, ATOM, list[..])
@@ -256,22 +342,29 @@ fn provide(x: *Exchange, o: *const Offer, id: u32, key: u32, target: u32, now: i
         return put32(d, id, key, INTEGER, stamp[..])
     }
     if target != x.utf8 { return false }
-    if o.size <= CHUNK { return put8(d, id, key, x.utf8, o.bytes[..o.size]) }
-    if s.id != 0 { return false }
+    if o.size <= CHUNK { return put8(d, id, key, x.utf8, offered(o)) }
+    if busy || s == null { return false }
     var a: Attributes
     if attributes(d, id, &a) != 0 { return false }
+    // ICCCM requires accepted transfers to continue after SelectionClear.
+    s.bytes = pages(o.size)
+    if s.bytes == null { return false }
+    mem_copy_bytes(s.bytes,offered(o).ptr,o.size)
     s.subscribed = (a.your_events & PROPERTY) == 0
-    if s.subscribed && select_events(d, id, a.your_events | PROPERTY) != 0 { return false }
+    if s.subscribed && select_events(d, id, a.your_events | PROPERTY) != 0 {
+        drop_pages(&s.bytes,o.size)
+        *s = Outgoing {}
+        return false
+    }
     s.id = id
     s.key = key
     s.offset = 0
     s.size = o.size
     s.deadline = now + LIFETIME_MS
-    // ICCCM requires accepted transfers to continue after SelectionClear.
-    mem_copy_bytes(&s.bytes, &o.bytes, o.size)
+    s.last = now + TOTAL_MS
     let hint = [o.size as u32]
     if put32(d, id, key, x.incr, hint[..]) { return true }
-    stop_send(x)
+    end_send(x,s)
     return false
 }
 
@@ -283,7 +376,8 @@ fn answer(x: *Exchange, c: *Channel, q: *const Selection, now: i64) -> u32 {
         if provide(x, &c.offer, q.requestor, key, q.target, now) { return key }
         return 0
     }
-    if key == 0 || (x.send.id == q.requestor && x.send.key == key) { return 0 }
+    if key == 0 { return 0 }
+    for s in x.sends { if s.id == q.requestor && s.key == key { return 0 } }
     var pairs: [32]u32
     let n = get32(x.display, q.requestor, key, x.pairs, pairs[..])
     if n < 0 || n % 2 != 0 { return 0 }
@@ -299,7 +393,7 @@ fn answer(x: *Exchange, c: *Channel, q: *const Selection, now: i64) -> u32 {
 
 fn deadline(x: *const Exchange) -> i64 {
     var due: i64
-    if x.send.id != 0 { due = x.send.deadline }
+    for s in x.sends { if s.id != 0 && (due == 0 || s.deadline < due) { due = s.deadline } }
     let a = &x.primary.receive
     let b = &x.clipboard.receive
     if a.status == Paste.Pending && (due == 0 || a.deadline < due) { due = a.deadline }
@@ -312,18 +406,18 @@ fn expire(x: *Exchange, now: i64) {
     for r in slots {
         if r.status == Paste.Pending && now >= r.deadline { finish(x, r, Paste.Expired) }
     }
-    if x.send.id != 0 && now >= x.send.deadline { stop_send(x) }
+    for &s in x.sends { if s.id != 0 && now >= s.deadline { end_send(x,s) } }
 }
 
 fn dispatch(x: *Exchange, e: *const Event, now: i64) {
     expire(x, now)
     if e.kind == 28 && !e.synthetic && e.window != 0 {
-        if e.state == 1 && e.window == x.send.id && e.atom == x.send.key {
-            send_chunk(x)
+        if e.state == 1 {
+            for &s in x.sends { if s.id == e.window && s.key == e.atom { send_chunk(x,s,now); break } }
         } else if e.state == 0 && e.atom == x.key {
             let slots = [&x.primary, &x.clipboard]
             for c in slots {
-                if c.receive.id == e.window && c.receive.incremental { receive_property(x, c) }
+                if c.receive.id == e.window && c.receive.incremental { receive_property(x, c, now) }
             }
         }
         return
@@ -334,15 +428,18 @@ fn dispatch(x: *Exchange, e: *const Event, now: i64) {
     var q: Selection
     if !selection(e, &q) { return }
     if e.kind == 30 && !e.synthetic && q.owner == c.offer.id && q.requestor != 0 {
-        let busy = x.send.id != 0
+        var known = false
+        for s in x.sends { if s.id == q.requestor { known = true } }
         let key = answer(x, c, &q, now)
-        if (notify_selection(x.display, &q, key) != 0 || key == 0) && !busy { stop_send(x) }
+        if (notify_selection(x.display, &q, key) != 0 || key == 0) && !known {
+            for &s in x.sends { if s.id == q.requestor { end_send(x,s) } }
+        }
     }
     let r = &c.receive
     if e.kind == 31 && q.requestor == r.id && q.time == r.time && q.target == r.target && !r.incremental {
         if q.property == 0 { finish(x, r, Paste.Refused) }
         else if q.property != x.key { finish(x, r, Paste.Invalid) }
-        else { receive_property(x, c) }
+        else { receive_property(x, c, now) }
     }
 }
 

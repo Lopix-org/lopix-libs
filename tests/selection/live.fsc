@@ -37,7 +37,7 @@ var incr: u64
 var key: u64
 var stamp: u32
 var large: [17001]u8
-var excessive: [65537]u8
+var long: [131072]u8
 
 fn pump() {
     XSync(peer, 0)
@@ -94,7 +94,7 @@ fn outbound() {
     let time = [stamp as u64]
     test_expect(request(cb, multi, key, key) && read(key, pair, 32, &pairs, 4) && read(ts, 19, 32, &time, 1), "MULTIPLE partial refusal")
     test_expect(clip.copy_text(&x, 1, stamp, large[..]), "replace selection")
-    test_expect(request(1, utf, key, key) && request(1, utf, utf, 0) && x.send.offset == 0, "INCR waits and rejects second stream")
+    test_expect(request(1, utf, key, key) && request(1, utf, utf, 0) && x.sends[0].offset == 0, "INCR waits and rejects second stream")
     let hint = [17001u64]
     test_expect(read(key, incr, 32, &hint, 1), "lower bound")
     XSetSelectionOwner(peer, 1, win, 0)
@@ -106,7 +106,7 @@ fn outbound() {
         test_expect(read(key, utf, 8, &large[i], count), "snapshot persists through loss")
         pump()
     }
-    test_expect(read(key, utf, 8, null, 0) && x.send.id == 0, "INCR terminator")
+    test_expect(read(key, utf, 8, null, 0) && x.sends[0].id == 0, "INCR terminator")
     test_expect(request(cb, utf, key, key) && read(key, utf, 8, b.ptr, b.len), "CLIPBOARD survives loss")
 }
 
@@ -208,13 +208,23 @@ fn failures() {
     reply(negotiate(1), utf, 32, &only, 1)
     pump()
     test_expect(p.status == clip.Paste.Invalid, "wrong format")
-    let huge = [65537u64]
+    let huge = [(clip.TEXT_MAX+1) as u64]
     reply(negotiate(1), incr, 32, &huge, 1)
     pump()
     test_expect(p.status == clip.Paste.TooLarge, "INCR over cap")
-    reply(negotiate(1), utf, 8, &excessive, 65537)
+    reply(negotiate(1), utf, 8, &long, 131072)
     pump()
-    test_expect(p.status == clip.Paste.TooLarge && p.size == 0, "direct over cap")
+    test_expect(p.status == clip.Paste.Ready && p.size == 131072 && p.large != null, "in one piece above 64 KB")
+    // A sender that goes silent after the first part.
+    let silent = negotiate(1)
+    let many = [5000000u64]
+    reply(silent, incr, 32, &many, 1)
+    pump()
+    XChangeProperty(peer, silent.win, silent.key, utf, 8, 0, &long, 131072)
+    pump()
+    test_expect(p.status == clip.Paste.Pending && p.large != null && clip.deadline(&x) == 5100, "waits for the next part")
+    clip.expire(&x, 5100)
+    test_expect(p.status == clip.Paste.Expired && p.large == null && p.size == 0 && p.id == 0, "and gives up without a rest")
     let short = negotiate(1)
     let lower = [10u64]
     reply(short, incr, 32, &lower, 1)
@@ -242,12 +252,28 @@ fn local_transfer() {
     let c = &x.clipboard.receive
     clip.discard(&x, x.clipboard.atom, c.serial)
     test_expect(clip.copy_text(&x, x.clipboard.atom, stamp, large[..]), "new local owner")
-    test_expect(!clip.copy_text(&x, x.clipboard.atom, stamp, excessive[..]) &&
+    test_expect(!clip.copy_text(&x, x.clipboard.atom, stamp, (&long[0] as *const u8)[0..clip.TEXT_MAX+1]) &&
         !clip.copy_text(&x, x.clipboard.atom, stamp, "a\0b"[..]), "reject before replacing")
     test_expect(request(cb, utf, key, key) && clip.deadline(&x) == 5100, "stalled receiver")
     clip.expire(&x, 5100)
-    test_expect(x.send.id == 0 && clip.deadline(&x) == 0, "release stalled send")
+    test_expect(x.sends[0].id == 0 && clip.deadline(&x) == 0, "release stalled send")
     XDeleteProperty(peer, win, key)
+    test_expect(clip.copy_text(&x, x.clipboard.atom, stamp, long[..]) && x.clipboard.offer.large != null, "own 128 KB")
+    test_expect(request(cb, utf, key, key), "a receiver that reads one part")
+    let hint = [131072u64]
+    test_expect(read(key, incr, 32, &hint, 1), "its length")
+    pump()
+    test_expect(read(key, utf, 8, &long, 8192), "first part")
+    pump()
+    let other = XCreateSimpleWindow(peer, XDefaultRootWindow(peer), 0, 0, 1, 1, 0, 0, 0)
+    XConvertSelection(peer, cb, utf, key, other, 0)
+    pump()
+    test_expect(x.sends[0].id != 0 && x.sends[1].id == other as u32, "a second receiver does not wait for the first")
+    clip.expire(&x, 5100)
+    test_expect(x.sends[0].id == 0 && x.sends[0].bytes == null && x.sends[1].bytes == null, "both let go")
+    XDeleteProperty(peer, win, key)
+    XSync(peer, 1)
+    test_expect(clip.copy_text(&x, x.clipboard.atom, stamp, large[..]), "small again")
     test_expect(clip.paste(&x, x.clipboard.atom, stamp, 5200) != 0, "self paste")
     pump()
     test_expect(c.status == clip.Paste.Ready && c.size == 17001 &&
@@ -281,6 +307,7 @@ fn main() -> i64 {
     stamp = e.words[6] as u32
     XDeleteProperty(peer, win, key)
     mem_set_bytes(&large, 97, 17001)
+    mem_set_bytes(&long, 98, 131072)
     mem_copy_bytes(&large[5666], "🌿", 4)
     outbound()
     inbound()
