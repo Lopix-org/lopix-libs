@@ -28,6 +28,16 @@ const LONG_FIND = 128
 const LONG_FIND_MS = 1000
 // The name keeps at least this. Columns at the end go before it gets less.
 const LONG_NAME = 140
+// Tiles as in the reference layout of Explorer: so wide, so far from each other, and
+// so much room around all of them. Inside a tile there is room above the picture,
+// between picture and name, below the name and beside it.
+const TILE_WIDE = 116
+const TILE_GAP = 4
+const TILE_ROOM = 12
+const TILE_ABOVE = 11
+const TILE_BETWEEN = 7
+const TILE_BELOW = 2
+const TILE_BESIDE = 6
 
 enum LongShape { Rows, Tiles }
 enum LongSort { None, Up, Down }
@@ -84,7 +94,9 @@ struct LongState {
 // What the last picture needs. Boxes are logical.
 struct LongView {
     view: Viewport, metrics: NativeMetrics, outer: Box, head: Box, body: Box, bar: scrolls.ScrollView,
-    shape: LongShape, pitch: i64, across: i64, tile: i64, picture: i64, line: i64,
+    // Pitch is from one line to the next, and tile the width of one. Tiles have a gap
+    // between them and room around all of them, rows have neither.
+    shape: LongShape, pitch: i64, across: i64, tile: i64, gap: i64, room: i64, picture: i64, line: i64,
     // From the start of the body.
     shown: i64, at: [LONG_COLUMNS]i64, wide: [LONG_COLUMNS]i64, trailing: [LONG_COLUMNS]bool,
     follow: bool, hover: i64, head_hover: i64, head_now: i64,
@@ -192,6 +204,13 @@ fn long_columns(s: *LongState, spec: *const LongSpec) {
     }
 }
 fn long_lines(s: *const LongState) -> i64 { return (s.pick.rows+s.view.across-1)/max_i64(1,s.view.across) }
+// All lines and the room around them.
+fn long_high(s: *const LongState) -> i64 {
+    let v = &s.view
+    let n = long_lines(s)
+    if n == 0 { return 0 }
+    return n*v.pitch-v.gap+2*v.room
+}
 // Where everything stands. False when the box is too small or the rows too many.
 fn long_arrange(s: *LongState, c: *const Canvas, t: *const Theme, view: Viewport, box: Box, compact: bool, spec: *const LongSpec) -> bool {
     let v = &s.view
@@ -220,11 +239,16 @@ fn long_arrange(s: *LongState, c: *const Canvas, t: *const Theme, view: Viewport
     if view.rtl { v.body.x += track }
     if spec.shape == LongShape.Tiles {
         if v.picture == 0 { v.picture = 48 }
-        v.across = max_i64(1,v.body.w/max_i64(104,v.picture+56))
-        v.tile = v.body.w/v.across
-        v.pitch = v.picture+2*line+4*m.mark_gap+m.inline_gap
+        // Beside the last tile the place of the bar is room enough.
+        v.gap = TILE_GAP
+        v.room = TILE_ROOM
+        v.tile = min_i64(max_i64(TILE_WIDE,v.picture+TILE_WIDE-48),v.body.w-v.room)
+        v.across = max_i64(1,(v.body.w-v.room+v.gap)/(v.tile+v.gap))
+        v.pitch = TILE_ABOVE+v.picture+TILE_BETWEEN+2*line+TILE_BELOW+v.gap
     } else {
         if v.picture == 0 { v.picture = m.category_icon+2 }
+        v.gap = 0
+        v.room = 0
         v.across = 1
         v.tile = v.body.w
         v.pitch = max_i64(m.list_pitch,v.picture+2*m.mark_gap)
@@ -235,7 +259,7 @@ fn long_arrange(s: *LongState, c: *const Canvas, t: *const Theme, view: Viewport
         let first = s.offset/old_pitch*old_across
         s.offset = first/v.across*v.pitch+s.offset%old_pitch*v.pitch/old_pitch
     }
-    v.bar = scrolls.arrange_scroll(view,rail,long_lines(s)*v.pitch,max_i64(0,s.offset),m.min_target,false)
+    v.bar = scrolls.arrange_scroll(view,rail,long_high(s),max_i64(0,s.offset),m.min_target,false)
     if !v.bar.ok { return false }
     s.offset = v.bar.offset
     if v.follow { v.follow = false; long_reveal(s,s.pick.now) }
@@ -244,7 +268,7 @@ fn long_arrange(s: *LongState, c: *const Canvas, t: *const Theme, view: Viewport
 fn long_scroll_to(s: *LongState, offset: i64) -> bool {
     let v = &s.view
     let old = s.offset
-    v.bar = scrolls.arrange_scroll(v.view,v.bar.track.logical,long_lines(s)*v.pitch,max_i64(0,min_i64(offset,LAYOUT_LIMIT)),v.metrics.min_target,false)
+    v.bar = scrolls.arrange_scroll(v.view,v.bar.track.logical,long_high(s),max_i64(0,min_i64(offset,LAYOUT_LIMIT)),v.metrics.min_target,false)
     s.offset = v.bar.offset
     return s.offset != old
 }
@@ -252,14 +276,14 @@ fn long_scroll(s: *LongState, by: i64) -> bool { return long_scroll_to(s,s.offse
 fn long_reveal(s: *LongState, row: i64) -> bool {
     let v = &s.view
     if row < 0 || row >= s.pick.rows || v.across == 0 { return false }
-    return long_scroll_to(s,scrolls.scroll_reveal(v.bar,row/v.across*v.pitch,v.pitch).preferred)
+    return long_scroll_to(s,scrolls.scroll_reveal(v.bar,row/v.across*v.pitch,v.pitch-v.gap+2*v.room).preferred)
 }
 // The whole box of a row, also outside of the body.
 fn long_box(s: *const LongState, row: i64) -> Box {
     let v = &s.view
     if v.across == 0 { return Box {} }
-    let y = v.body.y+row/v.across*v.pitch-s.offset
-    return leading_part(v.view,v.body,row%v.across*v.tile,y,v.tile,v.pitch).logical
+    let y = v.body.y+v.room+row/v.across*v.pitch-s.offset
+    return leading_part(v.view,v.body,v.room+row%v.across*(v.tile+v.gap),y,v.tile,v.pitch-v.gap).logical
 }
 // Its pixels that can be seen.
 fn long_place(s: *const LongState, row: i64) -> Box {
@@ -283,8 +307,8 @@ struct LongRange { first: i64, end: i64 }
 fn long_range(s: *const LongState) -> LongRange {
     let v = &s.view
     if v.pitch == 0 { return LongRange {} }
-    let first = s.offset/v.pitch*v.across
-    let end = ((s.offset+v.body.h+v.pitch-1)/v.pitch)*v.across
+    let first = max_i64(0,s.offset-v.room)/v.pitch*v.across
+    let end = max_i64(0,(s.offset-v.room+v.body.h+v.pitch-1)/v.pitch)*v.across
     return LongRange { first:min_i64(first,s.pick.rows),end:min_i64(end,s.pick.rows) }
 }
 fn long_inside(b: Box, x: i64, y: i64) -> bool { return x >= b.x && y >= b.y && x < b.x+b.w && y < b.y+b.h }
@@ -294,9 +318,13 @@ fn long_hit(s: *const LongState, x: i64, y: i64) -> i64 {
     if !long_inside(v.body,x,y) || v.pitch == 0 { return -1 }
     var dx = x-v.body.x
     if v.view.rtl { dx = v.body.w-1-dx }
-    let col = dx/v.tile
+    dx -= v.room
+    let dy = y-v.body.y+s.offset-v.room
+    // Between two tiles there is nothing.
+    if dx < 0 || dy < 0 || dx%(v.tile+v.gap) >= v.tile || dy%v.pitch >= v.pitch-v.gap { return -1 }
+    let col = dx/(v.tile+v.gap)
     if col >= v.across { return -1 }
-    let row = (y-v.body.y+s.offset)/v.pitch*v.across+col
+    let row = dy/v.pitch*v.across+col
     if row >= s.pick.rows { return -1 }
     return row
 }
@@ -323,7 +351,7 @@ fn long_name_box(s: *const LongState, row: i64) -> Box {
     let b = long_box(s,row)
     let m = &v.metrics
     if v.shape == LongShape.Tiles {
-        let y = b.y+m.mark_gap+v.picture+m.mark_gap
+        let y = b.y+TILE_ABOVE+v.picture+TILE_BETWEEN
         return Box { x:b.x,y:y-(m.field_height-v.line)/2,w:b.w,h:m.field_height }
     }
     // Close behind the picture, so that the letters hardly move.
@@ -440,10 +468,14 @@ fn long_band(s: *LongState, x: i64, y: i64) -> bool {
     var from = max_i64(0,b.x)
     var to = min_i64(v.body.w-1,b.x+b.w-1)
     if v.view.rtl { let t = from; from = v.body.w-1-to; to = v.body.w-1-t }
-    let first = from/v.tile
-    let last = min_i64(v.across-1,to/v.tile)
-    if to >= 0 && first <= last {
-        for line in b.y/v.pitch..min_i64(long_lines(s),(b.y+b.h-1)/v.pitch+1) {
+    to -= v.room
+    let top = max_i64(0,b.y-v.room)
+    let bottom = b.y+b.h-1-v.room
+    // What begins between two tiles begins with the next one.
+    let first = (max_i64(0,from-v.room)+v.gap)/(v.tile+v.gap)
+    let last = min_i64(v.across-1,to/(v.tile+v.gap))
+    if to >= 0 && bottom >= 0 && first <= last {
+        for line in (top+v.gap)/v.pitch..min_i64(long_lines(s),bottom/v.pitch+1) {
             pick_range(&s.pick,line*v.across+first,line*v.across+last+1,true)
         }
     }
@@ -507,21 +539,20 @@ fn long_align(v: *const LongView, i: i64) -> i64 {
 }
 fn paint_long_tile(c: *const Canvas, t: *const Theme, v: *const LongView, r: *const LongRow, b: Box, state: InputSemantics, bare: bool) {
     let m = &v.metrics
-    let inner = inset(b,2)
     var bg = t.deep
     if state.selected { bg = wash(t,bg,Wash.Tint) }
     bg = state_fill(t,bg,state.hovered && !state.selected,false)
-    if state.ring { edge_fill(c,inner,v.view.percent,m.field_radius,m.focus,indicator_ink(t.deep,t.key),bg) }
-    else if state.selected { edge_fill(c,inner,v.view.percent,m.field_radius,1,indicator_ink(bg,t.key),bg) }
-    else if state.hovered { fill(c,inner,m.field_radius,bg) }
-    let y = b.y+2*m.mark_gap
+    if state.ring { edge_fill(c,b,v.view.percent,m.field_radius,m.focus,indicator_ink(t.deep,t.key),bg) }
+    else if state.selected { edge_fill(c,b,v.view.percent,m.field_radius,1,indicator_ink(bg,t.key),bg) }
+    else if state.hovered { fill(c,b,m.field_radius,bg) }
+    let y = b.y+TILE_ABOVE
     long_picture(c,v,r,Box { x:b.x+(b.w-v.picture)/2,y:y,w:v.picture,h:v.picture },indicator_ink(bg,t.sub))
     if bare || r.name == null { return }
     let body = text_style(t,TypeRole.Body)
     let up = ascent_of(measure_text(c,"Ág",body,TextOptions {}))
-    let w = b.w-2*m.inline_gap
-    let top = y+v.picture+m.mark_gap
-    paint_text(c,Box { x:b.x+m.mark_gap,y:top,w:b.w-2*m.mark_gap,h:2*v.line },b.x+m.inline_gap,top+up,r.name,body,
+    let w = b.w-2*TILE_BESIDE
+    let top = y+v.picture+TILE_BETWEEN
+    paint_text(c,Box { x:b.x+m.mark_gap,y:top,w:b.w-2*m.mark_gap,h:2*v.line },b.x+TILE_BESIDE,top+up,r.name,body,
         TextOptions { width:w,wrap:true,most:2,rtl:v.view.rtl,align:TextAlign.Center },long_ink(t,bg,r,state,false))
 }
 // Dirty is in pixels. Only rows that meet it are asked for.
