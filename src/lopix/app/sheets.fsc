@@ -38,6 +38,8 @@ struct Sheets {
     items: [panels.SHEETS]Shown, lease: ActiveGrabs,
     // Another program has the keyboard. A question then waits out of sight.
     away: bool,
+    // What the window manager put around the window, or the window itself. Zero is not known.
+    frame: u32,
 }
 // Once in the program.
 // On is whether a compositor runs now, watched whether the server
@@ -107,6 +109,8 @@ fn show(w: *kit.Window, whole: bool, ink: Box) -> Submission {
         // A compositor came or went: another kind of window, with a margin or without.
         if fresh || (q.id != 0 && glass(a) && q.composited != a.glass.on) { drop(w,q) }
         let new = q.id == 0
+        // Before a new one is there, so that no raise is missed.
+        if w.sheets.frame == 0 { listen(w); lift(w) }
         if new && !open(w,q,b) { drop(w,q); return Submission.Failed }
         if new { fresh = true; panels.shown_again(w,s) }
         let same = same_box(q.bounds,b)
@@ -175,6 +179,37 @@ fn drop(w: *kit.Window, q: *Shown) {
     if q.id != 0 { x.destroy(&w.app.native.display,q.id) }
     *q = Shown {}
 }
+// The window manager raises the frame around the window, such as for a click in it, and says
+// so only to those who listen to the frame. The sheets are no windows of the manager, so it
+// leaves them where they are: below.
+fn listen(w: *kit.Window) {
+    let d = &w.app.native.display
+    let q = &w.sheets
+    if q.frame != 0 { return }
+    var id = w.native.id
+    for i in 0..12 {
+        var tree: win.Tree
+        var none: [1]u32
+        // Too many children do not matter, only the parent does.
+        let rc = win.query_tree(d,id,none[..],&tree)
+        if rc != 0 && rc != -2 { return }
+        if tree.parent == d.screen.root { break }
+        id = tree.parent
+    }
+    // The window itself is heard anyway.
+    var a: win.Attributes
+    if id != w.native.id && (win.attributes(d,id,&a) != 0 || x.select_events(d,id,a.your_events|ev.STRUCTURE) != 0) { return }
+    q.frame = id
+}
+// Right above the frame, the later ones above, and nothing of another program is covered.
+// The server says nothing when they are there already.
+fn lift(w: *kit.Window) {
+    if w.sheets.frame == 0 { return }
+    for s in [panels.Sheet.Carry,panels.Sheet.Drop,panels.Sheet.Panel,panels.Sheet.Ask,panels.Sheet.Side] {
+        let id = w.sheets.items[s as i64].id
+        if id != 0 { let _ = win.stack(&w.app.native.display,id,w.sheets.frame,0) }
+    }
+}
 fn close(w: *kit.Window) {
     if !w.app.native.open { return }
     for &q in w.sheets.items { drop(w,q) }
@@ -224,6 +259,16 @@ fn event(a: *kit.App, e: *ev.Event) -> bool {
         let on = g.shapes && g.visual.colormap != 0 && e.raw.words[2] != 0
         if on != g.on { g.on = on; for w in a.windows[..a.count] { w.repaint = true } }
         return true
+    }
+    // Of a frame. Without one the window hears it as well.
+    if e.kind >= 17 && e.kind <= 26 {
+        for w in a.windows[..a.count] {
+            let f = w.sheets.frame
+            if e.kind == 21 && e.window == w.native.id { w.sheets.frame = 0 }
+            if f == 0 || e.parent != f || e.window != f { continue }
+            if e.kind == 22 && !e.synthetic { lift(w) }
+            if f != w.native.id { return true }
+        }
     }
     // A press in another window of this program is one beside the panel, too.
     if e.kind >= 4 && e.kind <= 6 {
