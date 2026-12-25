@@ -1,0 +1,126 @@
+// How long a screen of 200 by 60 takes when every cell changes, on a private
+// server without a graphics card: from the first cell put until the server has
+// drawn all of it. Then the same grid gets another width with a long past.
+import std.env
+import std.fs
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.process
+import lopix.app.grid as grid
+import lopix.app.kit as kit
+import lopix.app.surface as surface
+import lopix.theme.index
+import lopix.ui.cells as cl
+
+const FRAMES = 100
+var g: grid.Grid
+fn view(data: *void, w: *kit.Window) { grid.place(w,1,w.area,&g,"Terminal",input) }
+fn input(data: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool { return grid.input(w,&g,e) }
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+
+enum Kind { Plain, Colors, Cells, Wide, Blocks }
+fn fill(n: i64, kind: i64) {
+    let c = &g.cells
+    for row in 0..c.rows {
+        var col = 0
+        while col < c.cols {
+            var s = cl.Style {}
+            var letter = (33+(row*7+col*3+n)%94) as u32
+            // Words of eight cells as in a colored listing, or each cell its own.
+            if kind == Kind.Colors { s = cl.Style { fore:cl.palette((col/8+row+n) as u32%16),look:(col/16+n) as u32%2 } }
+            if kind == Kind.Cells { s = cl.Style { fore:cl.direct((col*7000+row*300+n*11) as u32 | 0x808080),back:cl.direct((col*300+row*7000+n*99) as u32),look:(col+n) as u32%2 } }
+            // A picture of half blocks, each with two colors of its own.
+            if kind == Kind.Blocks { letter = 0x2580; s = cl.Style { fore:cl.direct((col*301+row*7001+n*77) as u32),back:cl.direct((col*300+row*7000+n*99) as u32) } }
+            if kind == Kind.Wide { letter = (0x4e00+(row*100+col+n)%900) as u32 }
+            col += max_i64(1,cl.put(c,row,col,letter,s))
+        }
+    }
+}
+fn sort(t: []i64) {
+    for i in 1..t.len {
+        let v = t[i]
+        var j = i
+        while j > 0 && t[j-1] > v { t[j] = t[j-1]; j -= 1 }
+        t[j] = v
+    }
+}
+fn ms(name: *const u8, ns: i64) {
+    io_print(name); io_print_i64(ns/1000000); io_print(".")
+    io_print_i64(ns/100000%10); io_print_i64(ns/10000%10)
+}
+// Linux nanosleep(2), since the clock of the library counts milliseconds.
+fn doze(us: i64) { var t = [0,us*1000]; @syscall(35,&t,0) }
+fn settle(a: *kit.App) -> bool {
+    for i in 0..4000 {
+        if !kit.turn(a,false) { return false }
+        if surface.ready(a) && !surface.due(a) { return true }
+        doze(20)
+    }
+    return false
+}
+fn measure(a: *kit.App, w: *kit.Window, name: *const u8, kind: i64) -> bool {
+    var all: [FRAMES]i64
+    var own: [FRAMES]i64
+    for i in 0..FRAMES {
+        let t = os_clock_ns()
+        fill(i,kind)
+        grid.show(w,&g)
+        if !kit.turn(a,false) { return false }
+        own[i] = os_clock_ns()-t
+        while !surface.ready(a) { doze(20) }
+        all[i] = os_clock_ns()-t
+        if !settle(a) { return false }
+    }
+    sort(all[..])
+    sort(own[..])
+    io_print(name)
+    ms("  middle ",all[FRAMES/2]); ms("  95 of 100 ",all[FRAMES*95/100]); ms("  longest ",all[FRAMES-1])
+    ms(" ms, own part ",own[FRAMES/2]); io_println(" ms")
+    return true
+}
+fn run(scale: i64) -> bool {
+    var a: *kit.App = heap_alloc_zeroed(sizeof(kit.App)) as *kit.App
+    if a == null { return false }
+    defer heap_free(a as *u8)
+    var style: kit.Style
+    if !resolve(Appearance { scale:scale },&style.theme) { return false }
+    if !grid.open(&g,cl.PAST_LIMIT) { return false }
+    defer grid.close(&g)
+    let p = kit.Program { id:"org.example.Speed",name:"Speed",width:1740,height:1284,many:true,forget:true,style:&style,view:view,act:act }
+    if kit.start(a,&p,null,(null as **const u8)[..0]) != 0 { return false }
+    defer kit.stop(a)
+    let w = a.windows[0]
+    if !settle(a) { return false }
+    os_sleep_ms(100)
+    if !settle(a) { return false }
+    let c = &g.cells
+    io_print("Scale "); io_print_i64(scale); io_print(", "); io_print_i64(c.cols); io_print(" by "); io_print_i64(c.rows)
+    io_print(", pixels "); io_print_i64(w.native.client.w); io_print("x"); io_print_i64(w.native.client.h); io_println("")
+    if c.cols < 200 || c.rows < 60 { return false }
+    if !measure(a,w,"plain text      ",Kind.Plain) || !measure(a,w,"colored words   ",Kind.Colors) ||
+        !measure(a,w,"colors per cell ",Kind.Cells) || !measure(a,w,"wide letters    ",Kind.Wide) ||
+        !measure(a,w,"half blocks     ",Kind.Blocks) { return false }
+    if scale != 100 { return true }
+    for n in [10000,90000] {
+        for i in 0..n { cl.print(c,"a line of a long build log with about sixty letters in it....\n"[..],cl.Style {}) }
+        let t = os_clock_ns()
+        if !cl.resize_cells(c,c.cols-3,c.rows) { return false }
+        io_print("another width with "); io_print_i64(c.kept); ms(" lines ",os_clock_ns()-t); io_println(" ms")
+    }
+    return true
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || env_has("DISPLAY") { return 1 }
+    let args = ["/server",":77","--headless","--software","--width","3500","--height","2600","--no-reset","--auth-out","/tmp/home/auth"]
+    let server = proc_spawn(args[..],null)
+    if server == null { return 2 }
+    defer { proc_kill(server); proc_close(server) }
+    let _ = env_set("DISPLAY",":77")
+    let _ = env_set("XAUTHORITY","/tmp/home/auth")
+    for i in 0..300 { if fs_exists("/tmp/home/auth") && fs_exists("/tmp/.X11-unix/X77") { break }; os_sleep_ms(10) }
+    os_sleep_ms(200)
+    if !run(100) || !run(200) { io_eprintln("FAIL speed"); return 3 }
+    return 0
+}

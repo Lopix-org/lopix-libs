@@ -9,11 +9,14 @@ import lopix.theme.index
 import lopix.theme.roles
 import lopix.theme.terminal
 import lopix.ui.cells as cl
+import lopix.ui.image_view as images
 
 extern "libcairo.so.2" fn cairo_set_scaled_font(cr: *void, font: *void)
 extern "libcairo.so.2" fn cairo_scaled_font_reference(font: *void) -> *void
 extern "libcairo.so.2" fn cairo_scaled_font_destroy(font: *void)
 extern "libcairo.so.2" fn cairo_show_glyphs(cr: *void, glyphs: *const Glyph, count: i32)
+extern "libcairo.so.2" fn cairo_get_source(cr: *void) -> *void
+extern "libcairo.so.2" fn cairo_pattern_set_filter(pattern: *void, filter: i32)
 extern "libpango-1.0.so.0" fn pango_font_description_set_style(desc: *void, style: i32)
 extern "libpango-1.0.so.0" fn pango_font_description_copy(desc: *void) -> *void
 extern "libpango-1.0.so.0" fn pango_context_get_metrics(ctx: *void, desc: *void, language: *void) -> *void
@@ -204,7 +207,8 @@ fn bucket(color: u32, font: i32) -> i64 {
         i = (i+1) & (BUCKETS-1)
     }
 }
-fn flush_ink(p: *Pen, c: *const Canvas) {
+// In plain, the source of the canvas already has the color of every cell.
+fn flush_ink(p: *Pen, c: *const Canvas, plain: bool) {
     var at = 0i32
     for i in ink.order[..ink.open] {
         let b = &ink.buckets[i as i64]
@@ -219,7 +223,7 @@ fn flush_ink(p: *Pen, c: *const Canvas) {
     }
     for i in ink.order[..ink.open] {
         let b = &ink.buckets[i as i64]
-        color(c,b.color)
+        if !plain { color(c,b.color) }
         cairo_set_scaled_font(c.cr,p.fonts[b.font as i64])
         cairo_show_glyphs(c.cr,&ink.glyphs[b.start as i64],b.count)
     }
@@ -394,6 +398,33 @@ fn paint_sign(p: *const Pen, c: *const Canvas, x: i64, y: i64, letter: u32, k: P
     return false
 }
 
+// ---- Colors of all cells ----
+
+// One color per cell. When many cells differ, a picture with one pixel per cell
+// is the source, enlarged to the cells: one request instead of thousands.
+const TABLE = 1048576
+const RUNS = 400
+const COLORS = 24
+struct Tables { back: [TABLE]u32, fore: [TABLE]u32 }
+var tables: Tables
+fn set_table(cv: *const Canvas, p: *const Pen, data: *u32, cols: i64, rows: i64, x: i64, y: i64) -> *void {
+    let s = images.cairo_image_surface_create_for_data(data as *u8,1,cols as i32,rows as i32,(cols*4) as i32)
+    paths.cairo_identity_matrix(cv.cr)
+    paths.cairo_translate(cv.cr,x as f64,y as f64)
+    cairo_scale(cv.cr,p.w as f64,p.h as f64)
+    images.cairo_set_source_surface(cv.cr,s,0.0,0.0)
+    // CAIRO_FILTER_NEAREST
+    cairo_pattern_set_filter(cairo_get_source(cv.cr),3)
+    paths.cairo_identity_matrix(cv.cr)
+    return s
+}
+struct Few { items: [COLORS]u32, count: i64 }
+fn note_color(f: *Few, rgb: u32) {
+    for c in f.items[..min_i64(f.count,COLORS)] { if c == rgb { return } }
+    if f.count < COLORS { f.items[f.count] = rgb }
+    f.count += 1
+}
+
 // ---- All of it ----
 
 // What the grid needs besides its cells. Box and dirty are in device pixels.
@@ -416,68 +447,102 @@ fn paint_cells(p: *Pen, cv: *const Canvas, t: *const Theme, c: *const cl.Cells, 
     let r1 = min_i64(c.rows,(d.y+d.h-top)/p.h+2)
     let c0 = max_i64(0,(d.x-left)/p.w-1)
     let c1 = min_i64(c.cols,(d.x+d.w-left)/p.w+2)
+    let wide = c1-c0
+    if r1 <= r0 || wide <= 0 || wide*(r1-r0) > TABLE { return }
     let cur_row = c.row+c.offset
     let cur_col = min_i64(c.col,c.cols-1)
-    begin_ink()
-    // Backgrounds first, since letters may reach into the next row.
-    for pass in 0..2 {
-        for row in r0..r1 {
-            let line = cl.view_line(c,row)
-            let l = cl.line_at(c,line)
-            let marked = cl.selected(c,line)
-            let y = top+row*p.h
-            var n = 0
-            if l != null { n = l.room }
-            var last = cl.Cell { letter:0xffffffff }
-            var pair: Pair
-            var plain: Pair
-            var from = c0
-            var back = colors.back
-            for col in c0..c1 {
-                var q: cl.Cell
-                if col < n { q = l.cells[col] }
-                if q.fore != last.fore || q.back != last.back || ((q.look ^ last.look) & 63) != 0 || last.letter == 0xffffffff {
-                    plain = pair_of(p,t,q)
-                    last = q
-                    last.letter = 0
-                }
-                pair = plain
-                if col >= marked.line && col < marked.col { pair = Pair { fore:v.on_select,back:v.select } }
-                if row == cur_row && !c.hidden && c.shape == cl.Shape.Block && v.focused &&
-                    (col == cur_col || (col == cur_col+1 && (q.look & cl.TAIL) != 0)) {
-                    pair = Pair { fore:readable_ink(colors.cursor,colors.back),back:colors.cursor }
-                }
-                if pass == 0 {
-                    if pair.back != back {
-                        if back != colors.back { rect(cv,left+from*p.w,y,(col-from)*p.w,p.h,back) }
-                        from = col
-                        back = pair.back
-                    }
-                    continue
-                }
-                let x = left+col*p.w
-                if (q.look & (cl.UNDERLINE | cl.STRIKE)) != 0 {
-                    if (q.look & cl.UNDERLINE) != 0 { rect(cv,x,min_i64(y+p.h-p.thick,y+p.base+p.thick+max_i64(1,p.thick/2)),p.w,p.thick,pair.fore) }
-                    if (q.look & cl.STRIKE) != 0 { rect(cv,x,y+p.base-(p.size*p.percent*28)/10000,p.w,p.thick,pair.fore) }
-                }
-                if q.letter == 0 || q.letter == ' ' || (q.look & cl.TAIL) != 0 { continue }
-                if paint_sign(p,cv,x,y,q.letter,pair) { continue }
-                let s = shape(p,q.letter,q.look)
-                if s.count == 0 { continue }
-                if ink.count+PARTS > INK_LIMIT { flush_ink(p,cv) }
-                let b = bucket(pair.fore,s.font)
-                for j in 0..s.count as i64 {
-                    ink.items[ink.count] = Spill { bucket:b as i32,index:s.index[j],
-                        x:(x+s.x[j] as i64) as i32,y:(y+p.base+s.y[j] as i64) as i32 }
-                    ink.count += 1
-                }
-                ink.buckets[b].count += s.count
+    var runs = 0
+    var few: Few
+    for row in r0..r1 {
+        let line = cl.view_line(c,row)
+        let l = cl.line_at(c,line)
+        let marked = cl.selected(c,line)
+        let backs = &tables.back[(row-r0)*wide]
+        let fores = &tables.fore[(row-r0)*wide]
+        var n = 0
+        if l != null { n = l.room }
+        var last = cl.Cell { letter:0xffffffff }
+        var plain: Pair
+        var back = colors.back
+        for col in c0..c1 {
+            var q: cl.Cell
+            if col < n { q = l.cells[col] }
+            if q.fore != last.fore || q.back != last.back || ((q.look ^ last.look) & 63) != 0 || last.letter == 0xffffffff {
+                plain = pair_of(p,t,q)
+                last = q
+                last.letter = 0
+                if few.count <= COLORS { note_color(&few,plain.fore) }
             }
-            if pass == 0 && back != colors.back { rect(cv,left+from*p.w,y,(c1-from)*p.w,p.h,back) }
+            var pair = plain
+            if col >= marked.line && col < marked.col { pair = Pair { fore:v.on_select,back:v.select } }
+            if row == cur_row && !c.hidden && c.shape == cl.Shape.Block && v.focused &&
+                (col == cur_col || (col == cur_col+1 && (q.look & cl.TAIL) != 0)) {
+                pair = Pair { fore:readable_ink(colors.cursor,colors.back),back:colors.cursor }
+            }
+            if pair.back != back { runs += 1; back = pair.back }
+            backs[col-c0] = pair.back
+            fores[col-c0] = pair.fore
         }
     }
-    flush_ink(p,cv)
+    // All backgrounds first, since letters may reach into the next row.
+    if runs > RUNS {
+        let s = set_table(cv,p,&tables.back,wide,r1-r0,left+c0*p.w,top+r0*p.h)
+        cairo_rectangle(cv.cr,(left+c0*p.w) as f64,(top+r0*p.h) as f64,(wide*p.w) as f64,((r1-r0)*p.h) as f64)
+        cairo_fill(cv.cr)
+        cairo_surface_destroy(s)
+    } else if runs > 0 {
+        for row in r0..r1 {
+            let backs = &tables.back[(row-r0)*wide]
+            var from = 0
+            for i in 1..wide+1 {
+                if i < wide && backs[i] == backs[from] { continue }
+                if backs[from] != colors.back { rect(cv,left+(c0+from)*p.w,top+row*p.h,(i-from)*p.w,p.h,backs[from]) }
+                from = i
+            }
+        }
+    }
+    let many = few.count > COLORS
+    begin_ink()
+    for row in r0..r1 {
+        let l = cl.line_at(c,cl.view_line(c,row))
+        if l == null { continue }
+        let y = top+row*p.h
+        for col in c0..min_i64(c1,l.room) {
+            let q = l.cells[col]
+            let i = (row-r0)*wide+col-c0
+            let pair = Pair { fore:tables.fore[i],back:tables.back[i] }
+            let x = left+col*p.w
+            if (q.look & (cl.UNDERLINE | cl.STRIKE)) != 0 {
+                if (q.look & cl.UNDERLINE) != 0 { rect(cv,x,min_i64(y+p.h-p.thick,y+p.base+p.thick+max_i64(1,p.thick/2)),p.w,p.thick,pair.fore) }
+                if (q.look & cl.STRIKE) != 0 { rect(cv,x,y+p.base-(p.size*p.percent*28)/10000,p.w,p.thick,pair.fore) }
+            }
+            if q.letter == 0 || q.letter == ' ' || (q.look & cl.TAIL) != 0 { continue }
+            if paint_sign(p,cv,x,y,q.letter,pair) { continue }
+            let s = shape(p,q.letter,q.look)
+            if s.count == 0 { continue }
+            if ink.count+PARTS > INK_LIMIT { put_ink(p,cv,many,wide,r1-r0,left+c0*p.w,top+r0*p.h) }
+            var tone = pair.fore
+            if many { tone = 0 }
+            let b = bucket(tone,s.font)
+            for j in 0..s.count as i64 {
+                ink.items[ink.count] = Spill { bucket:b as i32,index:s.index[j],
+                    x:(x+s.x[j] as i64) as i32,y:(y+p.base+s.y[j] as i64) as i32 }
+                ink.count += 1
+            }
+            ink.buckets[b].count += s.count
+        }
+        // The server takes a mask as large as all letters of one request, so
+        // one color goes out row by row.
+        if !many { flush_ink(p,cv,false) }
+    }
+    if many { put_ink(p,cv,true,wide,r1-r0,left+c0*p.w,top+r0*p.h) }
     if !c.hidden && cur_row >= r0 && cur_row < r1 { paint_cursor(p,cv,c,left+cur_col*p.w,top+cur_row*p.h,v.focused) }
+}
+fn put_ink(p: *Pen, cv: *const Canvas, many: bool, cols: i64, rows: i64, x: i64, y: i64) {
+    if !many { flush_ink(p,cv,false); return }
+    let s = set_table(cv,p,&tables.fore,cols,rows,x,y)
+    flush_ink(p,cv,true)
+    cairo_surface_destroy(s)
 }
 fn paint_cursor(p: *const Pen, cv: *const Canvas, c: *const cl.Cells, x: i64, y: i64, focused: bool) {
     let rgb = p.colors.cursor
