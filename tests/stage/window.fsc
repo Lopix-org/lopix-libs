@@ -1,0 +1,240 @@
+// A surface in a window without a display: what the application hears of pointer, keys,
+// focus and buffers. The pixels are in live.fsc.
+import std.io
+import std.mem
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.stage
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.ui.commands
+import lopix.ui.fields
+import lopix.ui.push_button
+import lopix.ui.state
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+enum Id { Before = 1, Page, After, Find, Leave, Letter }
+struct Heard { kind: StageKind, x: i64, y: i64, button: i64, count: i64, sym: u32, code: u32, wheel_y: i64, wheel_x: i64, way: StageWay,
+    number: i64, width: i64, height: i64, percent: i64, text: [16]u8, caret: i64, stage: *Stage }
+struct Model {
+    tabs: [2]Stage, tab: i64, hidden: bool, field: FieldState, list: [64]Heard, count: i64, found: i64, letters: i64, escapes: i64,
+    refuse: bool, reserve: bool, asked: i64, close: bool,
+}
+var m: Model
+var app: kit.App
+fn hear(data: *void, w: *kit.Window, e: *const StageEvent) -> bool {
+    let q = e.data as *Model
+    if q.count < 64 {
+        let h = &q.list[q.count]
+        *h = Heard { kind:e.kind,x:e.x,y:e.y,button:e.button,count:e.count,sym:e.sym,code:e.code,wheel_x:e.wheel_x,wheel_y:e.wheel_y,
+            way:e.way,number:e.number,width:e.width,height:e.height,percent:e.percent,caret:e.caret,stage:e.stage }
+        if e.text.len > 0 && e.text.len < 16 { mem_copy_bytes(&h.text,e.text.ptr,e.text.len) }
+        q.count += 1
+    }
+    if q.close && e.kind == StageKind.Down { kit.close_stage(e.stage) }
+    return !q.refuse
+}
+fn first(data: *void, w: *kit.Window, e: *const StageEvent) -> bool {
+    let q = e.data as *Model
+    q.asked += 1
+    return q.reserve && kit.unused_key(w,e.sym,e.mods)
+}
+fn view(data: *void, w: *kit.Window) {
+    var room = w.area
+    kit.field(w,Id.Before,kit.cut_top(w,&room,40),"Before",&m.field)
+    let foot = kit.cut_bottom(w,&room,40)
+    if !m.hidden { kit.stage(w,Id.Page,room,&m.tabs[m.tab]) }
+    kit.button(w,Id.After,foot,PushButton { name:"After" },null)
+    kit.shortcut(w,Id.Find,'f',COMMAND_CTRL)
+    kit.shortcut(w,Id.Letter,'n',0)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    if a.kind == kit.ActionKind.Press && a.id == Id.Find { m.found += 1 }
+    if a.kind == kit.ActionKind.Press && a.id == Id.Letter { m.letters += 1 }
+    if a.kind == kit.ActionKind.Escape { m.escapes += 1 }
+}
+// Whether these came, in this order, and nothing else.
+fn heard(kinds: []const StageKind) -> bool {
+    var ok = m.count == kinds.len
+    for i in 0..m.count { if i < kinds.len && m.list[i].kind != kinds[i] { ok = false } }
+    if !ok { for i in 0..m.count { io_eprint(" "); io_print_i64(m.list[i].kind as i64) }; io_eprintln("") }
+    m.count = 0
+    return ok
+}
+fn mouse(w: *kit.Window, kind: InputKind, x: i64, y: i64, button: u8) {
+    let e = input.Event { kind:kind,x:x,y:y,rx:x,ry:y,button:button,time:1000 }
+    input.event(w,&e)
+    trial.settle(w)
+}
+fn key(w: *kit.Window, down: bool, sym: u32, code: u32, mods: u32, text: []const u8, repeat: bool) {
+    var e = input.Event { kind:InputKind.KeyDown,sym:sym,code:code,mods:mods,text:text,repeat:repeat }
+    if !down { e.kind = InputKind.KeyUp }
+    input.event(w,&e)
+    trial.settle(w)
+}
+fn memory(bytes: i64) -> i64 {
+    let fd = @syscall(319,"test",1)
+    if fd >= 0 { check(@syscall(77,fd,bytes) == 0,"size") }
+    return fd
+}
+fn main() -> i64 {
+    let p = kit.Program { id:"org.example.Stage",name:"Stage",width:400,height:300,view:view,act:act }
+    let spec = StageSpec { name:"Page",background:0x123456,hear:hear,first:first,data:&m }
+    let w = trial.open(&app,&p,&m,400,300)
+    if w == null { return 1 }
+    check(kit.open_stage(w,&m.tabs[0],&spec) && kit.open_stage(w,&m.tabs[1],&spec),"open")
+    check(!kit.open_stage(w,&m.tabs[0],&spec),"only once")
+    kit.focus(w,Id.Before)
+    kit.refresh(w)
+    trial.settle(w)
+    check(m.list[0].width == 400 && m.list[0].height == 220 && m.list[0].percent == 100,"the room in pixels")
+    check(heard([StageKind.Size][..]),"it hears its size first of all")
+    check(kit.has(w,Id.Page) && kit.focused(w) == Id.Before,"another control has the keyboard")
+
+    // Pointer. The surface begins at 40.
+    mouse(w,InputKind.Move,10,50,0)
+    check(m.list[1].x == 10 && m.list[1].y == 10,"from its own corner")
+    check(heard([StageKind.Enter,StageKind.Move][..]),"enter comes before the move")
+    mouse(w,InputKind.Down,10,50,1)
+    check(m.list[0].way == StageWay.Click && m.list[1].button == 1 && m.list[1].count == 1,"a click")
+    check(heard([StageKind.FocusIn,StageKind.Down][..]),"the press brings the keyboard first")
+    mouse(w,InputKind.Move,500,-20,0)
+    check(m.list[0].x == 500 && m.list[0].y == -60,"moves outside while the button is down")
+    mouse(w,InputKind.Up,500,-20,1)
+    check(heard([StageKind.Move,StageKind.Up,StageKind.Leave][..]),"then it leaves")
+    mouse(w,InputKind.Down,10,50,3)
+    mouse(w,InputKind.Move,10,10,0)
+    mouse(w,InputKind.Up,10,10,3)
+    check(heard([StageKind.Enter,StageKind.Down,StageKind.Move,StageKind.Up,StageKind.Leave][..]),"the same with the right button")
+    mouse(w,InputKind.Down,10,50,1)
+    mouse(w,InputKind.Up,10,50,1)
+    mouse(w,InputKind.Down,10,50,1)
+    check(m.list[3].count == 2,"a double click")
+    mouse(w,InputKind.Up,10,50,1)
+    m.count = 0
+    mouse(w,InputKind.Down,10,50,5)
+    mouse(w,InputKind.Up,10,50,5)
+    mouse(w,InputKind.Down,10,50,6)
+    check(m.list[0].wheel_y == 1 && m.list[1].wheel_x == -1,"the wheel in both ways")
+    check(heard([StageKind.Wheel,StageKind.Wheel][..]),"a wheel is not a button")
+
+    // Keys.
+    key(w,true,'a',38,0,"a"[..],false)
+    check(m.list[0].sym == 'a' && m.list[0].code == 38 && m.list[0].text[0] == 'a',"a key")
+    key(w,false,'a',38,0,""[..],true)
+    key(w,true,'a',38,0,"a"[..],true)
+    key(w,false,'a',38,0,""[..],false)
+    check(heard([StageKind.KeyDown,StageKind.KeyDown,StageKind.KeyUp][..]),"held down it is up once")
+    key(w,false,'q',24,0,""[..],false)
+    check(heard((null as *const StageKind)[0..0]),"no key up without a key down")
+    m.asked = 0
+    key(w,true,'f',41,COMMAND_CTRL,""[..],false)
+    check(m.asked == 1 && m.found == 0,"the page gets a shortcut that nobody reserved")
+    check(heard([StageKind.KeyDown][..]),"once")
+    check(kit.unused_key(w,'f',COMMAND_CTRL) && m.found == 1,"it gave the key back, and the shortcut runs")
+    key(w,false,'f',41,COMMAND_CTRL,""[..],false)
+    m.count = 0
+    m.reserve = true
+    key(w,true,'f',41,COMMAND_CTRL,""[..],false)
+    key(w,false,'f',41,COMMAND_CTRL,""[..],false)
+    check(m.found == 2 && heard((null as *const StageKind)[0..0]),"a reserved key never arrives, also not its end")
+    m.reserve = false
+    m.refuse = true
+    key(w,true,'f',41,COMMAND_CTRL,""[..],false)
+    check(m.found == 3,"one refused at once runs at once")
+    key(w,true,'n',57,0,"n"[..],false)
+    check(m.letters == 0,"a letter in a page is no shortcut by itself")
+    key(w,true,0xff1b,9,0,""[..],false)
+    check(m.escapes == 1,"Escape goes on")
+    m.count = 0
+    key(w,true,0xff09,23,0,""[..],false)
+    check(kit.focused(w) == Id.After,"Tab leads out")
+    check(heard([StageKind.KeyDown,StageKind.FocusOut][..]),"and it hears that")
+    m.refuse = false
+    key(w,true,0xfe20,23,COMMAND_SHIFT,""[..],false)
+    check(kit.focused(w) == Id.Page && m.list[0].way == StageWay.Back,"Shift+Tab leads back in")
+    m.count = 0
+    key(w,true,0xff09,23,0,""[..],false)
+    check(kit.focused(w) == Id.Page && heard([StageKind.KeyDown][..]),"a page that uses Tab keeps the keyboard")
+    kit.leave_stage(w,true)
+    trial.settle(w)
+    check(kit.focused(w) == Id.Before && heard([StageKind.FocusOut][..]),"until it says so")
+    key(w,true,0xff09,23,0,""[..],false)
+    check(m.list[0].way == StageWay.Forward && kit.focused(w) == Id.Page,"Tab in")
+    m.count = 0
+
+    // Unfinished letters.
+    var dead = input.Event { kind:InputKind.KeyDown,sym:0xfe51,code:48,compose:true,text:"´"[..] }
+    input.event(w,&dead)
+    trial.settle(w)
+    check(m.list[0].caret == 2 && m.list[0].text[0] == 0xc2,"a dead key shows")
+    key(w,true,'e',26,0,"é"[..],false)
+    check(m.list[1].text[0] == 0 && m.list[2].text[1] == 0xa9,"the finished letter")
+    check(heard([StageKind.Compose,StageKind.Compose,StageKind.KeyDown][..]),"after the sign is gone")
+    commit(&m.tabs[0],"字"[..])
+    check(m.list[0].text[0] == 0xe5 && heard([StageKind.Commit][..]),"what an input method finished")
+    kit.stage_caret(&m.tabs[0],Box { x:7,y:9,w:1,h:16 })
+    check(caret_box(&m.tabs[0]).x == 7 && caret_box(&m.tabs[0]).y == 49 && caret_box(&m.tabs[1]).h == 0,"where its window goes")
+
+    // Buffers. Without a display each picture is seen at once.
+    let file = memory(100*100*4)
+    var b = StageBuffer { number:1,file:file,width:100,height:100,stride:400 }
+    let s = &m.tabs[0]
+    check(kit.stage_buffer(s,&b) && !kit.stage_buffer(s,&b),"a buffer")
+    b.number = 2
+    check(kit.stage_buffer(s,&b),"another")
+    b.number = 3
+    b.height = 101
+    check(!kit.stage_buffer(s,&b),"longer than its file")
+    b.height = 100
+    b.file = 0
+    let null_file = @syscall(2,"/dev/zero",0x80000,0)
+    b.file = null_file
+    check(!kit.stage_buffer(s,&b),"no file")
+    @syscall(3,null_file)
+    b.file = -1
+    check(!kit.stage_buffer(s,&b),"nothing at all")
+    @syscall(3,file)
+    let all = (null as *const Box)[0..0]
+    check(kit.stage_present(s,1,100,90,all),"present")
+    trial.settle(w)
+    check(m.count == 0,"it shows, so it does not come back")
+    check(kit.stage_present(s,2,100,90,all),"the next")
+    trial.settle(w)
+    check(m.list[0].number == 1 && heard([StageKind.Released][..]),"the first comes back")
+    check(kit.stage_drop_buffer(s,2) && kit.stage_drop_buffer(s,1),"take both away")
+    trial.settle(w)
+    check(m.list[0].number == 1 && heard([StageKind.Released][..]),"the one that shows stays")
+
+    // Another tab in the same place.
+    m.tab = 1
+    kit.refresh(w)
+    trial.settle(w)
+    trial.settle(w)
+    check(m.list[1].stage == &m.tabs[0] && m.list[2].stage == &m.tabs[1],"the old one loses it first")
+    check(heard([StageKind.Size,StageKind.FocusOut,StageKind.FocusIn,StageKind.Leave][..]),"the keyboard goes with the tab")
+    trial.resize(w,300,200)
+    check(m.list[0].width == 300 && m.list[0].height == 120 && heard([StageKind.Size][..]),"another size")
+    m.hidden = true
+    kit.refresh(w)
+    trial.settle(w)
+    check(!kit.has(w,Id.Page) && heard([StageKind.FocusOut][..]),"gone from the window")
+    m.hidden = false
+    kit.refresh(w)
+    trial.settle(w)
+    m.count = 0
+    m.close = true
+    mouse(w,InputKind.Down,10,50,1)
+    check(m.tabs[1].window == null && m.list[m.count-1].kind == StageKind.Down,"closed while it hears")
+    mouse(w,InputKind.Up,10,50,1)
+    check(!kit.has(w,Id.Page),"and it is not there any more")
+    trial.close(w)
+    check(m.tabs[0].window == null,"the window closes the rest")
+    return failures
+}

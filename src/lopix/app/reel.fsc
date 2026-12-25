@@ -1,0 +1,130 @@
+// The ready-made pictures of one surface: which buffer shows, which one waits, which
+// go back to the program that draws them. Only numbers: no display, no descriptors
+// opened or closed. See stage.fsc, which does what this decides.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.damage
+
+const BUFFER_LIMIT = 16
+// Sizes come from an untrusted program. X counts places in 16 bits with a sign, and
+// the length of a row in dots without one.
+const SIDE_LIMIT = 32767
+const STRIDE_LIMIT = 262140
+
+struct Slot {
+    used: bool, number: i64, width: i64, height: i64, stride: i64, offset: i64,
+    // Presented and not given back. Gone: the application took it away.
+    held: bool, gone: bool,
+    // The application has to hear that it is free.
+    out: bool,
+    // One more than the descriptor, so that zero is none, and the server's name for it.
+    file: i64, segment: u32,
+}
+// Front is what the window shows, next what comes after it. One more than the index.
+struct Reel {
+    slots: [BUFFER_LIMIT]Slot, front: i64, next: i64,
+    // The size of the front picture and of the last one presented.
+    width: i64, height: i64, next_width: i64, next_height: i64,
+    // What changed since the front picture. Whole: everything.
+    damage: Damage, whole: bool,
+}
+
+// Whether all rows lie inside the file.
+fn reel_fits(bytes: i64, width: i64, height: i64, stride: i64, offset: i64) -> bool {
+    if width < 1 || width > SIDE_LIMIT || height < 1 || height > SIDE_LIMIT { return false }
+    if stride < width*4 || stride > STRIDE_LIMIT || (stride & 3) != 0 { return false }
+    if offset < 0 || offset > 0xffffffff || (offset & 3) != 0 { return false }
+    return bytes >= offset+stride*height
+}
+fn reel_find(r: *const Reel, number: i64) -> i64 {
+    for i, s in r.slots { if s.used && s.number == number { return i } }
+    return -1
+}
+// The index, or less than zero: the number is still in use, or there are too many.
+fn reel_add(r: *Reel, number: i64, width: i64, height: i64, stride: i64, offset: i64) -> i64 {
+    if reel_find(r,number) >= 0 { return -1 }
+    for i, &s in r.slots {
+        if s.used { continue }
+        *s = Slot { used:true,number:number,width:width,height:height,stride:stride,offset:offset }
+        return i
+    }
+    return -1
+}
+// False when this buffer is not the application's to present, or smaller than that.
+fn reel_present(r: *Reel, number: i64, width: i64, height: i64, damage: []const Box) -> bool {
+    let i = reel_find(r,number)
+    if i < 0 { return false }
+    let s = &r.slots[i]
+    if s.gone || s.held || width < 1 || height < 1 || width > s.width || height > s.height { return false }
+    var last_width = r.width
+    var last_height = r.height
+    if r.next != 0 { last_width = r.next_width; last_height = r.next_height }
+    if damage.len == 0 || width != last_width || height != last_height { r.whole = true }
+    if !r.whole { for b in damage { damage_add(&r.damage,width,height,b) } }
+    // One that nobody saw goes back at once. What changed in it counts.
+    if r.next != 0 { give_back(r,r.next-1) }
+    s.held = true
+    // Its last way back may not have been told yet, and is not true any more.
+    s.out = false
+    r.next = i+1
+    r.next_width = width
+    r.next_height = height
+    return true
+}
+fn give_back(r: *Reel, i: i64) {
+    r.slots[i].held = false
+    r.slots[i].out = true
+}
+// The waiting picture becomes the front one. Only when nobody reads the old one any
+// more. False when none waits.
+fn reel_take(r: *Reel) -> bool {
+    if r.next == 0 { return false }
+    if r.front != 0 { give_back(r,r.front-1) }
+    r.front = r.next
+    r.next = 0
+    r.width = r.next_width
+    r.height = r.next_height
+    return true
+}
+// What the last reel_take changed was drawn.
+fn reel_drawn(r: *Reel) {
+    r.damage = Damage {}
+    r.whole = false
+}
+// Takes a buffer away. What shows stays until the next picture. In any case the
+// application hears once that it is free.
+fn reel_drop(r: *Reel, number: i64) -> bool {
+    let i = reel_find(r,number)
+    if i < 0 || r.slots[i].gone { return false }
+    r.slots[i].gone = true
+    if r.next == i+1 {
+        r.next = 0
+        give_back(r,i)
+        // It counted as the last picture, and what changed in it is not known now.
+        r.whole = true
+    }
+    if !r.slots[i].held { r.slots[i].out = true }
+    return true
+}
+// The next buffer that the application has to hear of, or less than zero.
+fn reel_told(r: *Reel) -> i64 {
+    for i, &s in r.slots { if s.used && s.out { s.out = false; return i } }
+    return -1
+}
+
+// A box of the window in up to three pieces: of the picture, right of it and below it.
+struct Pieces { picture: Box, right: Box, below: Box }
+fn reel_pieces(b: Box, width: i64, height: i64) -> Pieces {
+    let w = max_i64(0,min_i64(b.w,width-b.x))
+    let h = max_i64(0,min_i64(b.h,height-b.y))
+    var p: Pieces
+    if w > 0 && h > 0 { p.picture = Box { x:b.x,y:b.y,w:w,h:h } }
+    if h > 0 && w < b.w { p.right = Box { x:b.x+w,y:b.y,w:b.w-w,h:h } }
+    if h < b.h { p.below = Box { x:b.x,y:b.y+h,w:b.w,h:b.h-h } }
+    return p
+}
+// What a window shows for the first time when it becomes larger.
+fn reel_grown(d: *Damage, old_width: i64, old_height: i64, width: i64, height: i64) {
+    if width > old_width { damage_add(d,width,height,Box { x:old_width,w:width-old_width,h:height }) }
+    if height > old_height { damage_add(d,width,height,Box { y:old_height,w:width,h:height-old_height }) }
+}
