@@ -1,0 +1,430 @@
+// The application kit without a display. Each check names itself when it fails.
+import std.io
+import std.mem
+import std.os
+import std.sync
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.memory as memory
+import lopix.app.parts as parts
+import lopix.app.rounds as rounds
+import lopix.app.rules as rules
+import lopix.app.single as single
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.ui.collection
+import lopix.ui.commands
+import lopix.ui.fields
+import lopix.ui.menu
+import lopix.ui.push_button
+import lopix.ui.state
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+
+// ---- Rules ----
+
+fn decisions() {
+    check(rules.fit_percent(150,960,600,400,320) == 150,"wanted scale fits")
+    check(rules.fit_percent(200,600,480,400,320) == 150,"scale goes down")
+    check(rules.fit_percent(100,100,100,400,320) == 75,"never under 75")
+    check(rules.same_shortcut('S',4,'s',4) && rules.same_shortcut('/',1,'/',0),"Caps Lock and shifted signs")
+    check(!rules.same_shortcut('S',5,'s',4),"Ctrl+Shift+S is not Ctrl+S")
+    check(rules.types_text('a',0) && !rules.types_text('a',4) && !rules.types_text(0xffbe,0),"keys that write")
+    var c = rules.Closing { unsaved:true }
+    check(rules.leave_window(&c) == rules.Leave.Ask && rules.leave_window(&c) == rules.Leave.Stay,"asks one time")
+    check(rules.leave_answer(&c,2) == rules.Leave.Stay && rules.saved_state(&c,false) == rules.Leave.Close,"saved, then closed")
+    c = rules.Closing { unsaved:true }
+    rules.leave_window(&c)
+    rules.leave_answer(&c,2)
+    rules.leave_continue(&c)
+    check(rules.saved_state(&c,false) == rules.Leave.Stay,"a later save does not close")
+    var buf: [128]u8
+    let p = rules.Place { w:960,h:600,x:-20,y:44,placed:true,full:true }
+    let n = rules.place_write(&p,buf[..])
+    var q: rules.Place
+    check(rules.place_read(buf[..n],&q) && q.x == -20 && q.w == 960 && q.full && q.placed,"place comes back")
+    check(!rules.place_read(buf[..n-1],&q) && !rules.place_read("place1 0 600 0 0 0\n"[..],&q),"broken place is refused")
+    check(rules.place_shows(0,0,800,0,0,1920,1080) && !rules.place_shows(1900,0,800,0,0,1920,1080),"on a monitor")
+    var path: [32]u8
+    check(rules.whole_path("/home","a b",path[..]) && str_equal(&path,"/home/a b"),"relative path")
+    check(rules.startup_time("term-1_TIME4711") == 4711 && rules.startup_time("term") == 0,"startup time")
+    check(single.valid_id("org.example.Note") && !single.valid_id("../x") && !single.valid_id(""),"names of files")
+}
+fn store() {
+    var m: memory.Memory
+    var sum: i64
+    for i in 0..400 { let p = memory.memory_take(&m,5000); sum += p[4999] as i64; p[4999] = 1 }
+    memory.memory_clear(&m)
+    let p = memory.memory_take(&m,5000)
+    check(sum == 0 && p[4999] == 0,"memory is clear")
+    check(memory.memory_take(&m,-1) == null,"no negative size")
+    check(str_equal(memory.memory_text(&m,"abc"[..2]),"ab"),"text ends in zero")
+    memory.memory_close(&m)
+}
+
+// ---- One window with everything ----
+
+enum Id { Name = 1, Search, Bold, Save, More, Find, Slash, Color, Pages, Grid, Side, Close, Row, Tall }
+struct Model {
+    name: FieldState, search: FieldState, color: i64, bold: bool, offset: i64, down: i64,
+    grid: kit.Keys, pages: i64, last: kit.Action, count: i64, saves: i64, answer: i64,
+    text: [64]u8, length: i64, keys: i64, focused: bool, vanish: bool, tall: bool, views: i64, order: i64,
+}
+fn draw(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) { fill(c,v.box,0,v.theme.face) }
+fn grid(data: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    let m = data as *Model
+    if e.kind == kit.AreaKind.Focus { m.focused = true }
+    if e.kind == kit.AreaKind.Blur { m.focused = false }
+    if e.kind == kit.AreaKind.Text {
+        for ch in e.text { m.text[m.length] = ch; m.length += 1 }
+        return true
+    }
+    if e.kind == kit.AreaKind.Key { m.keys += 1; return e.sym != 0xff09 }
+    return false
+}
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    m.views += 1
+    let bar = [Command { key:kit.key(Id.Save,1),part:CommandPart.Trailing,name:"Save",sym:'s',modifiers:COMMAND_CTRL,shortcut:"Ctrl+S" }]
+    var room = kit.commands(w,bar[..])
+    kit.shortcut(w,Id.Find,'f',COMMAND_CTRL)
+    kit.shortcut(w,Id.Slash,'/',0)
+    if kit.panel(w,Id.Side,Box { y:40,w:200,h:200 }) {
+        kit.button(w,Id.Close,Box { x:10,y:60,w:100,h:32 },PushButton { name:"Close" },null)
+        kit.end_panel(w)
+    }
+    let line = kit.line(w)
+    if !m.vanish || w.area.w > 500 { kit.field(w,Id.Name,kit.cut_top(w,&room,line),"Name",&m.name) }
+    kit.field_as(w,kit.cut_top(w,&room,line),FieldSpec { key:kit.key(Id.Search,1),name:"Search",role:FieldRole.Search },&m.search)
+    kit.check(w,Id.Bold,kit.cut_top(w,&room,line),"Bold",m.bold)
+    kit.pane(w)
+    let names = ["Red","Green","Blue"]
+    let items = kit.many[CollectionItem](w,3)
+    for i, name in names { items[i] = CollectionItem { name:kit.text(w,name[..str_len(name)]),checked:i == m.color } }
+    kit.dropdown(w,Id.Color,kit.cut_top(w,&room,line),"Color",items)
+    kit.pane(w)
+    let rows = kit.many[CollectionItem](w,m.pages)
+    for i in 0..m.pages { rows[i] = CollectionItem { key:kit.key(Id.Pages,i+1),name:"Page" } }
+    kit.list(w,Id.Pages,kit.cut_top(w,&room,120),"Pages",rows,ControlKey {},&m.offset)
+    if m.tall {
+        let r = kit.begin_scroll(w,Id.Tall,kit.cut_top(w,&room,80),"Rows",800,&m.down)
+        for i in 0..20 { kit.button(w,Id.Row+100+i,Box { x:r.x,y:r.y+i*40,w:100,h:32 },PushButton { name:"Row" },null) }
+        kit.end_scroll(w)
+    }
+    kit.pane(w)
+    let a = kit.Area { name:"Grid",draw:draw,input:grid,keys:m.grid }
+    kit.area(w,Id.Grid,room,&a)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Model
+    if a.kind == kit.ActionKind.Start || a.kind == kit.ActionKind.Stop { return }
+    m.last = *a
+    m.count += 1
+    if a.kind == kit.ActionKind.Change && a.id == Id.Color { m.color = a.value }
+    if a.kind == kit.ActionKind.Change && a.id == Id.Bold { m.bold = a.value != 0 }
+    if a.kind == kit.ActionKind.Answer { m.answer = a.value }
+    if a.kind == kit.ActionKind.Save { m.saves += 1; kit.unsaved(w,false) }
+    if a.kind == kit.ActionKind.Message { check(a.value == m.order,"messages in order"); m.order += 1 }
+}
+const TAB = 0xff09u32
+const ENTER = 0xff0du32
+const ESCAPE = 0xff1bu32
+const DOWN = 0xff54u32
+const F6 = 0xffc3u32
+var app: kit.App
+var model: Model
+fn window(p: kit.Program, m: Model) -> *kit.Window {
+    model = m
+    if model.pages == 0 { model.pages = 3 }
+    let q = kit.Program { id:"org.example.Test",name:"Test",view:view,act:act,least_width:300,least_height:200 }
+    let w = trial.open(&app,&q,&model,800,700)
+    check(w != null && w.arranged && !kit.picture(w).full,"window opens")
+    return w
+}
+fn keyboard() {
+    let w = window(kit.Program {},Model {})
+    let m = &model
+    let order = [Id.Save,Id.Name,Id.Search,Id.Bold,Id.Color,Id.Pages]
+    for id in order {
+        trial.key(w,TAB,0)
+        check(kit.focused(w) == id as i64,"Tab follows the picture")
+    }
+    kit.focus(w,Id.Name)
+    trial.settle(w)
+    check(kit.focused(w) == Id.Name as i64,"focus by id")
+    check(trial.type_text(w,"abc"[..]) && m.last.kind == kit.ActionKind.Change && m.last.id == Id.Name as i64,"typing is a change")
+    kit.refresh(w)
+    trial.settle(w)
+    check(kit.focused(w) == Id.Name as i64 && m.name.edit.line.text.len == 3,"a new picture keeps focus and text")
+    trial.key(w,'s',COMMAND_CTRL)
+    check(m.last.kind == kit.ActionKind.Press && m.last.id == Id.Save as i64,"shortcut of a command")
+    trial.key(w,'f',COMMAND_CTRL)
+    check(m.last.id == Id.Find as i64,"shortcut without a control")
+    let before = m.count
+    trial.key(w,'/',0)
+    check(m.count == before,"a letter stays in the field")
+    kit.focus(w,Id.Bold)
+    trial.settle(w)
+    trial.key(w,'/',0)
+    check(m.last.id == Id.Slash as i64,"a letter outside of a field")
+    trial.key(w,' ',0)
+    check(m.bold && m.last.id == Id.Bold as i64,"Space toggles")
+    trial.key(w,F6,0)
+    check(kit.focused(w) == Id.Color as i64,"F6 to the next group")
+    trial.key(w,F6,COMMAND_SHIFT)
+    check(kit.focused(w) == Id.Save as i64,"Shift+F6 back")
+    kit.focus(w,Id.Search)
+    trial.settle(w)
+    trial.type_text(w,"x"[..])
+    trial.key(w,ESCAPE,0)
+    check(m.search.edit.line.text.len == 0 && m.last.kind == kit.ActionKind.Change,"Escape empties a search first")
+    trial.key(w,ESCAPE,0)
+    check(m.last.kind == kit.ActionKind.Escape,"then it is an action")
+    trial.key(w,DOWN,0)
+    check(kit.focused(w) == Id.Pages as i64,"Down from a search to the list")
+    check(trial.click(w,Id.Bold,1) && !m.bold,"click")
+    trial.close(w)
+}
+fn popups() {
+    let w = window(kit.Program {},Model {})
+    let m = &model
+    kit.focus(w,Id.Color)
+    trial.settle(w)
+    trial.key(w,ENTER,0)
+    check(w.popup.kind == input.PopupKind.Combo,"list opens")
+    for i in 0..3 { kit.refresh(w); trial.settle(w) }
+    check(w.popup.kind == input.PopupKind.Combo && str_equal(w.popup.combo.model.items[1].name,"Green"),"new pictures leave its words")
+    trial.key(w,DOWN,0)
+    trial.key(w,ENTER,0)
+    check(m.color == 1 && w.popup.kind == input.PopupKind.None && kit.focused(w) == Id.Color as i64,"choice")
+    trial.key(w,ENTER,0)
+    m.color = 2
+    kit.refresh(w)
+    trial.settle(w)
+    check(w.popup.kind == input.PopupKind.None,"a list with other contents closes")
+    var words: [8]u8
+    mem_copy_bytes(&words,"Delete",7)
+    let rows = [MenuItem { target:kit.key(77,1),name:&words },MenuItem { target:kit.key(78,5),name:"Other" }]
+    kit.menu(w,Id.Bold,rows[..])
+    words[0] = 'X'
+    trial.settle(w)
+    check(w.popup.kind == input.PopupKind.Menu && str_equal(w.popup.menu[0].rows[0].item.name,"Delete"),"menu has copies")
+    for i in 0..3 { if w.state.focus.object != 5 { trial.key(w,DOWN,0) } }
+    trial.key(w,ENTER,0)
+    check(m.last.kind == kit.ActionKind.Press && m.last.id == 78 && m.last.row == 5,"menu row")
+    kit.open_panel(w,Id.Side,Id.Save,Id.Close)
+    trial.settle(w)
+    check(kit.panel_open(w,Id.Side) && kit.focused(w) == Id.Close as i64,"panel takes the focus")
+    trial.key(w,TAB,0)
+    check(kit.focused(w) == Id.Close as i64,"Tab stays in the panel")
+    trial.key(w,ESCAPE,0)
+    check(!kit.panel_open(w,Id.Side) && kit.focused(w) == Id.Color as i64,"Escape closes it")
+    trial.close(w)
+}
+fn closing() {
+    var w = window(kit.Program {},Model {})
+    let m = &model
+    let names = ["No","Yes"]
+    let q = kit.Question { title:"Sure?",body:"This is a test.",buttons:names[..] }
+    kit.ask(w,42,&q)
+    trial.settle(w)
+    check(w.popup.kind == input.PopupKind.Question,"question")
+    trial.resize(w,700,600)
+    check(w.popup.kind == input.PopupKind.Question,"question stays while resizing")
+    trial.key(w,TAB,0)
+    trial.key(w,ENTER,0)
+    check(m.last.kind == kit.ActionKind.Answer && m.last.id == 42 && m.answer == 1,"answer")
+    kit.ask(w,42,&q)
+    trial.settle(w)
+    trial.key(w,ESCAPE,0)
+    check(m.answer == 0 && w.popup.kind == input.PopupKind.None,"Escape is the first button")
+    kit.unsaved(w,true)
+    kit.close(w)
+    trial.settle(w)
+    check(!w.done && w.popup.kind == input.PopupKind.Question,"asks before losing something")
+    trial.key(w,ESCAPE,0)
+    check(!w.done && m.saves == 0,"Cancel stays")
+    kit.close(w)
+    trial.settle(w)
+    trial.key(w,TAB,0)
+    trial.key(w,TAB,0)
+    trial.key(w,ENTER,0)
+    check(w.done && m.saves == 1,"Save, then close")
+    trial.close(w)
+    w = window(kit.Program {},Model {})
+    kit.unsaved(w,true)
+    kit.close(w)
+    trial.settle(w)
+    trial.key(w,TAB,0)
+    trial.key(w,ENTER,0)
+    check(w.done && model.saves == 0,"Don't save")
+    trial.close(w)
+    w = window(kit.Program {},Model {})
+    kit.close(w)
+    check(w.done,"nothing to lose, no question")
+    trial.close(w)
+}
+fn areas() {
+    var w = window(kit.Program {},Model { grid:kit.Keys.All })
+    let m = &model
+    check(kit.focused(w) == Id.Grid as i64 && m.focused,"an area starts with the keyboard")
+    trial.key(w,'l',0)
+    trial.key(w,'/',0)
+    check(m.length == 2 && m.text[0] == 'l' && m.text[1] == '/',"letters are text")
+    trial.key(w,TAB,0)
+    trial.key(w,ESCAPE,0)
+    trial.key(w,F6,0)
+    check(m.keys == 3 && kit.focused(w) == Id.Grid as i64,"it gets Tab, Escape and F6")
+    trial.key(w,'s',COMMAND_CTRL)
+    check(m.last.id == Id.Save as i64 && m.keys == 3,"declared shortcuts come first")
+    let views = m.views
+    kit.redraw(w,Id.Grid,Box { x:5,y:5,w:10,h:10 })
+    check(w.touched.w >= 10 && w.touched.w < 20 && !w.repaint,"only these pixels")
+    trial.settle(w)
+    trial.key(w,'x',0)
+    check(m.views == views,"no new picture for a letter")
+    trial.key(w,F6,COMMAND_SHIFT)
+    check(kit.focused(w) == Id.Pages as i64 && !m.focused,"Shift+F6 leaves")
+    trial.close(w)
+    w = window(kit.Program {},Model { grid:kit.Keys.Some })
+    trial.key(w,TAB,0)
+    check(m.keys == 1 && kit.focused(w) == Id.Save as i64,"an unused Tab moves on")
+    trial.close(w)
+}
+fn sizes() {
+    var w = window(kit.Program {},Model { vanish:true,pages:60 })
+    let m = &model
+    kit.focus(w,Id.Name)
+    trial.settle(w)
+    trial.resize(w,400,700)
+    check(valid_key(w.state.focus) && kit.focused(w) != Id.Name as i64,"focus moves when its place is gone")
+    trial.resize(w,800,700)
+    check(kit.focused(w) == Id.Name as i64,"and comes back")
+    let mark = &parts.choices_of(parts.of(w,kit.key(Id.Bold,1))).items[0]
+    let edge = mark.outer.logical
+    check(mark.baseline > edge.y && mark.baseline < edge.y+edge.h,"the words of a check stand beside it")
+    trial.resize(w,240,160)
+    check(w.view.percent == 80,"small window, smaller scale")
+    trial.resize(w,800,700)
+    kit.focus_key(w,kit.key(Id.Pages,50))
+    trial.settle(w)
+    check(m.offset > 0,"focus scrolls the list")
+    let old = m.offset
+    kit.refresh(w)
+    trial.settle(w)
+    check(m.offset == old,"a new picture keeps the place")
+    trial.key(w,ENTER,0)
+    check(m.last.kind == kit.ActionKind.Press && m.last.id == Id.Pages as i64 && m.last.row == 50,"row")
+    trial.close(w)
+    w = window(kit.Program {},Model { tall:true })
+    kit.focus(w,Id.Row+115)
+    trial.settle(w)
+    trial.settle(w)
+    check(m.down > 0 && kit.focused(w) == Id.Row+115,"focus scrolls the contents")
+    trial.close(w)
+}
+
+// ---- Loop, threads and second copy ----
+
+fn worker(a: *kit.App) {
+    for i in 0..500 {
+        let m = kit.Message { id:9,value:i }
+        while !kit.post(a,&m) { os_sleep_ms(1) }
+    }
+}
+fn loops() {
+    let w = window(kit.Program {},Model {})
+    let m = &model
+    kit.after(w,5,0)
+    kit.after(w,6,60000)
+    check(rounds.timers(&app) && m.last.kind == kit.ActionKind.Timer && m.last.id == 5,"timer")
+    check(!rounds.timers(&app),"one time only")
+    m.order = 0
+    var t = thread_spawn(worker,&app)
+    for i in 0..5000 {
+        rounds.messages(&app)
+        if m.order == 500 { break }
+        os_sleep_ms(1)
+    }
+    let _ = thread_join(&t)
+    check(m.order == 500 && m.last.kind == kit.ActionKind.Message,"messages from a thread")
+    trial.close(w)
+    check(app.rounds.timers[0].window == null && app.rounds.timers[1].window == null,"a closed window leaves no timer")
+}
+struct Second { copy: single.Copy, taken: bool }
+var first_copy: single.Copy
+var second: Second
+fn start_again(s: *Second) {
+    single.reset(&s.copy)
+    let files = ["/tmp/one","two"]
+    s.taken = single.claim(&s.copy,"org.example.Test",files[..])
+}
+fn copies() {
+    single.reset(&first_copy)
+    let none = ["x"]
+    check(!single.claim(&first_copy,"org.example.Test",none[..0]) && first_copy.socket >= 0,"first copy listens")
+    var t = thread_spawn(start_again,&second)
+    var got = false
+    for i in 0..1500 {
+        if single.serve(&first_copy,kit.now()) { got = true; break }
+        os_sleep_ms(1)
+    }
+    var at: i64
+    let r = &first_copy.request
+    check(got && rules.request_valid(r,&at),"second start sends its files")
+    rules.request_next(r,&at)
+    check(str_equal(rules.request_next(r,&at),"/tmp/one") && str_equal(rules.request_next(r,&at),"/tmp/home/two") &&
+        rules.request_next(r,&at) == null,"whole paths")
+    single.answer(&first_copy)
+    let _ = thread_join(&t)
+    check(second.taken,"and ends")
+    single.release(&first_copy)
+    let p = rules.Place { w:500,h:400,x:1,y:2,placed:true }
+    var q: rules.Place
+    check(!single.place_load("org.example.Test",&q) && single.place_save("org.example.Test",&p) &&
+        single.place_load("org.example.Test",&q) && q.h == 400,"size for next time")
+}
+
+// ---- Boundaries ----
+
+fn boundaries() {
+    let names = ["input","kit","memory","parts","rounds","rules","single","trial","voice"]
+    let buf = heap_alloc(1 << 20)
+    if buf == null { return }
+    defer heap_free(buf)
+    for name in names {
+        var path: [64]u8
+        var n: i64
+        single.join(path[..],&n,"/source/lopix/app/")
+        single.join(path[..],&n,name)
+        single.join(path[..],&n,".fsc")
+        let fd = @syscall(2,&path,0,0)
+        let size = @syscall(0,fd,buf,1 << 20)
+        @syscall(3,fd)
+        check(size > 100 && !holds(buf[..size],"import lopix.x11."[..]) && !holds(buf[..size],"import lopix.platform."[..]),name)
+    }
+}
+fn holds(s: []const u8, part: []const u8) -> bool {
+    for i in 0..s.len-part.len { if mem_cmp_bytes(&s[i],part.ptr,part.len) == 0 { return true } }
+    return false
+}
+fn main() -> i64 {
+    mem_enable_mt()
+    decisions()
+    store()
+    keyboard()
+    popups()
+    closing()
+    areas()
+    sizes()
+    loops()
+    copies()
+    boundaries()
+    if failures > 0 { return 1 }
+    return 0
+}

@@ -1,0 +1,19 @@
+# Every test that calls the code directly, in one run: make -f quick.mk quick
+# One line in tests/quick.tsv is one test. No display.
+include Makefile
+
+QUICK_TESTS := $(shell sed '/^[^a-z]/d' tests/quick.tsv)
+# ONLY=app/run runs that one.
+ONLY ?= $(QUICK_TESTS)
+QUICK_CHOSEN := $(filter $(ONLY),$(QUICK_TESTS))
+ifeq ($(QUICK_CHOSEN),)
+$(error ONLY=$(ONLY) names no line of tests/quick.tsv)
+endif
+
+.PHONY: quick $(QUICK_TESTS:%=quick-run/%)
+quick: $(QUICK_CHOSEN:%=quick-run/%)
+	@echo "quick: $(words $(QUICK_CHOSEN)) tests passed"
+$(QUICK_TESTS:%=quick-run/%): quick-run/%: $(BUILD)/tests/%
+	@$(ISOLATE) --chdir /tmp/home --dir /tmp/run --perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime \
+		--setenv DISPLAY :99 --ro-bind $(abspath src) /source /usr/bin/timeout 30 /suite/tests/$*
+	@echo "PASS $*"

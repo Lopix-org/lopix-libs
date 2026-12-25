@@ -1,0 +1,256 @@
+// One application made with the kit on a private desktop: examples/note.fsc under
+// a real window manager, driven with XTEST and heard through AT-SPI. The kit's
+// code is not in this program. Argument: lopix or sonic. Pictures go to /output.
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+import lopix.x11.windows as win
+import keyed_access.reader as at
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libatspi.so.0" fn atspi_accessible_get_text_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_text_get_text(o: *void, start: i32, end: i32, e: *void) -> *u8
+
+const ENTRY = 79
+const CHECK = 7
+const BUTTON = 43
+const DIALOG = 16
+const FOCUSED = 12
+const CHECKED = 4
+const SHOWING = 25
+const TAB = 0xff09u64
+const ENTER = 0xff0du64
+const ESCAPE = 0xff1bu64
+var d: x.Display
+var keys: *void
+var stage: i64
+
+fn fail(name: *const u8) -> bool {
+    io_eprint("FAIL "); io_eprintln(name)
+    return false
+}
+fn key(sym: u64, down: i32) { XTestFakeKeyEvent(keys,XKeysymToKeycode(keys,sym) as u32,down,0) }
+fn press(mod: u64, sym: u64) {
+    if mod != 0 { key(mod,1) }
+    key(sym,1)
+    key(sym,0)
+    if mod != 0 { key(mod,0) }
+    XSync(keys,0)
+}
+fn shot(name: *const u8) {
+    os_sleep_ms(150)
+    let args = ["/usr/bin/magick","import","-window","root",name]
+    let p = proc_spawn(args[..],null)
+    if p == null { return }
+    let _ = proc_wait(p,null)
+}
+fn read(id: u32, name: []const u8, kind: u32, out: []u32) -> i64 { return prop.get32(&d,id,prop.atom(&d,name),kind,out) }
+// The application's window from the window manager's list.
+fn window(ticks: i64) -> u32 {
+    let class = "org.example.Note\0org.example.Note\0"[..]
+    for i in 0..ticks {
+        var ids: [32]u32
+        let n = read(d.screen.root,"_NET_CLIENT_LIST"[..],33,ids[..])
+        for j in 0..n {
+            var bytes: [80]u8
+            if prop.get8(&d,ids[j],67,31,bytes[..]) == class.len && mem_cmp_bytes(&bytes,class.ptr,class.len) == 0 { return ids[j] }
+        }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+fn active(id: u32) -> bool {
+    for i in 0..300 {
+        var now: [1]u32
+        if read(d.screen.root,"_NET_ACTIVE_WINDOW"[..],33,now[..]) == 1 && now[0] == id { os_sleep_ms(100); return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+// ---- The screen reader's view ----
+
+// The first with this role, name and state. A negative flag asks for no state.
+fn search(o: *void, role: i32, name: *const u8, flag: i32, want: bool, depth: i64) -> *void {
+    if o == null || depth == 0 { return null }
+    if at.atspi_accessible_get_role(o,null) == role && at.named(o,name) &&
+        (flag < 0 || at.state(o,flag) == want) { return o }
+    let n = at.atspi_accessible_get_child_count(o,null)
+    for i in 0..n as i64 {
+        let child = at.atspi_accessible_get_child_at_index(o,i as i32,null)
+        let found = search(child,role,name,flag,want,depth-1)
+        if found != null { return found }
+        if child != null { at.g_object_unref(child) }
+    }
+    return null
+}
+fn heard(role: i32, name: *const u8, flag: i32, want: bool) -> bool {
+    for i in 0..300 {
+        at.tick()
+        let o = search(at.atspi_get_desktop(0),role,name,flag,want,8)
+        if (o != null) == (want || flag >= 0) { return true }
+    }
+    return false
+}
+fn says(name: *const u8, text: *const u8) -> bool {
+    for i in 0..300 {
+        at.tick()
+        let o = search(at.atspi_get_desktop(0),ENTRY,name,-1,true,8)
+        if o == null { continue }
+        let iface = atspi_accessible_get_text_iface(o)
+        if iface == null { continue }
+        let now = atspi_text_get_text(iface,0,-1,null)
+        if now == null { continue }
+        let same = str_equal(now,text)
+        at.g_free(now)
+        if same { return true }
+    }
+    return false
+}
+
+// ---- The person's way through it ----
+
+fn note() -> *Process {
+    let args = ["/suite/examples/note"]
+    return proc_spawn(args[..],null)
+}
+fn ended(p: *Process) -> bool {
+    var status: ProcStatus
+    for i in 0..500 {
+        if proc_try_wait(p,&status) != 0 { return status.exited && status.exit_code == 0 }
+        os_sleep_ms(10)
+    }
+    return false
+}
+fn ask_to_close(id: u32) {
+    let m = ev.Message { window:id,atom:prop.atom(&d,"WM_PROTOCOLS"[..]),data:[prop.atom(&d,"WM_DELETE_WINDOW"[..]),0,0,0,0] }
+    ev.send_message(&d,id,0,&m)
+}
+fn size(id: u32, w: u16, h: u16) -> bool {
+    for i in 0..200 {
+        var g: win.Geometry
+        if win.geometry(&d,id,&g) == 0 && g.width == w && g.height == h { os_sleep_ms(150); return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+fn use_it() -> bool {
+    let p = note()
+    if p == null { return fail("start") }
+    defer proc_close(p)
+    var id = window(500)
+    if id == 0 || !active(id) { return fail("window with the keyboard") }
+    if !size(id,480,320) { return fail("first size") }
+    if !heard(ENTRY,"Name",-1,true) || !heard(CHECK,"Bold",-1,true) || !heard(BUTTON,"Save",SHOWING,true) { return fail("reader sees the controls") }
+    shot("/output/open.png")
+    press(0,TAB)
+    if !heard(BUTTON,"Save",FOCUSED,true) { return fail("Tab to Save") }
+    press(0,TAB)
+    if !heard(ENTRY,"Name",FOCUSED,true) { return fail("Tab to Name") }
+    press(0,'a')
+    press(0xffe1,'b')
+    press(0,'c')
+    if !says("Name","aBc") { return fail("typing") }
+    press(0,TAB)
+    press(0,' ')
+    if !heard(CHECK,"Bold",FOCUSED,true) || !heard(CHECK,"Bold",CHECKED,true) { return fail("Space on Bold") }
+    if win.configure(&d,id,12,win.Changes { width:700,height:500 }) != 0 || !size(id,700,500) { return fail("resize") }
+    shot("/output/typed.png")
+    // A second start only brings the first window to the front.
+    let again = note()
+    if again == null || !ended(again) || window(1) != id { return fail("one running copy") }
+    proc_close(again)
+    ask_to_close(id)
+    if !heard(DIALOG,"Save your changes?",-1,true) || !heard(BUTTON,"Cancel",FOCUSED,true) { return fail("question") }
+    shot("/output/question.png")
+    press(0,ESCAPE)
+    if !heard(DIALOG,"Save your changes?",-1,false) || proc_try_wait(p,null) != 0 { return fail("Escape stays") }
+    // The shortcut saves, so closing asks nothing.
+    press(0xffe3,'s')
+    os_sleep_ms(100)
+    ask_to_close(id)
+    if !ended(p) { return fail("closes after saving") }
+    let q = note()
+    if q == null { return fail("second start") }
+    defer proc_close(q)
+    id = window(500)
+    if id == 0 || !active(id) || !size(id,700,500) { return fail("size of last time") }
+    press(0,TAB)
+    press(0,TAB)
+    press(0,'x')
+    if !says("Name","x") { return fail("typing again") }
+    ask_to_close(id)
+    if !heard(BUTTON,"Cancel",FOCUSED,true) { return fail("question again") }
+    press(0,TAB)
+    press(0,TAB)
+    if !heard(BUTTON,"Save",FOCUSED,true) { return fail("Tab in the question") }
+    press(0,ENTER)
+    if !ended(q) { return fail("Save closes") }
+    return true
+}
+
+// ---- The desktop around it ----
+
+fn start(args: []const *const u8) -> *Process { return proc_spawn(args,null) }
+fn file(path: *const u8, text: []const u8) -> bool {
+    let fd = @syscall(2,path,0x241,0x180)
+    if fd < 0 { return false }
+    let ok = @syscall(1,fd,text.ptr,text.len) == text.len
+    @syscall(3,fd)
+    return ok
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if !env_has("LOPIX_ISOLATED") || env_has("DISPLAY") || argc != 2 { return 1 }
+    let sonic = str_equal(argv[1],"sonic")
+    let server_args = ["/server",":77","--headless","--software","--width","1024","--height","768","--no-reset","--auth-out","/tmp/home/auth"]
+    let server = start(server_args[..])
+    if server == null { return 2 }
+    defer { proc_kill(server); proc_close(server) }
+    let _ = env_set("DISPLAY",":77")
+    let _ = env_set("XAUTHORITY","/tmp/home/auth")
+    for i in 0..300 {
+        if fs_exists("/tmp/home/auth") && x.connect(null,&d) { break }
+        os_sleep_ms(10)
+    }
+    if d.conn == null { return 2 }
+    keys = XOpenDisplay(null)
+    let address = "unix:path=/tmp/home/accessible"
+    let bus_args = ["/usr/bin/dbus-daemon","--session","--nofork","--address=unix:path=/tmp/home/accessible"]
+    let bus = start(bus_args[..])
+    if bus == null { return 3 }
+    defer { proc_kill(bus); proc_close(bus) }
+    for i in 0..300 { if fs_exists("/tmp/home/accessible") { break }; os_sleep_ms(10) }
+    let _ = env_set("AT_SPI_BUS_ADDRESS",address)
+    let registry_args = ["/usr/lib/at-spi2-registryd"]
+    let registry = start(registry_args[..])
+    if registry == null { return 3 }
+    defer { proc_kill(registry); proc_close(registry) }
+    os_sleep_ms(300)
+    let config = "[Compositing]\nEnabled=false\n"[..]
+    if sonic && (!file("/tmp/home/kwinrc",config) || !file("/tmp/home/sonic-winrc",config)) { return 4 }
+    var manager_args = ["/wm"]
+    if sonic { manager_args[0] = "/usr/bin/sonic-win" }
+    let manager = start(manager_args[..])
+    if manager == null { return 4 }
+    defer { proc_kill(manager); proc_close(manager) }
+    var check: [1]u32
+    for i in 0..500 {
+        if read(d.screen.root,"_NET_SUPPORTING_WM_CHECK"[..],33,check[..]) == 1 { break }
+        os_sleep_ms(10)
+    }
+    if check[0] == 0 { fail("window manager"); return 5 }
+    os_sleep_ms(500)
+    if at.atspi_init() > 1 { return 6 }
+    if !use_it() { shot("/output/failed.png"); return 7 }
+    io_print("Kit application passed under "); io_println(argv[1])
+    return 0
+}
