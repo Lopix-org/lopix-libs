@@ -1,0 +1,778 @@
+// What is visible of a long text: rows, cursor, scrollbars, pixels. Only lines
+// that can be seen are shaped, and they are kept for the next picture. Every row
+// has the same height. The place of the window over the text is the first byte of
+// its first row, so nothing above it is ever measured.
+// A line of more than SEGMENT bytes is shaped in parts. Each begins a new row.
+import std.mem
+import std.math
+import lopix.draw.boundaries
+import lopix.draw.canvas
+import lopix.draw.caret
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.control as controls
+import lopix.ui.edit
+import lopix.ui.fields as fields
+import lopix.ui.layout
+import lopix.ui.scroll as scrolls
+import lopix.ui.text_edit
+import lopix.ui.text_find
+import lopix.ui.text_store
+
+extern "libpango-1.0.so.0" fn pango_find_base_dir(text: *const u8, n: i32) -> i32
+extern "libpango-1.0.so.0" fn pango_layout_get_text(layout: *void) -> *const u8
+extern "libpango-1.0.so.0" fn pango_layout_line_get_start_index(line: *void) -> i32
+extern "libpango-1.0.so.0" fn pango_layout_line_get_length(line: *void) -> i32
+extern "libpango-1.0.so.0" fn pango_layout_line_get_extents(line: *void, ink: *PangoRect, logical: *PangoRect)
+extern "libpango-1.0.so.0" fn pango_layout_line_x_to_index(line: *void, x: i32, index: *i32, trailing: *i32) -> i32
+extern "libpango-1.0.so.0" fn pango_layout_get_extents(layout: *void, ink: *PangoRect, logical: *PangoRect)
+extern "libpango-1.0.so.0" fn pango_tab_array_new(size: i32, pixels: i32) -> *void
+extern "libpango-1.0.so.0" fn pango_tab_array_set_tab(tabs: *void, index: i32, align: i32, at: i32)
+extern "libpango-1.0.so.0" fn pango_tab_array_free(tabs: *void)
+extern "libpango-1.0.so.0" fn pango_layout_set_tabs(layout: *void, tabs: *void)
+extern "libpangocairo-1.0.so.0" fn pango_cairo_show_layout_line(cr: *void, line: *void)
+
+const SEGMENT = 4096
+// A segment begins at a blank up to 256 bytes before its place.
+const SEGMENT_MAX = SEGMENT+256
+const SHAPE_LIMIT = 384
+const ROW_LIMIT = 256
+const MONO_FONT = "Adwaita Mono, DejaVu Sans Mono, monospace"
+
+struct TextSpec {
+    name: *const u8,
+    // Rows end at the edge instead of scrolling sideways.
+    wrap: bool, numbers: bool,
+    // A font with letters of one width.
+    mono: bool,
+    // It can be read, selected and copied.
+    read_only: bool,
+    // Without the edge of a field, for a window that is all text.
+    bare: bool,
+    // Blanks that a tab is wide. Zero is 4.
+    tab: i64,
+    // Why it cannot be used now, or null.
+    reason: *const u8,
+}
+struct Segment {
+    start: i64, end: i64, line: i64,
+    // The whole line without its ending.
+    first: i64, last: i64,
+    // Where the next segment starts, or -1 at the end of the text.
+    next: i64,
+}
+struct Shape { layout: *void, seg: Segment, rows: i64, wide: i64, used: i64, rtl: bool, broken: bool }
+struct Row { shape: i64, index: i64, start: i64, end: i64, line: i64, first: bool, hard: bool }
+struct Look { size: i64, percent: i64, width: i64, tab: i64, wrap: bool, mono: bool, rtl: bool, family: *const u8 }
+struct Place { at: i64, tail: bool }
+enum TextDrag { None, Text, Down, Side }
+struct TextView {
+    canvas: *const Canvas, look: Look, style: TextStyle, shapes: [SHAPE_LIMIT]Shape, clock: i64,
+    row: i64, up: i64, digit: i64,
+    // Logical boxes: everything, line numbers, letters. Body.h may end in half a row.
+    outer: Placement, gutter: Box, body: Box, view: Viewport, metrics: NativeMetrics,
+    top: i64, x: i64, wide: i64, fit: i64, rows: [ROW_LIMIT]Row, count: i64,
+    down: scrolls.ScrollView, side: scrolls.ScrollView,
+    // The first row when the text is scrolled to its end, and for which text.
+    limit: i64, limit_of: i64, limit_fit: i64,
+    // Kept by Up and Down, in device pixels from the start of the letters.
+    goal: i64, follow: bool,
+    drag: TextDrag, bar: scrolls.ScrollView, px: i64, py: i64, grain: i64, from: TextRange,
+    pending: [16]u8, pending_size: i64,
+}
+
+fn view_forget(v: *TextView) {
+    for &h in v.shapes { if h.layout != null { g_object_unref(h.layout) }; *h = Shape {} }
+    v.limit_of = -1
+}
+fn view_close(v: *TextView) { view_forget(v); *v = TextView {} }
+
+// ---- Lines, segments, shapes ----
+
+fn cut_at(t: *const TextStore, l: *const TextLine, k: i64) -> i64 {
+    if k == 0 { return l.start }
+    let want = l.start+k*SEGMENT
+    if want >= l.end { return l.end }
+    var p: Stops
+    read_stops(t,l,want-256,want+64,&p)
+    var best = -1
+    for i in p.lo+1..min_i64(want,p.hi)+1 rev {
+        if !is_stop(&p,i) { continue }
+        if best < 0 { best = i }
+        if blank(p.bytes[i-1-p.lo]) { return i }
+    }
+    if best < 0 { return want }
+    return best
+}
+fn segment_at(t: *const TextStore, at: i64) -> Segment {
+    let l = line_at(t,at)
+    var g = Segment { start:l.start,end:l.end,line:l.number,first:l.start,last:l.end,next:l.next }
+    if l.last { g.next = -1 }
+    if l.end-l.start <= SEGMENT { return g }
+    let pos = min_i64(at,l.end)
+    var k = (pos-l.start)/SEGMENT
+    var a = cut_at(t,&l,k)
+    var b = cut_at(t,&l,k+1)
+    if pos >= b && b < l.end { a = b; b = cut_at(t,&l,k+2) }
+    // Exactly at the end of the line.
+    if a == l.end { a = cut_at(t,&l,k-1) }
+    g.start = a
+    g.end = b
+    if b < l.end { g.next = b }
+    return g
+}
+fn holds(g: *const Segment, at: i64) -> bool {
+    return at >= g.start && (at < g.end || (g.end == g.last && (at == g.end || (at < g.next && g.next > 0))))
+}
+// The shape around a place, from the last pictures or a new one.
+fn shape_at(s: *TextState, at: i64) -> *Shape {
+    let v = &s.view
+    v.clock += 1
+    var free = &v.shapes[0]
+    for &h in v.shapes {
+        if h.layout != null && holds(&h.seg,at) { h.used = v.clock; return h }
+        if h.used < free.used { free = h }
+    }
+    if free.layout != null { g_object_unref(free.layout) }
+    *free = Shape { seg:segment_at(&s.store,at),used:v.clock }
+    shape(s,free)
+    return free
+}
+fn shape(s: *TextState, h: *Shape) {
+    let v = &s.view
+    let t = &s.store
+    let g = &h.seg
+    var bytes: [SEGMENT_MAX+1]u8
+    // The first strong letter of the line decides its direction.
+    let head = min_i64(512,g.last-g.first)
+    store_read(t,g.first,g.first+head,&bytes)
+    utf8_mend(bytes[..head])
+    let dir = pango_find_base_dir(&bytes,head as i32)
+    h.rtl = dir == 1 || (dir > 1 && v.look.rtl)
+    let n = g.end-g.start
+    store_read(t,g.start,g.end,&bytes)
+    h.broken = utf8_mend(bytes[..n]) > 0
+    let q = pango_cairo_create_layout(v.canvas.cr)
+    h.layout = q
+    set_text_font(q,v.style)
+    pango_layout_set_auto_dir(q,0)
+    pango_context_set_base_dir(pango_layout_get_context(q),h.rtl as i32)
+    pango_layout_set_single_paragraph_mode(q,1)
+    if v.look.wrap {
+        pango_layout_set_width(q,(v.look.width*1024) as i32)
+        pango_layout_set_wrap(q,2)
+    }
+    if n > 0 && has_tab(bytes[..n]) {
+        let tabs = pango_tab_array_new(1,0)
+        pango_tab_array_set_tab(tabs,0,0,(v.look.tab*space_width(v)) as i32)
+        pango_layout_set_tabs(q,tabs)
+        pango_tab_array_free(tabs)
+    }
+    pango_layout_set_text(q,&bytes,n as i32)
+    h.rows = pango_layout_get_line_count(q) as i64
+    var ink: PangoRect
+    var r: PangoRect
+    pango_layout_get_extents(q,&ink,&r)
+    h.wide = r.w as i64
+}
+fn has_tab(s: []const u8) -> bool {
+    for b in s { if b == 9 { return true } }
+    return false
+}
+// In 1/1024 logical units.
+fn space_width(v: *const TextView) -> i64 {
+    let q = pango_cairo_create_layout(v.canvas.cr)
+    defer g_object_unref(q)
+    set_text_font(q,v.style)
+    pango_layout_set_text(q," ",1)
+    var ink: PangoRect
+    var r: PangoRect
+    pango_layout_get_extents(q,&ink,&r)
+    return max_i64(1024,r.w as i64)
+}
+// Shapes before the change stay. Those behind it move along.
+fn view_changed(v: *TextView, at: i64, removed: i64, added: i64, lines: i64) {
+    let end = at+removed
+    let move = added-removed
+    for &h in v.shapes {
+        if h.layout == null { continue }
+        let g = &h.seg
+        // The cut at the end looks 64 bytes ahead.
+        if g.last < at-1 || g.end+68 < at { continue }
+        if g.first > end {
+            g.start += move
+            g.end += move
+            g.first += move
+            g.last += move
+            if g.next >= 0 { g.next += move }
+            g.line += lines
+            continue
+        }
+        g_object_unref(h.layout)
+        *h = Shape {}
+    }
+    if v.top > end { v.top += move } else if v.top > at { v.top = at }
+}
+
+// ---- Rows ----
+
+fn line_of(h: *const Shape, i: i64) -> *void { return pango_layout_get_line_readonly(h.layout,i as i32) }
+fn row_from(v: *const TextView, h: *const Shape, i: i64) -> Row {
+    let q = line_of(h,i)
+    let g = &h.seg
+    let start = g.start+pango_layout_line_get_start_index(q) as i64
+    return Row { shape:((h as *const u8)-(&v.shapes as *const u8))/sizeof(Shape),index:i,start:start,line:g.line,
+        end:start+pango_layout_line_get_length(q) as i64,first:start == g.first,hard:i+1 == h.rows && g.end == g.last }
+}
+fn row_at(s: *TextState, p: Place) -> Row {
+    var h = shape_at(s,p.at)
+    if p.tail && p.at == h.seg.start && p.at > h.seg.first { h = shape_at(s,p.at-1) }
+    for i in 1..h.rows rev {
+        let start = h.seg.start+pango_layout_line_get_start_index(line_of(h,i)) as i64
+        if p.at > start || (p.at == start && !p.tail) { return row_from(&s.view,h,i) }
+    }
+    return row_from(&s.view,h,0)
+}
+fn caret_row(s: *TextState) -> Row { return row_at(s,Place { at:s.caret,tail:s.tail }) }
+// Up to n rows down, or up when n is negative. Moved says how many.
+fn row_step(s: *TextState, r: *Row, n: i64) -> i64 {
+    var moved: i64
+    while moved < abs_i64(n) {
+        var h = shape_at(s,r.start)
+        if n > 0 {
+            if r.index+1 < h.rows { *r = row_from(&s.view,h,r.index+1) }
+            else if h.seg.next < 0 { break }
+            else { h = shape_at(s,h.seg.next); *r = row_from(&s.view,h,0) }
+        } else {
+            if r.index > 0 { *r = row_from(&s.view,h,r.index-1) }
+            else if h.seg.start == 0 { break }
+            else {
+                var at = h.seg.start-1
+                if h.seg.start == h.seg.first { at = layout_line(&s.store,h.seg.line-1).end }
+                h = shape_at(s,at)
+                *r = row_from(&s.view,h,h.rows-1)
+            }
+        }
+        moved += 1
+    }
+    return moved
+}
+
+// ---- Where the scrollbar stands ----
+// A measure of the whole text without shaping it. Without wrapping it counts
+// rows. With wrapping it guesses them from the number of bytes and lines.
+
+fn columns(v: *const TextView) -> i64 { return max_i64(8,v.look.width/max_i64(1,v.digit)) }
+fn measure_to(s: *const TextState, at: i64) -> f64 {
+    let l = line_at(&s.store,at)
+    if s.view.look.wrap { return (at+l.number*columns(&s.view)) as f64 }
+    return l.number as f64+(min_i64(at,l.end)-l.start) as f64/(l.end-l.start+1) as f64
+}
+fn measure_all(s: *const TextState) -> f64 {
+    if s.view.look.wrap { return (s.store.len+(s.store.lines+1)*columns(&s.view)) as f64 }
+    return (s.store.lines+1) as f64
+}
+fn measured_place(s: *const TextState, n: f64) -> i64 {
+    let t = &s.store
+    if n <= 0.0 { return 0 }
+    if !s.view.look.wrap {
+        let l = layout_line(t,n as i64)
+        return min_i64(l.end,l.start+((n-(n as i64) as f64)*(l.end-l.start+1) as f64) as i64)
+    }
+    let c = columns(&s.view)
+    let want = n as i64
+    var lo: i64
+    var hi = t.lines
+    while lo < hi {
+        let mid = (lo+hi+1)/2
+        if store_line_start(t,mid)+mid*c <= want { lo = mid } else { hi = mid-1 }
+    }
+    let l = layout_line(t,lo)
+    return min_i64(l.end,l.start+max_i64(0,want-l.start-lo*c))
+}
+fn down_bar(s: *TextState, track: Box) -> scrolls.ScrollView {
+    let v = &s.view
+    let all = measure_all(s)
+    let end = measure_to(s,v.limit)
+    if v.limit == 0 || track.h <= 0 { return scrolls.arrange_scroll(v.view,track,track.h,0,1,true) }
+    let page = max_f64(all-end,all/1000000.0)
+    let limit = max_i64(1,min_i64(LAYOUT_LIMIT-track.h,(track.h as f64*(all-page)/page) as i64))
+    let now = (limit as f64*measure_to(s,v.top)/end+0.5) as i64
+    return scrolls.arrange_scroll(v.view,track,track.h+limit,layout_clamp(now,0,limit),v.metrics.min_target,false)
+}
+fn max_f64(a: f64, b: f64) -> f64 { if a > b { return a }; return b }
+fn turned(b: Box) -> Box { return Box { x:b.y,y:b.x,w:b.h,h:b.w } }
+fn turned_place(p: Placement) -> Placement { return Placement { logical:turned(p.logical),device:turned(p.device) } }
+// A scrollbar on its side: the same rules with x and y changed.
+fn side_bar(v: *const TextView, track: Box) -> scrolls.ScrollView {
+    var turn = v.view
+    turn.clip = turned(turn.clip)
+    return scrolls.arrange_scroll(turn,turned(track),v.wide,v.x,v.metrics.min_target,false)
+}
+fn upright(b: scrolls.ScrollView) -> scrolls.ScrollView {
+    var r = b
+    r.track = turned_place(b.track)
+    r.thumb = turned(b.thumb)
+    return r
+}
+
+// ---- Arranging ----
+
+fn number_digits(n: i64) -> i64 {
+    var d = 1
+    var left = n
+    while left > 9 { left /= 10; d += 1 }
+    return max_i64(3,d)
+}
+// Call it with every picture and after every change, before anything else here.
+fn view_arrange(s: *TextState, c: *const Canvas, t: *const Theme, view: Viewport, box: Box, compact: bool, spec: *const TextSpec) {
+    let v = &s.view
+    v.canvas = c
+    v.view = view
+    v.metrics = native_metrics(t,0,compact)
+    v.outer = place_box(view,box)
+    v.style = text_style(t,TypeRole.Body)
+    if spec.mono { v.style.family = MONO_FONT }
+    var look = Look { size:v.style.size,percent:view.percent,wrap:spec.wrap,mono:spec.mono,rtl:view.rtl,family:v.style.family,tab:spec.tab }
+    if look.tab <= 0 { look.tab = 4 }
+    let old = v.look
+    if look.size != old.size || look.percent != old.percent || look.mono != old.mono || look.family != old.family {
+        let m = measure_text(c,"Ag",v.style,TextOptions {})
+        let line = max_i64(m.logical.h,v.style.size*3/2)
+        v.row = line
+        v.up = m.baseline+(line-m.logical.h)/2
+        v.digit = max_i64(1,measure_text(c,"0",v.style,TextOptions {}).logical.w)
+        v.wide = 0
+    }
+    var edge = 0
+    if !spec.bare { edge = max_i64(1,v.metrics.border)+3 }
+    let bar = v.metrics.inline_gap
+    var inner = inset(box,edge)
+    var gutter = Box { x:inner.x,y:inner.y,h:inner.h }
+    if spec.numbers { gutter.w = number_digits(s.store.lines+1)*v.digit+2*v.metrics.inline_gap }
+    let pad = v.metrics.inline_gap
+    var body = Box { x:inner.x+gutter.w+pad,y:inner.y,w:inner.w-gutter.w-2*pad-bar,h:inner.h }
+    var track = Box { x:inner.x+inner.w-bar,y:inner.y,w:bar,h:inner.h }
+    if view.rtl {
+        gutter.x = inner.x+inner.w-gutter.w
+        body.x = inner.x+bar+pad
+        track.x = inner.x
+    }
+    body.w = max_i64(16,body.w)
+    look.width = body.w-1
+    v.gutter = gutter
+    // Without wrapping the width of the place changes nothing.
+    if look.size != old.size || look.percent != old.percent || look.family != old.family || look.tab != old.tab ||
+        look.wrap != old.wrap || look.rtl != old.rtl || (look.wrap && look.width != old.width) {
+        view_forget(v)
+        v.wide = 0
+        v.x = 0
+        // Never drawn before: the cursor's end of the line.
+        if old.size == 0 { v.goal = -1; v.follow = v.follow || s.caret != 0 || look.rtl }
+    }
+    v.look = look
+    for pass in 0..2 {
+        var side = Box {}
+        body.h = inner.h
+        track.h = inner.h
+        if !look.wrap && v.wide > body.w {
+            body.h = max_i64(v.row,inner.h-bar)
+            track.h = body.h
+            side = Box { x:body.x,y:inner.y+inner.h-bar,w:body.w,h:bar }
+        }
+        v.body = body
+        v.gutter.h = body.h
+        v.fit = max_i64(1,min_i64(ROW_LIMIT-1,body.h/v.row))
+        view_scrolled(s)
+        if v.follow { reveal(s) }
+        view_rows(s)
+        let before = v.wide
+        for r in v.rows[..v.count] { v.wide = max_i64(v.wide,(v.shapes[r.shape].wide+1023)/1024+2) }
+        if look.wrap { v.wide = 0; v.x = 0 }
+        if v.follow && !look.wrap { reveal_side(s) }
+        v.x = layout_clamp(v.x,0,max_i64(0,v.wide-body.w))
+        v.down = down_bar(s,track)
+        v.side = scrolls.ScrollView {}
+        if side.w > 0 { v.side = side_bar(v,side) }
+        if look.wrap || (before > body.w) == (v.wide > body.w) { break }
+    }
+    v.follow = false
+}
+// Top becomes the start of a row and not behind the last page.
+fn view_scrolled(s: *TextState) {
+    let v = &s.view
+    if v.limit_of != s.revision || v.limit_fit != v.fit {
+        var r = row_at(s,Place { at:s.store.len })
+        row_step(s,&r,1-v.fit)
+        v.limit = r.start
+        v.limit_of = s.revision
+        v.limit_fit = v.fit
+    }
+    v.top = min_i64(v.limit,row_at(s,Place { at:max_i64(0,min_i64(v.top,s.store.len)) }).start)
+}
+fn view_rows(s: *TextState) {
+    let v = &s.view
+    var r = row_at(s,Place { at:v.top })
+    v.count = 0
+    let want = min_i64(ROW_LIMIT,(v.body.h+v.row-1)/v.row)
+    loop {
+        v.rows[v.count] = r
+        v.count += 1
+        if v.count == want || row_step(s,&r,1) == 0 { break }
+    }
+}
+fn reveal(s: *TextState) {
+    let v = &s.view
+    let want = caret_row(s)
+    var r = row_at(s,Place { at:v.top })
+    if want.start < r.start {
+        // A little above: to the first row. Far away: to the middle.
+        r = want
+        row_step(s,&r,v.fit)
+        var up = want
+        if r.start < v.top { row_step(s,&up,-(v.fit/2)) }
+        v.top = up.start
+        return
+    }
+    for i in 0..v.fit {
+        if r.start == want.start { return }
+        if row_step(s,&r,1) == 0 { return }
+    }
+    var up = want
+    row_step(s,&up,1-v.fit)
+    r = up
+    row_step(s,&r,-v.fit)
+    if r.start > v.top { up = want; row_step(s,&up,-(v.fit/2)) }
+    v.top = min_i64(up.start,v.limit)
+}
+fn reveal_side(s: *TextState) {
+    let v = &s.view
+    let h = shape_at(s,s.caret)
+    v.wide = max_i64(v.wide,(h.wide+1023)/1024+2)
+    let p = v.view.percent
+    let x = (caret_pixels(s)-origin(v,h))*100/p+side_shift(v,h)/1024
+    let margin = min_i64(24,v.body.w/4)
+    if x < v.x+margin { v.x = max_i64(0,x-margin) }
+    if x > v.x+v.body.w-margin { v.x = x-v.body.w+margin }
+}
+
+// ---- Places ----
+
+// Right-to-left lines end at the right edge of the widest one. 1/1024 units.
+fn side_shift(v: *const TextView, h: *const Shape) -> i64 {
+    if v.look.wrap || !h.rtl { return 0 }
+    return max_i64(v.body.w-1,v.wide)*1024-h.wide
+}
+// Device pixel of the layout's own zero.
+fn origin(v: *const TextView, h: *const Shape) -> i64 {
+    return caret_pixel(((v.body.x-v.x)*1024+side_shift(v,h)) as i32,v.view.percent)
+}
+struct RowWidth { left: i64, size: i64 }
+// Of the letters within the layout, 1/1024 units.
+fn row_width(v: *const TextView, h: *const Shape, i: i64) -> RowWidth {
+    var ink: PangoRect
+    var r: PangoRect
+    pango_layout_line_get_extents(line_of(h,i),&ink,&r)
+    if v.look.wrap && h.rtl { return RowWidth { left:v.look.width*1024-r.w as i64,size:r.w as i64 } }
+    return RowWidth { size:r.w as i64 }
+}
+fn caret_pixels(s: *TextState) -> i64 {
+    let v = &s.view
+    let r = caret_row(s)
+    let h = shape_at(s,r.start)
+    if s.tail && s.caret == r.end && !r.hard {
+        let w = row_width(v,h,r.index)
+        if h.rtl { return origin(v,h)+caret_pixel(w.left as i32,v.view.percent) }
+        return origin(v,h)+caret_pixel((w.left+w.size) as i32,v.view.percent)
+    }
+    return origin(v,h)+caret_x(h.layout,min_i64(s.caret,h.seg.end)-h.seg.start,v.view.percent,false)
+}
+fn row_top(v: *const TextView, i: i64) -> i64 { return snap_edge(v.body.y+i*v.row,v.view.percent) }
+// Where a row stands in the picture, or -1.
+fn row_shown(v: *const TextView, start: i64) -> i64 {
+    for i, r in v.rows[..v.count] { if r.start == start { return i } }
+    return -1
+}
+fn body_device(v: *const TextView) -> Box {
+    // Half a letter may reach over the edge.
+    let b = v.body
+    return snapped(Box { x:b.x-3,y:b.y,w:b.w+6,h:b.h },v.view.percent)
+}
+// In device pixels of the window. Empty when it is not in sight.
+fn caret_box(s: *TextState) -> Box {
+    let v = &s.view
+    let i = row_shown(v,caret_row(s).start)
+    if i < 0 { return Box {} }
+    let y = row_top(v,i)
+    return intersect_device(body_device(v),Box { x:caret_pixels(s),y:y,w:max_i64(1,snap_edge(1,v.view.percent)),h:row_top(v,i+1)-y })
+}
+// The cell of one character, for the screen reader.
+fn letter_box(s: *TextState, at: i64) -> Box {
+    let v = &s.view
+    let i = row_shown(v,row_at(s,Place { at:at }).start)
+    if i < 0 || at >= s.store.len { return Box {} }
+    let h = shape_at(s,at)
+    let y = row_top(v,i)
+    var b = Box { x:origin(v,h),y:y,w:1,h:row_top(v,i+1)-y }
+    if at < h.seg.end {
+        let cell = caret_cell(h.layout,at-h.seg.start,v.view.percent)
+        b.x += cell.x
+        b.w = cell.w
+    } else { b.x += caret_x(h.layout,h.seg.end-h.seg.start,v.view.percent,false) }
+    return intersect_device(body_device(v),b)
+}
+fn place_in_row(s: *TextState, r: *const Row, px: i64) -> Place {
+    let v = &s.view
+    let h = shape_at(s,r.start)
+    let n = h.seg.end-h.seg.start
+    let w = row_width(v,h,r.index)
+    var index: i32
+    var trailing: i32
+    let x = (px-origin(v,h))*102400/v.view.percent-w.left
+    pango_layout_line_x_to_index(line_of(h,r.index),layout_clamp(x,-1000000,1000000000) as i32,&index,&trailing)
+    let at = h.seg.start+caret_byte(pango_layout_get_text(h.layout)[0..n],index,trailing)
+    return Place { at:at,tail:at == r.end && !r.hard }
+}
+// Device pixels of the window.
+fn view_hit(s: *TextState, px: i64, py: i64) -> Place {
+    let v = &s.view
+    var i = 0
+    while i+1 < v.count && py >= row_top(v,i+1) { i += 1 }
+    let r = v.rows[i]
+    return place_in_row(s,&r,px)
+}
+
+// ---- Moves that follow the rows ----
+
+fn text_place(s: *TextState, p: Place, extend: bool) {
+    text_set(s,p.at,extend)
+    s.tail = p.tail
+}
+fn text_vertical(s: *TextState, rows: i64, extend: bool) {
+    let v = &s.view
+    var goal = v.goal
+    if goal < 0 { goal = caret_pixels(s)-snap_edge(v.body.x-v.x,v.view.percent) }
+    var r = caret_row(s)
+    if row_step(s,&r,rows) == 0 {
+        if rows < 0 { text_set(s,0,extend) } else { text_set(s,s.store.len,extend) }
+    } else { text_place(s,place_in_row(s,&r,goal+snap_edge(v.body.x-v.x,v.view.percent)),extend) }
+    v.goal = goal
+}
+fn text_page(s: *TextState, down: bool, extend: bool) {
+    var n = max_i64(1,s.view.fit-1)
+    if !down { n = -n }
+    view_scroll(s,n)
+    text_vertical(s,n,extend)
+}
+fn text_row_end(s: *TextState, end: bool, extend: bool) {
+    let r = caret_row(s)
+    if !end { text_set(s,r.start,extend); return }
+    if r.hard { text_set(s,r.end,extend); return }
+    // Before the blank at which the row was wrapped.
+    if r.end > r.start && blank(store_byte(&s.store,r.end-1)) { text_set(s,r.end-1,extend); return }
+    text_place(s,Place { at:r.end,tail:true },extend)
+}
+// Left and Right follow the picture, also in mixed text.
+fn text_side(s: *TextState, right: bool, extend: bool, word: bool) {
+    let h = shape_at(s,s.caret)
+    let forward = right != h.rtl
+    if word {
+        if forward { text_move(s,EditMotion.WordNext,extend) } else { text_move(s,EditMotion.WordPrevious,extend) }
+        return
+    }
+    let a = selection_start(s)
+    let b = selection_end(s)
+    if a != b && !extend {
+        var last = forward
+        if b <= h.seg.end && a >= h.seg.start && !s.view.look.wrap {
+            last = (caret_x(h.layout,b-h.seg.start,100,false) > caret_x(h.layout,a-h.seg.start,100,false)) == right
+        }
+        if last { text_set(s,b,false) } else { text_set(s,a,false) }
+        return
+    }
+    let n = h.seg.end-h.seg.start
+    let rel = min_i64(s.caret,h.seg.end)-h.seg.start
+    var at = -1
+    if n > 0 { at = caret_step(h.layout,pango_layout_get_text(h.layout)[0..n],rel,right,false) }
+    if at < 0 || at == rel {
+        if forward { at = text_next(s,s.caret) } else { at = text_previous(s,s.caret) }
+    } else { at += h.seg.start }
+    text_set(s,at,extend)
+}
+
+// ---- Scrolling ----
+
+fn view_scroll(s: *TextState, rows: i64) {
+    let v = &s.view
+    var r = row_at(s,Place { at:v.top })
+    row_step(s,&r,rows)
+    v.top = min_i64(v.limit,r.start)
+    v.follow = false
+}
+fn view_scroll_side(s: *TextState, by: i64) {
+    let v = &s.view
+    v.x = layout_clamp(v.x+by,0,max_i64(0,v.wide-v.body.w))
+}
+// Offset is the scrollbar's own.
+fn view_scroll_to(s: *TextState, bar: *const scrolls.ScrollView, offset: i64) {
+    let v = &s.view
+    v.follow = false
+    if offset >= bar.limit { v.top = v.limit; return }
+    if bar.limit > 0 { v.top = measured_place(s,measure_to(s,v.limit)*offset as f64/bar.limit as f64+0.0001) }
+}
+
+// ---- Pixels ----
+
+fn range_clip(v: *const TextView, h: *const Shape, i: i64, from: i64, to: i64, y: i64, tall: i64) {
+    var pairs: *i32
+    var count: i32
+    let unit = 100.0/v.view.percent as f64
+    let x = origin(v,h)
+    pango_layout_line_get_x_ranges(line_of(h,i),(from-h.seg.start) as i32,(to-h.seg.start) as i32,&pairs,&count)
+    cairo_save(c_of(v))
+    cairo_new_path(c_of(v))
+    for j in 0..count as i64 {
+        let a = x+caret_pixel(pairs[j*2],v.view.percent)
+        let b = x+caret_pixel(pairs[j*2+1],v.view.percent)
+        cairo_rectangle(c_of(v),a as f64*unit,y as f64*unit,(b-a) as f64*unit,tall as f64*unit)
+    }
+    g_free(pairs)
+    cairo_clip(c_of(v))
+}
+fn c_of(v: *const TextView) -> *void { return v.canvas.cr }
+fn show_row(v: *const TextView, h: *const Shape, i: i64, y: i64, rgb: u32) {
+    let unit = 100.0/v.view.percent as f64
+    color(v.canvas,rgb)
+    cairo_move_to(c_of(v),(origin(v,h)+caret_pixel(row_width(v,h,i).left as i32,v.view.percent)) as f64*unit,
+        y as f64*unit+v.up as f64)
+    pango_cairo_show_layout_line(c_of(v),line_of(h,i))
+    cairo_new_path(c_of(v))
+}
+fn paint_row(s: *TextState, t: *const Theme, r: *const Row, y: i64, tall: i64, bg: u32, fg: u32, selection: u32) {
+    let v = &s.view
+    let c = v.canvas
+    let h = &v.shapes[r.shape]
+    if s.find.count > 0 {
+        var m: TextRange
+        var at = max_i64(0,r.start-FIND_MAX)
+        while find_forward(s,at,r.end,&m) {
+            let a = max_i64(m.lo,r.start)
+            let b = min_i64(m.hi,r.end)
+            if a < b {
+                range_clip(v,h,r.index,a,b,y,tall)
+                clear(c,tint(bg,t.key,0x59))
+                restore(c)
+            }
+            at = m.hi
+        }
+    }
+    if r.end > r.start { show_row(v,h,r.index,y,fg) }
+    if h.broken {
+        var bytes: [SEGMENT_MAX]u8
+        let part = bytes[..r.end-r.start]
+        store_read(&s.store,r.start,r.start+part.len,part.ptr)
+        var i: i64
+        while i < part.len {
+            let n = utf8_size(part,i)
+            if n == 0 {
+                range_clip(v,h,r.index,r.start+i,r.start+i+1,y,tall)
+                clear(c,indicator_ink(bg,t.error))
+                show_row(v,h,r.index,y,readable_ink(indicator_ink(bg,t.error),bg))
+                restore(c)
+            }
+            i += max_i64(1,n)
+        }
+    }
+    let a = max_i64(r.start,selection_start(s))
+    let b = min_i64(r.end,selection_end(s))
+    if a < b {
+        range_clip(v,h,r.index,a,b,y,tall)
+        clear(c,selection)
+        show_row(v,h,r.index,y,readable_ink(selection,t.on_tint))
+        restore(c)
+    }
+    // A selected line ending shows as half a letter.
+    if r.hard && selection_start(s) <= r.end && selection_end(s) > r.end {
+        let w = row_width(v,h,r.index)
+        let half = snap_edge(max_i64(3,v.digit/2),v.view.percent)
+        var x = origin(v,h)+caret_pixel((w.left+w.size) as i32,v.view.percent)
+        if h.rtl { x = origin(v,h)+caret_pixel(w.left as i32,v.view.percent)-half }
+        device_fill(c,Box { x:x,y:y,w:half,h:tall },v.view.percent,selection)
+    }
+}
+fn write_number(n: i64, out: *u8) -> i64 {
+    var size = 1
+    var left = n
+    while left > 9 { left /= 10; size += 1 }
+    left = n
+    for i in 0..size rev { out[i] = (48+left%10) as u8; left /= 10 }
+    out[size] = 0
+    return size
+}
+fn paint_view(s: *TextState, c: *const Canvas, t: *const Theme, spec: *const TextSpec, focused: bool, hovered: bool) {
+    let v = &s.view
+    v.canvas = c
+    let p = v.view.percent
+    let b = v.outer.logical
+    var ink = fields.FieldInk { bg:t.deep,fg:t.ink }
+    if spec.bare { device_fill(c,v.outer.device,p,t.deep) }
+    else {
+        ink = fields.field_well(c,t,v.view,&v.metrics,b,fields.FieldLook { focused:focused,hovered:hovered,disabled:spec.reason != null })
+    }
+    let fg = readable_ink(ink.bg,ink.fg)
+    // Rows are drawn once a picture is arranged for this text.
+    var selection = indicator_ink(ink.bg,t.action)
+    if !focused { selection = indicator_ink(ink.bg,t.field_edge) }
+    if v.metrics.focus >= 3 { selection = strongest_ink(ink.bg) }
+    let mine = caret_row(s).line
+    if spec.numbers {
+        device_clip(c,snapped(v.gutter,p),p)
+        var style = v.style
+        style.tabular = !spec.mono
+        for i, r in v.rows[..v.count] {
+            if !r.first { continue }
+            var buf: [24]u8
+            write_number(r.line+1,&buf)
+            var rgb = readable_ink(ink.bg,t.sub)
+            if r.line == mine && focused { rgb = fg }
+            let y = row_top(v,i)*100/p
+            paint_text(c,Box { x:v.gutter.x,y:y,w:v.gutter.w,h:v.row },v.gutter.x+v.metrics.inline_gap,y+v.up,&buf,style,
+                TextOptions { width:v.gutter.w-2*v.metrics.inline_gap,align:TextAlign.Trailing },rgb)
+        }
+        restore(c)
+    }
+    device_clip(c,intersect_device(body_device(v),snapped(b,p)),p)
+    for i in 0..v.count {
+        let r = v.rows[i]
+        let y = row_top(v,i)
+        paint_row(s,t,&r,y,row_top(v,i+1)-y,ink.bg,fg,selection)
+    }
+    if focused && spec.reason == null {
+        let at = caret_box(s)
+        if at.w > 0 {
+            if s.anchor != s.caret { device_fill(c,inset(at,-1),p,ink.bg) }
+            device_fill(c,at,p,t.ink)
+            if v.pending_size > 0 { paint_pending(v,c,t,at,ink.bg) }
+        }
+    }
+    restore(c)
+    if v.down.enabled { scrolls.paint_scroll(c,t,on_well(v.down),false) }
+    if v.side.enabled { scrolls.paint_scroll(c,t,on_well(upright(v.side)),false) }
+}
+// The thumb alone, a little narrower than its track.
+fn on_well(b: scrolls.ScrollView) -> scrolls.ScrollView {
+    var r = b
+    r.track = Placement {}
+    return r
+}
+// The unfinished letter of a dead key or Compose, over what follows it.
+fn paint_pending(v: *const TextView, c: *const Canvas, t: *const Theme, at: Box, bg: u32) {
+    let p = v.view.percent
+    let w = measure_text(c,&v.pending,v.style,TextOptions {}).logical.w+2
+    let b = Box { x:at.x*100/p,y:at.y*100/p,w:w,h:v.row }
+    fill(c,b,0,bg)
+    paint_text(c,b,b.x+1,b.y+v.up,&v.pending,v.style,TextOptions {},t.ink)
+    fill(c,Box { x:b.x,y:b.y+v.row-2,w:w,h:1 },0,t.ink)
+}

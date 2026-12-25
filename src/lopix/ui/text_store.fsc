@@ -1,0 +1,347 @@
+// The bytes of a long text. They lie in blocks that never change or move. The
+// text is a list of pieces of them, so an insertion adds one piece and moves
+// only the list: 2,600 entries for 10 MB. Any byte may stand here, also zero and
+// broken UTF-8. A line ends with a newline byte.
+import std.mem
+import std.math
+
+const STORE_LIMIT = 67108864
+const PIECE_MAX = 4096
+const STORE_BLOCK = 65536
+
+// Lines counts newlines. Chars counts the bytes that begin a character, which
+// needs no look at the neighbors. At, line and char are the sums before it.
+struct Piece { ptr: *const u8, len: i64, lines: i64, chars: i64, at: i64, line: i64, char: i64 }
+struct StoreBlock { next: *StoreBlock, size: i64, used: i64 }
+struct TextStore {
+    list: *Piece, count: i64, room: i64, len: i64, lines: i64, chars: i64,
+    // All blocks, and the one that takes the next short text.
+    blocks: *StoreBlock, hot: *StoreBlock,
+}
+// Pieces outside of the text, for Undo.
+struct PieceList { list: *Piece, count: i64, room: i64, len: i64 }
+
+// Null when the size makes no sense or there is no memory.
+fn store_memory(bytes: i64) -> *u8 {
+    if bytes < 0 || bytes > 1 << 32 { return null }
+    return heap_alloc(bytes)
+}
+fn store_close(s: *TextStore) {
+    var b = s.blocks
+    while b != null {
+        let next = b.next
+        heap_free(b as *u8)
+        b = next
+    }
+    if s.list != null { heap_free(s.list as *u8) }
+    *s = TextStore {}
+}
+fn count_piece(p: *Piece) {
+    var lines: i64
+    var chars: i64
+    let q = p.ptr
+    for i in 0..p.len {
+        if q[i] == 10 { lines += 1 }
+        if (q[i] & 0xc0) != 0x80 { chars += 1 }
+    }
+    p.lines = lines
+    p.chars = chars
+}
+
+// ---- Lists ----
+
+fn grow_pieces(list: **Piece, room: *i64, need: i64) -> bool {
+    if need <= *room { return true }
+    let size = max_i64(16,max_i64(need,*room*2))
+    let fresh = store_memory(size*sizeof(Piece)) as *Piece
+    if fresh == null { return false }
+    if *list != null {
+        mem_copy_bytes(fresh as *u8,*list as *const u8,*room*sizeof(Piece))
+        heap_free(*list as *u8)
+    }
+    *list = fresh
+    *room = size
+    return true
+}
+fn pieces_close(l: *PieceList) {
+    if l.list != null { heap_free(l.list as *u8) }
+    *l = PieceList {}
+}
+fn pieces_room(l: *PieceList, more: i64) -> bool { return grow_pieces(&l.list,&l.room,l.count+more) }
+// Needs room. Typed letters stand behind each other, so they become one piece.
+fn pieces_push(s: *const TextStore, l: *PieceList, p: Piece) {
+    l.len += p.len
+    if l.count > 0 && joins(s,&l.list[l.count-1],&p) { join(&l.list[l.count-1],&p); return }
+    l.list[l.count] = p
+    l.count += 1
+}
+fn pieces_push_front(l: *PieceList, more: *const PieceList) {
+    if more.count == 0 { return }
+    mem_move_bytes(&l.list[more.count] as *u8,l.list as *const u8,l.count*sizeof(Piece))
+    mem_copy_bytes(l.list as *u8,more.list as *const u8,more.count*sizeof(Piece))
+    l.count += more.count
+    l.len += more.len
+}
+// Both in the hot block, one behind the other. Two blocks may touch by chance.
+fn joins(s: *const TextStore, a: *const Piece, b: *const Piece) -> bool {
+    let h = s.hot
+    if h == null || a.len+b.len > PIECE_MAX || a.ptr+a.len != b.ptr { return false }
+    let base = (h as *const u8)+sizeof(StoreBlock)
+    return a.ptr >= base && b.ptr+b.len <= base+h.used
+}
+fn join(a: *Piece, b: *const Piece) { a.len += b.len; a.lines += b.lines; a.chars += b.chars }
+
+// ---- Adding ----
+
+fn store_block(s: *TextStore, size: i64) -> *StoreBlock {
+    let b = store_memory(size+sizeof(StoreBlock)) as *StoreBlock
+    if b == null { return null }
+    *b = StoreBlock { next:s.blocks,size:size }
+    s.blocks = b
+    return b
+}
+// Copies text into a block and lists it. It is not part of the text yet.
+fn store_add(s: *TextStore, text: []const u8, out: *PieceList) -> bool {
+    if text.len == 0 { return true }
+    if !pieces_room(out,text.len/PIECE_MAX+1) { return false }
+    var b = s.hot
+    if text.len >= STORE_BLOCK/2 { b = store_block(s,text.len) }
+    else if b == null || b.size-b.used < text.len { b = store_block(s,STORE_BLOCK); if b != null { s.hot = b } }
+    if b == null { return false }
+    let p = (b as *u8)+sizeof(StoreBlock)+b.used
+    mem_copy_bytes(p,text.ptr,text.len)
+    b.used += text.len
+    for i in 0..text.len by PIECE_MAX {
+        var q = Piece { ptr:p+i,len:min_i64(PIECE_MAX,text.len-i) }
+        count_piece(&q)
+        pieces_push(s,out,q)
+    }
+    return true
+}
+// Index of the piece with this byte. The count of pieces at the end.
+fn store_index(s: *const TextStore, at: i64) -> i64 {
+    var lo: i64
+    var hi = s.count
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if s.list[mid].at+s.list[mid].len <= at { lo = mid+1 } else { hi = mid }
+    }
+    return lo
+}
+fn part_of(p: *const Piece, lo: i64, hi: i64) -> Piece {
+    if lo == 0 && hi == p.len { return *p }
+    var q = Piece { ptr:p.ptr+lo,len:hi-lo }
+    count_piece(&q)
+    return q
+}
+// What lies between two places, as pieces.
+fn store_list(s: *const TextStore, lo: i64, hi: i64, out: *PieceList) -> bool {
+    if lo >= hi { return true }
+    let a = store_index(s,lo)
+    let b = store_index(s,hi-1)
+    if !pieces_room(out,b-a+1) { return false }
+    for i in a..b+1 {
+        let p = &s.list[i]
+        pieces_push(s,out,part_of(p,max_i64(0,lo-p.at),min_i64(p.len,hi-p.at)))
+    }
+    return true
+}
+// Replaces size bytes. False when there is no memory; then nothing changed.
+fn store_splice(s: *TextStore, at: i64, size: i64, fresh: *const PieceList) -> bool {
+    if at < 0 || size < 0 || at > s.len-size || s.len-size+fresh.len > STORE_LIMIT { return false }
+    if !grow_pieces(&s.list,&s.room,s.count+fresh.count+2) { return false }
+    let first = store_index(s,at)
+    var last = store_index(s,at+size)
+    var head: Piece
+    var tail: Piece
+    if first < s.count && at > s.list[first].at { head = part_of(&s.list[first],0,at-s.list[first].at) }
+    if last < s.count && at+size > s.list[last].at {
+        tail = part_of(&s.list[last],at+size-s.list[last].at,s.list[last].len)
+        last += 1
+    }
+    var count = fresh.count
+    if head.len > 0 { count += 1 }
+    if tail.len > 0 { count += 1 }
+    mem_move_bytes(&s.list[first+count] as *u8,&s.list[last] as *const u8,(s.count-last)*sizeof(Piece))
+    s.count += count-(last-first)
+    var i = first
+    if head.len > 0 { s.list[i] = head; i += 1 }
+    for j in 0..fresh.count { s.list[i] = fresh.list[j]; i += 1 }
+    if tail.len > 0 { s.list[i] = tail }
+    // The letter just typed joins the ones before it.
+    var from = first
+    if head.len > 0 { from += 1 }
+    if fresh.count > 0 && from > 0 && joins(s,&s.list[from-1],&s.list[from]) {
+        join(&s.list[from-1],&s.list[from])
+        mem_move_bytes(&s.list[from] as *u8,&s.list[from+1] as *const u8,(s.count-from-1)*sizeof(Piece))
+        s.count -= 1
+    }
+    store_sums(s,max_i64(0,first-1))
+    return true
+}
+fn store_sums(s: *TextStore, from: i64) {
+    var at: i64
+    var line: i64
+    var char: i64
+    if from > 0 && from <= s.count {
+        let p = &s.list[from-1]
+        at = p.at+p.len
+        line = p.line+p.lines
+        char = p.char+p.chars
+    }
+    for i in from..s.count {
+        let p = &s.list[i]
+        p.at = at
+        p.line = line
+        p.char = char
+        at += p.len
+        line += p.lines
+        char += p.chars
+    }
+    s.len = at
+    s.lines = line
+    s.chars = char
+}
+
+// ---- Reading ----
+
+// The bytes from here to the end of the piece. Empty at the end of the text.
+fn store_part(s: *const TextStore, at: i64) -> []const u8 {
+    if at < 0 || at >= s.len { return ""[..] }
+    let p = &s.list[store_index(s,at)]
+    return p.ptr[at-p.at..p.len]
+}
+fn store_read(s: *const TextStore, lo: i64, hi: i64, out: *u8) {
+    var at = lo
+    while at < hi {
+        let part = store_part(s,at)
+        let n = min_i64(part.len,hi-at)
+        if n == 0 { return }
+        mem_copy_bytes(out+at-lo,part.ptr,n)
+        at += n
+    }
+}
+fn store_byte(s: *const TextStore, at: i64) -> u8 {
+    let part = store_part(s,at)
+    if part.len == 0 { return 0 }
+    return part[0]
+}
+// The number of newlines before this place, so the first line is 0.
+fn store_line_of(s: *const TextStore, at: i64) -> i64 {
+    if at >= s.len { return s.lines }
+    let p = &s.list[store_index(s,at)]
+    var q = Piece { ptr:p.ptr,len:at-p.at }
+    count_piece(&q)
+    return p.line+q.lines
+}
+fn store_line_start(s: *const TextStore, line: i64) -> i64 {
+    if line <= 0 { return 0 }
+    if line > s.lines { return s.len }
+    var lo: i64
+    var hi = s.count
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if s.list[mid].line+s.list[mid].lines < line { lo = mid+1 } else { hi = mid }
+    }
+    let p = &s.list[lo]
+    var left = line-p.line
+    let q = p.ptr
+    for i in 0..p.len {
+        if q[i] == 10 {
+            left -= 1
+            if left == 0 { return p.at+i+1 }
+        }
+    }
+    return p.at+p.len
+}
+// The newline itself, or the end of the text.
+fn store_line_end(s: *const TextStore, line: i64) -> i64 {
+    if line >= s.lines { return s.len }
+    return store_line_start(s,line+1)-1
+}
+// The characters before this place, and back. A broken byte that could only
+// continue a character counts as none.
+fn store_char_of(s: *const TextStore, at: i64) -> i64 {
+    if at >= s.len { return s.chars }
+    let p = &s.list[store_index(s,at)]
+    var q = Piece { ptr:p.ptr,len:at-p.at }
+    count_piece(&q)
+    return p.char+q.chars
+}
+fn store_from_char(s: *const TextStore, char: i64) -> i64 {
+    if char <= 0 { return 0 }
+    if char >= s.chars { return s.len }
+    var lo: i64
+    var hi = s.count
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if s.list[mid].char+s.list[mid].chars <= char { lo = mid+1 } else { hi = mid }
+    }
+    let p = &s.list[lo]
+    var left = char-p.char
+    let q = p.ptr
+    for i in 0..p.len {
+        if (q[i] & 0xc0) == 0x80 { continue }
+        if left == 0 { return p.at+i }
+        left -= 1
+    }
+    return p.at+p.len
+}
+
+// ---- Characters ----
+
+// Size of the valid character that begins here, or 0. Zero is not valid: no
+// toolkit, clipboard or screen reader takes it.
+fn utf8_size(s: []const u8, i: i64) -> i64 {
+    let a = s[i]
+    if a < 0x80 { if a == 0 { return 0 }; return 1 }
+    var n = 0
+    var low = 0x80u8
+    var high = 0xbfu8
+    if a >= 0xc2 && a <= 0xdf { n = 2 }
+    else if a >= 0xe0 && a <= 0xef {
+        n = 3
+        if a == 0xe0 { low = 0xa0 }
+        if a == 0xed { high = 0x9f }
+    } else if a >= 0xf0 && a <= 0xf4 {
+        n = 4
+        if a == 0xf0 { low = 0x90 }
+        if a == 0xf4 { high = 0x8f }
+    } else { return 0 }
+    if i+n > s.len || s[i+1] < low || s[i+1] > high { return 0 }
+    for j in 2..n { if (s[i+j] & 0xc0) != 0x80 { return 0 } }
+    return n
+}
+// For drawing: each broken byte becomes a question mark, so places stay equal.
+fn utf8_mend(s: []u8) -> i64 {
+    var broken: i64
+    var i: i64
+    while i < s.len {
+        let n = utf8_size(s,i)
+        if n == 0 { s[i] = '?'; broken += 1; i += 1 } else { i += n }
+    }
+    return broken
+}
+// For other programs: a broken character becomes U+FFFD, the rest of it nothing,
+// so the characters are those of store_char_of. Out needs three times the room.
+fn utf8_clean(s: []const u8, out: *u8) -> i64 {
+    var i: i64
+    var n: i64
+    while i < s.len {
+        let size = utf8_size(s,i)
+        if size > 0 {
+            for j in 0..size { out[n+j] = s[i+j] }
+            n += size
+            i += size
+            continue
+        }
+        if (s[i] & 0xc0) != 0x80 {
+            out[n] = 0xef
+            out[n+1] = 0xbf
+            out[n+2] = 0xbd
+            n += 3
+        }
+        i += 1
+    }
+    return n
+}
