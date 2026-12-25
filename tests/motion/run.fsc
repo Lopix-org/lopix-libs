@@ -1,0 +1,263 @@
+// Movements without a display and with a clock of their own: the numbers, and then the
+// list of tabs, the side and the buttons of examples/browse.fsc. With a folder it writes
+// pictures of the middle of each movement there.
+import std.fs
+import std.io
+import browse as show
+import lopix.app.clock as clock
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.tab_list as tabs
+import lopix.app.tab_moves as moves
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.layout
+import lopix.ui.motion
+import lopix.ui.state
+import lopix.ui.tab_rows
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *const u32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+
+var failures: i64
+var app: kit.App
+var model: show.Example
+var folder: *const u8
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+fn near(a: f64, b: f64) -> bool { return a-b < 0.0001 && b-a < 0.0001 }
+
+// ---- Numbers ----
+
+fn key(n: i64) -> ControlKey { return ControlKey { surface:1,page:1,object:1,generation:1,name:n } }
+fn numbers() {
+    check(motion_length(160,115,100) == 160 && motion_length(160,115,50) == 80 && motion_length(160,115,0) == 0,"the length of the program")
+    check(motion_length(160,0,100) == 0 && motion_length(160,230,100) == 320 && motion_length(80,115,900) == 80,"the length of the desktop")
+    check(motion_ease(0.0) == 0.0 && motion_ease(1.0) == 1.0 && motion_ease(0.5) > 0.8 && motion_ease(0.9)-motion_ease(0.8) < 0.01,"fast at first, soft at the end")
+    var m: Motions
+    check(near(motion_glide(&m,key(1),0,10.0,100,1000),10.0) && !motion_any(&m),"the first time it is there")
+    check(near(motion_glide(&m,key(1),0,20.0,100,1000),10.0) && motion_any(&m),"it starts where it was")
+    let half = motion_glide(&m,key(1),0,20.0,100,1050)
+    check(half > 15.0 && half < 20.0,"it is between")
+    check(near(motion_glide(&m,key(1),0,0.0,100,1050),half),"another target does not make it jump")
+    check(motion_glide(&m,key(1),0,0.0,100,1075) < half && near(motion_glide(&m,key(1),0,0.0,100,1150),0.0),"and it arrives there")
+    motion_settle(&m,0,1150)
+    check(!motion_any(&m) && motion_find(&m,key(1),0) != null,"then nothing moves")
+    check(near(motion_glide(&m,key(1),0,5.0,0,1200),5.0) && !motion_any(&m),"without a length it is there at once")
+    motion_unask(&m)
+    motion_forget_unasked(&m,0)
+    check(motion_find(&m,key(1),0) == null,"who does not ask is forgotten")
+    check(motion_go(&m,key(2),1,0.0,1.0,80,2000) && near(motion_at(&m,key(2),1,2000,9.0),0.0),"from its rest")
+    let up = motion_at(&m,key(2),1,2040,0.0)
+    check(motion_go(&m,key(2),1,1.0,0.0,80,2040) && near(motion_at(&m,key(2),1,2040,0.0),up),"back from the middle")
+    motion_settle(&m,0,2120)
+    check(motion_find(&m,key(2),1) == null && !motion_go(&m,key(2),1,0.0,1.0,0,2200),"done, and nothing without a length")
+    for i in 0..MOTIONS+8 { motion_go(&m,key(i+1),1,0.0,1.0,80,3000) }
+    check(near(motion_glide(&m,key(500),0,7.0,80,3000),7.0),"without a free place it is there at once")
+}
+
+// ---- In a window ----
+
+fn open(reduced: bool) -> *kit.Window {
+    var style: kit.Style
+    resolve(Appearance { scale:100,reduced_motion:reduced },&style.theme)
+    var p = show.program()
+    p.style = &style
+    show.setup(&model)
+    let w = trial.open(&app,&p,&model as *void,1100,640)
+    trial.motion(w,100)
+    return w
+}
+fn save(w: *kit.Window, name: *const u8) {
+    if folder == null { return }
+    var path: [512]u8
+    var n: i64
+    for s in [folder,"/",name,".png"] { var i = 0; while s[i] != 0 && n < 511 { path[n] = s[i]; n += 1; i += 1 } }
+    check(cairo_surface_write_to_png(w.native.backing.canvas.surface,&path) == 0,"a picture")
+}
+fn dot(w: *kit.Window, x: i64, y: i64) -> u32 {
+    let s = w.native.backing.canvas.surface
+    cairo_surface_flush(s)
+    return cairo_image_surface_get_data(s)[y*(cairo_image_surface_get_stride(s) as i64/4)+x] & 0xffffff
+}
+// A number for all pixels of this box.
+fn sum(w: *kit.Window, b: Box) -> u64 {
+    var n = 1469598103934665603u64
+    for y in b.y..b.y+b.h { for x in b.x..b.x+b.w { n = ((n << 5)|(n >> 59))^(dot(w,x,y) as u64) } }
+    return n
+}
+const TABS = show.Id.Tabs as i64
+fn row(w: *kit.Window, n: i64) -> Box { return tabs.row_box(w,TABS,n) }
+// How far row n is from its place now.
+fn away(w: *kit.Window, n: i64) -> i64 {
+    let h = tabs.find(w,TABS)
+    let i = tab_index(h.spec.rows,n)
+    return moves.round(moves.shift(&h.moves,i,motion_part(h.moves.start,h.moves.ms,w.clock.painted)))
+}
+fn rest(w: *kit.Window) -> bool { for i in 0..40 { trial.pass(w,16); if !trial.moving(w) { return true } }; return false }
+fn act(w: *kit.Window, kind: kit.ActionKind, id: i64, n: i64, value: i64) {
+    parts.act(w,kit.Action { kind:kind,id:id,row:n,value:value,key:kit.key(id,n) })
+    trial.settle(w)
+}
+fn all() -> Box { return Box { w:1100,h:640 } }
+
+fn list() {
+    let w = open(false)
+    check(rest(w) && !trial.moving(w),"a new window does not move")
+    let steps = app.pulse.steps
+    for i in 0..20 { trial.pass(w,16) }
+    check(app.pulse.steps == steps,"and its clock is off")
+    let place = row(w,10)
+    let gone = row(w,9)
+    // Closed: those below come up.
+    act(w,kit.ActionKind.Close,TABS,9,0)
+    check(row(w,10).y == gone.y && away(w,10) == place.y-gone.y,"its place is the last one at once, its pixels are not")
+    trial.pass(w,40)
+    let half = away(w,10)
+    check(half > 0 && half < TAB_HIGH,"between the two places")
+    save(w,"close")
+    // Another one closed in the middle.
+    let far = away(w,11)
+    act(w,kit.ActionKind.Close,TABS,10,0)
+    check(away(w,11) == far+TAB_HIGH,"a second one starts from where the first one was")
+    trial.pass(w,40)
+    save(w,"close-two")
+    check(rest(w) && away(w,11) == 0 && w.shots[0].surface == null,"at rest")
+    let end = sum(w,all())
+    kit.refresh(w)
+    trial.settle(w)
+    check(sum(w,all()) == end,"the end is what a new picture shows")
+    // A folder shuts and opens.
+    act(w,kit.ActionKind.Toggle,TABS,3,0)
+    check(away(w,8) == 2*TAB_HIGH,"what is below a folder")
+    trial.pass(w,40)
+    save(w,"folder-shuts")
+    check(rest(w),"shut")
+    act(w,kit.ActionKind.Toggle,TABS,3,1)
+    let b = row(w,4)
+    let blank = sum(w,b)
+    trial.pass(w,60)
+    save(w,"folder-opens")
+    check(away(w,8) < 0 && sum(w,b) != blank,"its tabs appear")
+    check(rest(w),"open")
+    // Moved.
+    parts.act(w,kit.Action { kind:kit.ActionKind.Move,id:TABS,row:1,key:kit.key(TABS,1),move:TabMove { ok:true,row:1,before:3 } })
+    trial.settle(w)
+    check(away(w,1) == -TAB_HIGH && away(w,2) == TAB_HIGH,"two change places")
+    trial.pass(w,40)
+    save(w,"move")
+    check(rest(w),"moved")
+    // A click in the middle of a movement hits the final place.
+    act(w,kit.ActionKind.Press,TABS,show.NEW,0)
+    trial.pass(w,30)
+    save(w,"open")
+    let shown = row(w,2)
+    var e = input.Event { kind:InputKind.Move,time:1000,x:shown.x+40,y:shown.y+shown.h/2 }
+    for kind in [InputKind.Move,InputKind.Down,InputKind.Up] {
+        e.kind = kind
+        if kind != InputKind.Move { e.button = 1 }
+        input.event(w,&e)
+        trial.settle(w)
+    }
+    check(model.shown == 2,"the pointer acts on the final places")
+    check(rest(w),"opened")
+    // Another space.
+    let side = Box { x:8,y:150,w:240,h:300 }
+    let before = sum(w,side)
+    act(w,kit.ActionKind.Press,show.Id.Space as i64,2,0)
+    check(sum(w,side) == before && tabs.find(w,TABS).moves.way == 1,"the old tabs are there at first")
+    trial.pass(w,40)
+    save(w,"space")
+    check(sum(w,side) != before && trial.moving(w),"and slide away")
+    check(rest(w),"the other space")
+    act(w,kit.ActionKind.Press,show.Id.Space as i64,1,0)
+    check(tabs.find(w,TABS).moves.way == -1 && rest(w) && sum(w,side) != 0,"back to the other side")
+    trial.close(w)
+}
+fn page(w: *kit.Window) -> Box {
+    let k = kit.picture(w)
+    for &p in k.parts[..k.count] { if p.kind == parts.Kind.Drawing && p.area.data == &model as *void { return p.box.logical } }
+    return Box {}
+}
+fn beside() {
+    let w = open(false)
+    let small = page(w)
+    act(w,kit.ActionKind.Press,show.Id.Side as i64,1,0)
+    let large = page(w)
+    check(large.w == w.area.w && large.x == small.x,"the page is large at once, and still there")
+    trial.pass(w,40)
+    save(w,"side-out")
+    check(page(w).w == large.w && page(w).h == large.h && page(w).x > 0 && page(w).x < small.x,"and only moves")
+    check(rest(w) && page(w).x == 0 && !kit.has(w,TABS),"the side has gone")
+    act(w,kit.ActionKind.Press,show.Id.Side as i64,1,0)
+    for i in 0..8 { check(page(w).w == large.w && page(w).h == large.h,"one size on the way"); trial.pass(w,16) }
+    check(rest(w) && page(w).w == small.w && page(w).h == small.h,"and the small one at the end")
+    trial.close(w)
+}
+fn pointer() {
+    let w = open(false)
+    let id = show.Id.Down as i64
+    let b = trial.spot(w,id,1)
+    let x = b.x+4
+    let y = b.y+b.h/2
+    let cold = dot(w,x,y)
+    var e = input.Event { kind:InputKind.Move,time:1000,x:b.x+b.w/2,y:y }
+    input.event(w,&e)
+    trial.settle(w)
+    check(dot(w,x,y) == cold,"the ground starts as it was")
+    trial.pass(w,20)
+    let warm = dot(w,x,y)
+    save(w,"button")
+    check(rest(w),"arrived")
+    let hot = dot(w,x,y)
+    check(warm != cold && hot != cold && warm != hot,"between the two grounds")
+    kit.refresh(w)
+    trial.settle(w)
+    check(dot(w,x,y) == hot,"the end is the usual ground")
+    // A row of the list.
+    let r = row(w,2)
+    e.x = r.x+r.w/2
+    e.y = r.y+r.h/2
+    let calm = dot(w,r.x+20,r.y+3)
+    input.event(w,&e)
+    trial.settle(w)
+    trial.pass(w,20)
+    save(w,"row")
+    let some = dot(w,r.x+20,r.y+3)
+    check(rest(w) && some != calm && dot(w,r.x+20,r.y+3) != some && dot(w,x,y) == cold,"a row, and the button is cold again")
+    trial.close(w)
+}
+fn reduced() {
+    let w = open(true)
+    act(w,kit.ActionKind.Close,TABS,9,0)
+    act(w,kit.ActionKind.Press,show.Id.Side as i64,1,0)
+    act(w,kit.ActionKind.Press,show.Id.Side as i64,1,0)
+    trial.rest(w,show.Id.Down as i64,1)
+    check(!trial.moving(w) && app.pulse.steps == 0,"nothing moves with reduced motion")
+    trial.close(w)
+    app.pulse = clock.Pulse {}
+    let q = open(false)
+    kit.motion(q,0)
+    act(q,kit.ActionKind.Close,TABS,9,0)
+    check(!trial.moving(q),"nor when the program wants none")
+    trial.close(q)
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc > 1 { folder = argv[1] }
+    numbers()
+    list()
+    app.pulse = clock.Pulse {}
+    beside()
+    app.pulse = clock.Pulse {}
+    pointer()
+    app.pulse = clock.Pulse {}
+    reduced()
+    if failures > 0 { return 1 }
+    io_println("motion: passed")
+    return 0
+}
