@@ -1,0 +1,292 @@
+// A picture of any size in a box: where it is, how large, and its pixels. Knows
+// neither files nor windows. The dots come from lopix.pictures.decoder, with all
+// smaller copies, so that drawing costs what the box has and never what the picture
+// has. Zoom is how many pixels of the screen one dot of the picture gets.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.paths as path
+import lopix.pictures.decoder
+import lopix.pictures.kinds
+import lopix.theme.index
+
+extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *const u8, format: i32, wide: i32, high: i32, stride: i32) -> *void
+extern "libcairo.so.2" fn cairo_pattern_create_for_surface(s: *void) -> *void
+extern "libcairo.so.2" fn cairo_pattern_destroy(p: *void)
+extern "libcairo.so.2" fn cairo_pattern_set_matrix(p: *void, m: *const Matrix)
+extern "libcairo.so.2" fn cairo_pattern_set_filter(p: *void, filter: i32)
+extern "libcairo.so.2" fn cairo_pattern_set_extend(p: *void, extend: i32)
+extern "libcairo.so.2" fn cairo_set_source(cr: *void, p: *void)
+extern "libcairo.so.2" fn cairo_set_source_surface(cr: *void, s: *void, x: f64, y: f64)
+extern "libcairo.so.2" fn cairo_set_operator(cr: *void, op: i32)
+struct Matrix { xx: f64, yx: f64, xy: f64, yy: f64, x: f64, y: f64 }
+
+// So many pixels for one dot at the most.
+const ZOOM_MOST = 100.0
+// From here on dots are squares, below they flow.
+const SQUARES = 2.0
+// A picture never gets smaller than this, unless it is.
+const SIDE_LEAST = 16.0
+struct PictureView {
+    // The room, in pixels.
+    wide: i64, high: i64,
+    // The whole picture, in its own dots. Unit is the zoom that is called 100 percent.
+    whole_wide: i64, whole_high: i64, unit: f64,
+    // Fit goes with the room. X and y are the dot in the middle.
+    zoom: f64, fit: bool, x: f64, y: f64,
+    // On the way to another zoom. The dot at held stays where it is.
+    gliding: bool, from: f64, to: f64, began: i64, held_x: f64, held_y: f64, dot_x: f64, dot_y: f64,
+}
+
+fn less(a: f64, b: f64) -> f64 { if a < b { return a }; return b }
+fn more(a: f64, b: f64) -> f64 { if a > b { return a }; return b }
+fn whole(v: f64) -> i64 { return floor_f64(v+0.5) as i64 }
+fn fit_zoom(v: *const PictureView) -> f64 {
+    if v.whole_wide < 1 || v.whole_high < 1 || v.wide < 1 || v.high < 1 { return v.unit }
+    return less(v.unit,less(v.wide as f64/v.whole_wide as f64,v.high as f64/v.whole_high as f64))
+}
+fn least_zoom(v: *const PictureView) -> f64 {
+    let small = SIDE_LEAST/max_i64(1,max_i64(v.whole_wide,v.whole_high)) as f64
+    return less(fit_zoom(v),less(v.unit,small))
+}
+fn most_zoom(v: *const PictureView) -> f64 { return ZOOM_MOST*v.unit }
+// Another picture, whole and in the middle.
+fn view_begin(v: *PictureView, wide: i64, high: i64, unit: f64) {
+    v.whole_wide = wide
+    v.whole_high = high
+    v.unit = unit
+    v.gliding = false
+    v.fit = true
+    v.zoom = fit_zoom(v)
+    settle(v)
+}
+// Another room. What was in the middle stays there.
+fn view_room(v: *PictureView, wide: i64, high: i64) -> bool {
+    if v.wide == wide && v.high == high { return false }
+    v.wide = wide
+    v.high = high
+    v.gliding = false
+    if v.fit { v.zoom = fit_zoom(v) }
+    settle(v)
+    return true
+}
+fn middle(at: f64, whole_size: i64, room: i64, zoom: f64) -> f64 {
+    let half = room as f64/zoom/2.0
+    if whole_size as f64 <= 2.0*half { return whole_size as f64/2.0 }
+    return more(half,less(at,whole_size as f64-half))
+}
+// No empty edge beside a picture that is larger than the room.
+fn settle(v: *PictureView) {
+    if !(v.unit > 0.0) { v.unit = 1.0 }
+    if !(v.zoom > 0.0) { v.zoom = v.unit }
+    v.x = middle(v.x,v.whole_wide,v.wide,v.zoom)
+    v.y = middle(v.y,v.whole_high,v.high,v.zoom)
+}
+// The pixel of the room where the picture begins. Always a whole one, so that a
+// picture in its own size stays as sharp as it is.
+fn view_left(v: *const PictureView) -> i64 { return whole(v.wide as f64/2.0-v.x*v.zoom) }
+fn view_top(v: *const PictureView) -> i64 { return whole(v.high as f64/2.0-v.y*v.zoom) }
+fn dot_x_of(v: *const PictureView, px: f64) -> f64 { return (px-view_left(v) as f64)/v.zoom }
+fn dot_y_of(v: *const PictureView, py: f64) -> f64 { return (py-view_top(v) as f64)/v.zoom }
+// Whether all of it is in sight, so that arrows are free for something else.
+fn view_whole(v: *const PictureView) -> bool {
+    return v.whole_wide as f64*v.zoom <= v.wide as f64+0.5 && v.whole_high as f64*v.zoom <= v.high as f64+0.5
+}
+fn view_percent(v: *const PictureView) -> i64 {
+    var z = v.zoom
+    if v.gliding { z = v.to }
+    if !(v.unit > 0.0) { return 100 }
+    return max_i64(1,whole(100.0*z/v.unit))
+}
+// Pixels to the right and down that the picture goes.
+fn view_move(v: *PictureView, dx: f64, dy: f64) -> bool {
+    let x = view_left(v)
+    let y = view_top(v)
+    v.x -= dx/v.zoom
+    v.y -= dy/v.zoom
+    settle(v)
+    return x != view_left(v) || y != view_top(v)
+}
+// So much, with the dot under this pixel in its place. At once, or in ms.
+fn view_zoom(v: *PictureView, zoom: f64, px: f64, py: f64, now: i64, ms: i64) -> bool {
+    let to = more(least_zoom(v),less(zoom,most_zoom(v)))
+    // The same place again keeps its dot, otherwise it wanders with each step.
+    if !v.gliding || v.held_x != px || v.held_y != py {
+        v.held_x = px
+        v.held_y = py
+        v.dot_x = v.x+(px-v.wide as f64/2.0)/v.zoom
+        v.dot_y = v.y+(py-v.high as f64/2.0)/v.zoom
+    }
+    v.fit = false
+    v.from = v.zoom
+    v.to = to
+    v.began = now
+    v.gliding = true
+    if ms <= 0 { return view_glide(v,now,0) }
+    return true
+}
+fn view_fit(v: *PictureView, now: i64, ms: i64) -> bool {
+    let changed = view_zoom(v,fit_zoom(v),v.wide as f64/2.0,v.high as f64/2.0,now,ms)
+    v.fit = true
+    return changed
+}
+// One step of the way. False at the end.
+fn view_glide(v: *PictureView, now: i64, ms: i64) -> bool {
+    if !v.gliding { return false }
+    var part = 1.0
+    if ms > 0 { part = less(1.0,(now-v.began) as f64/ms as f64) }
+    if part < 1.0 {
+        // Quick at first.
+        let rest = 1.0-part
+        v.zoom = v.from+(v.to-v.from)*(1.0-rest*rest)
+    } else { v.zoom = v.to }
+    v.x = v.dot_x-(v.held_x-v.wide as f64/2.0)/v.zoom
+    v.y = v.dot_y-(v.held_y-v.high as f64/2.0)/v.zoom
+    settle(v)
+    if part < 1.0 { return true }
+    v.gliding = false
+    return false
+}
+// The steps of the wheel, of the keys and of buttons.
+fn step_in(zoom: f64) -> f64 { return zoom*1.25 }
+fn step_out(zoom: f64) -> f64 { return zoom/1.25 }
+fn wished(v: *const PictureView) -> f64 { if v.gliding { return v.to }; return v.zoom }
+
+// ---- Pixels ----
+
+fn meet(a: Box, b: Box) -> Box {
+    let x = max_i64(a.x,b.x)
+    let y = max_i64(a.y,b.y)
+    return Box { x:x,y:y,w:max_i64(0,min_i64(a.x+a.w,b.x+b.w)-x),h:max_i64(0,min_i64(a.y+a.h,b.y+b.h)-y) }
+}
+// Where the picture is, in pixels of the room, and cut to it.
+fn picture_box(v: *const PictureView) -> Box {
+    let x = view_left(v)
+    let y = view_top(v)
+    let w = max_i64(1,whole(less(v.whole_wide as f64*v.zoom,1000000000000.0)))
+    let h = max_i64(1,whole(less(v.whole_high as f64*v.zoom,1000000000000.0)))
+    return meet(Box { x:x,y:y,w:w,h:h },Box { w:v.wide,h:v.high })
+}
+// A sheet of pixels that the caller keeps, as large as the largest part so far.
+struct Sheet { surface: *void, wide: i64, high: i64 }
+fn sheet_free(s: *Sheet) { if s.surface != null { cairo_surface_destroy(s.surface) }; *s = Sheet {} }
+fn sheet_for(s: *Sheet, wide: i64, high: i64) -> bool {
+    if s.surface != null && s.wide >= wide && s.high >= high { return true }
+    let w = max_i64(wide,s.wide)
+    let h = max_i64(high,s.high)
+    sheet_free(s)
+    s.surface = cairo_image_surface_create(0,w as i32,h as i32)
+    if cairo_surface_status(s.surface) != 0 { sheet_free(s); return false }
+    s.wide = w
+    s.high = h
+    return true
+}
+// Dots of a picture on part, which is in pixels of the room. Dots_per is how many of
+// its dots one pixel takes, and begin where its first one is.
+fn lay(cr: *void, part: Box, dots: *const u32, wide: i64, high: i64, dots_per: f64, begin_x: f64, begin_y: f64, squares: bool) {
+    // Two more dots on each side, from which the edges flow.
+    let x0 = max_i64(0,floor_f64((part.x as f64-begin_x)*dots_per) as i64-2)
+    let y0 = max_i64(0,floor_f64((part.y as f64-begin_y)*dots_per) as i64-2)
+    let x1 = min_i64(wide,floor_f64(((part.x+part.w) as f64-begin_x)*dots_per) as i64+3)
+    let y1 = min_i64(high,floor_f64(((part.y+part.h) as f64-begin_y)*dots_per) as i64+3)
+    if x1 <= x0 || y1 <= y0 || x1-x0 > 32767 || y1-y0 > 32767 { return }
+    let image = cairo_image_surface_create_for_data((dots+y0*wide+x0) as *const u8,0,(x1-x0) as i32,(y1-y0) as i32,(wide*4) as i32)
+    let p = cairo_pattern_create_for_surface(image)
+    let m = Matrix { xx:dots_per,yy:dots_per,x:(part.x as f64-begin_x)*dots_per-x0 as f64,y:(part.y as f64-begin_y)*dots_per-y0 as f64 }
+    cairo_pattern_set_matrix(p,&m)
+    // Nearest, else bilinear. The last dots go on at the edge.
+    var filter = 4i32
+    if squares || abs_f64(dots_per-1.0) < 0.0000001 { filter = 3 }
+    cairo_pattern_set_filter(p,filter)
+    cairo_pattern_set_extend(p,3)
+    cairo_set_source(cr,p)
+    cairo_paint(cr)
+    cairo_pattern_destroy(p)
+    cairo_surface_destroy(image)
+}
+// Squares behind a picture that lets the ground through, fixed to the picture.
+fn paint_ground(cr: *void, t: *const Theme, x: i64, y: i64, size: i64) {
+    let tile = cairo_image_surface_create(1,(2*size) as i32,(2*size) as i32)
+    var c: Canvas
+    if !begin(tile,1.0,&c) { return }
+    clear(&c,t.base)
+    fill(&c,Box { w:size,h:size },0,t.control)
+    fill(&c,Box { x:size,y:size,w:size,h:size },0,t.control)
+    if flush(&c) {
+        cairo_set_source_surface(cr,tile,(x%(2*size)) as f64,(y%(2*size)) as f64)
+        cairo_pattern_set_extend(cairo_get_source(cr),1)
+        cairo_paint(cr)
+    }
+    finish(&c)
+}
+extern "libcairo.so.2" fn cairo_get_source(cr: *void) -> *void
+// The picture in the room at x and y of the canvas, both in pixels. Only dirty is
+// painted, from the same corner as the room. Part is the finer piece of a drawing.
+fn paint_picture(c: *const Canvas, t: *const Theme, v: *const PictureView, sheet: *Sheet, x: i64, y: i64, dirty: Box, p: *const Picture, part: *const Picture) {
+    let d = meet(picture_box(v),dirty)
+    if d.w < 1 || d.h < 1 || p.memory == null || p.count < 1 || !sheet_for(sheet,d.w,d.h) { return }
+    let left = view_left(v)
+    let top = view_top(v)
+    let cr = cairo_create(sheet.surface)
+    cairo_rectangle(cr,0.0,0.0,d.w as f64,d.h as f64)
+    cairo_clip(cr)
+    // In place of what is on the sheet.
+    cairo_set_operator(cr,1)
+    if p.clear {
+        paint_ground(cr,t,left-d.x,top-d.y,max_i64(8,whole(8.0*t.scale)))
+        cairo_set_operator(cr,2)
+    }
+    if p.format == Format.Svg {
+        let whole_part = p.zoom/v.zoom
+        lay(cr,d,p.memory as *const u32,p.wide,p.high,whole_part,left as f64,top as f64,false)
+        if part != null && part.memory != null {
+            let per = part.zoom/v.zoom
+            let from = meet(d,Box { x:left+whole(part.x as f64/per),y:top+whole(part.y as f64/per),w:whole(part.wide as f64/per),h:whole(part.high as f64/per) })
+            if from.w > 0 && from.h > 0 {
+                cairo_save(cr)
+                cairo_rectangle(cr,(from.x-d.x) as f64,(from.y-d.y) as f64,from.w as f64,from.h as f64)
+                cairo_clip(cr)
+                lay_at(cr,d,from,part,per,left as f64+part.x as f64/per,top as f64+part.y as f64/per)
+                cairo_restore(cr)
+            }
+        }
+    } else {
+        let l = &p.levels[best_level(p,v.zoom)]
+        let each = p.step*level_step(p,v.zoom)
+        lay(cr,d,(p.memory as *const u32)+l.at,l.wide,l.high,1.0/(each as f64*v.zoom),left as f64,top as f64,v.zoom*p.step as f64 >= SQUARES)
+    }
+    cairo_destroy(cr)
+    cairo_surface_flush(sheet.surface)
+    cairo_save(c.cr)
+    path.cairo_identity_matrix(c.cr)
+    let at = Box { x:x+d.x,y:y+d.y,w:d.w,h:d.h }
+    cairo_set_source_surface(c.cr,sheet.surface,at.x as f64,at.y as f64)
+    cairo_rectangle(c.cr,at.x as f64,at.y as f64,at.w as f64,at.h as f64)
+    cairo_fill(c.cr)
+    cairo_restore(c.cr)
+}
+// The sheet begins at whole, and only from is wanted of it.
+fn lay_at(cr: *void, whole_part: Box, from: Box, part: *const Picture, per: f64, x: f64, y: f64) {
+    cairo_translate(cr,(from.x-whole_part.x) as f64,(from.y-whole_part.y) as f64)
+    lay(cr,from,part.memory as *const u32,part.wide,part.high,per,x,y,false)
+}
+extern "libcairo.so.2" fn cairo_translate(cr: *void, x: f64, y: f64)
+fn level_step(p: *const Picture, zoom: f64) -> i64 { return 1 << best_level(p,zoom) }
+// More dots are wanted than this picture has.
+fn too_coarse(v: *const PictureView, p: *const Picture) -> bool {
+    return p.memory != null && p.step > 1 && !p.limited && v.zoom*p.step as f64 > 1.01
+}
+// The part of a drawing that has to be drawn, in its own pixels at this zoom. No
+// width when what is there will do.
+fn part_wanted(v: *const PictureView, p: *const Picture, part: *const Picture) -> Box {
+    let b = picture_box(v)
+    let seen = Box { x:b.x-view_left(v),y:b.y-view_top(v),w:b.w,h:b.h }
+    if same_zoom(p.zoom,v.zoom) || holds(part,v.zoom,seen) { return Box {} }
+    // Half a room more on each side, for the next move.
+    let x = max_i64(0,seen.x-v.wide/2)
+    let y = max_i64(0,seen.y-v.high/2)
+    return Box { x:x,y:y,w:seen.x+seen.w+v.wide/2-x,h:seen.y+seen.h+v.high/2-y }
+}
+fn same_zoom(a: f64, b: f64) -> bool { return abs_f64(a-b) <= b*0.000001 }
+fn holds(p: *const Picture, zoom: f64, seen: Box) -> bool {
+    return p.memory != null && same_zoom(p.zoom,zoom) && p.x <= seen.x && p.y <= seen.y && p.x+p.wide >= seen.x+seen.w-1 && p.y+p.high >= seen.y+seen.h-1
+}
