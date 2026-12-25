@@ -1,9 +1,12 @@
 // Files as text, for the clipboard and for drag and drop. What another program
 // gives is not trusted: only so many bytes and files, and only addresses of files
 // of this computer. Nothing here touches a file.
+import std.math
 import std.mem
 
-extern "libglib-2.0.so.0" fn g_malloc0(size: i64) -> *void
+extern "libglib-2.0.so.0" fn g_try_realloc(p: *void, size: u64) -> *void
+extern "libglib-2.0.so.0" fn g_try_malloc0(size: u64) -> *void
+extern "libglib-2.0.so.0" fn g_strdup(s: *const u8) -> *u8
 extern "libglib-2.0.so.0" fn g_free(p: *void)
 extern "libglib-2.0.so.0" fn g_filename_to_uri(path: *const u8, host: *const u8, error: **void) -> *u8
 extern "libglib-2.0.so.0" fn g_filename_from_uri(uri: *const u8, host: **u8, error: **void) -> *u8
@@ -12,11 +15,56 @@ extern "libglib-2.0.so.0" fn g_get_host_name() -> *const u8
 const MOST = 1048576            // bytes of one list
 const FILES = 1000              // files of one list
 
-struct Text { data: *u8, size: i64 }
-fn put(t: *Text, words: *const u8) {
+// The same for a whole folder, with memory that grows. See Many.
+const MANY_BYTES = 33554432
+const MANY_FILES = 200000
+
+enum Format { Gnome, Uris, Paths }
+// Ends in a zero that size does not count. Free data with g_free.
+struct Text { data: *u8, size: i64, room: i64 }
+fn grow(t: *Text, need: i64, most: i64) -> bool {
+    if need <= t.room { return true }
+    if need > most { return false }
+    var room = max_i64(4096,2*t.room)
+    if room < need { room = need }
+    if room > most { room = most }
+    let p = g_try_realloc(t.data as *void,room as u64) as *u8
+    if p == null { return false }
+    t.data = p
+    t.room = room
+    return true
+}
+fn put(t: *Text, words: *const u8, most: i64) -> bool {
     let n = str_len(words)
-    if t.size+n < MOST { mem_copy_bytes(t.data+t.size,words,n); t.data[t.size+n] = 0 }
+    if !grow(t,t.size+n+1,most) { return false }
+    mem_copy_bytes(t.data+t.size,words,n+1)
     t.size += n
+    return true
+}
+// All files in one of the ways, in up to most bytes. False when these are too
+// many or one is no whole path. Then there is nothing to free.
+fn write(paths: []const *const u8, format: Format, cut: bool, most: i64, out: *Text) -> bool {
+    *out = Text {}
+    if paths.len == 0 || paths.len > MANY_FILES { return false }
+    var ok = true
+    if format == Format.Gnome {
+        var word = "copy"
+        if cut { word = "cut" }
+        ok = put(out,word,most)
+    }
+    for i, path in paths {
+        if !ok { break }
+        if format == Format.Paths { ok = (i == 0 || put(out,"\n",most)) && put(out,path,most); continue }
+        let uri = g_filename_to_uri(path,null,null)
+        if uri == null { ok = false; break }
+        if format == Format.Gnome { ok = put(out,"\n",most) && put(out,uri,most) }
+        else { ok = put(out,uri,most) && put(out,"\r\n",most) }
+        g_free(uri as *void)
+    }
+    if ok { return true }
+    g_free(out.data as *void)
+    *out = Text {}
+    return false
 }
 
 struct Texts { gnome: *u8, uris: *u8, text: *u8 }
@@ -27,25 +75,18 @@ fn free_texts(t: *Texts) {
 
 // The files in the three ways. False when these are too many.
 fn write_texts(paths: []const *const u8, cut: bool, out: *Texts) -> bool {
-    if paths.len == 0 || paths.len > FILES { return false }
-    var gnome = Text { data:g_malloc0(MOST) as *u8 }
-    var uris = Text { data:g_malloc0(MOST) as *u8 }
-    var text = Text { data:g_malloc0(MOST) as *u8 }
-    if cut { put(&gnome,"cut") } else { put(&gnome,"copy") }
-    var ok = true
-    for i, path in paths {
-        let uri = g_filename_to_uri(path,null,null)
-        if uri == null { ok = false; break }
-        put(&gnome,"\n"); put(&gnome,uri)
-        put(&uris,uri); put(&uris,"\r\n")
-        if i > 0 { put(&text,"\n") }
-        put(&text,path)
-        g_free(uri as *void)
-    }
+    return paths.len <= FILES && write_many(paths,cut,MOST,out)
+}
+// The same for a whole folder, each text in up to most bytes.
+fn write_many(paths: []const *const u8, cut: bool, most: i64, out: *Texts) -> bool {
+    var gnome: Text
+    var uris: Text
+    var text: Text
+    let ok = write(paths,Format.Gnome,cut,most,&gnome) && write(paths,Format.Uris,cut,most,&uris) &&
+        write(paths,Format.Paths,cut,most,&text)
     *out = Texts { gnome:gnome.data,uris:uris.data,text:text.data }
-    if ok && gnome.size < MOST && uris.size < MOST && text.size < MOST { return true }
-    free_texts(out)
-    return false
+    if !ok { free_texts(out) }
+    return ok
 }
 
 // The path of an address, if it is a file of this computer.
@@ -72,6 +113,50 @@ fn free_list(l: *List) {
 fn parse(text: *u8, size: i64, gnome: bool, out: *List) -> bool {
     out.count = 0
     if size > MOST { return false }
+    var all: Many
+    if !parse_up_to(text,size,gnome,FILES,&all) { return false }
+    for i in 0..all.count { out.paths[i] = all.items[i] }
+    out.count = all.count
+    if all.cut { out.cut = true }
+    // The paths belong to the list now.
+    g_free(all.items as *void)
+    return true
+}
+
+// Whole paths, in memory of its own. A cleared one is empty.
+struct Many { items: **const u8, count: i64, room: i64, cut: bool }
+fn free_many(l: *Many) {
+    for i in 0..l.count { g_free(l.items[i] as *void) }
+    g_free(l.items as *void)
+    *l = Many {}
+}
+fn many_of(l: *const Many) -> []const *const u8 { return l.items[..l.count] }
+// Takes path over, also when it fails.
+fn add(l: *Many, path: *u8, most: i64) -> bool {
+    if path == null { return false }
+    if l.count == l.room {
+        var room = max_i64(64,2*l.room)
+        if room > most { room = most }
+        var p: *void
+        if room > l.count { p = g_try_realloc(l.items as *void,(room*8) as u64) }
+        if p == null { g_free(path as *void); return false }
+        l.items = p as **const u8
+        l.room = room
+    }
+    l.items[l.count] = path
+    l.count += 1
+    return true
+}
+fn copy_many(from: []const *const u8, out: *Many) -> bool {
+    *out = Many {}
+    for path in from { if !add(out,g_strdup(path),MANY_FILES) { free_many(out); return false } }
+    return true
+}
+// As parse, for up to MANY_FILES files.
+fn parse_many(text: *u8, size: i64, gnome: bool, out: *Many) -> bool { return parse_up_to(text,size,gnome,MANY_FILES,out) }
+fn parse_up_to(text: *u8, size: i64, gnome: bool, most: i64, out: *Many) -> bool {
+    *out = Many {}
+    if size > MANY_BYTES { return false }
     var first = true
     var at: i64
     while at < size {
@@ -89,10 +174,7 @@ fn parse(text: *u8, size: i64, gnome: bool, out: *List) -> bool {
         }
         if line[0] == '#' { continue }
         // One that is no file here means that this is something else.
-        let path = local(line)
-        if path == null || out.count == FILES { g_free(path as *void); free_list(out); return false }
-        out.paths[out.count] = path
-        out.count += 1
+        if !add(out,local(line),most) { free_many(out); return false }
     }
     return true
 }

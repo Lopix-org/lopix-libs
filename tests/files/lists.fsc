@@ -1,0 +1,93 @@
+// Files as text for the clipboard and for dragging: the three formats, whole
+// folders, and what another program must not get away with. No display, no disk.
+import std.io
+import std.mem
+import lopix.files.lists as lists
+import lopix.platform.file_clipboard
+
+const ROWS = 100000
+var failures: i64
+fn check(ok: bool, what: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(what)
+    failures += 1
+}
+fn same(t: *const lists.Text, want: *const u8) -> bool { return t.size == str_len(want) && str_equal(t.data,want) }
+fn formats() {
+    let two = ["/tmp/a b.txt","/tmp/\xff"]
+    var t: lists.Text
+    check(lists.write(two[..],lists.Format.Gnome,true,4096,&t) && same(&t,"cut\nfile:///tmp/a%20b.txt\nfile:///tmp/%FF"),"gnome")
+    lists.g_free(t.data as *void)
+    check(lists.write(two[..],lists.Format.Uris,true,4096,&t) && same(&t,"file:///tmp/a%20b.txt\r\nfile:///tmp/%FF\r\n"),"addresses")
+    lists.g_free(t.data as *void)
+    check(lists.write(two[..],lists.Format.Paths,false,4096,&t) && same(&t,"/tmp/a b.txt\n/tmp/\xff"),"paths")
+    lists.g_free(t.data as *void)
+    check(!lists.write(two[..],lists.Format.Uris,false,30,&t) && t.data == null,"too long")
+    let bad = ["relative"]
+    check(!lists.write(bad[..],lists.Format.Uris,false,4096,&t) && !lists.write(two[..0],lists.Format.Uris,false,4096,&t),"no whole path, no file")
+}
+fn taken(words: []const u8, gnome: bool, count: i64, cut: bool) -> bool {
+    var text: [512]u8
+    mem_copy_bytes(&text,words.ptr,words.len)
+    var l: lists.Many
+    let ok = lists.parse_many(&text,words.len,gnome,&l) && l.count == count && l.cut == cut
+    lists.free_many(&l)
+    return ok
+}
+fn reading() {
+    check(taken("copy\nfile:///a\nfile://localhost/b"[..],true,2,false) && taken("cut\nfile:///a\n"[..],true,1,true),"gnome format")
+    check(taken("# words\r\nfile:///a\r\n\r\nfile:///b\r\n"[..],false,2,false),"address list")
+    check(!taken("move\nfile:///a"[..],true,1,false) && !taken("http://a/b\r\n"[..],false,1,false) &&
+        !taken("file://elsewhere/a\r\n"[..],false,1,false) && !taken("file:///a\r\nwords\r\n"[..],false,1,false),"what is no file here")
+    // The old list with a fixed place has the same rules.
+    var old: lists.List
+    var text = "cut\nfile:///a\nfile:///b"
+    var own: [64]u8
+    mem_copy_bytes(&own,text,str_len(text))
+    check(lists.parse(&own,str_len(text),true,&old) && old.count == 2 && old.cut && str_equal(old.paths[1],"/b"),"old list")
+    lists.free_list(&old)
+}
+fn folder() {
+    var l: lists.Many
+    for i in 0..ROWS {
+        var path: [32]u8
+        mem_copy_bytes(&path,"/far/a 000000",14)
+        var rest = i
+        for j in 0..6 rev { path[7+j] = (48+rest%10) as u8; rest /= 10 }
+        lists.add(&l,lists.g_strdup(&path),lists.MANY_FILES)
+    }
+    var t: lists.Text
+    check(lists.write(lists.many_of(&l),lists.Format.Uris,false,lists.MANY_BYTES,&t),"100000 files as text")
+    var back: lists.Many
+    check(lists.parse_many(t.data,t.size,false,&back) && back.count == ROWS && str_equal(back.items[ROWS-1],"/far/a 099999"),"and back")
+    lists.g_free(t.data as *void)
+    var three: lists.Texts
+    check(!lists.write_texts(lists.many_of(&l),false,&three) && three.uris == null,"the old limit stays")
+    // What was cut is found among all of them.
+    var c: FileClipboard
+    check(file_clipboard_keep(&c,lists.many_of(&l),true) && c.there,"kept")
+    var all = true
+    for path in lists.many_of(&back) { if !file_clipboard_is_cut(&c,path) { all = false } }
+    check(all && !file_clipboard_is_cut(&c,"/far/a 100000") && !file_clipboard_is_cut(&c,"/far/a"),"which are cut")
+    file_clipboard_ask(&c,1,1)
+    check(c.arrived && c.files.count == ROWS && c.files.cut,"asked for")
+    file_clipboard_done(&c)
+    file_clipboard_moved(&c)
+    check(!c.there && !file_clipboard_is_cut(&c,back.items[0]),"moved, so gone")
+    file_clipboard_ask(&c,1,1)
+    check(c.arrived && c.files.count == 0,"nothing more")
+    check(file_clipboard_keep(&c,lists.many_of(&l),false) && !file_clipboard_is_cut(&c,back.items[0]),"copied is not cut")
+    file_clipboard_moved(&c)
+    check(c.there,"copied files stay")
+    file_clipboard_close(&c)
+    lists.free_many(&back)
+    lists.free_many(&l)
+}
+fn main() -> i64 {
+    formats()
+    reading()
+    folder()
+    if failures > 0 { return 1 }
+    io_println("PASS files as text: three formats, 100000 files, refusals, cut")
+    return 0
+}
