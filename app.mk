@@ -40,3 +40,9 @@ long-measure: $(addprefix long-measure-,1 2 3)
 long-measure-%: $(BUILD)/tests/long_list/measure
 	@timeout -k 3s 70s $(ISOLATE) --chdir /tmp/home --setenv LANG C.UTF-8 --perms 1777 --dir /tmp/.X11-unix \
 		--setenv LIBGL_ALWAYS_SOFTWARE 1 --ro-bind "$(abspath $(SERVER))" /server /suite/tests/long_list/measure $*
+# The same for a picture of 100 megapixels: open, sharp, drag, wheel, and the memory.
+.PHONY: pictures-measure
+pictures-measure: $(addprefix pictures-measure-,1 2)
+pictures-measure-%: $(BUILD)/tests/pictures/measure
+	@timeout -k 3s 70s $(ISOLATE) --chdir /tmp/home --setenv LANG C.UTF-8 --perms 1777 --dir /tmp/.X11-unix \
+		--setenv LIBGL_ALWAYS_SOFTWARE 1 --ro-bind "$(abspath $(SERVER))" /server /suite/tests/pictures/measure $*

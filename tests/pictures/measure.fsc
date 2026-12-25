@@ -1,0 +1,337 @@
+// How long a picture of 100 megapixels takes, until the server has painted the frame,
+// and how much memory at the most. A real window on a private server, wheel and mouse
+// through XTEST. The test makes the picture itself.
+//   make -j2 -f app.mk pictures-measure
+// Argument: 1 a JPEG, 2 a PNG that the decoder made of it.
+import std.env
+import std.fs
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.process
+import lopix.app.image as images
+import lopix.app.kit as kit
+import lopix.pictures.decoder as decoder
+import lopix.pictures.kinds
+import lopix.theme.index
+import lopix.x11.pace as pace
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libc.so.6" fn exit(code: i32)
+extern "libc.so.6" fn alarm(seconds: u32) -> u32
+
+const WIDE = 12000
+const HIGH = 8400
+const ROUNDS = 60
+const JPEG = "/tmp/home/large.jpg"
+const PNG = "/tmp/home/large.png"
+struct Model { image: images.ImageState }
+var model: Model
+var app: kit.App
+var keys: *void
+var times: [ROUNDS]i64
+// The most that the helper and this program had in memory, in KB.
+var helper_most: i64
+var seed: u64
+
+// ---- A baseline JPEG with half the colors each way, out of random waves ----
+
+struct Out { p: *u8, n: i64, hold: u64, count: i64 }
+fn byte(o: *Out, b: i64) { o.p[o.n] = b as u8; o.n += 1 }
+fn pair(o: *Out, v: i64) { byte(o,v >> 8); byte(o,v & 255) }
+fn bits(o: *Out, v: i64, n: i64) {
+    o.hold = (o.hold << n as u64) | (v as u64 & ((1u64 << n as u64)-1))
+    o.count += n
+    while o.count >= 8 {
+        let b = (o.hold >> (o.count-8) as u64) as i64 & 255
+        byte(o,b)
+        if b == 255 { byte(o,0) }
+        o.count -= 8
+    }
+}
+fn chance(n: i64) -> i64 {
+    if seed == 0 { seed = 88172645463325252u64 }
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    return ((seed >> 11)%n as u64) as i64
+}
+fn size_of(v: i64) -> i64 { var n = 0; var a = v; if a < 0 { a = -a }; while a > 0 { n += 1; a = a/2 }; return n }
+fn amount(o: *Out, v: i64, n: i64) { if v < 0 { bits(o,v+(1 << n)-1,n) } else { bits(o,v,n) } }
+// Every code has four bits: its number is its place in the table.
+fn wave(i: i64) -> i64 {
+    let all = [0x00,0x01,0x02,0x03,0x11,0x12,0x13,0x21,0x22,0x31,0x41,0x51,0x61,0x71,0x81]
+    return all[i] as i64
+}
+fn block(o: *Out, level: i64, before: *i64) {
+    let d = level-*before
+    *before = level
+    let n = size_of(d)
+    bits(o,n,4)
+    amount(o,d,n)
+    var at = 1
+    for i in 0..chance(9) {
+        let k = 1+chance(14)
+        at += wave(k)/16+1
+        if at > 63 { break }
+        let s = wave(k) & 15
+        bits(o,k,4)
+        bits(o,chance(1 << s),s)
+    }
+    bits(o,0,4)
+}
+fn make_jpeg() {
+    var o = Out { p:heap_alloc(120000000) }
+    if o.p == null { exit(3) }
+    pair(&o,0xffd8)
+    pair(&o,0xffdb); pair(&o,67); byte(&o,0)
+    for i in 0..64 { byte(&o,8) }
+    pair(&o,0xffc0); pair(&o,17); byte(&o,8); pair(&o,HIGH); pair(&o,WIDE); byte(&o,3)
+    for v in [1,0x22,0,2,0x11,0,3,0x11,0] { byte(&o,v) }
+    for kind in 0..2 {
+        let many = 12+3*kind
+        pair(&o,0xffc4); pair(&o,19+many); byte(&o,kind*16)
+        for i in 0..16 { if i == 3 { byte(&o,many) } else { byte(&o,0) } }
+        for i in 0..many { if kind == 0 { byte(&o,i) } else { byte(&o,wave(i)) } }
+    }
+    pair(&o,0xffda); pair(&o,12); byte(&o,3)
+    for v in [1,0,2,0,3,0,0,63,0] { byte(&o,v) }
+    var was: [3]i64
+    for y in 0..(HIGH+15)/16 {
+        for x in 0..(WIDE+15)/16 {
+            let light = (x*7+y*3)%160-80+chance(9)
+            for i in 0..4 { block(&o,light+chance(5),&was[0]) }
+            block(&o,x%90-45,&was[1])
+            block(&o,y%90-45,&was[2])
+        }
+    }
+    bits(&o,127,7)
+    pair(&o,0xffd9)
+    let to = @syscall(2,JPEG,0x80241,420)
+    if to < 0 || @syscall(1,to,o.p,o.n) != o.n { exit(3) }
+    @syscall(3,to)
+    heap_free(o.p)
+}
+fn make_png() {
+    var why: Why
+    let fd = decoder.picture_open(JPEG,&why)
+    var job: decoder.Job
+    let o = Order { task:Task.Png }
+    let from = os_clock_ns()
+    if fd < 0 || !decoder.job_start(&job,fd,&o) { exit(3) }
+    @syscall(3,fd)
+    while true {
+        let news = decoder.job_look(&job)
+        if news == FAILED { io_println("no PNG"); exit(3) }
+        if news == READY { break }
+        look_at_helper()
+        os_sleep_ms(1)
+    }
+    var size: i64
+    let made = decoder.job_file(&job,&size)
+    times[0] = os_clock_ns()-from
+    say("make a PNG for the clipboard",1)
+    memory("  making the PNG")
+    let to = @syscall(2,PNG,0x80241,420)
+    var at = 0
+    while at < size {
+        let n = @syscall(40,to,made,&at,size-at)
+        if n <= 0 { exit(3) }
+    }
+    @syscall(3,to)
+    @syscall(3,made)
+}
+
+// ---- Memory ----
+
+// A line of /proc/ID/status, in KB. Dots that both share count in each.
+fn status(id: i64, name: *const u8) -> i64 {
+    var path: [64]u8
+    var text: [4096]u8
+    var n = 6
+    mem_copy_bytes(&path,"/proc/",6)
+    if id == 0 { mem_copy_bytes(&path[6],"self",4); n = 10 } else {
+        var tens = 1
+        while id/tens > 9 { tens *= 10 }
+        while tens > 0 { path[n] = (48+id/tens%10) as u8; n += 1; tens /= 10 }
+    }
+    mem_copy_bytes(&path[n],"/status",8)
+    let fd = @syscall(2,&path,0x80000,0)
+    if fd < 0 { return 0 }
+    let got = @syscall(0,fd,&text,4095)
+    @syscall(3,fd)
+    let size = str_len(name)
+    for i in 0..got-size {
+        var j = 0
+        while j < size && text[i+j] == name[j] { j += 1 }
+        if j < size { continue }
+        var at = i+size
+        while at < got && (text[at] < '0' || text[at] > '9') { at += 1 }
+        var v = 0
+        while at < got && text[at] >= '0' && text[at] <= '9' { v = v*10+(text[at]-'0') as i64; at += 1 }
+        return v
+    }
+    return 0
+}
+fn look_at_helper() {
+    let fd = @syscall(2,"/proc/thread-self/children",0x80000,0)
+    if fd < 0 { return }
+    var text: [512]u8
+    let n = @syscall(0,fd,&text,511)
+    @syscall(3,fd)
+    var id = 0
+    for i in 0..n {
+        if text[i] >= '0' && text[i] <= '9' { id = id*10+(text[i]-'0') as i64; continue }
+        if id > 0 { helper_most = max_i64(helper_most,status(id,"VmHWM:")) }
+        id = 0
+    }
+}
+fn memory_again() {
+    helper_most = 0
+    let fd = @syscall(2,"/proc/self/clear_refs",0x80001,0)
+    if fd >= 0 { @syscall(1,fd,"5",1); @syscall(3,fd) }
+}
+fn memory(what: *const u8) {
+    io_print(what); io_print(", memory at the most: helper "); io_print_i64(helper_most/1024)
+    io_print(" MB, program "); io_print_i64(status(0,"VmHWM:")/1024)
+    io_print(" MB; after it the program has "); io_print_i64(status(0,"VmRSS:")/1024); io_println(" MB")
+}
+
+// ---- The window ----
+
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    let spec = kit.ImageSpec { name:"Picture" }
+    kit.image_area(w,1,w.area,&spec,&m.image)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+fn turn() { kit.turn(&app,false); look_at_helper() }
+fn finished(w: *kit.Window) -> bool {
+    return !w.repaint && !w.rebuild && w.touched.w == 0 && !app.native.sent && pace.pace_idle(&app.native.pace,&app.native.display)
+}
+fn say(what: *const u8, n: i64) {
+    for i in 1..n {
+        let t = times[i]
+        var j = i
+        while j > 0 && times[j-1] > t { times[j] = times[j-1]; j -= 1 }
+        times[j] = t
+    }
+    io_print("  "); io_print(what); io_print(": ")
+    io_print_f64(times[n/2] as f64/1000000.0,2); io_print(" ms")
+    if n > 1 { io_print(", the slowest "); io_print_f64(times[n-1] as f64/1000000.0,2); io_print(" ms") }
+    io_println("")
+}
+fn settle(w: *kit.Window) { for i in 0..2000 { turn(); if finished(w) { return }; os_sleep_ms(1) } }
+// Until the picture is there, and with sharp until every dot is.
+fn until(w: *kit.Window, sharp: bool) -> i64 {
+    let s = &model.image
+    let from = os_clock_ns()
+    while os_clock_ns()-from < 30000000000 {
+        turn()
+        let i = kit.image_info(s)
+        if i.why != Why.None || i.cut_off { io_println("failed"); exit(6) }
+        if i.there && !i.loading && (!sharp || s.whole.step == 1) && finished(w) { return os_clock_ns()-from }
+    }
+    io_println("no picture")
+    exit(6)
+    return 0
+}
+fn frame(w: *kit.Window, from: i64) -> i64 {
+    let v = &model.image.view
+    let x = v.x
+    let y = v.y
+    let zoom = v.zoom
+    while os_clock_ns()-from < 5000000000 {
+        turn()
+        if (v.x != x || v.y != y || v.zoom != zoom) && finished(w) { return os_clock_ns()-from }
+    }
+    io_println("no frame")
+    exit(6)
+    return 0
+}
+fn wheel(w: *kit.Window, up: bool) -> i64 {
+    var button = 5u32
+    if up { button = 4 }
+    let from = os_clock_ns()
+    XTestFakeButtonEvent(keys,button,1,0)
+    XTestFakeButtonEvent(keys,button,0,0)
+    XSync(keys,0)
+    return frame(w,from)
+}
+fn drag(w: *kit.Window, what: *const u8) {
+    XTestFakeMotionEvent(keys,-1,400,300,0)
+    XTestFakeButtonEvent(keys,1,1,0)
+    XSync(keys,0)
+    for i in 0..20 { turn(); os_sleep_ms(1) }
+    for i in 0..ROUNDS {
+        let from = os_clock_ns()
+        let far = min_i64(i,ROUNDS-1-i)+1
+        XTestFakeMotionEvent(keys,-1,(400+far*13+i) as i32,(300+far*7+i) as i32,0)
+        XSync(keys,0)
+        times[i] = frame(w,from)
+    }
+    XTestFakeButtonEvent(keys,1,0,0)
+    XSync(keys,0)
+    settle(w)
+    say(what,ROUNDS)
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    kit.picture_helper()
+    if !env_has("LOPIX_ISOLATED") || env_has("DISPLAY") || argc != 2 { return 1 }
+    alarm(65)
+    let png = argv[1][0] == '2'
+    make_jpeg()
+    if png { io_println("100 megapixels, PNG"); make_png() } else { io_println("100 megapixels, JPEG") }
+    let server_args = ["/server",":78","--headless","--software","--width","1920","--height","1080","--no-reset","--auth-out","/tmp/home/auth"]
+    let server = proc_spawn(server_args[..],null)
+    if server == null { return 2 }
+    defer { proc_kill(server); proc_close(server) }
+    let _ = env_set("DISPLAY",":78")
+    let _ = env_set("XAUTHORITY","/tmp/home/auth")
+    for i in 0..300 {
+        if fs_exists("/tmp/home/auth") { keys = XOpenDisplay(null); if keys != null { break } }
+        os_sleep_ms(10)
+    }
+    if keys == null { return 2 }
+    var style: kit.Style
+    resolve(Appearance { scale:100 },&style.theme)
+    // Without the glide each turn of the wheel is one frame.
+    style.theme.motion_ms = 0
+    let p = kit.Program { id:"org.example.Measure",name:"Measure",width:1800,height:1000,view:view,act:act,forget:true,many:true,style:&style }
+    if kit.start(&app,&p,&model,kit.files(1,argv)) != 0 { return 4 }
+    let w = app.windows[0]
+    let s = &model.image
+    settle(w)
+    var file = JPEG as *const u8
+    if png { file = PNG }
+    memory_again()
+    kit.show_image(s,file)
+    times[0] = until(w,false)
+    say("open, in the size of the window",1)
+    if s.whole.whole_wide != WIDE || s.whole.whole_high != HIGH || s.whole.step == 1 { return 7 }
+    memory("  open")
+    memory_again()
+    kit.image_zoom(s,kit.ImageZoom.Actual)
+    settle(w)
+    if s.whole.step == 1 { return 7 }
+    times[0] = until(w,true)
+    say("then to 100 percent, until it is sharp",1)
+    memory("  100 percent")
+    drag(w,"drag at 100 percent, a frame")
+    XTestFakeMotionEvent(keys,-1,900,500,0)
+    XSync(keys,0)
+    // Out until all of it is seen and in again.
+    for i in 0..ROUNDS { times[i] = wheel(w,i%20 >= 10) }
+    say("wheel, a frame",ROUNDS)
+    for i in 0..3 { wheel(w,false) }
+    drag(w,"drag further out, a frame")
+    kit.close_image(s)
+    settle(w)
+    memory("  closed")
+    kit.stop(&app)
+    return 0
+}
