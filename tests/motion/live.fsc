@@ -1,0 +1,382 @@
+// Movements on a private server with a compositor: the window of examples/browse.fsc with
+// a surface as its page. Rows are between two places in the middle and at the right ones in
+// the end, nothing wakes the program afterwards, the page gets one size, small windows fade,
+// and the work for one picture is measured. Pictures of the middle go to /output.
+//   make -j4 -f app.mk motion-live
+// Argument: 1 the window, 2 small windows, 3 what a picture costs, 4 reduced motion.
+import std.env
+import std.fs
+import std.io
+import std.os
+import std.process
+import browse as show
+import lopix.app.clock as clock
+import lopix.app.kit as kit
+import lopix.app.menu as menu
+import lopix.app.panels as panels
+import lopix.app.parts as parts
+import lopix.app.tab_list as tabs
+import lopix.app.tab_moves as moves
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.platform.fades
+import lopix.platform.popup_menu
+import lopix.theme.index
+import lopix.ui.motion
+import lopix.ui.popup
+import lopix.ui.tab_rows
+import lopix.x11.pace as pace
+import lopix.x11.popups
+import lopix.x11.properties as prop
+import lopix.x11.windows as win
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d: *void, id: u64, back: i32, time: u64) -> i32
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XGetImage(d: *void, id: u64, x: i32, y: i32, w: u32, h: u32, planes: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(i: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(i: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libc.so.6" fn alarm(seconds: u32) -> u32
+
+const TABS = show.Id.Tabs as i64
+var app: kit.App
+var model: show.Example
+var keys: *void
+var failures: i64
+var w: *kit.Window
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+fn shot(name: *const u8) {
+    var path: [128]u8
+    var n: i64
+    for s in ["/output/",name,".png"] { var i = 0; while s[i] != 0 && n < 127 { path[n] = s[i]; n += 1; i += 1 } }
+    let args = ["/usr/bin/magick","import","-window","root",&path]
+    let p = proc_spawn(args[..],null)
+    if p == null { check(false,"a picture"); return }
+    let _ = proc_wait(p,null)
+}
+// What the screen shows there.
+fn dot(x: i64, y: i64) -> u32 {
+    let i = XGetImage(keys,XDefaultRootWindow(keys),x as i32,y as i32,1,1,0xffffffu64,2)
+    if i == null { return 0 }
+    let n = XGetPixel(i,0,0) as u32 & 0xffffff
+    XDestroyImage(i)
+    return n
+}
+// At some time on the way the sheet covers only its start.
+fn half_way() -> bool {
+    for i in 0..400 {
+        turn()
+        if !clock.moving(w) { return false }
+        if dot(30,760) != show.PAGE_COLOR && dot(262,760) == show.PAGE_COLOR { return true }
+        os_sleep_ms(1)
+    }
+    return false
+}
+fn turn() { kit.turn(&app,false) }
+fn moving() -> bool { return clock.moving(w) || fades_active(&app.pulse.fades) || motion_any(&app.menu.popup.glows) }
+fn settle() {
+    for i in 0..600 {
+        turn()
+        if !moving() && !w.repaint && !w.rebuild && w.touched.w == 0 && pace.pace_idle(&app.native.pace,&app.native.display) { if i > 20 { return } }
+        os_sleep_ms(1)
+    }
+    check(false,"it comes to rest")
+}
+fn run_for(ms: i64) { let end = kit.now()+ms; while kit.now() < end { turn(); os_sleep_ms(1) } }
+fn point(x: i64, y: i64) { XTestFakeMotionEvent(keys,-1,(w.native.client.x+x) as i32,(w.native.client.y+y) as i32,0); XSync(keys,0) }
+fn click() { XTestFakeButtonEvent(keys,1,1,0); XTestFakeButtonEvent(keys,1,0,0); XSync(keys,0) }
+fn click_on(id: i64, row: i64) { let b = trial_box(id,row); point(b.x+b.w/2,b.y+b.h/2); click() }
+fn trial_box(id: i64, row: i64) -> Box {
+    if id == TABS { return tabs.row_box(w,TABS,row) }
+    let p = parts.of(w,kit.key(id,row))
+    if p == null { check(false,"a control"); return Box {} }
+    return p.box.device
+}
+fn act(kind: kit.ActionKind, id: i64, n: i64, value: i64) { parts.act(w,kit.Action { kind:kind,id:id,row:n,value:value,key:kit.key(id,n) }) }
+fn away(n: i64) -> i64 {
+    let h = tabs.find(w,TABS)
+    if h == null { return 0 }
+    return moves.round(moves.shift(&h.moves,tab_index(h.spec.rows,n),motion_part(h.moves.start,h.moves.ms,w.clock.painted)))
+}
+// How often the program wakes up in 300 ms, with its own timer for the end.
+fn wakes() -> i64 {
+    settle()
+    run_for(50)
+    let end = kit.now()+300
+    kit.after(w,999,300)
+    var n: i64
+    while kit.now() < end { kit.turn(&app,true); n += 1 }
+    return n
+}
+fn quiet(name: *const u8) {
+    settle()
+    let steps = app.pulse.steps
+    let n = wakes()
+    io_print("  rounds in 300 ms after "); io_print(name); io_print(": "); io_print_i64(n); io_println("")
+    check(n <= 3 && app.pulse.steps == steps,name)
+}
+
+// ---- What one picture costs ----
+
+fn cost(name: *const u8) {
+    var times: [200]i64
+    var n: i64
+    var both: i64
+    let start = kit.now()
+    while kit.now()-start < 400 {
+        let steps = app.pulse.steps
+        let from = os_clock_ns()
+        turn()
+        let took = os_clock_ns()-from
+        if app.pulse.steps != steps && n < 200 {
+            times[n] = took
+            n += 1
+            while !pace.pace_idle(&app.native.pace,&app.native.display) {}
+            both += os_clock_ns()-from
+        }
+        if !moving() && kit.now()-start > 60 { break }
+    }
+    settle()
+    if n == 0 { check(false,name); return }
+    for i in 1..n { let t = times[i]; var j = i; while j > 0 && times[j-1] > t { times[j] = times[j-1]; j -= 1 }; times[j] = t }
+    io_print("  "); io_print(name); io_print(": "); io_print_i64(n); io_print(" pictures, "); io_print_f64(times[n/2] as f64/1000000.0,2)
+    io_print(" ms, the slowest "); io_print_f64(times[n-1] as f64/1000000.0,2); io_print(" ms, with the server "); io_print_f64(both as f64/(n as f64*1000000.0),2); io_println(" ms")
+}
+fn sheet(s: panels.Sheet) -> u32 { return w.sheets.items[s as i64].id }
+fn opacity(id: u32) -> i64 {
+    var word: [1]u32
+    if prop.get32(&app.native.display,id,app.pulse.fades.opacity,6,word[..]) != 1 { return -1 }
+    return word[0] as i64
+}
+fn there(id: u32, out: *win.Geometry) -> bool { return win.geometry(&app.native.display,id,out) == 0 }
+
+fn begin(reduced: bool) -> bool {
+    var style: kit.Style
+    resolve(Appearance { scale:100,reduced_motion:reduced },&style.theme)
+    var p = show.program()
+    p.width = 1280
+    p.height = 800
+    p.forget = true
+    p.many = true
+    p.style = &style
+    show.setup(&model)
+    model.surface = true
+    let none = ["browse"]
+    if kit.start(&app,&p,&model as *void,none[1..]) != 0 { return false }
+    w = app.windows[0]
+    run_for(100)
+    XSetInputFocus(keys,w.native.id as u64,1,0)
+    point(700,500)
+    for i in 0..500 { turn(); if w.native.active { break }; os_sleep_ms(2) }
+    settle()
+    return w.native.active
+}
+fn middles() {
+    let old = tabs.row_box(w,TABS,10).y
+    act(kit.ActionKind.Close,TABS,9,0)
+    run_for(45)
+    check(away(10) > 0 && away(10) < TAB_HIGH && tabs.row_box(w,TABS,10).y == old-TAB_HIGH,"a row between its places, its place final")
+    shot("tab-closes")
+    settle()
+    check(away(10) == 0,"a row at its place")
+    quiet("a tab closed")
+    act(kit.ActionKind.Toggle,TABS,3,0)
+    run_for(45)
+    shot("folder-shuts")
+    settle()
+    act(kit.ActionKind.Toggle,TABS,3,1)
+    run_for(60)
+    shot("folder-opens")
+    settle()
+    act(kit.ActionKind.Press,show.Id.Space as i64,2,0)
+    run_for(50)
+    check(away(1) == 0 && tabs.find(w,TABS).moves.way == 1 && moving(),"a space slides")
+    shot("space")
+    settle()
+    act(kit.ActionKind.Press,show.Id.Space as i64,1,0)
+    settle()
+    // The page gets one size each way.
+    let sizes = model.paper_number
+    act(kit.ActionKind.Press,show.Id.Side as i64,1,0)
+    run_for(50)
+    shot("side-hides")
+    settle()
+    check(model.paper_number == sizes+1,"one size when the side goes")
+    act(kit.ActionKind.Press,show.Id.Side as i64,1,0)
+    run_for(50)
+    check(model.paper_number == sizes+1,"none on the way")
+    shot("side-comes")
+    settle()
+    check(model.paper_number == sizes+2,"one size when it comes")
+    quiet("the side came")
+    // A button.
+    let b = trial_box(show.Id.Down as i64,1)
+    point(b.x+b.w/2,b.y+b.h/2)
+    for i in 0..200 { turn(); if clock.moving(w) { break }; os_sleep_ms(1) }
+    check(clock.moving(w),"the ground of a button")
+    run_for(25)
+    shot("button")
+    quiet("a button below the pointer")
+}
+fn windows() {
+    var g: win.Geometry
+    click_on(show.Id.Down as i64,1)
+    for i in 0..300 { turn(); if sheet(panels.Sheet.Panel) != 0 { break }; os_sleep_ms(1) }
+    let id = sheet(panels.Sheet.Panel)
+    check(id != 0 && fades_active(&app.pulse.fades),"a panel comes")
+    let itself = fades_itself(&app.pulse.fades,app.glass.visual.manager)
+    io_print("  the compositor fades in by itself: "); io_print_i64(itself as i64); io_println("")
+    run_for(30)
+    let now = opacity(id)
+    check(there(id,&g),"its window")
+    let y = g.y as i64
+    if itself { check(now == -1,"nothing fades twice") } else { check(now > 0 && now < 0xffffffff,"half there") }
+    shot("panel-comes")
+    settle()
+    check(there(id,&g) && y-g.y as i64 > 0 && y-g.y as i64 <= 6 && opacity(id) == -1,"it rose and is whole")
+    let b = popup_window(w.sheets.items[panels.Sheet.Panel as i64].bounds,w.view.percent,true)
+    check(g.x as i64 == b.x && g.y as i64 == b.y,"at its place")
+    quiet("a panel came")
+    // The click that closes it.
+    point(700,500)
+    click()
+    for i in 0..300 { turn(); if w.panel.id == 0 && sheet(panels.Sheet.Panel) == 0 { break }; os_sleep_ms(1) }
+    check(w.panel.id == 0 && sheet(panels.Sheet.Panel) == 0,"closed at once")
+    run_for(25)
+    let left = opacity(id)
+    check(there(id,&g) && left > 0 && left < 0xffffffff,"its window fades")
+    shot("panel-goes")
+    settle()
+    check(!there(id,&g),"and has gone")
+    // A menu, and the click beside it.
+    act(kit.ActionKind.Context,TABS,2,0)
+    for i in 0..300 { turn(); if menu.shown(w) { break }; os_sleep_ms(1) }
+    let m = app.menu.popup.levels[0].window
+    check(m != 0,"a menu")
+    run_for(40)
+    shot("menu-comes")
+    settle()
+    check(opacity(m) == -1,"a whole menu")
+    let r = app.menu.popup.views[0].bounds
+    XTestFakeMotionEvent(keys,-1,(r.x+40) as i32,(r.y+20) as i32,0)
+    XSync(keys,0)
+    for i in 0..300 { turn(); if motion_any(&app.menu.popup.glows) { break }; os_sleep_ms(1) }
+    check(motion_any(&app.menu.popup.glows),"the ground of its row")
+    run_for(25)
+    shot("menu-row")
+    quiet("a row of a menu below the pointer")
+    let closed = model.tab_count
+    XTestFakeMotionEvent(keys,-1,(r.x+40) as i32,(r.y+r.h-20) as i32,0)
+    click()
+    for i in 0..300 { turn(); if !menu.shown(w) { break }; os_sleep_ms(1) }
+    check(!menu.shown(w) && model.tab_count == closed-1 && there(m,&g),"the row acts while the menu still fades")
+    settle()
+    check(!there(m,&g),"the menu has gone")
+    quiet("a menu closed")
+    // A notice.
+    kit.notice(w,5,"Tab closed","Undo")
+    run_for(40)
+    shot("notice")
+    check(app.aside.message.host.window != 0,"a notice")
+    let n = app.aside.message.host.window
+    settle()
+    check(opacity(n) == -1,"a whole notice")
+    kit.close_notice(w)
+    run_for(20)
+    check(there(n,&g),"it fades")
+    settle()
+    check(!there(n,&g),"and has gone")
+    // The sheet at the side.
+    act(kit.ActionKind.Press,show.Id.Side as i64,1,0)
+    settle()
+    point(1,400)
+    for i in 0..300 { turn(); if sheet(panels.Sheet.Side) != 0 { break }; os_sleep_ms(1) }
+    let s = sheet(panels.Sheet.Side)
+    check(s != 0 && clock.moving(w),"the sheet comes")
+    check(half_way(),"the sheet is half there")
+    shot("sheet-comes")
+    settle()
+    check(dot(30,760) != show.PAGE_COLOR && dot(262,760) != show.PAGE_COLOR,"the whole sheet")
+    shot("sheet")
+    quiet("the sheet came")
+    model.peek = false
+    kit.refresh(w)
+    check(half_way() && there(s,&g),"the sheet slides away")
+    shot("sheet-goes")
+    point(700,500)
+    settle()
+    check(!there(s,&g) && sheet(panels.Sheet.Side) == 0,"the sheet has gone")
+    act(kit.ActionKind.Press,show.Id.Side as i64,1,0)
+    settle()
+}
+fn measure() {
+    io_println("work for one picture, 1280x800:")
+    act(kit.ActionKind.Press,TABS,show.NEW,0)
+    cost("a tab opens")
+    act(kit.ActionKind.Close,TABS,model.shown,0)
+    cost("a tab closes")
+    act(kit.ActionKind.Toggle,TABS,3,0)
+    cost("a folder")
+    act(kit.ActionKind.Press,show.Id.Space as i64,2,0)
+    cost("a space")
+    act(kit.ActionKind.Press,show.Id.Side as i64,1,0)
+    cost("the side goes")
+    act(kit.ActionKind.Press,show.Id.Side as i64,1,0)
+    cost("the side comes")
+    let b = trial_box(show.Id.Add as i64,1)
+    point(b.x+b.w/2,b.y+b.h/2)
+    cost("a button")
+    click()
+    cost("a panel comes")
+    point(700,500)
+    click()
+    cost("a panel goes")
+}
+fn reduced() {
+    act(kit.ActionKind.Close,TABS,9,0)
+    act(kit.ActionKind.Press,show.Id.Side as i64,1,0)
+    settle()
+    act(kit.ActionKind.Press,show.Id.Side as i64,1,0)
+    click_on(show.Id.Down as i64,1)
+    for i in 0..300 { turn(); if sheet(panels.Sheet.Panel) != 0 { break }; os_sleep_ms(1) }
+    check(sheet(panels.Sheet.Panel) != 0 && app.pulse.steps == 0,"nothing moves with reduced motion")
+    let n = wakes()
+    check(n <= 3 && app.pulse.steps == 0,"no wake-ups with reduced motion")
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if !env_has("LOPIX_ISOLATED") || env_has("DISPLAY") || argc != 2 { return 1 }
+    let part = argv[1][0] as i64-'0'
+    alarm(25)
+    let server_args = ["/server",":78","--headless","--software","--width","1280","--height","800","--no-reset","--auth-out","/tmp/home/auth"]
+    let server = proc_spawn(server_args[..],null)
+    if server == null { return 2 }
+    defer { proc_kill(server); proc_close(server) }
+    let _ = env_set("DISPLAY",":78")
+    let _ = env_set("XAUTHORITY","/tmp/home/auth")
+    for i in 0..300 {
+        if fs_exists("/tmp/home/auth") { keys = XOpenDisplay(null); if keys != null { break } }
+        os_sleep_ms(10)
+    }
+    if keys == null { return 2 }
+    let blend = ["/compositor","-n","--backend","xrender"]
+    let compositor = proc_spawn(blend[..],null)
+    if compositor == null { return 3 }
+    defer { proc_kill(compositor); proc_close(compositor) }
+    os_sleep_ms(500)
+    if !begin(part == 4) { io_eprintln("no window"); return 4 }
+    if part == 1 { middles() }
+    if part == 2 { windows() }
+    if part == 3 { measure() }
+    if part == 4 { reduced() }
+    kit.stop(&app)
+    if failures > 0 { return 6 }
+    io_print("motion on a display: passed part "); io_print_i64(part); io_println("")
+    return 0
+}

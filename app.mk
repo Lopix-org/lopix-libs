@@ -56,3 +56,13 @@ pictures-measure: $(addprefix pictures-measure-,1 2)
 pictures-measure-%: $(BUILD)/tests/pictures/measure
 	@timeout -k 3s 70s $(ISOLATE) --chdir /tmp/home --setenv LANG C.UTF-8 --perms 1777 --dir /tmp/.X11-unix \
 		--setenv LIBGL_ALWAYS_SOFTWARE 1 --ro-bind "$(abspath $(SERVER))" /server /suite/tests/pictures/measure $*
+# Movements on a server with a compositor, and what one picture of them costs. Pictures
+# go to build/app/motion.
+.PHONY: motion-live
+motion-live: $(addprefix motion-live-,1 2 3 4)
+$(BUILD)/tests/motion/live: COMPILE += -I tests
+motion-live-%: $(BUILD)/tests/motion/live
+	@mkdir -p build/app/motion
+	@timeout -k 3s 30s $(ISOLATE) --chdir /tmp/home --setenv PATH /usr/bin --setenv LANG C.UTF-8 --perms 1777 --dir /tmp/.X11-unix \
+		--setenv LIBGL_ALWAYS_SOFTWARE 1 --ro-bind "$(abspath $(SERVER))" /server --ro-bind "$(abspath $(COMPOSITOR))" /compositor \
+		--bind "$(abspath build/app/motion)" /output /suite/tests/motion/live $*
