@@ -1,0 +1,228 @@
+// The examples of the guide, in one small program that is used here. Every block that
+// begins with ```ficsh in the pages below stands here too, so it compiles. Change both.
+import std.io
+import std.mem
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.ui.commands
+import lopix.ui.edit
+import lopix.ui.fields
+import lopix.ui.long_rows
+import lopix.ui.menu
+import lopix.ui.push_button
+import lopix.config.file
+
+enum Id { Plants = 1, Name, Add, Remove, Sure, Leave, Tick, Clock }
+struct Plant { name: [64]u8, water: *const u8, place: *const u8 }
+struct Model { plants: [8]Plant, count: i64, list: LongState, name: FieldState, busy: bool, seconds: i64 }
+
+fn ask_plant(data: *void, i: i64, r: *LongRow) {
+    let p = &(data as *Model).plants[i]
+    r.name = &p.name
+    r.cells[0] = p.water          // the second column
+    r.cells[1] = p.place          // the third
+}
+fn table(w: *kit.Window, room: Box, m: *Model) {
+    let columns = [LongColumn { name:"Plant" },LongColumn { name:"Water",width:90 },LongColumn { name:"Place",width:120 }]
+    let spec = LongSpec { name:"Plants",count:m.count,ask:ask_plant,data:m as *void,columns:columns[..],single:true }
+    kit.long_list(w,Id.Plants,room,&spec,&m.list)
+}
+fn name_row(w: *kit.Window, form: *Box, m: *Model) {
+    var error: *const u8
+    if known(m) { error = "There is a plant with this name" }
+    let box = kit.row(w,form,"Name")
+    kit.field_as(w,box,FieldSpec { key:kit.key(Id.Name,1),name:"Name",error:error },&m.name)
+}
+fn add_row(w: *kit.Window, form: *Box, m: *Model) {
+    var line = kit.cut_top(w,form,kit.line(w))
+    let add = PushButton { name:"Add",primary:true }
+    let at = kit.cut_end(w,&line,kit.button_width(w,add))
+    kit.cut_end(w,&line,kit.gap(w))
+    kit.button(w,Id.Add,at,add,null)
+    kit.shortcut(w,Id.Add,'n',COMMAND_CTRL)          // the same Press as the button
+    kit.label(w,Id.Clock,line,layouts.join(w,layouts.count_text(w,m.seconds)," seconds"))
+}
+fn ask_remove(w: *kit.Window) {
+    let names = ["Cancel","Remove"]
+    let q = kit.Question { title:"Remove this plant?",body:"Its place is lost, too.",buttons:names[..] }
+    kit.ask(w,Id.Sure,&q)
+}
+fn answered(w: *kit.Window, m: *Model, a: *const kit.Action) {
+    if a.id == Id.Sure && a.value == 1 { remove(m) }
+    if a.id == Id.Leave && a.value == 1 { kit.close_now(w) }
+}
+fn closing(data: *void, w: *kit.Window) -> bool {
+    if !(data as *Model).busy { return true }
+    let names = ["Stay","Close"]
+    let q = kit.Question { title:"Close now?",body:"The water still runs.",buttons:names[..] }
+    kit.ask(w,Id.Leave,&q)
+    return false
+}
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    var room = kit.page(w,w.area)
+    name_row(w,&room,m)
+    add_row(w,&room,m)
+    kit.shortcut(w,Id.Remove,0xffff,0)
+    table(w,room,m)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Model
+    match a.kind {
+        kit.ActionKind.Start => { kit.after(w,Id.Tick,1000) }
+        kit.ActionKind.Timer => {
+            if a.id == Id.Tick { m.seconds += 1; kit.after(w,Id.Tick,1000) }
+        }
+        kit.ActionKind.Submit => { add(m) }
+        kit.ActionKind.Press => {
+            if a.id == Id.Add { add(m) }
+            if a.id == Id.Remove && long_next_selected(&m.list,0) >= 0 { ask_remove(w) }
+        }
+        kit.ActionKind.Answer => { answered(w,m,a) }
+        kit.ActionKind.Context => {
+            let rows = [MenuItem { target:kit.key(Id.Remove,1),name:"Remove",shortcut:"Delete" }]
+            if a.id == Id.Plants && a.row > 0 { kit.menu(w,0,rows[..]) }
+        }
+        kit.ActionKind.Stop => { long_close(&m.list) }
+        _ => {}
+    }
+}
+
+// ---- The rules of the example ----
+
+fn typed(m: *Model) -> []u8 { let t = &m.name.edit.line.text; return t.bytes[..t.len] }
+fn known(m: *Model) -> bool {
+    let t = typed(m)
+    if t.len == 0 { return false }
+    for i in 0..m.count { if str_len(&m.plants[i].name) == t.len && mem_cmp_bytes(&m.plants[i].name,t.ptr,t.len) == 0 { return true } }
+    return false
+}
+fn add(m: *Model) {
+    let t = typed(m)
+    if m.count == 8 || t.len == 0 || t.len > 63 || known(m) { return }
+    let p = &m.plants[m.count]
+    *p = Plant { water:"3 days",place:"Kitchen" }
+    mem_copy_bytes(&p.name,t.ptr,t.len)
+    m.count += 1
+    m.name = FieldState {}
+}
+fn remove(m: *Model) {
+    let row = long_next_selected(&m.list,0)
+    if row < 0 { return }
+    for i in row..m.count-1 { m.plants[i] = m.plants[i+1] }
+    m.count -= 1
+    let _ = long_removed(&m.list,row,1)
+}
+
+// ---- Tests ----
+
+var app: kit.App
+var model: Model
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+const BACK = 0xff08u32
+const DELETE = 0xffffu32
+fn hands(w: *kit.Window) {
+    let m = &model
+    trial.write(w,Id.Name,"Fern"[..])                          // in place of what is there
+    trial.submit(w,false)                                      // Enter
+    trial.write(w,Id.Name,"Fern"[..])
+    check(!trial.submit(w,false) && m.count == 1,"twice the same name")
+    trial.key(w,'a',COMMAND_CTRL)                              // keys go to the field with the focus
+    trial.key(w,BACK,0)
+    check(m.name.edit.line.text.len == 0,"the field is empty")
+    trial.click(w,Id.Plants,1)                                 // a row of a long list, from 1
+    check(long_next_selected(&m.list,0) == 0,"the first plant is chosen")
+    trial.key(w,DELETE,0)
+    check(trial.question(w) != null,"it asks first")           // its title
+    trial.answer(w,1)                                          // the button, 0 is Cancel
+    check(m.count == 0,"the plant is gone")
+    trial.ring(w,Id.Tick)                                      // the time of kit.after is up
+    check(m.seconds == 1,"one second")
+}
+fn more(w: *kit.Window) {
+    let m = &model
+    check(trial.ring(w,Id.Tick) && m.seconds == 2 && kit.has(w,Id.Clock),"the timer was set again")
+    trial.write(w,Id.Name,"Ivy"[..])
+    check(trial.key(w,'n',COMMAND_CTRL) && m.count == 1,"the shortcut of the button")
+    trial.write(w,Id.Name,"Moss"[..])
+    check(trial.click(w,Id.Add,1) && m.count == 2,"the button")
+    check(trial.right_click(w,Id.Plants,2) && trial.choose(w,Id.Remove,1) && trial.answer(w,0) && m.count == 2,"Cancel is 0")
+    m.busy = true
+    kit.close(w)
+    trial.settle(w)
+    check(trial.question(w) != null && trial.answer(w,0) && !w.done,"stay")
+    kit.close(w)
+    trial.settle(w)
+    trial.answer(w,1)
+    check(w.done,"or close")
+}
+
+// ---- The pages say the same ----
+
+struct Lines { all: [4096][]const u8, count: i64 }
+// Without the space around them, and without empty ones.
+fn lines(s: []const u8, out: *Lines) {
+    var from: i64
+    for i in 0..s.len+1 {
+        if i < s.len && s[i] != '\n' { continue }
+        var a = from
+        var b = i
+        while a < b && s[a] == ' ' { a += 1 }
+        while b > a && s[b-1] == ' ' { b -= 1 }
+        if b > a && out.count < 4096 { out.all[out.count] = s[a..b]; out.count += 1 }
+        from = i+1
+    }
+}
+fn same(a: []const u8, b: []const u8) -> bool { return a.len == b.len && mem_cmp_bytes(a.ptr,b.ptr,a.len) == 0 }
+fn stands(part: [][]const u8, here: *const Lines) -> bool {
+    for i in 0..here.count-part.len+1 {
+        var n: i64
+        while n < part.len && same(part[n],here.all[i+n]) { n += 1 }
+        if n == part.len { return part.len > 0 }
+    }
+    return false
+}
+var source: Lines
+var page: Lines
+var bytes: [2][65536]u8
+fn read(name: *const u8, room: []u8, out: *Lines) -> bool {
+    let n = read_file(name,room)
+    if n <= 0 { check(false,name); return false }
+    out.count = 0
+    lines(room[..n],out)
+    return true
+}
+fn pages() {
+    if !read("/guide.fsc",bytes[0][..],&source) { return }
+    var blocks: i64
+    for name in ["/guide/starter.md","/guide/app.md","/guide/app-layouts.md","/guide/shared-parts.md","/guide/long-lists.md","/guide/quick.md"] {
+        if !read(name,bytes[1][..],&page) { continue }
+        var begin = -1
+        for i in 0..page.count {
+            if begin < 0 { if same(page.all[i],"```ficsh"[..]) { begin = i+1 }; continue }
+            if !same(page.all[i],"```"[..]) { continue }
+            blocks += 1
+            if !stands(page.all[begin..i],&source) { check(false,name); io_eprintln("  An example there is not in tests/app/guide.fsc") }
+            begin = -1
+        }
+    }
+    check(blocks >= 7,"the pages have their examples")
+}
+fn main() -> i64 {
+    let p = kit.Program { id:"org.example.Plants",name:"Plants",width:520,height:400,view:view,act:act,closing:closing }
+    let w = trial.open(&app,&p,&model,520,400)
+    if w == null { check(false,"window"); return 1 }
+    hands(w)
+    more(w)
+    trial.close(w)
+    pages()
+    if failures > 0 { return 1 }
+    return 0
+}

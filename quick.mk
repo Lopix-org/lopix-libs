@@ -20,5 +20,6 @@ quick: $(QUICK_CHOSEN:%=quick-run/%)
 	@echo "quick: $(words $(QUICK_CHOSEN)) tests passed"
 $(QUICK_TESTS:%=quick-run/%): quick-run/%: $(BUILD)/tests/%
 	@$(ISOLATE) --chdir /tmp/home --dir /tmp/run --perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime \
-		--setenv DISPLAY :99 --ro-bind $(abspath src) /source /usr/bin/timeout 30 /suite/tests/$*
+		--setenv DISPLAY :99 --ro-bind $(abspath src) /source \
+		--ro-bind $(abspath docs) /guide --ro-bind $(abspath tests/app/guide.fsc) /guide.fsc /usr/bin/timeout 30 /suite/tests/$*
 	@echo "PASS $*"
