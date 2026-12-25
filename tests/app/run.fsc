@@ -18,6 +18,7 @@ import lopix.ui.commands
 import lopix.ui.fields
 import lopix.ui.menu
 import lopix.ui.push_button
+import lopix.ui.sample as samples
 import lopix.ui.state
 
 var failures: i64
@@ -51,10 +52,46 @@ fn decisions() {
     check(rules.place_read(buf[..n],&q) && q.x == -20 && q.w == 960 && q.full && q.placed,"place comes back")
     check(!rules.place_read(buf[..n-1],&q) && !rules.place_read("place1 0 600 0 0 0\n"[..],&q),"broken place is refused")
     check(rules.place_shows(0,0,800,0,0,1920,1080) && !rules.place_shows(1900,0,800,0,0,1920,1080),"on a monitor")
+    asides()
     var path: [32]u8
     check(rules.whole_path("/home","a b",path[..]) && str_equal(&path,"/home/a b"),"relative path")
     check(rules.startup_time("term-1_TIME4711") == 4711 && rules.startup_time("term") == 0,"startup time")
     check(single.valid_id("org.example.Note") && !single.valid_id("../x") && !single.valid_id(""),"names of files")
+}
+fn at_place(c: rules.Corner, x: i64, y: i64) -> bool { return c.x == x && c.y == y }
+// 400 by 300 in a work area of 1000 by 700, with a title bar of 40.
+fn asides() {
+    let room = rules.Range { top:40,right:600,bottom:400 }
+    let home = rules.Corner { x:100,y:100 }
+    var taken: [32]rules.Corner
+    taken[0] = home
+    taken[1] = rules.Corner { x:700,y:100 }
+    check(at_place(rules.place_aside(home,taken[1..2],40,room),100,100),"a free place stays")
+    check(at_place(rules.place_aside(home,taken[..2],40,room),140,140),"the second copy stands aside")
+    taken[1] = rules.Corner { x:143,y:138 }
+    check(at_place(rules.place_aside(home,taken[..2],40,room),180,180),"the third one again")
+    let low = rules.Corner { x:300,y:390 }
+    taken[0] = low
+    check(at_place(rules.place_aside(low,taken[..1],40,room),340,400),"it does not go below the work area")
+    taken[0] = rules.Corner { x:600,y:400 }
+    check(at_place(rules.place_aside(taken[0],taken[..1],40,room),0,40),"from the last corner to the first")
+    let whole = rules.Range { top:40,bottom:40 }
+    taken[0] = rules.Corner { y:40 }
+    check(at_place(rules.place_aside(taken[0],taken[..1],40,whole),0,40),"no room at all")
+    // Every one of many is inside and at a place of its own.
+    taken[0] = home
+    for i in 1..14 {
+        let c = rules.place_aside(home,taken[..i],40,room)
+        check(!rules.covered(c,taken[..i],40) && c.x >= 0 && c.x <= 600 && c.y >= 40 && c.y <= 400,"many copies")
+        taken[i] = c
+    }
+    let away = rules.Corner { x:140,y:140 }
+    var p = rules.Place { w:500,h:300,x:140,y:140,placed:true }
+    var kept = rules.place_kept(&p,away,home)
+    check(kept.x == 100 && kept.y == 100 && kept.w == 500,"the saved place does not creep")
+    p.x = 200
+    kept = rules.place_kept(&p,away,home)
+    check(kept.x == 200 && kept.y == 140,"moved by hand it is kept")
 }
 fn store() {
     var m: memory.Memory
@@ -226,6 +263,48 @@ fn popups() {
     check(!kit.panel_open(w,Id.Side) && kit.focused(w) == Id.Color as i64,"Escape closes it")
     trial.close(w)
 }
+fn sample_is(w: *kit.Window, row: i64, want: *const u8) -> bool {
+    let s = trial.sample(w,row)
+    return s != null && str_equal(s,want)
+}
+fn samples_shown(w: *kit.Window) {
+    let names = ["Cancel","Paste"]
+    var q = kit.Question { title:"Paste?",body:"Read it first.",buttons:names[..],sample:"cd ~/a\r\n\ttar xf b\r./c\n"[..] }
+    kit.ask(w,42,&q)
+    trial.settle(w)
+    check(sample_is(w,0,"cd ~/a") && sample_is(w,1," tar xf b") && sample_is(w,2,"./c") && trial.sample(w,3) == null,"lines of a sample")
+    let box = w.popup.prompt.sample.logical
+    let bottom = w.popup.prompt.strip.footer.logical.y
+    check(box.h == 82 && box.w == 450 && bottom-box.y-box.h == 22,"the box of the reference layout")
+    var room: [samples.SAMPLE_BYTES+64]u8
+    check(str_equal(samples.sample_words("Read it first.",&w.popup.sample,room[..]),"Read it first.\ncd ~/a\n tar xf b\n./c"),"what the reader says")
+    trial.answer(w,0)
+    // Nothing in it may hide or turn the letters around.
+    q.sample = "a\x1b[2Jb\xe2\x80\xaec\xff"[..]
+    kit.ask(w,42,&q)
+    trial.settle(w)
+    check(sample_is(w,0,"a�[2Jb�c�"),"signs that hide something")
+    trial.answer(w,0)
+    var long: [20000]u8
+    for i in 0..20000 { long[i] = 'x'; if i > 9999 && i%10 == 0 { long[i] = '\n' } }
+    q.sample = long[..]
+    kit.ask(w,42,&q)
+    trial.settle(w)
+    let tall = w.popup.prompt.sample.logical
+    check(tall.h == 8*20+22 && sample_is(w,7,"…") && trial.sample(w,8) == null && str_len(trial.sample(w,0)) < 512,"a long one is cut")
+    trial.resize(w,700,260)
+    let less = w.popup.prompt.sample_rows
+    check(less > 1 && less < 8 && sample_is(w,less-1,"…"),"fewer lines in a low window")
+    trial.resize(w,700,190)
+    check(w.popup.kind == input.PopupKind.Question && trial.sample(w,0) == null,"none before the question gets no room")
+    trial.resize(w,700,600)
+    trial.answer(w,0)
+    q.sample = q.sample[..0]
+    kit.ask(w,42,&q)
+    trial.settle(w)
+    check(trial.sample(w,0) == null && w.popup.prompt.bounds.w == 440,"a question without one is as before")
+    trial.answer(w,0)
+}
 fn closing() {
     var w = window(kit.Program {},Model {})
     let m = &model
@@ -243,6 +322,7 @@ fn closing() {
     trial.settle(w)
     trial.key(w,ESCAPE,0)
     check(m.answer == 0 && w.popup.kind == input.PopupKind.None,"Escape is the first button")
+    samples_shown(w)
     kit.unsaved(w,true)
     kit.close(w)
     trial.settle(w)

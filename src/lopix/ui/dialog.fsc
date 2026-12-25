@@ -4,11 +4,13 @@ import lopix.draw.text
 import lopix.theme.index
 import lopix.theme.metrics
 import lopix.theme.roles
+import lopix.theme.terminal
 import lopix.ui.commands
 import lopix.ui.countdown
 import lopix.ui.layout
 import lopix.ui.paint
 import lopix.ui.popup
+import lopix.ui.sample
 import lopix.ui.state
 
 // Borrowed presentation. Only Cancel is eligible for initial focus.
@@ -18,6 +20,8 @@ enum DialogAction { None, Cancel, Choose, Stage }
 // at the leading edge without a surface.
 const DIALOG_BUTTONS = 3
 const DIALOG_WIDTH = 460
+// With a sample, so that a line of 57 letters fits.
+const DIALOG_SAMPLE_WIDTH = 500
 struct DialogButton { key: ControlKey, name: *const u8, reason: *const u8, action: DialogAction, primary: bool, plain: bool }
 struct DialogSpec {
     key: ControlKey, token: i64, kind: DialogKind,
@@ -25,6 +29,9 @@ struct DialogSpec {
     editor_height: i64,
     // An open countdown supplies the body and a bar below it.
     countdown: *Countdown,
+    // Some lines in a box below the text, of a Decision without a countdown. Never
+    // wrapped. When there is little room it shows fewer lines, then none.
+    sample: *const Sample,
 }
 struct DialogText { box: Placement, baseline: i64, style: TextStyle, text: *const u8, spacing: i64 }
 struct DialogView {
@@ -32,6 +39,8 @@ struct DialogView {
     lines: [DIALOG_BUTTONS+3]DialogText,
     strip: CommandView, actions: [DIALOG_BUTTONS]DialogAction, safe: ControlKey,
     progress: Placement,
+    // The box, how many rows it has, and the style and first base line of them.
+    sample: Placement, sample_rows: i64, sample_text: DialogText,
 }
 struct DialogInfo {
     key: ControlKey, name: *const u8, description: *const u8, error: *const u8,
@@ -68,7 +77,8 @@ fn arrange_dialog(c: *const Canvas, t: *const Theme, v: Viewport, compact: bool,
     if t.scale != v.percent as f64/100.0 || !valid_key(spec.key) || spec.token <= 0 || v.clip.x != 0 || v.clip.y != 0 ||
         buttons.len > DIALOG_BUTTONS || spec.title == null || spec.title[0] == 0 ||
         body == null || body[0] == 0 || (spec.failure != null && spec.failure[0] == 0) ||
-        (spec.kind != DialogKind.Decision && spec.kind != DialogKind.Editor) { return false }
+        (spec.kind != DialogKind.Decision && spec.kind != DialogKind.Editor) ||
+        (spec.sample != null && (spec.kind != DialogKind.Decision || spec.countdown != null)) { return false }
     var p = DialogView { spec:spec }
     var commands: [DIALOG_BUTTONS]Command
     for i, a in buttons {
@@ -110,6 +120,7 @@ fn arrange_dialog(c: *const Canvas, t: *const Theme, v: Viewport, compact: bool,
         y += p.lines[i].box.logical.h
         if p.lines[i].text == null || y > bottom { return false }
     }
+    if spec.sample != null { y = dialog_sample(c,t,v,Box { x:side,y:y+14,w:width,h:bottom-y-14 },&p) }
     if spec.countdown != null {
         p.progress = place_box(v,Box { x:side,y:y+18,w:width,h:4 })
         y += 22
@@ -125,6 +136,36 @@ fn arrange_dialog(c: *const Canvas, t: *const Theme, v: Viewport, compact: bool,
     p.preferred_height = y+above+p.strip.footer.logical.h+foot
     *out = p
     return true
+}
+
+// As many rows as there is room for. Returns where the box ends, or where the text
+// above it ended.
+const SAMPLE_PAD = 11
+fn dialog_sample(c: *const Canvas, t: *const Theme, v: Viewport, room: Box, p: *DialogView) -> i64 {
+    let s = p.spec.sample
+    let style = TextStyle { family:FIXED_FONT,size:max_i64(1,t.text_size*13/14) }
+    let one = measure_text(c,"Ag",style,TextOptions {})
+    let line = max_i64((style.size*3+1)/2,one.logical.h)
+    let rows = min_i64(s.count,(room.h-2*SAMPLE_PAD)/line)
+    // One row of several would look like all of it.
+    if rows < 1 || (rows == 1 && (s.more || s.count > 1)) || room.w <= 2*SAMPLE_PAD+4 { return room.y-14 }
+    let b = Box { x:room.x,y:room.y,w:room.w,h:rows*line+2*SAMPLE_PAD }
+    p.sample = place_box(v,b)
+    p.sample_rows = rows
+    p.sample_text = DialogText { style:style,spacing:line,baseline:b.y+SAMPLE_PAD+(line-one.logical.h)/2+one.baseline }
+    return b.y+b.h
+}
+fn paint_sample(c: *const Canvas, t: *const Theme, p: *const DialogView) {
+    let b = p.sample.logical
+    let q = &p.sample_text
+    edge_fill(c,b,p.strip.view.percent,t.radius,1,wash(t,t.deep,Wash.Line),t.deep)
+    let x = b.x+SAMPLE_PAD+2
+    let w = b.w-2*SAMPLE_PAD-4
+    // From left to right, also in an Arabic window, like the grid.
+    for i in 0..p.sample_rows {
+        paint_text(c,Box { x:x,y:b.y+SAMPLE_PAD+i*q.spacing,w:w,h:q.spacing },x,q.baseline+i*q.spacing,
+            sample_row(p.spec.sample,i,p.sample_rows),q.style,TextOptions { width:w },readable_ink(t.deep,t.ink))
+    }
 }
 
 // The supplied height is a ceiling. Rebuild snapped edges and hit targets
@@ -159,6 +200,7 @@ fn paint_dialog_on(c: *const Canvas, t: *const Theme, p: *const DialogView, s: *
             TextOptions { width:b.w,wrap:true,rtl:v.rtl,spacing:line.spacing },readable_ink(t.base,ink))
     }
     if p.spec.countdown != null { paint_countdown(c,t,p) }
+    if p.sample_rows > 0 { paint_sample(c,t,p) }
     paint_commands(c,t,&p.strip,s)
 }
 fn paint_countdown(c: *const Canvas, t: *const Theme, p: *const DialogView) {

@@ -29,6 +29,7 @@ import lopix.platform.editor as ed
 import lopix.platform.field_input as fi
 import lopix.platform.field_selection as field
 import lopix.theme.elsewhere as elsewhere
+import lopix.theme.metrics
 import lopix.theme.published as published
 import lopix.ui.combo
 import lopix.ui.commands as strip
@@ -79,6 +80,8 @@ struct Native {
     // The control that had the focus before the window became too small for it.
     resized: bool, lost: ControlKey, stand_in: ControlKey,
     before: rules.Place, moved: i64,
+    // Where it opened, and where it would have without another window there.
+    aside: rules.Corner, wanted: rules.Corner,
     // The pointer has the shape for changing a width.
     sizing: bool,
 }
@@ -235,12 +238,26 @@ fn create(w: *kit.Window) -> bool {
     hints[0] = 16
     hints[5] = scaled(max_i64(100,p.least_width),75) as u32
     hints[6] = scaled(max_i64(100,p.least_height),75) as u32
+    var class: [256]u8
+    var class_name = p.class
+    if class_name.len == 0 {
+        let size = str_len(p.id)+1
+        if 2*size > 256 { return false }
+        mem_copy_bytes(&class,p.id,size)
+        mem_copy_bytes(&class[size],p.id,size)
+        class_name = class[..2*size]
+    }
     // Several windows of one program must not lie exactly on each other.
     if known && place.placed && w.app.count == 1 {
         for m in layout.items[..layout.count] {
             if !rules.place_shows(place.x,place.y,width,m.x as i64,m.y as i64,m.width as i64,m.height as i64) { continue }
-            px = place.x
-            py = place.y
+            n.work = Box { x:m.x as i64,y:m.y as i64,w:m.width as i64,h:m.height as i64 }
+            n.wanted = rules.Corner { x:place.x,y:place.y }
+            n.aside = n.wanted
+            // The first copy of a program that runs one time has nobody beside it.
+            if p.many { n.aside = beside_others(w,class_name,width,height,wanted) }
+            px = n.aside.x
+            py = n.aside.y
             // PPosition and a static gravity: this is the place of the contents.
             hints[0] = 532u32
             hints[1] = px as i32 as u32
@@ -253,15 +270,6 @@ fn create(w: *kit.Window) -> bool {
         ev.KEYBOARD|ev.POINTER|ev.STRUCTURE|ev.EXPOSURE|ev.PROPERTY|FOCUS_CHANGE,false)
     if n.id == 0 { return false }
     n.client = Box { x:px,y:py }
-    var class: [256]u8
-    var class_name = p.class
-    if class_name.len == 0 {
-        let size = str_len(p.id)+1
-        if 2*size > 256 { return false }
-        mem_copy_bytes(&class,p.id,size)
-        mem_copy_bytes(&class[size],p.id,size)
-        class_name = class[..2*size]
-    }
     let atoms = [c.delete]
     let wm = [1u32,1,0,0,0,0,0,0,0]
     if !prop.put8(d,n.id,67,31,class_name) || !prop.put32(d,n.id,40,41,hints[..]) ||
@@ -319,7 +327,8 @@ fn close(w: *kit.Window, tell: bool) {
 fn w_memory(k: *kit.Picture) { input.close_memory(&k.memory) }
 fn remember(w: *kit.Window) {
     w.normal.full = w.native.full
-    single.place_save(w.program.id,&w.normal)
+    let p = rules.place_kept(&w.normal,w.native.aside,w.native.wanted)
+    single.place_save(w.program.id,&p)
 }
 fn title(w: *kit.Window, name: *const u8) {
     if name == null { return }
@@ -409,27 +418,61 @@ fn workarea(w: *kit.Window) -> Box {
     if r.w < b.w/2 || r.h < b.h/2 { return b }
     return r
 }
-fn root_place(w: *kit.Window) {
-    let d = &w.app.native.display
-    var id = w.native.id
-    var px = 0
-    var py = 0
+// The corner of the contents on the root.
+fn root_corner(d: *const x.Display, window: u32, out: *rules.Corner) -> bool {
+    var id = window
+    var c: rules.Corner
     for i in 0..12 {
         var shape: win.Geometry
         var tree: win.Tree
         var children: [64]u32
-        if win.geometry(d,id,&shape) != 0 { return }
+        if win.geometry(d,id,&shape) != 0 { return false }
         let rc = win.query_tree(d,id,children[..],&tree)
         // Too many children do not matter, only the parent does.
-        if rc != 0 && rc != -2 { return }
-        px += shape.x as i64+shape.border as i64
-        py += shape.y as i64+shape.border as i64
+        if rc != 0 && rc != -2 { return false }
+        c.x += shape.x as i64+shape.border as i64
+        c.y += shape.y as i64+shape.border as i64
         if tree.parent == d.screen.root { break }
         id = tree.parent
     }
-    let c = &w.native.client
-    c.x = px
-    c.y = py
+    *out = c
+    return true
+}
+fn root_place(w: *kit.Window) {
+    var c: rules.Corner
+    if !root_corner(&w.app.native.display,w.native.id,&c) { return }
+    w.native.client.x = c.x
+    w.native.client.y = c.y
+}
+// The wanted place, or one beside the windows of other copies that are there now. The
+// window manager names them, and how much it draws around them.
+fn beside_others(w: *kit.Window, class: []const u8, width: i64, height: i64, percent: i64) -> rules.Corner {
+    let n = &w.native
+    let d = &w.app.native.display
+    let root = d.screen.root
+    let all_desktops = 0xffffffffu32
+    var ids: [256]u32
+    var taken: [64]rules.Corner
+    var count: i64
+    var edges: [4]u32
+    var here: [1]u32
+    let known = prop.get32(d,root,prop.atom(d,"_NET_CURRENT_DESKTOP"[..]),6,here[..]) == 1
+    let on = prop.atom(d,"_NET_WM_DESKTOP"[..])
+    let total = prop.get32(d,root,prop.atom(d,"_NET_CLIENT_LIST"[..]),33,ids[..])
+    for id in ids[..max_i64(0,min_i64(256,total))] {
+        var name: [256]u8
+        var at_desktop: [1]u32
+        if count == 64 || prop.get8(d,id,67,31,name[..]) != class.len || mem_cmp_bytes(&name,class.ptr,class.len) != 0 { continue }
+        if known && prop.get32(d,id,on,6,at_desktop[..]) == 1 && at_desktop[0] != here[0] && at_desktop[0] != all_desktops { continue }
+        if !root_corner(d,id,&taken[count]) { continue }
+        prop.get32(d,id,prop.atom(d,"_NET_FRAME_EXTENTS"[..]),6,edges[..])
+        count += 1
+    }
+    let r = workarea(w)
+    let room = rules.Range { left:r.x+edges[0] as i64,top:r.y+edges[2] as i64,
+        right:r.x+r.w-edges[1] as i64-width,bottom:r.y+r.h-edges[3] as i64-height }
+    let step = scaled(native_metrics(&w.app.style.theme,0,w.app.style.compact).caption_height,percent)
+    return rules.place_aside(n.wanted,taken[..count],step,room)
 }
 fn locate(w: *kit.Window) {
     root_place(w)
