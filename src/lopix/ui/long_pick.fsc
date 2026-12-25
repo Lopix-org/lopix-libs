@@ -1,0 +1,162 @@
+// Which of very many rows are selected: one bit for each, the row with the cursor
+// and the row where a range began. Knows neither names nor pixels.
+import std.math
+import std.mem
+
+const PICK_LIMIT = 500000
+// A cleared one is empty. Free it with pick_close. Never copy it.
+struct Pick { words: *u64, room: i64, rows: i64, count: i64, now: i64, from: i64 }
+
+fn pick_bits(n: u64) -> i64 {
+    var v = n-((n >> 1) & 0x5555555555555555u64)
+    v = (v & 0x3333333333333333u64)+((v >> 2) & 0x3333333333333333u64)
+    v = (v+(v >> 4)) & 0x0f0f0f0f0f0f0f0fu64
+    v = v+(v >> 8)
+    v = v+(v >> 16)
+    v = v+(v >> 32)
+    return (v & 127u64) as i64
+}
+fn pick_close(p: *Pick) {
+    if p.words != null { heap_free(p.words as *u8) }
+    *p = Pick {}
+}
+fn pick_clear(p: *Pick) {
+    if p.count > 0 { mem_set_bytes(p.words as *u8,0,p.room*8) }
+    p.count = 0
+}
+// More or fewer rows at the end. The others keep what they have. False when
+// there is no memory or these are too many, and then nothing changed.
+fn pick_resize(p: *Pick, rows: i64) -> bool {
+    if rows < 0 || rows > PICK_LIMIT { return false }
+    if rows == p.rows { return true }
+    let need = (rows+63)/64
+    if need > p.room {
+        let room = max_i64(need,2*p.room)
+        if room <= 0 || room > PICK_LIMIT { return false }
+        let fresh = heap_alloc_zeroed(room*8) as *u64
+        if fresh == null { return false }
+        if p.words != null { mem_copy_bytes(fresh as *u8,p.words as *const u8,p.room*8); heap_free(p.words as *u8) }
+        p.words = fresh
+        p.room = room
+    }
+    if rows < p.rows { pick_range(p,rows,p.rows,false) }
+    p.rows = rows
+    p.now = max_i64(0,min_i64(p.now,rows-1))
+    p.from = max_i64(0,min_i64(p.from,rows-1))
+    return true
+}
+fn pick_has(p: *const Pick, i: i64) -> bool {
+    return i >= 0 && i < p.rows && (p.words[i/64] & (1u64 << (i%64) as u64)) != 0
+}
+// From lo up to but without hi. Whole words at a time.
+fn pick_range(p: *Pick, lo: i64, hi: i64, on: bool) {
+    var at = max_i64(0,lo)
+    let end = min_i64(hi,p.rows)
+    while at < end {
+        let word = at/64
+        let stop = min_i64(end,(word+1)*64)
+        var mask = 0xffffffffffffffffu64
+        if stop-at < 64 { mask = ((1u64 << (stop-at) as u64)-1) << (at%64) as u64 }
+        let old = p.words[word]
+        var new = old & ~mask
+        if on { new = old | mask }
+        p.words[word] = new
+        p.count += pick_bits(new)-pick_bits(old)
+        at = stop
+    }
+}
+fn pick_set(p: *Pick, i: i64, on: bool) { pick_range(p,i,i+1,on) }
+fn pick_all(p: *Pick) { pick_range(p,0,p.rows,true) }
+fn pick_only(p: *Pick, i: i64) {
+    pick_clear(p)
+    if i < 0 || i >= p.rows { return }
+    pick_set(p,i,true)
+    p.now = i
+    p.from = i
+}
+// The first selected row at or after i, or -1.
+fn pick_next(p: *const Pick, i: i64) -> i64 {
+    var at = max_i64(0,i)
+    while at < p.rows {
+        let rest = p.words[at/64] >> (at%64) as u64
+        if rest == 0 { at = (at/64+1)*64; continue }
+        while !pick_has(p,at) { at += 1 }
+        return at
+    }
+    return -1
+}
+// A click or an arrow key. Add keeps the others (Ctrl), extend selects from
+// where the range began (Shift).
+fn pick_go(p: *Pick, i: i64, extend: bool, add: bool) {
+    if i < 0 || i >= p.rows { return }
+    if !extend { pick_only(p,i); return }
+    if !add { pick_clear(p) }
+    pick_range(p,min_i64(i,p.from),max_i64(i,p.from)+1,true)
+    p.now = i
+}
+fn pick_toggle(p: *Pick, i: i64) {
+    if i < 0 || i >= p.rows { return }
+    pick_set(p,i,!pick_has(p,i))
+    p.now = i
+    p.from = i
+}
+fn pick_copy(to: *Pick, from: *const Pick) -> bool {
+    pick_clear(to)
+    if !pick_resize(to,from.rows) { return false }
+    if from.rows > 0 { mem_copy_bytes(to.words as *u8,from.words as *const u8,(from.rows+63)/64*8) }
+    to.count = from.count
+    return true
+}
+
+// ---- The rows changed ----
+
+// Rows that were selected stay so at their new place.
+fn pick_insert(p: *Pick, at: i64, n: i64) -> bool { return n >= 0 && pick_shift(p,at,0,n) }
+fn pick_remove(p: *Pick, at: i64, n: i64) -> bool { return n >= 0 && at+n <= p.rows && pick_shift(p,at,n,0) }
+fn pick_shifted(i: i64, at: i64, gone: i64, new: i64) -> i64 {
+    if i < at { return i }
+    if i < at+gone { return -1 }
+    return i-gone+new
+}
+fn pick_shift(p: *Pick, at: i64, gone: i64, new: i64) -> bool {
+    if at < 0 || at > p.rows { return false }
+    var q: Pick
+    if !pick_resize(&q,p.rows-gone+new) { return false }
+    var i = pick_next(p,0)
+    while i >= 0 {
+        let to = pick_shifted(i,at,gone,new)
+        if to >= 0 { pick_set(&q,to,true) }
+        i = pick_next(p,i+1)
+    }
+    // The cursor goes to the row that took the place.
+    var now = pick_shifted(p.now,at,gone,new)
+    if now < 0 { now = at }
+    if p.rows == 0 { now = 0 }
+    var from = pick_shifted(p.from,at,gone,new)
+    if from < 0 { from = at }
+    if p.rows == 0 { from = 0 }
+    q.now = max_i64(0,min_i64(now,q.rows-1))
+    q.from = max_i64(0,min_i64(from,q.rows-1))
+    if p.words != null { heap_free(p.words as *u8) }
+    *p = q
+    return true
+}
+// Another order, or another list. To has the new place of each old row, or -1
+// for one that is gone.
+fn pick_reorder(p: *Pick, to: []const i64, rows: i64) -> bool {
+    if to.len != p.rows { return false }
+    var q: Pick
+    if !pick_resize(&q,rows) { return false }
+    var i = pick_next(p,0)
+    while i >= 0 {
+        if to[i] >= 0 && to[i] < rows { pick_set(&q,to[i],true) }
+        i = pick_next(p,i+1)
+    }
+    if p.rows > 0 {
+        q.now = max_i64(0,min_i64(to[p.now],rows-1))
+        q.from = max_i64(0,min_i64(to[p.from],rows-1))
+    }
+    if p.words != null { heap_free(p.words as *u8) }
+    *p = q
+    return true
+}
