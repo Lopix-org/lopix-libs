@@ -1,0 +1,132 @@
+// Smooth round corners for a window that shows pictures of somebody else: four small
+// windows inside it, one in each corner. The server clips the pictures around them by
+// itself, so nothing about the pictures changes. What they show is the picture through a
+// quarter of a circle, over what the window around has there. xcb/render.h, version 0.1.
+import std.math
+import lopix.draw.canvas
+import lopix.x11.core
+import lopix.x11.pixmap as pixmap
+import lopix.x11.shm as shm
+import lopix.x11.windows
+
+struct RenderFormat { id: u32, kind: u8, depth: u8, pad: u16, red: u16, red_mask: u16, green: u16, green_mask: u16,
+    blue: u16, blue_mask: u16, alpha: u16, alpha_mask: u16, colormap: u32 }
+struct RenderFormats { kind: u8, pad: u8, sequence: u16, length: u32, count: u32, screens: u32, depths: u32, visuals: u32, orders: u32, rest: u32 }
+extern "libxcb-render.so.0" fn xcb_render_query_pict_formats(c: *void) -> u32
+extern "libxcb-render.so.0" fn xcb_render_query_pict_formats_reply(c: *void, seq: u32, error: **u8) -> *RenderFormats
+extern "libxcb-render.so.0" fn xcb_render_create_picture(c: *void, id: u32, drawable: u32, format: u32, mask: u32, values: *const u32) -> u32
+extern "libxcb-render.so.0" fn xcb_render_free_picture(c: *void, id: u32) -> u32
+extern "libxcb-render.so.0" fn xcb_render_composite(c: *void, op: u8, src: u32, mask: u32, dst: u32, sx: i16, sy: i16,
+    mx: i16, my: i16, dx: i16, dy: i16, w: u16, h: u16) -> u32
+extern "libxcb.so.1" fn xcb_create_pixmap(c: *void, depth: u8, id: u32, drawable: u32, w: u16, h: u16) -> u32
+extern "libxcb.so.1" fn xcb_free_pixmap(c: *void, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_create_window(c: *void, depth: u8, id: u32, parent: u32, x: i16, y: i16, w: u16, h: u16,
+    border: u16, kind: u16, visual: u32, mask: u32, values: *const u32) -> u32
+extern "libxcb.so.1" fn xcb_configure_window(c: *void, id: u32, mask: u16, values: *const u32) -> u32
+extern "libxcb.so.1" fn xcb_map_window(c: *void, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_destroy_window(c: *void, id: u32) -> u32
+extern "libcairo.so.2" fn cairo_image_surface_get_data(surface: *void) -> *u8
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(surface: *void) -> i32
+
+// In pixels. The circle is twice as large.
+const CORNER_LIMIT = 128
+const CORNERS = 4
+// One pixmap and its name in Render.
+struct Sheet { id: u32, picture: u32 }
+// The tools for corners of one size. Page takes the picture, out is the finished corner.
+struct Rounding { asked: bool, color: u32, alpha: u32, size: i64, page: Sheet, out: Sheet, circle: Sheet }
+
+fn rounding_free(d: *const Display, r: *Rounding) {
+    for s in [r.page,r.out,r.circle] {
+        if s.picture != 0 { xcb_render_free_picture(d.conn,s.picture) }
+        if s.id != 0 { xcb_free_pixmap(d.conn,s.id) }
+    }
+    *r = Rounding { asked:r.asked,color:r.color,alpha:r.alpha }
+}
+fn ask_formats(d: *const Display, r: *Rounding) {
+    r.asked = true
+    // Asking a server without it would end the connection.
+    let e = xcb_query_extension_reply(d.conn,xcb_query_extension(d.conn,6,"RENDER"),null)
+    if e == null { return }
+    let there = e.bytes[8] != 0
+    d.release(e as *void)
+    if !there { return }
+    let f = xcb_render_query_pict_formats_reply(d.conn,xcb_render_query_pict_formats(d.conn),null)
+    if f == null { return }
+    let all = ((f as *const u8)+sizeof(RenderFormats)) as *const RenderFormat
+    for &q in all[..f.count as i64] {
+        if q.kind != 1 { continue }
+        if q.depth == 24 && q.red == 16 && q.red_mask == 255 && q.green == 8 && q.blue == 0 && q.blue_mask == 255 { r.color = q.id }
+        if q.depth == 8 && q.alpha_mask == 255 && q.red_mask == 0 { r.alpha = q.id }
+    }
+    d.release(f as *void)
+}
+fn sheet(d: *const Display, size: i64, depth: u8, format: u32) -> Sheet {
+    let s = Sheet { id:xcb_generate_id(d.conn),picture:xcb_generate_id(d.conn) }
+    xcb_create_pixmap(d.conn,depth,s.id,d.screen.root,size as u16,size as u16)
+    xcb_render_create_picture(d.conn,s.picture,s.id,format,0,null)
+    return s
+}
+// False when the server cannot do it. Then the corners stay square.
+fn rounding_ready(d: *const Display, r: *Rounding, size: i64) -> bool {
+    if !r.asked { ask_formats(d,r) }
+    if r.color == 0 || r.alpha == 0 || size < 1 || size > CORNER_LIMIT { return false }
+    if r.size == size { return true }
+    rounding_free(d,r)
+    let wide = 2*size
+    var c: Canvas
+    // A8, whose rows are as the server wants them.
+    if !begin(cairo_image_surface_create(2,wide as i32,wide as i32),1.0,&c) { return false }
+    defer finish(&c)
+    cairo_arc(c.cr,size as f64,size as f64,size as f64,0.0,6.283185307179586)
+    cairo_fill(c.cr)
+    let stride = cairo_image_surface_get_stride(c.surface) as i64
+    let dots = cairo_image_surface_get_data(c.surface)
+    if !flush(&c) || dots == null || stride != ((wide+3)&~3) { return false }
+    r.circle = sheet(d,wide,8,r.alpha)
+    let gc = shm.shm_gc(d,r.circle.id)
+    shm.xcb_put_image(d.conn,2,r.circle.id,gc,wide as u16,wide as u16,0,0,0,8,(stride*wide) as u32,dots)
+    shm.xcb_free_gc(d.conn,gc)
+    r.page = sheet(d,size,24,r.color)
+    r.out = sheet(d,size,24,r.color)
+    r.size = size
+    return true
+}
+
+// Corners count from the top left as one reads: 0 and 1 above, 2 and 3 below.
+fn corner_box(i: i64, all: Box, size: i64) -> Box {
+    return Box { x:all.x+(i&1)*(all.w-size),y:all.y+(i>>1)*(all.h-size),w:size,h:size }
+}
+// All is the whole surface as the window parent sees it, which may show only a part.
+fn corner_windows(d: *const Display, parent: u32, all: Box, size: i64, out: []u32) {
+    // Each stays in its corner when the parent changes its size. No ground, so that the
+    // server fills nothing before the first picture.
+    let stay = [1u32,3,7,9]
+    for i in 0..CORNERS {
+        let b = corner_box(i,all,size)
+        let values = [stay[i],0x8000]
+        out[i] = xcb_generate_id(d.conn)
+        xcb_create_window(d.conn,0,out[i],parent,b.x as i16,b.y as i16,size as u16,size as u16,0,1,0,0x820,&values)
+        xcb_map_window(d.conn,out[i])
+    }
+}
+fn corner_places(d: *const Display, all: Box, size: i64, ids: []const u32) {
+    for i in 0..CORNERS {
+        let b = corner_box(i,all,size)
+        let values = [b.x as i32 as u32,b.y as i32 as u32]
+        xcb_configure_window(d.conn,ids[i],3,&values)
+    }
+}
+fn corner_end(d: *const Display, ids: []u32) {
+    for &id in ids { if *id != 0 { xcb_destroy_window(d.conn,*id); *id = 0 } }
+}
+// Page has the part of the picture. Around is the pixmap of the window around, and
+// x and y the place of this corner there.
+fn corner_show(d: *const Display, r: *const Rounding, i: i64, id: u32, gc: u32, around: u32, x: i64, y: i64) {
+    let n = r.size as u16
+    pixmap.xcb_copy_area(d.conn,around,r.out.id,gc,x as i16,y as i16,0,0,n,n)
+    // Over: the picture where the circle is.
+    xcb_render_composite(d.conn,3,r.page.picture,r.circle.picture,r.out.picture,0,0,
+        ((i&1)*r.size) as i16,((i>>1)*r.size) as i16,0,0,n,n)
+    pixmap.xcb_copy_area(d.conn,r.out.id,id,gc,0,0,0,0,n,n)
+}
