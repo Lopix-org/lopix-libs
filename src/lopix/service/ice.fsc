@@ -1,0 +1,153 @@
+// The messages of ICE 1.0 and of the session protocol XSMP 1.0 as a program sends
+// and reads them, after the specifications of the X Consortium. No sockets. What
+// arrives may be wrong: a Reader never leaves its message and is bad at the end.
+import std.mem
+import lopix.config.bytes
+
+const ICE = 0u8
+// Our number for XSMP. The session manager chooses its own.
+const XSMP = 1u8
+// A head of 8 bytes, then so many units of 8.
+const HEAD = 8
+const COOKIE = "MIT-MAGIC-COOKIE-1"
+enum Ice { Error = 0, ByteOrder, ConnectionSetup, AuthRequired, AuthReply, AuthNextPhase, ConnectionReply,
+    ProtocolSetup, ProtocolReply, Ping, PingReply, WantToClose, NoClose }
+enum Sm { Error = 0, RegisterClient, RegisterClientReply, SaveYourself, SaveYourselfRequest, InteractRequest, Interact,
+    InteractDone, SaveYourselfDone, Die, ShutdownCancelled, ConnectionClosed, SetProperties, DeleteProperties,
+    GetProperties, GetPropertiesReply, SaveYourselfPhase2Request, SaveYourselfPhase2, SaveComplete }
+enum Style { None = 0, Errors, Any }
+
+// ---- Reading ----
+
+struct Message { major: u8, minor: i64, a: u8, b: u8, body: []const u8 }
+struct Reader { data: []const u8, at: i64, msb: bool, bad: bool }
+
+fn number(data: []const u8, at: i64, size: i64, msb: bool) -> i64 {
+    var n: i64
+    for i in 0..size {
+        var j = size-1-i
+        if msb { j = i }
+        n = n*256+data[at+j] as i64
+    }
+    return n
+}
+// How long the first message in data is, 0 when its head is not complete.
+fn size_of(data: []const u8, msb: bool) -> i64 {
+    if data.len < HEAD { return 0 }
+    return HEAD+8*number(data,4,4,msb)
+}
+fn message_of(data: []const u8) -> Message { return Message { major:data[0],minor:data[1] as i64,a:data[2],b:data[3],body:data[HEAD..] } }
+fn reader_of(data: []const u8, msb: bool) -> Reader { return Reader { data:data,msb:msb } }
+fn take(r: *Reader, n: i64) -> []const u8 {
+    if r.bad || n < 0 || n > r.data.len-r.at { r.bad = true; return ""[..0] }
+    r.at += n
+    return r.data[r.at-n..r.at]
+}
+fn number_of(r: *Reader, size: i64) -> i64 {
+    let s = take(r,size)
+    if r.bad { return 0 }
+    return number(s,0,size,r.msb)
+}
+// ARRAY8: four bytes of length, filled up to 8.
+fn array_of(r: *Reader) -> []const u8 {
+    let n = number_of(r,4)
+    let s = take(r,n)
+    let _ = take(r,(8-(4+n)%8)%8)
+    if r.bad { return ""[..0] }
+    return s
+}
+
+// The cookie for a protocol and an address, from the file of the keys. Its numbers
+// have the high byte first. Empty when it has none.
+fn next_key(r: *Reader) -> []const u8 { return take(r,number_of(r,2)) }
+fn cookie_of(file: []const u8, protocol: *const u8, address: []const u8) -> []const u8 {
+    var r = reader_of(file,true)
+    while r.at < r.data.len {
+        let name = next_key(&r)
+        let _ = next_key(&r)
+        let place = next_key(&r)
+        let kind = next_key(&r)
+        let key = next_key(&r)
+        if r.bad { break }
+        if bytes_same(name,protocol[..str_len(protocol)]) && bytes_same(kind,COOKIE[..str_len(COOKIE)]) && bytes_same(place,address) { return key }
+    }
+    return ""[..0]
+}
+
+// ---- Writing. Always with the low byte first, as ByteOrder says. ----
+
+fn fill(t: *Bytes, from: i64, unit: i64) { while !t.failed && (t.len-from)%unit != 0 { bytes_add_byte(t,0) } }
+// STRING: two bytes of length, filled up to 4.
+fn put_string(t: *Bytes, s: *const u8) {
+    let from = t.len
+    bytes_add_number(t,str_len(s),2)
+    bytes_add(t,s[..str_len(s)])
+    fill(t,from,4)
+}
+fn put_array(t: *Bytes, s: []const u8) {
+    let from = t.len
+    bytes_add_number(t,s.len,4)
+    bytes_add(t,s)
+    fill(t,from,8)
+}
+// Returns where it begins, for finish.
+fn begin(t: *Bytes, major: u8, minor: i64, a: i64, b: i64) -> i64 {
+    let from = t.len
+    for n in [major as i64,minor,a,b] { bytes_add_byte(t,n) }
+    bytes_add_number(t,0,4)
+    return from
+}
+fn finish(t: *Bytes, from: i64) {
+    fill(t,from,8)
+    if t.failed { return }
+    let units = (t.len-from-HEAD)/8
+    for i in 0..4 { t.data[from+4+i] = (units >> 8*i & 255) as u8 }
+}
+fn plain(t: *Bytes, major: u8, minor: i64, a: i64) { finish(t,begin(t,major,minor,a,0)) }
+
+const VENDOR = "Lopix"
+const RELEASE = "1"
+fn put_version(t: *Bytes) { bytes_add_number(t,1,2); bytes_add_number(t,0,2) }
+fn say_order(t: *Bytes) { plain(t,ICE,Ice.ByteOrder as i64,0) }
+// With a key it offers the one kind of proof that session managers use.
+fn say_connection(t: *Bytes, key: bool) {
+    let at = begin(t,ICE,Ice.ConnectionSetup as i64,1,key as i64)
+    bytes_add_number(t,0,8)
+    put_string(t,VENDOR)
+    put_string(t,RELEASE)
+    if key { put_string(t,COOKIE) }
+    put_version(t)
+    finish(t,at)
+}
+fn say_protocol(t: *Bytes, key: bool) {
+    let at = begin(t,ICE,Ice.ProtocolSetup as i64,XSMP as i64,0)
+    bytes_add_byte(t,1)
+    bytes_add_byte(t,key as i64)
+    bytes_add_number(t,0,6)
+    put_string(t,"XSMP")
+    put_string(t,VENDOR)
+    put_string(t,RELEASE)
+    if key { put_string(t,COOKIE) }
+    put_version(t)
+    finish(t,at)
+}
+fn say_key(t: *Bytes, key: []const u8) {
+    let at = begin(t,ICE,Ice.AuthReply as i64,0,0)
+    bytes_add_number(t,key.len,2)
+    bytes_add_number(t,0,6)
+    bytes_add(t,key)
+    finish(t,at)
+}
+fn say_register(t: *Bytes, id: []const u8) {
+    let at = begin(t,XSMP,Sm.RegisterClient as i64,0,0)
+    put_array(t,id)
+    finish(t,at)
+}
+// One property with its values.
+fn put_property(t: *Bytes, name: *const u8, kind: *const u8, values: []const *const u8) {
+    put_array(t,name[..str_len(name)])
+    put_array(t,kind[..str_len(kind)])
+    bytes_add_number(t,values.len,4)
+    bytes_add_number(t,0,4)
+    for v in values { put_array(t,v[..str_len(v)]) }
+}

@@ -1,0 +1,77 @@
+// Bytes that grow. One failure sticks, so a caller asks for it once at the end.
+import std.fs
+import std.mem
+
+struct Bytes { data: *u8, len: i64, room: i64, failed: bool }
+
+fn bytes_close(b: *Bytes) {
+    if b.data != null { heap_free(b.data) }
+    *b = Bytes {}
+}
+fn bytes_of(b: *const Bytes) -> []const u8 {
+    if b.data == null { return ""[..0] }
+    return b.data[0..b.len]
+}
+fn bytes_room(b: *Bytes, more: i64) -> bool {
+    if b.failed || more < 0 || more > (1 << 40)-b.len { b.failed = true; return false }
+    if b.data != null && b.len+more <= b.room { return true }
+    var room = b.room*2
+    if room < 256 { room = 256 }
+    if room < b.len+more { room = b.len+more }
+    if room < 0 || room > 1 << 41 { b.failed = true; return false }
+    let next = heap_alloc(room)
+    if next == null { b.failed = true; return false }
+    if b.data != null {
+        mem_copy_bytes(next,b.data,b.len)
+        heap_free(b.data)
+    }
+    b.data = next
+    b.room = room
+    return true
+}
+fn bytes_add(b: *Bytes, s: []const u8) {
+    if s.len <= 0 || !bytes_room(b,s.len) { return }
+    mem_copy_bytes(b.data+b.len,s.ptr,s.len)
+    b.len += s.len
+}
+fn bytes_add_byte(b: *Bytes, value: i64) {
+    let one = [value as u8]
+    bytes_add(b,one[..])
+}
+// The lowest byte first.
+fn bytes_add_number(b: *Bytes, value: i64, size: i64) { for i in 0..size { bytes_add_byte(b,value >> 8*i & 255) } }
+fn bytes_number(s: []const u8, at: i64, size: i64) -> i64 {
+    var n: i64
+    for i in 0..size rev { n = (n << 8) | s[at+i] as i64 }
+    return n
+}
+// Takes them off the front.
+fn bytes_drop(b: *Bytes, n: i64) {
+    if n <= 0 || b.data == null { return }
+    mem_move_bytes(b.data,b.data+n,b.len-n)
+    b.len -= n
+}
+fn bytes_same(a: []const u8, b: []const u8) -> bool { return a.len == b.len && (a.len == 0 || mem_cmp_bytes(a.ptr,b.ptr,a.len) == 0) }
+// A whole file behind what is there already. False when it is no plain file or cannot
+// be read, and what is there then counts for nothing.
+fn bytes_read(b: *Bytes, path: *const u8, links: bool) -> bool {
+    // Without waiting, should it be no file at all. Closed when a program starts.
+    var how = 0x80800
+    if !links { how = 0xa0800 }
+    let fd = @syscall(2,path,how,0)
+    if fd < 0 { return false }
+    defer @syscall(3,fd)
+    var st: FsStat
+    if fs_fstat(fd,&st) != 0 || st.kind != FS_KIND_FILE { return false }
+    // It may grow meanwhile, and some say no size at all.
+    if !bytes_room(b,st.size+1) { return false }
+    loop {
+        if !bytes_room(b,1) { return false }
+        let n = @syscall(0,fd,b.data+b.len,b.room-b.len)
+        if n == -4 { continue }
+        if n < 0 { return false }
+        if n == 0 { return true }
+        b.len += n
+    }
+    return false
+}

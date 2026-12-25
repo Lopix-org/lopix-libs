@@ -1,0 +1,315 @@
+// A program at the session manager of the desktop, over the old session protocol
+// of X11. Lopix and the KDE desktops have one. It says how the program is started
+// again, hears of a logout before it happens, and may ask the person then. Never
+// waits: call session_turn after its descriptor was ready or its time has come.
+// Without a session manager everything here does nothing.
+import std.env
+import std.mem
+import std.os
+import lopix.config.bytes
+import lopix.service.ice as ice
+
+const VARIABLE = "SESSION_MANAGER"
+const RETRY_NS = 1000000000
+const RETRIES = 30
+struct Address { family: u16, path: [108]u8 }
+struct SessionPoll { fd: i32, events: i16, returned: i16 }
+
+enum SessionPhase { Off, Order, Connection, Protocol, Register, Open }
+enum SessionNews { None,
+    // It is known now, under client_id. Answer with session_describe.
+    Joined,
+    // Save now, then call session_saved. With may_ask it can call session_ask before.
+    Save,
+    // The question may be shown. End it with session_asked.
+    Ask,
+    // The session ends, or goes on after all.
+    End, Stay,
+    // There is no session manager any more.
+    Gone }
+struct Session {
+    phase: SessionPhase, fd: i64, msb: bool, major: u8, input: Bytes, output: Bytes, sent: i64,
+    id: Bytes, address: [512]u8, address_len: i64, keys: Bytes, second: bool, retry_at: i64, retries: i64,
+    // About Save: the session is to end, and the person may be asked.
+    ends: bool, may_ask: bool,
+}
+
+// previous is the client_id of last time, or empty.
+fn session_open(s: *Session, previous: []const u8) {
+    session_close(s)
+    if !env_has(VARIABLE) { return }
+    bytes_add(&s.id,previous)
+    connect(s)
+}
+fn session_close(s: *Session) {
+    if s.phase == SessionPhase.Open {
+        let t = &s.output
+        let at = ice.begin(t,ice.XSMP,ice.Sm.ConnectionClosed as i64,0,0)
+        // No reasons.
+        bytes_add_number(t,0,8)
+        ice.finish(t,at)
+        flush(s)
+    }
+    hang_up(s)
+    bytes_close(&s.id)
+    s.retry_at = 0
+    s.retries = 0
+}
+fn hang_up(s: *Session) {
+    if s.phase != SessionPhase.Off { @syscall(3,s.fd) }
+    s.phase = SessionPhase.Off
+    bytes_close(&s.input); bytes_close(&s.output); bytes_close(&s.keys)
+    s.sent = 0
+}
+fn client_id(s: *const Session) -> []const u8 { return bytes_of(&s.id) }
+
+// ---- Finding it ----
+
+// "local/computer:@/tmp/.ICE-unix/7,unix/computer:/tmp/.ICE-unix/7". An @ stands for
+// a name without a file. Addresses on other computers are left out.
+fn session_address(s: []const u8, at: *i64, whole: *[]const u8, out: *Address) -> i64 {
+    while *at < s.len {
+        var end = *at
+        while end < s.len && s[end] != ',' { end += 1 }
+        let one = s[*at..end]
+        *at = end+1
+        let near = one.len > 6 && (mem_cmp_bytes(one.ptr,"local/",6) == 0 || mem_cmp_bytes(one.ptr,"unix/",5) == 0)
+        var from: i64
+        while from < one.len && one[from] != ':' { from += 1 }
+        let path = one[min_of(from+1,one.len)..]
+        if !near || path.len < 2 || path.len > 107 || (path[0] != '/' && path[0] != '@') { continue }
+        *out = Address { family:1 }
+        mem_copy_bytes(&out.path,path.ptr,path.len)
+        *whole = one
+        if path[0] == '@' { out.path[0] = 0; return 2+path.len }
+        return 3+path.len
+    }
+    return 0
+}
+fn min_of(a: i64, b: i64) -> i64 { if a < b { return a }; return b }
+fn connect(s: *Session) {
+    var value: [4096]u8
+    let n = env_get(VARIABLE,value[..])
+    s.retry_at = 0
+    if n <= 0 || n >= 4096 { return }
+    var at: i64
+    var a: Address
+    var whole: []const u8
+    loop {
+        let size = session_address(value[..n],&at,&whole,&a)
+        if size == 0 { return }
+        // Without waiting, closed when another program starts.
+        let fd = @syscall(41,1,0x80801,0)
+        if fd < 0 { return }
+        let rc = @syscall(42,fd,&a,size)
+        if rc == 0 && whole.len <= 512 && same_user(fd) {
+            s.fd = fd
+            s.phase = SessionPhase.Order
+            s.msb = false
+            s.second = false
+            s.address_len = whole.len
+            mem_copy_bytes(&s.address,whole.ptr,whole.len)
+            ice.say_order(&s.output)
+            flush(s)
+            return
+        }
+        @syscall(3,fd)
+        // It is there and has too many at the door.
+        if rc == -11 && s.retries < RETRIES { s.retries += 1; s.retry_at = os_clock_ns()+RETRY_NS; return }
+    }
+}
+fn same_user(fd: i64) -> bool {
+    var who: [3]u32
+    var size = 12u32
+    return @syscall(55,fd,1,17,&who,&size) == 0 && who[1] as i64 == @syscall(102)
+}
+// All files that may hold the keys, one behind the other.
+fn read_keys(s: *Session) {
+    var path: [4096]u8
+    if s.keys.len > 0 { return }
+    var n = env_get("ICEAUTHORITY",path[..])
+    if n > 0 && n < 4096 { let _ = bytes_read(&s.keys,&path,true); return }
+    for i in 0..2 {
+        let folders = ["XDG_RUNTIME_DIR","HOME"]
+        let names = ["/ICEauthority","/.ICEauthority"]
+        n = env_get(folders[i],path[..])
+        let size = str_len(names[i])
+        if n <= 0 || n+size >= 4096 { continue }
+        mem_copy_bytes(&path[n],names[i],size+1)
+        let _ = bytes_read(&s.keys,&path,true)
+    }
+}
+// ---- In the loop ----
+
+fn session_poll(s: *const Session) -> SessionPoll {
+    if s.phase == SessionPhase.Off { return SessionPoll { fd:-1 } }
+    var p = SessionPoll { fd:s.fd as i32,events:1 }
+    if s.sent < s.output.len { p.events = 5 }
+    return p
+}
+// When to come back without a word from it, on the clock of os_clock_ns, or 0.
+fn session_due(s: *const Session) -> i64 { return s.retry_at }
+fn flush(s: *Session) {
+    if s.output.failed { return }
+    while s.phase != SessionPhase.Off && s.sent < s.output.len {
+        let n = @syscall(44,s.fd,s.output.data+s.sent,s.output.len-s.sent,0x4000,0,0)
+        if n <= 0 { return }
+        s.sent += n
+    }
+    s.sent = 0
+    s.output.len = 0
+}
+// The next thing to know. Call it until it says None.
+fn session_turn(s: *Session) -> SessionNews {
+    if s.retry_at != 0 && os_clock_ns() >= s.retry_at { connect(s) }
+    if s.phase == SessionPhase.Off { return SessionNews.None }
+    flush(s)
+    loop {
+        let all = bytes_of(&s.input)
+        let size = ice.size_of(all,s.msb)
+        // Nothing it says is ever long.
+        if s.input.failed || s.output.failed || size > 16777216 { return gone(s) }
+        if size > 0 && size <= all.len {
+            let m = ice.message_of(all[..size])
+            let news = heard(s,&m)
+            if news == SessionNews.Gone { return gone(s) }
+            bytes_drop(&s.input,size)
+            flush(s)
+            if news != SessionNews.None { return news }
+            continue
+        }
+        var part: [4096]u8
+        let n = @syscall(0,s.fd,&part,4096)
+        if n == -11 || n == -4 { return SessionNews.None }
+        if n <= 0 { return gone(s) }
+        bytes_add(&s.input,part[..n])
+    }
+    return SessionNews.None
+}
+fn gone(s: *Session) -> SessionNews {
+    let was = s.phase
+    hang_up(s)
+    if was != SessionPhase.Open { return SessionNews.None }
+    return SessionNews.Gone
+}
+fn key_for(s: *Session, protocol: *const u8) -> []const u8 {
+    read_keys(s)
+    return ice.cookie_of(bytes_of(&s.keys),protocol,s.address[..s.address_len])
+}
+fn heard(s: *Session, m: *const ice.Message) -> SessionNews {
+    let t = &s.output
+    if m.major == ice.ICE {
+        if m.minor > ice.Ice.NoClose as i64 { return SessionNews.None }
+        match m.minor as ice.Ice {
+            ice.Ice.ByteOrder => {
+                if s.phase != SessionPhase.Order { return SessionNews.Gone }
+                s.msb = m.a == 1
+                s.phase = SessionPhase.Connection
+                ice.say_connection(t,key_for(s,"ICE").len > 0)
+            }
+            ice.Ice.AuthRequired => {
+                if s.phase != SessionPhase.Connection && s.phase != SessionPhase.Protocol { return SessionNews.Gone }
+                // The file has a key for each protocol. ksmserver takes the first one
+                // for both, seen with version 6.8.2, so the other is for a refusal.
+                var protocol = "ICE"
+                if s.second { protocol = "XSMP" }
+                ice.say_key(t,key_for(s,protocol))
+            }
+            ice.Ice.ConnectionReply => {
+                if s.phase != SessionPhase.Connection { return SessionNews.Gone }
+                s.phase = SessionPhase.Protocol
+                s.second = false
+                ice.say_protocol(t,key_for(s,"ICE").len > 0 || key_for(s,"XSMP").len > 0)
+            }
+            ice.Ice.ProtocolReply => {
+                if s.phase != SessionPhase.Protocol || m.b == 0 { return SessionNews.Gone }
+                s.major = m.b
+                s.phase = SessionPhase.Register
+                bytes_close(&s.keys)
+                ice.say_register(t,client_id(s))
+            }
+            ice.Ice.Ping => { ice.plain(t,ice.ICE,ice.Ice.PingReply as i64,0) }
+            ice.Ice.WantToClose => { ice.plain(t,ice.ICE,ice.Ice.NoClose as i64,0) }
+            // Refused. Later it is only about one message.
+            ice.Ice.Error => {
+                if s.phase == SessionPhase.Protocol && !s.second && key_for(s,"XSMP").len > 0 { s.second = true; ice.say_protocol(t,true); return SessionNews.None }
+                if s.phase < SessionPhase.Register { return SessionNews.Gone }
+            }
+            _ => {}
+        }
+        return SessionNews.None
+    }
+    if s.phase < SessionPhase.Register || m.major != s.major || m.minor > ice.Sm.SaveComplete as i64 { return SessionNews.None }
+    match m.minor as ice.Sm {
+        ice.Sm.Error => {
+            // The name of last time is not known any more.
+            if s.phase == SessionPhase.Register && s.id.len > 0 { s.id.len = 0; ice.say_register(t,""[..0]) }
+        }
+        ice.Sm.RegisterClientReply => {
+            var r = ice.reader_of(m.body,s.msb)
+            let id = ice.array_of(&r)
+            if r.bad || s.phase != SessionPhase.Register { return SessionNews.Gone }
+            s.id.len = 0
+            bytes_add(&s.id,id)
+            s.phase = SessionPhase.Open
+            return SessionNews.Joined
+        }
+        ice.Sm.SaveYourself => {
+            if s.phase != SessionPhase.Open || m.body.len < 4 { return SessionNews.None }
+            s.ends = m.body[1] != 0
+            s.may_ask = s.ends && m.body[2] as i64 == ice.Style.Any && m.body[3] == 0
+            return SessionNews.Save
+        }
+        ice.Sm.Interact => { return SessionNews.Ask }
+        ice.Sm.Die => { return SessionNews.End }
+        ice.Sm.ShutdownCancelled => { return SessionNews.Stay }
+        _ => {}
+    }
+    return SessionNews.None
+}
+
+// ---- What the program says ----
+
+// Words start the program again, without any it does not come back by itself.
+fn session_describe(s: *Session, program: *const u8, folder: *const u8, words: []const *const u8) {
+    if s.phase != SessionPhase.Open { return }
+    var user: [24]u8
+    var pid: [24]u8
+    digits(@syscall(102),&user)
+    digits(@syscall(39),&pid)
+    let t = &s.output
+    let at = ice.begin(t,ice.XSMP,ice.Sm.SetProperties as i64,0,0)
+    let count = t.len
+    bytes_add_number(t,0,8)
+    var n = 3
+    one(t,"Program",program)
+    one(t,"UserID",&user)
+    one(t,"ProcessID",&pid)
+    if folder != null && folder[0] != 0 { one(t,"CurrentDirectory",folder); n += 1 }
+    if words.len > 0 {
+        ice.put_property(t,"RestartCommand","LISTofARRAY8",words)
+        ice.put_property(t,"CloneCommand","LISTofARRAY8",words[..1])
+        n += 2
+    }
+    if !t.failed { t.data[count] = n as u8 }
+    ice.finish(t,at)
+    flush(s)
+}
+fn one(t: *Bytes, name: *const u8, value: *const u8) { let v = [value]; ice.put_property(t,name,"ARRAY8",v[..]) }
+fn digits(n: i64, out: *u8) {
+    var size = 1
+    var left = n
+    while left > 9 { left /= 10; size += 1 }
+    left = n
+    for i in 0..size rev { out[i] = (48+left%10) as u8; left /= 10 }
+    out[size] = 0
+}
+fn say(s: *Session, minor: i64, a: i64) {
+    if s.phase != SessionPhase.Open { return }
+    ice.plain(&s.output,ice.XSMP,minor,a)
+    flush(s)
+}
+// After Save with may_ask. The answer is Ask, when it is the turn of this program.
+fn session_ask(s: *Session) { say(s,ice.Sm.InteractRequest as i64,1) }
+fn session_asked(s: *Session, cancel: bool) { say(s,ice.Sm.InteractDone as i64,cancel as i64) }
+fn session_saved(s: *Session, good: bool) { say(s,ice.Sm.SaveYourselfDone as i64,good as i64) }
