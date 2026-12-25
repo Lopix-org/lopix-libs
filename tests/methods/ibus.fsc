@@ -1,0 +1,173 @@
+// A pretended IBus with a bus of its own, as the real one has: this process is the bus and
+// the service, and its only name is org.freedesktop.IBus. It writes down what it hears.
+//   letters      unfinished text, one あ for each          space   turns it into 愛
+//   Enter        finishes it, Escape drops it              1       finished at once, no text before
+//   3            answers late, and does not want the key   f       gives back an x
+//   0            a thousand letters at once               q       never answers again
+import std.fs
+import std.io
+import std.mem
+import std.os
+import lopix.service.bus as abi
+
+extern "libsystemd.so.0" fn sd_bus_new(bus: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_set_fd(bus: *void, from: i32, to: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_set_server(bus: *void, yes: i32, low: u64, high: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_start(bus: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_wait(bus: *void, us: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_get_member(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_get_expect_reply(m: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_method_return(m: *void, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_signal(bus: *void, m: **void, path: *const u8, interface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_set_sender(m: *void, name: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
+
+const NAME = "org.freedesktop.IBus"
+const DRIVER = "org.freedesktop.DBus"
+const PATH = "/org/freedesktop/IBus/InputContext_7"
+const CONTEXT = "org.freedesktop.IBus.InputContext"
+const RELEASE = 1u32 << 30
+
+var bus: *void
+var log: i64
+var letters: i64
+fn say(s: *const u8) { @syscall(1,log,s,str_len(s)) }
+fn number(v: i64) {
+    var b: [24]u8
+    var n = 23
+    var left = v
+    if v < 0 { left = -v }
+    loop { n -= 1; b[n] = (48+left%10) as u8; left /= 10; if left == 0 { break } }
+    if v < 0 { n -= 1; b[n] = '-' }
+    say(" ")
+    say(&b[n])
+}
+fn answer(m: *void, code: u8, v: *const void, from: *const u8) {
+    if sd_bus_message_get_expect_reply(m) <= 0 { return }
+    var r: *void
+    if sd_bus_message_new_method_return(m,&r) < 0 { return }
+    sd_bus_message_set_sender(r,from)
+    if code != 0 { abi.sd_bus_message_append_basic(r,code,v) }
+    sd_bus_send(bus,r,null)
+    abi.sd_bus_message_unref(r)
+}
+fn signal(member: *const u8) -> *void {
+    var m: *void
+    sd_bus_message_new_signal(bus,&m,PATH,CONTEXT,member)
+    sd_bus_message_set_sender(m,NAME)
+    return m
+}
+fn send(m: *void) { sd_bus_send(bus,m,null); abi.sd_bus_message_unref(m) }
+// IBusText with an underline over all of it, as engines send it.
+fn text(m: *void, s: *const u8) {
+    abi.sd_bus_message_open_container(m,'v',"(sa{sv}sv)")
+    abi.sd_bus_message_open_container(m,'r',"sa{sv}sv")
+    abi.sd_bus_message_append_basic(m,'s',"IBusText")
+    abi.sd_bus_message_open_container(m,'a',"{sv}"); abi.sd_bus_message_close_container(m)
+    abi.sd_bus_message_append_basic(m,'s',s)
+    abi.sd_bus_message_open_container(m,'v',"(sa{sv}av)")
+    abi.sd_bus_message_open_container(m,'r',"sa{sv}av")
+    abi.sd_bus_message_append_basic(m,'s',"IBusAttrList")
+    abi.sd_bus_message_open_container(m,'a',"{sv}"); abi.sd_bus_message_close_container(m)
+    abi.sd_bus_message_open_container(m,'a',"v")
+    abi.sd_bus_message_open_container(m,'v',"(sa{sv}uuuu)")
+    abi.sd_bus_message_open_container(m,'r',"sa{sv}uuuu")
+    abi.sd_bus_message_append_basic(m,'s',"IBusAttribute")
+    abi.sd_bus_message_open_container(m,'a',"{sv}"); abi.sd_bus_message_close_container(m)
+    for v in [1u32,1,0,9] { var one = v; abi.sd_bus_message_append_basic(m,'u',&one) }
+    for i in 0..7 { abi.sd_bus_message_close_container(m) }
+}
+fn unfinished(s: *const u8, at: i64) {
+    let m = signal("UpdatePreeditText")
+    text(m,s)
+    var cursor = at as u32
+    var shown = (s[0] != 0) as i32
+    abi.sd_bus_message_append_basic(m,'u',&cursor)
+    abi.sd_bus_message_append_basic(m,'b',&shown)
+    send(m)
+}
+fn finished(s: *const u8) { let m = signal("CommitText"); text(m,s); send(m) }
+fn some(n: i64) {
+    var s: [256]u8
+    for i in 0..n { mem_copy_bytes(&s[3*i],"あ",3) }
+    unfinished(&s,n)
+}
+fn key(m: *void) -> bool {
+    var sym: u32
+    var code: u32
+    var state: u32
+    abi.sd_bus_message_read_basic(m,'u',&sym)
+    abi.sd_bus_message_read_basic(m,'u',&code)
+    abi.sd_bus_message_read_basic(m,'u',&state)
+    var used: i32
+    if (state & RELEASE) == 0 {
+        say("key"); number(sym as i64); say("\n")
+        if sym == 'q' { return false }
+        if sym == '3' { os_sleep_ms(150) }
+        else if sym == '0' { var s: [3001]u8; for i in 0..1000 { mem_copy_bytes(&s[3*i],"あ",3) }; finished(&s); used = 1 }
+        else if sym == '1' { finished("一"); used = 1 }
+        else if sym == 'f' {
+            let r = signal("ForwardKeyEvent")
+            for v in [0x78u32,45,0] { var one = v; abi.sd_bus_message_append_basic(r,'u',&one) }
+            send(r)
+            used = 1
+        } else if sym >= 'a' && sym <= 'z' && (state & 12) == 0 { letters += 1; some(letters); used = 1 }
+        else if letters > 0 {
+            if sym == ' ' { unfinished("愛",0); used = 1 }
+            if sym == 0xff0d || sym == 0xff1b {
+                if sym == 0xff0d { finished("愛") }
+                send(signal("HidePreeditText"))
+                letters = 0
+                used = 1
+            }
+        }
+    }
+    answer(m,'b',&used,NAME)
+    return true
+}
+fn serve(fd: i64) {
+    letters = 0
+    if sd_bus_new(&bus) < 0 || sd_bus_set_fd(bus,fd as i32,fd as i32) < 0 || sd_bus_set_server(bus,1,7,7) < 0 || sd_bus_start(bus) < 0 { say("no bus\n"); return }
+    var dead = false
+    loop {
+        var m: *void
+        let rc = abi.sd_bus_process(bus,&m)
+        if rc < 0 { break }
+        if m == null { if rc == 0 && sd_bus_wait(bus,1000000) < 0 { break }; continue }
+        let name = sd_bus_message_get_member(m)
+        if name == null || dead {}
+        else if str_equal(name,"Hello") { answer(m,'s',":1.1",DRIVER) }
+        else if str_equal(name,"GetNameOwner") { answer(m,'s',NAME,DRIVER) }
+        else if str_equal(name,"CreateInputContext") { answer(m,'o',PATH,NAME) }
+        else if str_equal(name,"ProcessKeyEvent") { dead = !key(m) }
+        else if str_equal(name,"AddMatch") || str_equal(name,"RemoveMatch") { answer(m,0,null,DRIVER) }
+        else {
+            say(name)
+            if str_equal(name,"SetCapabilities") { var v: u32; abi.sd_bus_message_read_basic(m,'u',&v); number(v as i64) }
+            if str_equal(name,"SetCursorLocation") { for i in 0..4 { var v: i32; abi.sd_bus_message_read_basic(m,'i',&v); number(v as i64) } }
+            say("\n")
+            // Some engines finish their text by themselves then. It is too late for that.
+            if str_equal(name,"Reset") && letters > 0 { os_sleep_ms(30); finished("遅") }
+            if str_equal(name,"Reset") || str_equal(name,"FocusOut") { letters = 0 }
+            answer(m,0,null,NAME)
+        }
+        abi.sd_bus_message_unref(m)
+    }
+    abi.sd_bus_close_unref(bus)
+    bus = null
+}
+fn main() -> i64 {
+    log = @syscall(2,"/tmp/ibus.log",0x80441,0x180)
+    var to: [110]u8
+    to[0] = 1
+    mem_copy_bytes(&to[2],"/tmp/ibus.sock",14)
+    @syscall(87,"/tmp/ibus.sock")
+    let door = @syscall(41,1,0x80001,0)
+    if @syscall(49,door,&to,110) != 0 || @syscall(50,door,4) != 0 { return 1 }
+    say("ready\n")
+    loop {
+        let fd = @syscall(288,door,0,0,0x80800)
+        if fd < 0 { return 2 }
+        serve(fd)
+    }
+}

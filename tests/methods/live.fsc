@@ -1,0 +1,375 @@
+// Input methods on the isolated X server: a pretended IBus with its own bus, real keys, and
+// what arrives in a field, a text with several lines and a surface.
+import std.fs
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.process
+import lopix.app.kit as kit
+import lopix.app.methods as methods
+import lopix.app.parts as parts
+import lopix.app.stage as stages
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.platform.ime_client as ime
+import lopix.ui.fields
+import lopix.ui.push_button
+import lopix.ui.state
+import lopix.ui.text_edit
+import lopix.ui.text_store
+import lopix.ui.text_view as texts
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d: *void, id: u64, revert: i32, time: u64) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libc.so.6" fn alarm(seconds: u32) -> u32
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
+
+enum Id { Name = 1, Second, Text, Page, Go, Quick }
+struct Model { name: FieldState, second: FieldState, text: TextState, stage: stages.Stage, changes: i64, quick: i64,
+    composed: [64]u8, caret: i64, committed: [64]u8, keys: i64, sym: u32 }
+var m: Model
+var app: kit.App
+var other: *void
+var w: *kit.Window
+var log: [65536]u8
+var failures: i64
+
+fn fail(name: *const u8) {
+    io_eprint("FAIL methods: "); io_eprintln(name)
+    failures += 1
+    let q = &app.methods
+    io_print("  open "); io_print_i64(q.open as i64); io_print(" at "); io_print_i64(q.at.kind as i64); io_print(" held "); io_print_i64(q.count)
+    io_print(" waits for "); io_print_i64(q.client.pending_op); io_print(" bus "); io_print_i64(q.client.bus.state as i64); io_print(" error "); io_print_i64(q.client.bus.error as i64)
+    io_print(" name \""); io_print(&m.name.edit.line.text.bytes); io_print("\" / \""); io_print(&m.name.edit.preedit.text.bytes); io_println("\"")
+}
+fn check(ok: bool, name: *const u8) { if !ok { fail(name) } }
+fn same(a: []const u8, b: *const u8) -> bool { return a.len == str_len(b) && mem_cmp_bytes(a.ptr,b,a.len) == 0 }
+fn hear(data: *void, q: *kit.Window, e: *const stages.StageEvent) -> bool {
+    match e.kind {
+        stages.StageKind.Compose => { m.composed = Model {}.composed; mem_copy_bytes(&m.composed,e.text.ptr,min_i64(63,e.text.len)); m.caret = e.caret }
+        stages.StageKind.Commit => { m.committed = Model {}.committed; mem_copy_bytes(&m.committed,e.text.ptr,min_i64(63,e.text.len)) }
+        stages.StageKind.KeyDown => { m.keys += 1; m.sym = e.sym }
+        _ => {}
+    }
+    return true
+}
+fn view(data: *void, q: *kit.Window) {
+    var room = q.area
+    kit.field(q,Id.Name,kit.cut_top(q,&room,40),"Name",&m.name)
+    kit.field(q,Id.Second,kit.cut_top(q,&room,40),"Second",&m.second)
+    kit.button(q,Id.Go,kit.cut_top(q,&room,40),PushButton { name:"Go" },null)
+    let s = TextSpec { name:"Text" }
+    kit.text_area(q,Id.Text,kit.cut_top(q,&room,120),&s,&m.text)
+    kit.stage(q,Id.Page,room,&m.stage)
+    kit.shortcut(q,Id.Quick,'s',4)
+}
+fn act(data: *void, q: *kit.Window, a: *const kit.Action) {
+    if a.kind == kit.ActionKind.Change { m.changes += 1 }
+    if a.kind == kit.ActionKind.Press && a.id == Id.Quick { m.quick += 1 }
+}
+fn turns(n: i64) { for i in 0..n { kit.turn(&app,false); os_sleep_ms(1) } }
+// Until nothing is on its way any more.
+fn settle() {
+    XSync(other,0)
+    turns(12)
+    for i in 0..2000 { if app.methods.count == 0 && app.methods.client.pending_op == ime.ImeOp.None { break }; turns(1) }
+    turns(5)
+}
+fn tap(sym: u32) { let c = XKeysymToKeycode(other,sym as u64) as u32; XTestFakeKeyEvent(other,c,1,0); XTestFakeKeyEvent(other,c,0,0) }
+fn write(s: *const u8) { for ch in s[..str_len(s)] { tap(ch as u32) } }
+fn click(px: i64, py: i64) {
+    XTestFakeMotionEvent(other,-1,(w.native.client.x+px) as i32,(w.native.client.y+py) as i32,0)
+    XTestFakeButtonEvent(other,1,1,0)
+    XTestFakeButtonEvent(other,1,0,0)
+}
+fn go(id: i64) { kit.focus(w,id); kit.refresh(w); settle() }
+fn typed(s: *const FieldState) -> []const u8 { return s.edit.line.text.bytes[..s.edit.line.text.len] }
+fn unfinished(s: *const FieldState) -> []const u8 { if !s.edit.composing { return ""[..] }; return s.edit.preedit.text.bytes[..s.edit.preedit.text.len] }
+fn whole(out: []u8) -> []const u8 {
+    var n: i64
+    let p = text_copy_range(&m.text,0,m.text.store.len,&n)
+    if p == null { return ""[..] }
+    defer heap_free(p)
+    n = min_i64(n,out.len)
+    mem_copy_bytes(out.ptr,p,n)
+    return out[..n]
+}
+// What IBus wrote down since the last call.
+var seen: i64
+fn heard() -> []const u8 {
+    let fd = @syscall(2,"/tmp/ibus.log",0,0)
+    if fd < 0 { return ""[..] }
+    let n = max_i64(0,@syscall(0,fd,&log,65536))
+    @syscall(3,fd)
+    let from = min_i64(seen,n)
+    seen = n
+    return log[from..n]
+}
+fn has(s: []const u8, part: *const u8) -> bool {
+    let n = str_len(part)
+    for i in 0..s.len-n+1 { if mem_cmp_bytes(&s[i],part,n) == 0 { return true } }
+    return false
+}
+fn place(s: []const u8) -> Box {
+    var out: [4]i64
+    let word = "SetCursorLocation"
+    for i in 0..s.len-17 {
+        if mem_cmp_bytes(&s[i],word,17) != 0 { continue }
+        var at = i+17
+        for &v in out { at += 1; *v = 0; while s[at] >= '0' && s[at] <= '9' { *v = *v*10+(s[at]-48) as i64; at += 1 } }
+    }
+    return Box { x:out[0],y:out[1],w:out[2],h:out[3] }
+}
+fn announce() -> bool {
+    var machine: [64]u8
+    var fd = @syscall(2,"/etc/machine-id",0,0)
+    if @syscall(0,fd,&machine,63) < 32 { return false }
+    @syscall(3,fd)
+    machine[32] = 0
+    var name: [256]u8
+    if !ime.ime_address_name(&machine,":77",name[..]) { return false }
+    for dir in ["/tmp/home/ibus","/tmp/home/ibus/bus"] { @syscall(83,dir,0x1c0) }
+    @syscall(80,"/tmp/home/ibus/bus")
+    fd = @syscall(2,&name,0x241,0x180)
+    let s = "# made by a test\nIBUS_ADDRESS=unix:path=/tmp/ibus.sock,guid=07000000000000000700000000000000\nIBUS_DAEMON_PID=1\n"
+    return @syscall(1,fd,s,str_len(s)) > 0 && @syscall(3,fd) == 0
+}
+fn ibus() -> *Process {
+    let args = ["/suite/tests/methods/ibus"]
+    let p = proc_spawn(args[..],null)
+    for i in 0..200 { if has(heard(),"ready") { return p }; os_sleep_ms(5) }
+    fail("the pretended IBus")
+    return p
+}
+fn joined() -> bool {
+    app.methods.retry = 0
+    for i in 0..500 { turns(1); if app.methods.open && app.methods.at.kind != methods.Target.None && app.methods.client.pending_op == ime.ImeOp.None { return true } }
+    return false
+}
+fn shot(name: *const u8) {
+    let args = ["/usr/bin/magick","import","-window","root",name]
+    let p = proc_spawn(args[..],null)
+    if p == null { return }
+    var ended = false
+    for i in 0..3000 { turns(1); if proc_try_wait(p,null) != 0 { ended = true; break } }
+    if !ended { proc_kill(p) }
+    let _ = proc_wait(p,null)
+}
+
+fn without() {
+    go(Id.Name)
+    write("ab")
+    settle()
+    check(same(typed(&m.name),"ab") && !app.methods.open,"keys without IBus")
+    trial_clear(&m.name)
+    m.changes = 0
+}
+fn trial_clear(s: *FieldState) { *s = FieldState {}; kit.refresh(w); settle() }
+fn a_field() {
+    check(joined(),"it is found")
+    let begin = heard()
+    check(has(begin,"SetCapabilities 9") && has(begin,"FocusIn"),"what the kit can do, and the focus")
+    write("kan")
+    settle()
+    check(same(unfinished(&m.name),"あああ") && typed(&m.name).len == 0,"unfinished in a field")
+    check(m.changes == 0,"which is no change")
+    let p = parts.of(w,kit.key(Id.Name,1))
+    let b = place(heard())
+    let g = parts.field_of(p).geo.caret
+    check(b.x == g.x+w.native.client.x && b.y == g.y+w.native.client.y && b.h == g.h && b.h > 8,"the place of the caret")
+    shot("/output/field.png")
+    tap(' ')
+    settle()
+    check(same(unfinished(&m.name),"愛") && m.name.edit.preedit.caret == 0,"a candidate, with its caret")
+    tap(0xff0d)
+    settle()
+    check(same(typed(&m.name),"愛") && !m.name.edit.composing && m.changes == 1,"finished")
+    tap('1')
+    settle()
+    check(same(typed(&m.name),"愛一"),"finished at once")
+    // The key before answers late, and nothing overtakes it.
+    write("3452")
+    settle()
+    check(same(typed(&m.name),"愛一3452"),"keys keep their order")
+    tap('f')
+    settle()
+    check(same(typed(&m.name),"愛一3452x"),"a key that comes back")
+    XTestFakeKeyEvent(other,XKeysymToKeycode(other,0xffe3) as u32,1,0)
+    tap('s')
+    XTestFakeKeyEvent(other,XKeysymToKeycode(other,0xffe3) as u32,0,0)
+    settle()
+    check(m.quick == 1,"a shortcut")
+}
+fn elsewhere() {
+    let _ = heard()
+    write("a")
+    settle()
+    check(m.name.edit.composing,"something unfinished")
+    // A late key, the way to the next field, and a key for that one.
+    tap(0xff1b)
+    tap('3')
+    tap(0xff09)
+    tap('4')
+    settle()
+    check(kit.focused(w) == Id.Second && same(typed(&m.name),"愛一3452x3") && same(typed(&m.second),"4"),"Tab waits its turn")
+    write("a")
+    settle()
+    let _ = heard()
+    let p = parts.of(w,kit.key(Id.Name,1)).box.device
+    click(p.x+p.w/2,p.y+p.h/2)
+    settle()
+    let all = heard()
+    check(same(typed(&m.name),"愛一3452x3"),"nothing late for another field")
+    check(!m.second.edit.composing && same(typed(&m.second),"4") && has(all,"Reset") && has(all,"FocusOut") && has(all,"FocusIn"),"another field drops what is unfinished")
+    write("a")
+    settle()
+    check(same(unfinished(&m.name),"あ"),"and begins anew")
+    go(Id.Go)
+    check(!m.name.edit.composing && app.methods.at.kind == methods.Target.None,"a button takes no letters")
+    let _ = heard()
+    write("a")
+    settle()
+    check(!has(heard(),"key"),"and IBus hears nothing of it")
+}
+fn a_text() {
+    var buf: [256]u8
+    go(Id.Text)
+    let _ = heard()
+    write("ab")
+    settle()
+    let v = &m.text.view
+    check(same(v.pending[..v.pending_size],"ああ") && v.pending_at == 6 && m.text.store.len == 0,"unfinished in a text")
+    let b = texts.writing_box(&m.text)
+    let old = texts.caret_box(&m.text)
+    let told = place(heard())
+    check(b.x > old.x+15 && told.x == b.x+w.native.client.x && told.y == b.y+w.native.client.y,"its caret is behind the letters")
+    shot("/output/text.png")
+    // A modifier alone changes nothing.
+    tap(0xffe1)
+    settle()
+    check(v.pending_size == 6,"Shift leaves it alone")
+    tap(0xff0d)
+    settle()
+    check(same(whole(buf[..]),"愛") && v.pending_size == 0,"finished in a text")
+    write("1")
+    tap(0xff0d)
+    write("2")
+    settle()
+    check(same(whole(buf[..]),"愛一\n2"),"and a new line after it")
+    // Far on the right it stays in sight.
+    for i in 0..20 { write("aaa") }
+    settle()
+    check(texts.writing_box(&m.text).x < v.body.x+v.body.w && v.pending_size == 180,"a long one stays in sight")
+    shot("/output/long.png")
+    tap(0xff1b)
+    settle()
+    check(v.pending_size == 0 && same(whole(buf[..]),"愛一\n2"),"Escape drops it")
+    let before = m.text.store.len
+    tap('0')
+    settle()
+    check(m.text.store.len == before+3000,"a very long text, whole")
+}
+fn a_surface() {
+    go(Id.Page)
+    let _ = heard()
+    m.keys = 0
+    write("a")
+    settle()
+    check(m.keys == 1 && m.sym == 'a' && !has(heard(),"key"),"a surface without a caret gets the keys")
+    kit.stage_caret(&m.stage,Box { x:30,y:20,w:1,h:18 })
+    settle()
+    let b = stages.caret_box(&m.stage)
+    let told = place(heard())
+    check(told.x == b.x && told.y == b.y && told.h == 18 && b.x == w.native.client.x+parts.of(w,kit.key(Id.Page,1)).box.device.x+30,"the caret of a surface")
+    write("aa")
+    settle()
+    check(same(m.composed[..str_len(&m.composed)],"ああ") && m.caret == 6 && m.keys == 1,"unfinished for a surface")
+    tap(0xff0d)
+    settle()
+    check(m.composed[0] == 0 && same(m.committed[..str_len(&m.committed)],"愛"),"finished for a surface")
+    tap('4')
+    settle()
+    check(m.keys == 2 && m.sym == '4',"other keys")
+    // The page has a password now.
+    write("a")
+    settle()
+    kit.stage_caret(&m.stage,Box {})
+    settle()
+    check(m.composed[0] == 0 && app.methods.at.kind == methods.Target.None,"no caret any more")
+}
+fn gone(p: *Process) {
+    trial_clear(&m.name)
+    go(Id.Name)
+    check(joined(),"in the field again")
+    // It never answers. Everything goes on in its order.
+    let start = kit.now()
+    write("4q56")
+    settle()
+    let ms = kit.now()-start
+    check(same(typed(&m.name),"4q56") && !app.methods.open,"a dead IBus swallows no key")
+    check(ms < 1500,"and holds them for a second at most")
+    write("7")
+    XSync(other,0)
+    turns(12)
+    check(same(typed(&m.name),"4q567"),"the next key does not wait")
+    check(app.methods.retry > kit.now()+500,"it is left alone for a while")
+    check(joined(),"and found again")
+    write("a")
+    settle()
+    check(m.name.edit.composing,"it writes again")
+    proc_kill(p)
+    let _ = proc_wait(p,null)
+    turns(30)
+    check(!m.name.edit.composing && !app.methods.open,"it ended, and the unfinished letter with it")
+    write("8")
+    settle()
+    check(same(typed(&m.name),"4q5678"),"keys go on")
+    // The file still names it. Nobody is there.
+    app.methods.retry = 0
+    turns(5)
+    write("9")
+    settle()
+    check(same(typed(&m.name),"4q56789") && !app.methods.open,"an old address")
+}
+fn main() -> i64 {
+    alarm(45)
+    other = XOpenDisplay(null)
+    if other == null { return 1 }
+    let p = kit.Program { id:"org.example.Methods",name:"Methods",width:420,height:420,view:view,act:act,forget:true,many:true }
+    if kit.start(&app,&p,&m,(null as **const u8)[0..0]) != 0 { return 1 }
+    w = app.windows[0]
+    let spec = stages.StageSpec { name:"Page",hear:hear }
+    kit.open_stage(w,&m.stage,&spec)
+    kit.refresh(w)
+    for i in 0..500 { turns(1); if w.native.mapped { break } }
+    XSetInputFocus(other,w.native.id as u64,2,0)
+    XSync(other,0)
+    turns(50)
+    if !w.native.active { fail("keyboard") }
+    without()
+    let one = ibus()
+    if !announce() { fail("the file with the address") }
+    a_field()
+    elsewhere()
+    a_text()
+    a_surface()
+    gone(one)
+    if app.failed { fail("no complaint") }
+    kit.stop(&app)
+    text_close(&m.text)
+    if failures > 0 {
+        seen = 0
+        let all = heard()
+        log[min_i64(65535,all.len)] = 0
+        io_print(&log)
+        return 2
+    }
+    io_println("PASS methods")
+    return 0
+}
