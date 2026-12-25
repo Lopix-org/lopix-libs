@@ -4,16 +4,16 @@
 include Makefile
 
 WM ?= ../lopix-desktop/build/lopix-wm
-NOTE := $(BUILD)/examples/note $(BUILD)/examples/text
+NOTE := $(BUILD)/examples/note $(BUILD)/examples/text $(BUILD)/examples/shelf $(BUILD)/tests/app/gtk $(BUILD)/tests/portal_client/fixture
 DESKTOP := $(BUILD)/tests/app/desktop
 HELD := $(BUILD)/tests/app/held
 $(DESKTOP): COMPILE += -I tests
-$(DESKTOP): tests/keyed_access/reader.fsc tests/app/portal_mock.fsc
+$(DESKTOP): tests/keyed_access/reader.fsc tests/app/portal_mock.fsc tests/app/shared.fsc
 .PHONY: app-lopix app-sonic
 app-lopix: EXTRA = --ro-bind "$(abspath $(WM))" /wm
 app-lopix app-sonic: app-%: $(NOTE) $(DESKTOP) $(HELD)
 	mkdir -p build/app/$*
-	timeout -k 3s 90s $(ISOLATE) --chdir /tmp/home --setenv PATH /usr/bin --symlink usr/bin /bin --setenv LANG C.UTF-8 \
+	timeout -k 3s 150s $(ISOLATE) --chdir /tmp/home --setenv PATH /usr/bin --symlink usr/bin /bin --setenv LANG C.UTF-8 \
 		--setenv QT_QPA_PLATFORM xcb --setenv LIBGL_ALWAYS_SOFTWARE 1 --perms 1777 --dir /tmp/.X11-unix \
 		--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime $(EXTRA) \
 		--ro-bind "$(abspath $(SERVER))" /server --bind "$(abspath build/app/$*)" /output \

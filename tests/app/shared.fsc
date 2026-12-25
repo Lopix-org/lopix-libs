@@ -1,0 +1,156 @@
+// The shared parts in examples/shelf.fsc on the desktop of desktop.fsc: menu,
+// message with Undo, file window, and a file to and from a program of GTK 3.
+import std.env
+import std.fs
+import std.io
+import std.os
+import std.process
+import std.mem
+import app.desktop as desk
+import lopix.x11.properties as prop
+import lopix.x11.windows as win
+import keyed_access.reader as at
+
+const ROW = 32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+struct Point { x: i32, y: i32, ok: bool }
+
+fn button(n: u32, down: i32) { XTestFakeButtonEvent(desk.keys,n,down,0); desk.XSync(desk.keys,0) }
+fn go(p: Point) { XTestFakeMotionEvent(desk.keys,-1,p.x,p.y,0); desk.XSync(desk.keys,0) }
+fn click(p: Point, n: u32) -> bool {
+    if !p.ok { return false }
+    go(p); button(n,1); button(n,0)
+    return true
+}
+// Where the reader says that it stands.
+fn spot(role: i32, name: *const u8) -> Point {
+    for i in 0..300 {
+        at.tick()
+        let o = desk.search(at.atspi_get_desktop(0),role,name,desk.SHOWING,true,8)
+        if o == null { continue }
+        let c = at.atspi_accessible_get_component_iface(o)
+        if c == null { continue }
+        let r = at.atspi_component_get_extents(c,0,null)
+        if r != null && r.width > 0 { return Point { x:r.x+r.width/2,y:r.y+r.height/2,ok:true } }
+    }
+    return Point {}
+}
+fn first(name: *const u8) -> bool {
+    for i in 0..300 {
+        at.tick()
+        let o = desk.search(at.atspi_get_desktop(0),ROW,name,-1,true,8)
+        if o != null && at.atspi_accessible_get_index_in_parent(o,null) == 0 { return true }
+    }
+    return false
+}
+fn middle(id: u32) -> Point {
+    var g: win.Geometry
+    var x: i32; var y: i32
+    if win.geometry(&desk.d,id,&g) != 0 { return Point {} }
+    if !desk.origin(id,&x,&y) { return Point {} }
+    return Point { x:x+g.width as i32/2,y:y+g.height as i32/2,ok:true }
+}
+// In steps, as a hand does it.
+fn pull(from: Point, to: Point, picture: *const u8) -> bool {
+    if !from.ok || !to.ok { return false }
+    go(from)
+    button(1,1)
+    for i in 1..21 {
+        go(Point { x:from.x+(to.x-from.x)*i as i32/20,y:from.y+(to.y-from.y)*i as i32/20 })
+        os_sleep_ms(10)
+    }
+    if picture != null { os_sleep_ms(300); desk.shot(picture) }
+    button(1,0)
+    return true
+}
+fn holds(path: *const u8, want: *const u8) -> bool {
+    for i in 0..500 {
+        var bytes: [256]u8
+        let fd = @syscall(2,path,0,0)
+        if fd >= 0 {
+            let n = @syscall(0,fd,&bytes,255)
+            @syscall(3,fd)
+            if n > 0 { bytes[n] = 0; if str_equal(&bytes,want) { return true } }
+        }
+        os_sleep_ms(10)
+    }
+    return false
+}
+
+fn menu_and_message(menu: *const u8, message: *const u8) -> bool {
+    if !click(spot(ROW,"two.txt"),3) || !desk.heard(desk.MENU_ITEM,"Remove from the shelf",-1,true) { return desk.fail("menu of a row") }
+    desk.press(0,desk.DOWN)
+    desk.shot(menu)
+    desk.press(0,desk.END)
+    desk.press(0,desk.ENTER)
+    if !desk.heard(ROW,"two.txt",-1,false) || !desk.heard(desk.BUTTON,"Undo",-1,true) { return desk.fail("message with Undo") }
+    desk.shot(message)
+    if !click(spot(desk.BUTTON,"Undo"),1) || !desk.heard(ROW,"two.txt",-1,true) { return desk.fail("Undo") }
+    return true
+}
+fn share_it() -> bool {
+    for name in ["/tmp/home/one.txt","/tmp/home/two.txt","/tmp/home/give.txt","/tmp/home/pick.txt"] {
+        if !desk.file(name,"words\n"[..]) { return desk.fail("sample") }
+    }
+    let _ = env_set("PORTAL_PICK","file:///tmp/home/pick.txt")
+    let fixture_args = ["/suite/tests/portal_client/fixture"]
+    let fixture = proc_spawn(fixture_args[..],null)
+    if fixture == null { return desk.fail("portal") }
+    defer { proc_kill(fixture); proc_close(fixture) }
+    if !desk.publish("lopix-theme 1 1\nlight=0\n"[..]) { return desk.fail("publish") }
+    let args = ["/suite/examples/shelf","/tmp/home/one.txt","/tmp/home/two.txt"]
+    let p = proc_spawn(args[..],null)
+    if p == null { return desk.fail("start the shelf") }
+    defer proc_close(p)
+    let id = desk.window_with("org.example.Shelf\0org.example.Shelf\0"[..],500)
+    if id == 0 || !desk.active(id) { return desk.fail("shelf with the keyboard") }
+    let other_args = ["/suite/tests/app/gtk","/tmp/home/give.txt","/tmp/home/got"]
+    let other = proc_spawn(other_args[..],null)
+    if other == null { return desk.fail("start GTK") }
+    defer { proc_kill(other); proc_close(other) }
+    let there = desk.window_titled("Other"[..],500)
+    if there == 0 || !desk.active(there) { return desk.fail("window of GTK") }
+    win.configure(&desk.d,id,15,win.Changes { x:30,y:80,width:480,height:320 })
+    win.configure(&desk.d,there,15,win.Changes { x:640,y:120,width:300,height:240 })
+    if !desk.size(there,300,240) || !desk.size(id,480,320) { return desk.fail("places of the windows") }
+
+    if !menu_and_message("/output/menu-graphite.png","/output/message-graphite.png") { return false }
+    if !click(spot(ROW,"two.txt"),3) || !desk.heard(desk.MENU_ITEM,"Move to",-1,true) { return desk.fail("menu again") }
+    desk.press(0,desk.DOWN)
+    desk.press(0,desk.RIGHT)
+    if !desk.heard(desk.MENU_ITEM,"The top",-1,true) { return desk.fail("submenu") }
+    desk.press(0,desk.ENTER)
+    if !first("two.txt") || !desk.heard(desk.MENU_ITEM,"The top",-1,false) { return desk.fail("The top in the submenu") }
+
+    if !pull(spot(ROW,"one.txt"),middle(there),"/output/drag-graphite.png") || !holds("/tmp/home/got","file:///tmp/home/one.txt") {
+        return desk.fail("a file to the other program")
+    }
+    if !pull(middle(there),spot(ROW,"one.txt"),"/output/drop-graphite.png") || !desk.heard(ROW,"give.txt",-1,true) {
+        return desk.fail("a file from the other program")
+    }
+    // Escape gives up, and the other program gets nothing.
+    let _ = desk.file("/tmp/home/got","nothing"[..])
+    go(spot(ROW,"two.txt"))
+    button(1,1)
+    let to = middle(there)
+    go(Point { x:to.x-9,y:to.y })
+    go(to)
+    os_sleep_ms(200)
+    desk.press(0,desk.ESCAPE)
+    button(1,0)
+    os_sleep_ms(200)
+    if !holds("/tmp/home/got","nothing") { return desk.fail("Escape during a drag") }
+
+    if !click(spot(desk.BUTTON,"Add files"),1) || !desk.heard(ROW,"pick.txt",-1,true) { return desk.fail("file window") }
+
+    if !desk.publish("lopix-theme 1 1\nlight=1\n"[..]) { return desk.fail("publish") }
+    os_sleep_ms(300)
+    if !menu_and_message("/output/menu-silver.png","/output/message-silver.png") { return false }
+    if !pull(spot(ROW,"two.txt"),middle(there),"/output/drag-silver.png") || !holds("/tmp/home/got","file:///tmp/home/two.txt") {
+        return desk.fail("a file to the other program again")
+    }
+    desk.ask_to_close(id)
+    if !desk.ended(p) { return desk.fail("the shelf closes") }
+    return true
+}
