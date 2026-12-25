@@ -1,0 +1,431 @@
+// Two windows of one program with looks of their own on the isolated X server, the
+// desktop changing while they are open, and the round corners of a surface at three
+// scales. Everything is read from the screen through a second connection.
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.process
+import lopix.app.kit as kit
+import lopix.app.stage as stages
+import lopix.draw.canvas
+import lopix.theme.accents
+import lopix.theme.index
+import lopix.theme.published as published
+import lopix.ui.layout
+import lopix.ui.menu
+import lopix.ui.push_button
+import lopix.x11.core
+import lopix.x11.graphics as graphics
+import lopix.x11.properties as prop
+import lopix.x11.shm as shm
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XMoveResizeWindow(d: *void, id: u64, x: i32, y: i32, w: u32, h: u32) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, id: u64, x: i32, y: i32, w: u32, h: u32, planes: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(i: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(i: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libc.so.6" fn alarm(seconds: u32) -> u32
+
+enum Id { Colors = 1, Page, More, Row, Sure, Scroll }
+const RADIUS = 8
+const PAPER = 0xfafaf6u32
+const NEWS = 0x2060c0u32
+const GROUND = 0x908070u32
+// The frame that one window has around its page, in units.
+const FRAME = 2
+struct Model { look: WindowLook, stage: stages.Stage, frame: bool, scrolls: bool, alone: bool, offset: i64,
+    number: i64, wide: i64, high: i64, x: i64, y: i64, page: Box }
+var models: [2]Model
+var app: kit.App
+var other: *void
+var root: Display
+fn fail(name: *const u8) -> bool { io_eprint("FAIL window look: "); io_eprintln(name); shot("/output/failed.png"); return false }
+fn turns(n: i64) { for i in 0..n { kit.turn(&app,false); os_sleep_ms(1) } }
+fn hear(data: *void, w: *kit.Window, e: *const stages.StageEvent) -> bool {
+    let m = e.data as *Model
+    if e.kind == stages.StageKind.Size { m.wide = e.width; m.high = e.height }
+    if e.kind == stages.StageKind.Move { m.x = e.x; m.y = e.y }
+    return true
+}
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    var room = w.area
+    if m.alone { m.page = room; kit.stage(w,Id.Page,room,&m.stage); return }
+    kit.begin_ground(w,room)
+    kit.cut_top(w,&room,8)
+    kit.cut_start(w,&room,8)
+    kit.cut_end(w,&room,8)
+    kit.cut_bottom(w,&room,8)
+    kit.cut_top(w,&room,kit.accent_row(w,Id.Colors,Box { x:room.x,y:room.y,w:room.w,h:34 },"Color of this window",m.look.accent)+4)
+    var line = kit.cut_top(w,&room,42)
+    line.h = 34
+    kit.button(w,Id.More,kit.cut_start(w,&line,90),PushButton { name:"More" },null)
+    kit.cut_start(w,&line,8)
+    kit.label(w,0,line,"Words on the bars")
+    m.page = room
+    if m.scrolls {
+        let all = kit.begin_scroll(w,Id.Scroll,room,"Page",room.h+60,&m.offset)
+        kit.stage(w,Id.Page,Box { x:all.x,y:all.y,w:all.w,h:room.h+60 },&m.stage)
+        kit.end_scroll(w)
+    } else {
+        if m.frame { kit.drawing(w,inset(room,-FRAME),draw_frame,null) }
+        kit.stage(w,Id.Page,room,&m.stage)
+    }
+    kit.end_ground(w)
+}
+fn draw_frame(d: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    device_round(c,snapped(v.box,v.percent),v.percent,RADIUS+FRAME,v.theme.key)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    if a.kind != kit.ActionKind.Change || a.id != Id.Colors { return }
+    let m = data as *Model
+    m.look.accent = window_accent(a.value)
+    kit.window_look(w,m.look)
+}
+fn shot(name: *const u8) {
+    let args = ["/usr/bin/magick","import","-window","root",name]
+    let p = proc_spawn(args[..],null)
+    if p == null { return }
+    for i in 0..3000 { turns(1); if proc_try_wait(p,null) != 0 { break } }
+    let _ = proc_wait(p,null)
+}
+
+// ---- Pixels ----
+
+fn grab(w: *const kit.Window, b: Box) -> *void {
+    let c = w.native.client
+    return XGetImage(other,XDefaultRootWindow(other),(c.x+b.x) as i32,(c.y+b.y) as i32,b.w as u32,b.h as u32,0xffffff,2)
+}
+fn dot(w: *const kit.Window, x: i64, y: i64) -> u32 {
+    let i = grab(w,Box { x:x,y:y,w:1,h:1 })
+    if i == null { return 0xff000000 }
+    let v = XGetPixel(i,0,0) as u32 & 0xffffff
+    XDestroyImage(i)
+    return v
+}
+fn becomes(w: *const kit.Window, x: i64, y: i64, want: u32) -> bool {
+    for i in 0..500 { turns(1); if dot(w,x,y) == want { return true } }
+    io_eprint("  "); io_print_hex(dot(w,x,y) as u64); io_print(" not "); io_print_hex(want as u64); io_println("")
+    return false
+}
+fn channels(a: u32, b: u32) -> i64 {
+    var most: i64
+    for s in 0..24 by 8 { most = max_i64(most,abs_i64((a >> s & 255) as i64-(b >> s & 255) as i64)) }
+    return most
+}
+// How much of this dot is within the circle, from 0 to 256.
+fn inside(x: i64, y: i64, n: i64) -> i64 {
+    var hits: i64
+    for j in 0..16 { for i in 0..16 {
+        let dx = 32*(n-x)-2*i-1
+        let dy = 32*(n-y)-2*j-1
+        if dx*dx+dy*dy <= 1024*n*n { hits += 1 }
+    } }
+    return hits
+}
+fn page_of(w: *const kit.Window) -> Box { return snapped((w.data as *Model).page,w.view.percent) }
+// Every dot of all four corners: the page through the circle over the ground, in smooth
+// steps, where FRAME units around may have another color.
+fn corners(w: *const kit.Window, page: u32, ground: u32, frame: u32) -> bool {
+    let b = page_of(w)
+    let n = snap_edge(RADIUS,w.view.percent)
+    let edge = snap_edge(FRAME,w.view.percent)
+    var steps: i64
+    for k in 0..4 {
+        let i = grab(w,Box { x:b.x+(k&1)*(b.w-n),y:b.y+(k>>1)*(b.h-n),w:n,h:n })
+        if i == null { return fail("a picture of a corner") }
+        defer XDestroyImage(i)
+        for y in 0..n { for x in 0..n {
+            // As seen from the outermost dot of each corner.
+            var px = x
+            var py = y
+            if (k&1) == 1 { px = n-1-x }
+            if (k>>1) == 1 { py = n-1-y }
+            let part = inside(px,py,n)
+            var below = ground
+            if frame != ground {
+                // The outer circle has the same middle.
+                let far = inside(px+edge,py+edge,n+edge)
+                below = mix_colors(ground,frame,far,256)
+            }
+            let want = mix_colors(below,page,part,256)
+            let got = XGetPixel(i,x as i32,y as i32) as u32 & 0xffffff
+            // Cairo measures a dot in 15 rows, so a tenth of a color may be missing.
+            if channels(got,want) > 24 {
+                io_eprint("  corner "); io_print_i64(k); io_print(" at "); io_print_i64(x); io_print(","); io_print_i64(y); io_print(": ")
+                io_print_hex(got as u64); io_print(" not "); io_print_hex(want as u64); io_println("")
+                return false
+            }
+            if part > 20 && part < 236 { steps += 1 }
+        } }
+    }
+    return steps >= 8
+}
+fn round(w: *const kit.Window, page: u32, ground: u32, frame: u32, name: *const u8) -> bool {
+    let b = page_of(w)
+    if !becomes(w,b.x+b.w/2,b.y+b.h/2,page) { return fail(name) }
+    turns(20)
+    if !corners(w,page,ground,frame) { return fail(name) }
+    // Its straight sides reach the edge.
+    return dot(w,b.x+b.w/2,b.y) == page && dot(w,b.x,b.y+b.h/2) == page && dot(w,b.x+b.w-1,b.y+b.h/2) == page && dot(w,b.x+b.w/2,b.y+b.h-1) == page &&
+        dot(w,b.x+b.w/2,b.y-1) == frame && dot(w,b.x+b.w,b.y+b.h/2) == frame || fail("straight sides")
+}
+fn show(m: *Model, rgb: u32) -> bool {
+    let file = @syscall(319,"page",1)
+    if file < 0 { return false }
+    defer @syscall(3,file)
+    var line: [4096]u32
+    for &d in line { *d = rgb }
+    let bytes = m.wide*m.high*4
+    var done: i64
+    while done < bytes { let n = @syscall(1,file,&line,min_i64(16384,bytes-done)); if n <= 0 { return false }; done += n }
+    let old = m.number
+    m.number += 1
+    let b = stages.StageBuffer { number:m.number,file:file,width:m.wide,height:m.high,stride:m.wide*4 }
+    if !kit.stage_buffer(&m.stage,&b) || !kit.stage_present(&m.stage,m.number,m.wide,m.high,(null as *const Box)[0..0]) { return false }
+    if old > 0 { let _ = kit.stage_drop_buffer(&m.stage,old) }
+    return true
+}
+
+// ---- The desktop ----
+
+fn desktop(light: bool, contrast: bool, scale: i64, accent: i64, out: *Theme) -> bool {
+    if !resolve(Appearance { light:light,high_contrast:contrast,scale:scale,accent:accent },out) { return false }
+    var text: [8192]u8
+    let n = published.theme_write(out,false,false,text[..])
+    if n < 1 || !prop.put8(&root,root.screen.root,prop.atom(&root,"_LOPIX_APP_THEME"[..]),prop.atom(&root,"UTF8_STRING"[..]),text[..n]) { return false }
+    for i in 0..500 {
+        turns(1)
+        if app.style.theme.base == out.base && app.style.theme.key == out.key && app.style.theme.scale == out.scale { turns(20); return true }
+    }
+    return fail("the desktop is heard")
+}
+fn place(w: *kit.Window, x: i64, wide: i64, high: i64) -> bool {
+    XMoveResizeWindow(other,w.native.id as u64,x as i32,8,wide as u32,high as u32)
+    XSync(other,0)
+    for i in 0..500 { turns(1); if w.native.client.x == x && w.native.client.w == wide && w.native.client.h == high { turns(20); return true } }
+    return fail("the place of a window")
+}
+// The colors of the bars on the screen, and of the page.
+fn looks(light: bool, scale: i64, name: *const u8) -> bool {
+    var t: Theme
+    if !desktop(light,false,scale,Accent.Amber,&t) { return false }
+    var grounds: [2]u32
+    for i in 0..2 {
+        let w = app.windows[i]
+        var own = t
+        window_theme(&own,models[i].look,false)
+        grounds[i] = own.face
+        if w.view.percent != scale { return fail("the scale") }
+        if !becomes(w,3,3,own.face) || !show(&models[i],PAPER) { return fail(name) }
+        var frame = own.face
+        if models[i].frame { frame = own.key }
+        if !round(w,PAPER,own.face,frame,name) { return false }
+    }
+    if grounds[0] == grounds[1] || grounds[0] == t.face { return fail("two different looks") }
+    shot(name)
+    return true
+}
+
+// ---- What else can happen to a corner ----
+
+fn changes() -> bool {
+    var t: Theme
+    if !desktop(false,false,100,Accent.Amber,&t) { return false }
+    let w = app.windows[0]
+    let m = &models[0]
+    var own = t
+    window_theme(&own,m.look,false)
+    let ground = own.face
+    if !show(m,NEWS) || !round(w,NEWS,ground,ground,"the next picture") { return false }
+    if !place(w,12,430,500) || !show(m,NEWS) || !round(w,NEWS,ground,ground,"another size") { return false }
+    // Only its look changes: nobody sends a picture.
+    m.look = WindowLook { accent:WindowAccent.Orchid,tinted:true }
+    kit.window_look(w,m.look)
+    own = t
+    window_theme(&own,m.look,false)
+    if own.face == ground || !becomes(w,3,3,own.face) || !round(w,NEWS,own.face,own.face,"another look") { return false }
+    kit.stage_radius(&m.stage,0)
+    let b = page_of(w)
+    if !becomes(w,b.x,b.y,NEWS) || !becomes(w,b.x+b.w-1,b.y+b.h-1,NEWS) { return fail("no corners") }
+    kit.stage_radius(&m.stage,RADIUS)
+    if !becomes(w,b.x,b.y,own.face) || !round(w,NEWS,own.face,own.face,"corners again") { return false }
+    // The pointer goes through.
+    XTestFakeMotionEvent(other,-1,(w.native.client.x+b.x+1) as i32,(w.native.client.y+b.y+2) as i32,0)
+    XSync(other,0)
+    for i in 0..300 { turns(1); if m.x == 1 && m.y == 2 { break } }
+    if m.x != 1 || m.y != 2 { return fail("the pointer over a corner") }
+    // Without shared memory for the server.
+    let shared = app.stages.opcode
+    app.stages.opcode = 0
+    if !show(m,PAPER) || !round(w,PAPER,own.face,own.face,"sent in strips") { return false }
+    app.stages.opcode = shared
+    return above(w,own.face) && scrolled(w,own.face) && at_the_refresh(w,own.face) && whole(w)
+}
+fn above(w: *kit.Window, ground: u32) -> bool {
+    let b = page_of(w)
+    let rows = [MenuItem { target:kit.key(Id.Row,1),name:"One row of this menu" },MenuItem { target:kit.key(Id.Row,2),name:"One more" }]
+    kit.menu(w,Id.More,rows[..])
+    kit.refresh(w)
+    for i in 0..300 { turns(1); if dot(w,b.x+4,b.y+20) != PAPER { break } }
+    // The menu is a window of its own and lies above the corner.
+    if dot(w,b.x+4,b.y+20) == PAPER || dot(w,b.x+7,b.y+7) == PAPER { return fail("a menu above a corner") }
+    shot("/output/corner-menu.png")
+    press_escape()
+    if !becomes(w,b.x+4,b.y+20,PAPER) || !round(w,PAPER,ground,ground,"without the menu") { return false }
+    let names = ["Stay","Leave"]
+    let q = kit.Question { title:"Leave this page?",body:"What you wrote is lost.",buttons:names[..] }
+    kit.ask(w,Id.Sure,&q)
+    kit.refresh(w)
+    for i in 0..300 { turns(1); if dot(w,b.x+20,b.y+20) != PAPER { break } }
+    turns(30)
+    let dark = dot(w,b.x-2,b.y-2)
+    let page = dot(w,b.x+20,b.y+b.h-20)
+    if dark == ground || page == PAPER || page == dark { return fail("darker behind a question") }
+    if !corners(w,page,dark,dark) { return fail("corners behind a question") }
+    // A new picture below it keeps them.
+    if !show(&models[0],NEWS) { return false }
+    for i in 0..300 { turns(1); if dot(w,b.x+20,b.y+b.h-20) != page { break } }
+    turns(20)
+    if !corners(w,dot(w,b.x+20,b.y+b.h-20),dark,dark) { return fail("the next picture behind a question") }
+    shot("/output/corner-question.png")
+    press_escape()
+    return becomes(w,b.x+20,b.y+20,NEWS) && round(w,NEWS,ground,ground,"without the question")
+}
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libX11.so.6" fn XSetInputFocus(d: *void, id: u64, revert: i32, time: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+fn press_escape() {
+    let code = XKeysymToKeycode(other,0xff1b) as u32
+    XTestFakeKeyEvent(other,code,1,0)
+    XTestFakeKeyEvent(other,code,0,0)
+    XSync(other,0)
+}
+// The corners belong to the surface, not to the part of it in sight.
+fn scrolled(w: *kit.Window, ground: u32) -> bool {
+    let m = &models[0]
+    m.scrolls = true
+    kit.refresh(w)
+    turns(30)
+    if !show(m,PAPER) { return false }
+    let b = page_of(w)
+    if !becomes(w,b.x+30,b.y+30,PAPER) || dot(w,b.x,b.y) != ground { return fail("the beginning of the page") }
+    if dot(w,b.x,b.y+b.h-1) != PAPER { return fail("the part in sight ends straight") }
+    m.offset = 60
+    kit.refresh(w)
+    if !becomes(w,b.x,b.y+b.h-1,ground) || dot(w,b.x,b.y) != PAPER { return fail("the end of the page") }
+    m.offset = 0
+    m.scrolls = false
+    kit.refresh(w)
+    turns(30)
+    return show(m,PAPER) && round(w,PAPER,ground,ground,"after scrolling")
+}
+// The way of graphics memory, with an ordinary pixmap as in tests/stage/live.fsc.
+fn at_the_refresh(w: *kit.Window, ground: u32) -> bool {
+    let d = &app.native.display
+    let m = &models[0]
+    kit.allow_graphics(&app,true)
+    app.stages.present = graphics.present_open(d)
+    if app.stages.present == 0 { return fail("Present") }
+    m.stage.graphics = true
+    let id = xcb_generate_id(d.conn)
+    stages.xcb_create_pixmap(d.conn,24,id,w.native.id,m.wide as u16,m.high as u16)
+    shm.fill_box(d,id,app.stages.gc,NEWS,0,0,m.wide,m.high)
+    if !stages.adopt(&m.stage,900,id,m.wide,m.high) || !kit.stage_present(&m.stage,900,m.wide,m.high,(null as *const Box)[0..0]) { return fail("a pixmap") }
+    return round(w,NEWS,ground,ground,"a pixmap at the refresh")
+}
+fn whole(w: *kit.Window) -> bool {
+    let m = &models[0]
+    m.alone = true
+    // As when the window manager has said so. Here is none.
+    w.native.whole = true
+    kit.refresh(w)
+    turns(30)
+    if !show(m,PAPER) || !becomes(w,0,0,PAPER) || !becomes(w,w.native.client.w-1,w.native.client.h-1,PAPER) { return fail("a full screen has no corners") }
+    m.alone = false
+    w.native.whole = false
+    kit.refresh(w)
+    turns(30)
+    return show(m,PAPER)
+}
+fn contrasts() -> bool {
+    var t: Theme
+    if !desktop(false,true,100,Accent.Amber,&t) { return false }
+    let w = app.windows[0]
+    if !becomes(w,3,3,t.face) || w.theme.key != t.ink { return fail("high contrast has no tint") }
+    kit.private_window(w,true)
+    if !desktop(false,false,100,Accent.Amber,&t) || !becomes(w,3,3,t.private) { return fail("a private window keeps its bars") }
+    kit.private_window(w,false)
+    return true
+}
+// The same pictures with corners and without.
+fn measure() -> bool {
+    let w = app.windows[0]
+    let m = &models[0]
+    if !place(w,8,1000,700) || !show(m,PAPER) { return false }
+    let one = m.number
+    turns(20)
+    let file = @syscall(319,"page",1)
+    let _ = @syscall(77,file,m.wide*m.high*4)
+    for i in 0..2 {
+        let b = stages.StageBuffer { number:2000+i,file:file,width:m.wide,height:m.high,stride:m.wide*4 }
+        if !kit.stage_buffer(&m.stage,&b) { return false }
+    }
+    @syscall(3,file)
+    for round in 0..4 {
+        kit.stage_radius(&m.stage,(round&1)*RADIUS)
+        turns(30)
+        var done: i64
+        var next = 2000
+        let began = os_clock_ns()
+        while done < 400 && os_clock_ns()-began < 3000000000 {
+            if kit.stage_present(&m.stage,next,m.wide,m.high,(null as *const Box)[0..0]) { next = 4001-next; done += 1 }
+            kit.turn(&app,false)
+        }
+        XSync(other,0)
+        io_print("window look: "); io_print_i64(m.wide); io_print(" x "); io_print_i64(m.high); io_print(", radius "); io_print_i64((round&1)*RADIUS)
+        io_print(", microseconds for each picture: "); io_print_i64((os_clock_ns()-began)/1000/max_i64(1,done)); io_println("")
+    }
+    let _ = kit.stage_drop_buffer(&m.stage,one)
+    return true
+}
+fn run() -> bool {
+    let p = kit.Program { id:"org.example.Looks",name:"Looks",width:460,height:400,least_width:150,least_height:150,view:view,act:act,forget:true,many:true }
+    models[0].look = WindowLook { accent:WindowAccent.Lagoon,tinted:true }
+    models[1].look = WindowLook { accent:WindowAccent.Coral,tinted:true }
+    models[1].frame = true
+    var t: Theme
+    if !resolve(Appearance { scale:100 },&t) { return false }
+    if kit.start(&app,&p,&models[0],(null as **const u8)[0..0]) != 0 { return fail("start") }
+    defer kit.stop(&app)
+    if kit.open_window(&app,&p,&models[1]) == null { return fail("the second window") }
+    for i in 0..2 {
+        let spec = stages.StageSpec { name:"Page",background:GROUND,hear:hear,radius:RADIUS,data:&models[i] }
+        if !kit.open_stage(app.windows[i],&models[i].stage,&spec) { return fail("open") }
+        kit.window_look(app.windows[i],models[i].look)
+        kit.refresh(app.windows[i])
+    }
+    for i in 0..500 { turns(1); if app.windows[0].native.mapped && app.windows[1].native.mapped { break } }
+    if !place(app.windows[0],8,500,740) || !place(app.windows[1],516,500,740) { return false }
+    XSetInputFocus(other,app.windows[0].native.id as u64,2,0)
+    XSync(other,0)
+    for scale in [100,150,200] {
+        let names = ["/output/dark-100.png","/output/dark-150.png","/output/dark-200.png","/output/light-100.png","/output/light-150.png","/output/light-200.png"]
+        if !looks(false,scale,names[(scale-100)/50]) || !looks(true,scale,names[(scale-100)/50+3]) { return false }
+    }
+    if !changes() || !contrasts() || !measure() { return false }
+    return !app.failed || fail("no complaint")
+}
+fn main() -> i64 {
+    alarm(50)
+    other = XOpenDisplay(null)
+    if other == null || !connect(null,&root) { return 1 }
+    defer disconnect(&root)
+    if !run() { return 2 }
+    io_println("PASS window look")
+    return 0
+}
