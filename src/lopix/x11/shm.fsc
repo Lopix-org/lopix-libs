@@ -1,0 +1,107 @@
+// Pictures from the shared memory of another program: xcb/shm.h (MIT-SHM 1.2) with the
+// server reading the file itself, else PutImage in strips. Nothing here maps the file.
+// Its owner may cut it short at any time, which would end this program with SIGBUS.
+import std.math
+import std.mem
+import lopix.x11.core
+import lopix.x11.pixmap
+import lopix.x11.windows
+
+struct ShmVersion { kind: u8, pixmaps: u8, sequence: u16, length: u32, major: u16, minor: u16 }
+extern "libxcb-shm.so.0" fn xcb_shm_query_version(c: *void) -> u32
+extern "libxcb-shm.so.0" fn xcb_shm_query_version_reply(c: *void, seq: u32, error: **u8) -> *ShmVersion
+extern "libxcb-shm.so.0" fn xcb_shm_attach_fd_checked(c: *void, id: u32, fd: i32, read_only: u8) -> u32
+extern "libxcb-shm.so.0" fn xcb_shm_detach(c: *void, id: u32) -> u32
+extern "libxcb-shm.so.0" fn xcb_shm_put_image(c: *void, drawable: u32, gc: u32, total_width: u16, total_height: u16,
+    sx: u16, sy: u16, w: u16, h: u16, dx: i16, dy: i16, depth: u8, format: u8, event: u8, id: u32, offset: u32) -> u32
+extern "libxcb.so.1" fn xcb_put_image(c: *void, format: u8, drawable: u32, gc: u32, w: u16, h: u16, dx: i16, dy: i16,
+    pad: u8, depth: u8, size: u32, data: *const u8) -> u32
+extern "libxcb.so.1" fn xcb_get_maximum_request_length(c: *void) -> u32
+extern "libxcb.so.1" fn xcb_create_gc(c: *void, id: u32, drawable: u32, mask: u32, values: *const u32) -> u32
+extern "libxcb.so.1" fn xcb_change_gc(c: *void, id: u32, mask: u32, values: *const u32) -> u32
+extern "libxcb.so.1" fn xcb_free_gc(c: *void, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_poly_fill_rectangle(c: *void, drawable: u32, gc: u32, count: u32, rects: *const Rectangle) -> u32
+
+// Rows of BGRX that lie in a file. File is a descriptor, id the server's name, or zero.
+struct ShmPicture { file: i64, id: u32, width: i64, height: i64, stride: i64, offset: i64 }
+
+// The opcode of the extension, or zero: the server cannot take descriptors. That is
+// also so when it is not on this computer. Sending one there would end the connection.
+fn shm_open(d: *const Display) -> u8 {
+    var address: [128]u8
+    var size = 128i32
+    if @syscall(51,xcb_get_file_descriptor(d.conn),&address,&size) != 0 || address[0] != 1 || address[1] != 0 { return 0 }
+    let q = xcb_query_extension_reply(d.conn,xcb_query_extension(d.conn,7,"MIT-SHM"),null)
+    if q == null { return 0 }
+    let there = q.bytes[8] != 0
+    let opcode = q.bytes[9]
+    d.release(q as *void)
+    if !there { return 0 }
+    let v = xcb_shm_query_version_reply(d.conn,xcb_shm_query_version(d.conn),null)
+    if v == null { return 0 }
+    let new = v.major > 1 || (v.major == 1 && v.minor >= 2)
+    d.release(v as *void)
+    if !new { return 0 }
+    return opcode
+}
+// The server's name for this file, or zero. The descriptor stays the caller's.
+fn shm_attach(d: *const Display, file: i64) -> u32 {
+    let own = @syscall(72,file,1030,0)
+    if own < 0 { return 0 }
+    let id = xcb_generate_id(d.conn)
+    // XCB closes this descriptor once it is sent.
+    if check(d,xcb_shm_attach_fd_checked(d.conn,id,own as i32,1)) != 0 { return 0 }
+    return id
+}
+// Without exposures of its own, for a drawable like the root.
+fn shm_gc(d: *const Display, drawable: u32) -> u32 {
+    let id = xcb_generate_id(d.conn)
+    let off = 0u32
+    xcb_create_gc(d.conn,id,drawable,65536,&off)
+    return id
+}
+fn fill_box(d: *const Display, drawable: u32, gc: u32, rgb: u32, x: i64, y: i64, w: i64, h: i64) {
+    if w <= 0 || h <= 0 { return }
+    let r = Rectangle { x:x as i16,y:y as i16,w:w as u16,h:h as u16 }
+    xcb_change_gc(d.conn,gc,4,&rgb)
+    xcb_poly_fill_rectangle(d.conn,drawable,gc,1,&r)
+}
+// Bytes of one strip. A server takes at least this in one request.
+const STRIP_BYTES = 262080
+// The part w by h at sx and sy of the picture goes to dx and dy. Strip has STRIP_BYTES
+// and is used only without a name. Rows that are not in the file any more are left out.
+fn shm_put(d: *const Display, drawable: u32, gc: u32, p: *const ShmPicture, sx: i64, sy: i64, w: i64, h: i64, dx: i64, dy: i64, strip: *u8) {
+    if w <= 0 || h <= 0 { return }
+    if p.id != 0 {
+        xcb_shm_put_image(d.conn,drawable,gc,(p.stride/4) as u16,p.height as u16,sx as u16,sy as u16,w as u16,h as u16,
+            dx as i16,dy as i16,d.screen.depth,2,0,p.id,p.offset as u32)
+        return
+    }
+    if strip == null { return }
+    let row = w*4
+    let room = min_i64(STRIP_BYTES,xcb_get_maximum_request_length(d.conn) as i64*4-64)
+    let most = room/row
+    if most < 1 { return }
+    var y: i64
+    while y < h {
+        let n = min_i64(most,h-y)
+        var got: i64
+        if row == p.stride { got = read_at(p.file,strip,n*row,p.offset+(sy+y)*p.stride)/row }
+        else { while got < n && read_at(p.file,strip+got*row,row,p.offset+(sy+y+got)*p.stride+sx*4) == row { got += 1 } }
+        if got > 0 {
+            xcb_put_image(d.conn,2,drawable,gc,w as u16,got as u16,dx as i16,(dy+y) as i16,0,d.screen.depth,(got*row) as u32,strip)
+        }
+        if got < n { return }
+        y += n
+    }
+}
+fn read_at(file: i64, to: *u8, size: i64, from: i64) -> i64 {
+    var done: i64
+    while done < size {
+        let n = @syscall(17,file,to+done,size-done,from+done)
+        if n == -4 { continue }
+        if n <= 0 { break }
+        done += n
+    }
+    return done
+}
