@@ -8,6 +8,6 @@ $(DRIVER): tests/sheet_demo/live.fsc sheet-reflow.mk | $(BUILD)/reflow-imports
 $(BUILD)/reflow-imports:
 	mkdir -p $@
 $(BUILD)/$(GALLERY_CLIENT): COMPILE += -I tests -I $(BUILD)/reflow-imports
-$(BUILD)/$(GALLERY_CLIENT): $(DRIVER) tests/gallery_runner/frame.fsc $(wildcard examples/sheet/*.fsc)
+$(BUILD)/$(GALLERY_CLIENT): $(DRIVER) tests/gallery_runner/frame.fsc $(wildcard examples/sheet/*.fsc) tests/sheet_demo/inside.fsc
 .PHONY: sheet-reflow
 sheet-reflow: gallery-plain-1920x1080

@@ -32,7 +32,7 @@ $(eval $(call fixture,mapped_sheet,sheet/live))
 $(eval $(call fixture,read_keys,keyed_access/observer))
 $(eval $(call fixture,read_values,accessible_values/observer))
 $(eval $(call fixture,read_entry,editor/observer))
-check-tests/sheet_access/panel $(BUILD)/tests/sheet_access/panel: $(wildcard examples/sheet/*.fsc) $(HELPERS)/mapped_sheet.fsc
+check-tests/sheet_access/panel $(BUILD)/tests/sheet_access/panel: $(wildcard examples/sheet/*.fsc tests/sheet/*.fsc tests/sheet_access/publish.fsc) $(HELPERS)/mapped_sheet.fsc
 check-tests/sheet_access/observer $(BUILD)/tests/sheet_access/observer: tests/keyed_access/reader.fsc $(addprefix $(HELPERS)/,read_keys.fsc read_values.fsc read_entry.fsc)
 
 .PHONY: sheet-offline

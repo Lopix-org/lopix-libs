@@ -2,7 +2,7 @@ GALLERY_CLIENT := tests/sheet_demo/live
 include gallery-runner.mk
 DEMO := $(BUILD)/examples/property_sheet
 LIVE := $(BUILD)/tests/sheet_demo/live
-$(DEMO) $(LIVE): $(wildcard examples/sheet/*.fsc) sheet-demo.mk
+$(DEMO) $(LIVE): $(wildcard examples/sheet/*.fsc) tests/sheet_demo/inside.fsc sheet-demo.mk
 $(LIVE): COMPILE += -I tests
 $(LIVE): tests/gallery_runner/frame.fsc
 .PHONY: sheet-demo demo-check
@@ -24,7 +24,8 @@ $(eval $(call observed,read_entry,editor))
 $(eval $(call observed,read_sheet,sheet_access))
 PANEL := $(BUILD)/tests/sheet_demo/panel
 OBSERVER := $(BUILD)/tests/sheet_demo/observer
-$(PANEL): $(wildcard examples/sheet/*.fsc)
+$(PANEL): COMPILE += -I tests
+$(PANEL): $(wildcard examples/sheet/*.fsc) tests/sheet_demo/inside.fsc
 $(OBSERVER): COMPILE += -I tests -I $(IMPORTS)
 $(OBSERVER): $(addprefix $(IMPORTS)/,read_keys.fsc read_values.fsc read_entry.fsc read_sheet.fsc) tests/keyed_access/reader.fsc
 .PHONY: demo-access demo-reader

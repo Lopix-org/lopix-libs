@@ -1,6 +1,7 @@
 include Makefile
 
 .PHONY: sheet
+$(BUILD)/tests/sheet/live: COMPILE += -I tests
 $(BUILD)/tests/sheet/live: $(wildcard examples/sheet/*.fsc tests/sheet/*.fsc) sheet.mk
 sheet: $(BUILD)/tests/sheet/live $(BUILD)/tests/private $(BUILD)/tests/contracts/live
 	mkdir -p $(BUILD)/sheet

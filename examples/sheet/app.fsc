@@ -1,0 +1,305 @@
+// Reading profiles: the model, what is in the window and what happens. The
+// window itself is the application kit's.
+import std.env
+import lopix.app.kit as kit
+import sheet.model
+import sheet.pages
+import sheet.view
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.theme.index
+import lopix.ui.collection
+import lopix.ui.commands
+import lopix.ui.control
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.numeric
+import lopix.ui.state
+
+// Ids of what is not a control, beside those in SheetPart.
+enum Extra { Side = 101, Caption, Heading, Sample, Empty, Quit, Help, Leave }
+// Groups of four: a heading and its pages.
+const PAGES = 12
+struct Profile { scheme: i64, accent: i64, size: i64, highlight: bool }
+struct Visit { index: i64, step: i64, quit: bool }
+struct Reader {
+    book: SheetModel, draft: SheetState, tree: i64,
+    // Fresh starts the list at the top. Shut is for groups while searching.
+    fresh: bool, shut: [PAGES]bool,
+    catalog: [PAGES]CollectionItem, saved: [PAGES]Profile,
+    history: [32]i64, position: i64, length: i64, current: i64, pending: Visit,
+}
+
+// ---- The model ----
+
+fn stage(r: *Reader, p: Profile) {
+    r.book.scheme = p.scheme
+    r.book.accent = p.accent
+    r.book.highlight = p.highlight
+    r.draft.number = FieldState {}
+    spin_write(&r.draft.number,p.size as i32)
+    r.draft.number.edit.past = 0
+}
+fn save(r: *Reader) {
+    let n = spin_value(sheet_number(&r.book),&r.draft.number)
+    if n.valid {
+        r.saved[r.current] = Profile { scheme:r.book.scheme,accent:r.book.accent,highlight:r.book.highlight,size:n.number }
+    }
+}
+fn changed(r: *const Reader) -> bool {
+    let p = r.saved[r.current]
+    let n = spin_value(sheet_number(&r.book),&r.draft.number)
+    return !n.valid || n.number != p.size || r.book.scheme != p.scheme ||
+        r.book.accent != p.accent || r.book.highlight != p.highlight
+}
+fn matches(r: *const Reader, name: *const u8) -> bool {
+    let q = &r.draft.search.edit.line.text
+    for i in 0..(length_of(name)-q.len+1) {
+        var ok = true
+        for j in 0..q.len {
+            if collection_lower(name[i+j]) != collection_lower(q.bytes[j]) { ok = false; break }
+        }
+        if ok { return true }
+    }
+    return false
+}
+fn length_of(s: *const u8) -> i64 {
+    var n: i64
+    while s[n] != 0 { n += 1 }
+    return n
+}
+fn filter(r: *const Reader, out: []CollectionItem) -> []CollectionItem {
+    var n = 0
+    for i in 0..PAGES by 4 {
+        let start = n
+        out[n] = r.catalog[i]
+        if r.draft.search.edit.line.text.len > 0 { out[n].collapsed = r.shut[i] }
+        n += 1
+        for j in (i+1)..(i+4) {
+            if r.catalog[j].name != null && (matches(r,r.catalog[i].name) || matches(r,r.catalog[j].name)) {
+                out[n] = r.catalog[j]
+                n += 1
+            }
+        }
+        if n == start+1 { n = start }
+    }
+    return out[..n]
+}
+
+// ---- What is in the window ----
+
+fn draw_page(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) { paint_page(c,v.theme,v.data as *const Sheet) }
+fn draw_pane(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) { paint_pane(c,v.theme,v.data as *const SheetPages) }
+fn say(w: *kit.Window, k: ControlKey, role: at.NativeRole, name: *const u8, box: Box) {
+    kit.describe(w,at.Publication { key:k,role:role,name:name,device:box })
+}
+fn place_pages(w: *kit.Window, r: *Reader, p: *SheetPages, first: bool) {
+    kit.drawing(w,p.pane.logical,draw_pane,p)
+    kit.place_field(w,&p.search,&r.draft.search)
+    if first { collection_window(&p.tree,r.tree) }
+    kit.place_list(w,kit.key(SheetPart.Page,1),"Pages",&p.tree,&r.tree)
+    if p.tree.rows.len == 0 {
+        kit.describe(w,at.Publication { key:kit.key(Extra.Empty,1),parent:kit.rows_key(SheetPart.Page),
+            role:at.NativeRole.Label,name:"No matching pages",device:place_box(p.tree.view,p.tree.body).device })
+    }
+}
+fn caption(w: *kit.Window, f: *const Sheet, i: i64) -> ControlKey {
+    let k = kit.key(Extra.Caption,i+1)
+    say(w,k,at.NativeRole.Label,f.props[i].label,f.rows[i].label.device)
+    return k
+}
+fn show(data: *void, w: *kit.Window) {
+    let r = data as *Reader
+    let m = kit.take[SheetModel](w)
+    let f = kit.take[Sheet](w)
+    var old = kit.last(w,SheetPart.Page) as *const Collection
+    if r.fresh { old = null }
+    *m = r.book
+    m.compact = w.compact
+    m.items = filter(r,kit.many[CollectionItem](w,PAGES))
+    m.dirty = changed(r)
+    if !arrange_sheet(w.canvas,&w.theme,w.view,m,&r.draft,old,f) { return }
+    kit.shortcut(w,SheetPart.Pages,'f',COMMAND_CTRL)
+    kit.shortcut(w,SheetPart.Pages,'/',0)
+    kit.shortcut(w,Extra.Quit,'w',COMMAND_CTRL)
+    if !f.split.collapsed {
+        place_pages(w,r,&f.pages,old == null)
+        kit.place_split(w,kit.key(SheetPart.Divider,1),"Pages width",&f.split,&r.draft.width)
+    }
+    let footer = f.commands.count-4
+    kit.opens(w,SheetPart.Pages)
+    kit.place_commands(w,&f.commands,0,footer)
+    kit.pane(w)
+    let body = f.commands.content.logical
+    kit.place_scroll(w,kit.key(SheetPart.DocumentScroll,1),"Scroll document",&f.scroll,body,&r.draft.offset)
+    kit.drawing(w,body,draw_page,f)
+    say(w,kit.key(Extra.Heading,1),at.NativeRole.Heading,f.headings[0].text,place_box(f.body,f.headings[0].box).device)
+    kit.place_combo(w,&f.combo,caption(w,f,0))
+    kit.place_choices(w,&f.colors,caption(w,f,1))
+    say(w,kit.key(Extra.Heading,2),at.NativeRole.Heading,f.headings[1].text,place_box(f.body,f.headings[1].box).device)
+    kit.place_spin_as(w,&f.number,&r.draft.number,caption(w,f,2),f.error.text)
+    kit.place_choices(w,&f.check,ControlKey {})
+    kit.describe(w,at.Publication { key:kit.key(Extra.Sample,1),role:at.NativeRole.Label,name:f.headings[2].text,
+        value:sample_text(w,f),device:f.sample.device })
+    kit.end_scroll(w)
+    kit.pane(w)
+    kit.place_commands(w,&f.commands,footer,4)
+    let bar = f.commands.toolbar.logical.h
+    var side = Box { y:bar,w:min_side(w.area.w),h:w.area.h-bar }
+    if w.view.rtl { side.x = w.area.w-side.w }
+    if kit.panel(w,Extra.Side,side) {
+        if arrange_pages(w.canvas,&w.theme,w.view,side,bar,w.scope,m,&r.draft,old,&f.pages) { place_pages(w,r,&f.pages,old == null) }
+        kit.end_panel(w)
+    }
+}
+fn min_side(n: i64) -> i64 {
+    if n < 312 { return n }
+    return 312
+}
+fn sample_text(w: *kit.Window, f: *const Sheet) -> *const u8 {
+    let buf = kit.many[u8](w,1024)
+    var n: i64
+    for &line in f.lines {
+        if line.text == null || line.text[0] == 0 { continue }
+        if n > 0 { buf[n] = ' '; n += 1 }
+        for ch in line.text[..length_of(line.text)] { if n < 1022 { buf[n] = ch; n += 1 } }
+    }
+    return buf.ptr
+}
+
+// ---- What happens ----
+
+fn visit(r: *Reader, w: *kit.Window, v: Visit) {
+    if v.quit { kit.close_now(w); return }
+    if v.step != 0 { r.position += v.step }
+    else {
+        if r.length > 0 {
+            if r.position == 31 { for i in 0..31 { r.history[i] = r.history[i+1] } }
+            else { r.position += 1 }
+        }
+        r.length = r.position+1
+        r.history[r.position] = v.index
+    }
+    r.current = r.history[r.position]
+    r.book.back = r.position > 0
+    r.book.forward = r.position+1 < r.length
+    r.book.selected = r.catalog[r.current].key
+    r.book.title = r.catalog[r.current].name
+    r.draft.offset = 0
+    stage(r,r.saved[r.current])
+    kit.focus(w,SheetPart.Scheme)
+}
+// Asks first when something would be lost.
+fn leave(r: *Reader, w: *kit.Window, v: Visit) {
+    kit.close_panel(w)
+    if !v.quit && v.step == 0 && v.index == r.current { return }
+    if !changed(r) { visit(r,w,v); return }
+    r.pending = v
+    let names = ["Cancel","Discard","Apply"]
+    var q = kit.Question { title:"Save changes?",body:"Apply this reading profile for this session?",buttons:names[..] }
+    if !spin_value(sheet_number(&r.book),&r.draft.number).valid { q.reason = "Enter 10–36 px to apply." }
+    kit.ask(w,Extra.Leave,&q)
+}
+fn closing(data: *void, w: *kit.Window) -> bool {
+    leave(data as *Reader,w,Visit { quit:true })
+    return false
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let r = data as *Reader
+    r.fresh = false
+    match a.kind {
+        kit.ActionKind.Start => { r.fresh = true; visit(r,w,Visit { index:1 }) }
+        kit.ActionKind.Escape => { kit.close(w) }
+        kit.ActionKind.Answer => {
+            if a.id != Extra.Leave as i64 || a.value == 0 { return }
+            if a.value == 2 { save(r) }
+            visit(r,w,r.pending)
+        }
+        kit.ActionKind.Toggle => {
+            if r.draft.search.edit.line.text.len == 0 { r.catalog[a.row-1].collapsed = a.value != 0 }
+            else { r.shut[a.row-1] = a.value != 0 }
+        }
+        kit.ActionKind.Submit => {
+            var items: [PAGES]CollectionItem
+            for item in filter(r,items[..]) {
+                if !item.group && item.reason == null { kit.focus_key(w,item.key); break }
+            }
+        }
+        kit.ActionKind.Change => {
+            match a.id {
+                SheetPart.Scheme => { r.book.scheme = a.value }
+                SheetPart.Accent => { r.book.accent = a.value }
+                SheetPart.Highlight => { r.book.highlight = a.value != 0 }
+                SheetPart.Search => { r.fresh = true; r.tree = 0; for &s in r.shut { *s = false } }
+            }
+        }
+        kit.ActionKind.Press => { press(r,w,a) }
+        _ => {}
+    }
+}
+fn press(r: *Reader, w: *kit.Window, a: *const kit.Action) {
+    match a.id {
+        SheetPart.Page => { leave(r,w,Visit { index:a.row-1 }) }
+        SheetPart.Pages => {
+            if kit.has(w,SheetPart.Search) { kit.focus(w,SheetPart.Search) }
+            else { kit.open_panel(w,Extra.Side,SheetPart.Pages,SheetPart.Search) }
+        }
+        SheetPart.Back => { leave(r,w,Visit { step:-1 }) }
+        SheetPart.Forward => { leave(r,w,Visit { step:1 }) }
+        SheetPart.Help => {
+            let names = ["Close"]
+            let q = kit.Question { title:"Reading profiles",buttons:names[..],
+                body:"Ctrl+F searches profiles. F6 moves between panes. Defaults stages a preset. Reset undoes edits. Apply keeps changes until you close this window." }
+            kit.ask(w,Extra.Help,&q)
+        }
+        SheetPart.Defaults => { stage(r,Profile { size:16,highlight:true }) }
+        SheetPart.Reset => { stage(r,r.saved[r.current]) }
+        SheetPart.Apply => { save(r) }
+        Extra.Quit => { kit.close(w) }
+    }
+}
+
+// ---- Start ----
+
+fn scale_from_environment() -> i64 {
+    var buf: [32]u8
+    let n = env_get("READING_SCALE",buf[..])
+    if n < 0 { return 100 }
+    if n > 3 { return 0 }
+    var scale = 0
+    for ch in buf[..n] {
+        if ch < 48 || ch > 57 { return 0 }
+        scale = scale*10+ch as i64-48
+    }
+    return scale
+}
+fn setup(r: *Reader, s: *kit.Style) -> bool {
+    let scale = scale_from_environment()
+    if scale < 75 || scale > 400 { return false }
+    let look = Appearance { scale:scale,light:env_has("READING_SILVER"),high_contrast:env_has("READING_CONTRAST"),
+        large_text:env_has("READING_LARGE"),reduced_motion:true }
+    s.rtl = env_has("READING_RTL")
+    s.compact = env_has("READING_COMPACT")
+    if !resolve(look,&s.theme) || !reader_example(&r.book,&r.draft,r.catalog[..],look.light) { return false }
+    let names = ["Everyday","Reading view","Night reading","Large print","Documents","Books","Articles",
+        "Notes","Special formats","Sheet music","Read aloud","Manuscripts"]
+    for i,name in names {
+        r.catalog[i].name = name
+        r.saved[i] = Profile { size:17+i,accent:(i-1)%7,highlight:i%2 != 0 }
+    }
+    r.saved[2].scheme = 1
+    r.saved[3].size = 30
+    r.saved[5].scheme = 2
+    if env_has("READING_LONG") {
+        r.book.scheme_label = "Farbschema für die Leseansicht"
+        r.book.accent_label = "لون التمييز في المستند — PDF"
+        r.catalog[2].name = "Nachts lesen — المكتبة"
+    }
+    return true
+}
+fn program(s: *const kit.Style) -> kit.Program {
+    return kit.Program { id:"org.lopix.Reading",name:"Reading",title:"Reading view",width:960,height:600,
+        least_width:400,least_height:320,view:show,act:act,closing:closing,style:s,many:true,forget:true,
+        class:"reading-view\0LopixReading\0"[..] }
+}

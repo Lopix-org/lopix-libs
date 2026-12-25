@@ -1,0 +1,146 @@
+// The sheet without the application kit, for tests of the library alone: one
+// list of nodes, hit testing and painting in one place. One sheet at a time.
+import sheet.model
+import sheet.pages
+import sheet.view
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.choice
+import lopix.ui.collection
+import lopix.ui.combo
+import lopix.ui.commands
+import lopix.ui.control
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.numeric
+import lopix.ui.scroll
+import lopix.ui.splitter
+import lopix.ui.state
+
+var nodes: [PAGE_CAPACITY+32]InputNode
+var count: i64
+var divider: ControlKey
+var track: ControlKey
+var pages_track: ControlKey
+var color_start: i64
+
+fn close_sheet(f: *Sheet) {
+    close_field(&f.pages.search)
+    close_field(&f.number.field)
+    *f = Sheet {}
+    count = 0
+    divider = ControlKey {}
+}
+fn sheet_stops(f: *Sheet, focus: ControlKey) {
+    let start = color_start
+    choice_nodes(&f.colors,focus,0,nodes[start..])
+    var stop = start
+    for i in start..(start+f.colors.count) {
+        let node = &nodes[i]
+        node.hidden = false
+        node.skip_tab = true
+        if same_key(focus,node.key) || (node.checked && !same_key(focus,nodes[stop].key)) { stop = i }
+    }
+    nodes[stop].skip_tab = false
+}
+fn sheet_add(node: InputNode) {
+    nodes[count] = node
+    count += 1
+}
+fn sheet_nodes(c: *const Canvas, t: *const Theme, v: Viewport, m: *const SheetModel, s: *SheetState,
+               focus: ControlKey, old: *const Collection, f: *Sheet) -> bool {
+    count = 0
+    divider = ControlKey {}
+    if !valid_view(v) || v.clip.w < 400 || v.clip.h < 320 || v.clip.w > 2097151 { return false }
+    if !arrange_sheet(c,t,v,m,s,old,f) { close_sheet(f); return false }
+    if !f.split.collapsed {
+        for node in field_nodes(&f.pages.search,0) { sheet_add(node) }
+        for node in f.pages.nodes[..m.items.len] { sheet_add(node) }
+        pages_track = sheet_key(m,SheetPart.PageScroll,1)
+        sheet_add(InputNode { key:pages_track,skip_tab:true,hidden:!f.pages.tree.scroll.enabled })
+        divider = sheet_key(m,SheetPart.Divider,1)
+        sheet_add(InputNode { key:divider })
+    }
+    let footer = f.commands.count-4
+    for i in 0..footer { sheet_add(f.commands.nodes[i]) }
+    sheet_add(f.combo.node)
+    color_start = count
+    sheet_stops(f,focus)
+    count += f.colors.count
+    var spin = spin_nodes(&f.number,&s.number,0)
+    spin[0].hidden = false
+    for node in spin { sheet_add(node) }
+    choice_nodes(&f.check,focus,0,nodes[count..])
+    nodes[count].hidden = false
+    count += 1
+    track = sheet_key(m,SheetPart.DocumentScroll,1)
+    sheet_add(InputNode { key:track,skip_tab:true,hidden:!f.scroll.enabled })
+    for i in footer..f.commands.count { sheet_add(f.commands.nodes[i]) }
+    for i in 0..count {
+        if input_index(nodes[..count],nodes[i].key) != i { close_sheet(f); return false }
+    }
+    return true
+}
+
+// After disclosure in place: the list changed its own nodes.
+fn pages_changed(p: *const SheetPages) {
+    let n = p.tree.rows.len
+    for i in 0..n { nodes[i+2] = p.nodes[i] }
+    nodes[n+2].hidden = !p.tree.scroll.enabled
+}
+fn pages_hit(p: *const SheetPages, x: i64, y: i64) -> ControlKey {
+    if p.tree.scroll.enabled && contains(p.tree.scroll.track.device,x,y) { return pages_track }
+    let key = field_target(&p.search,x,y)
+    if valid_key(key) { return key }
+    return collection_hit(&p.tree,x,y)
+}
+fn sheet_hit(f: *const Sheet, x: i64, y: i64) -> ControlKey {
+    if contains(f.split.handle.device,x,y) { return divider }
+    if contains(f.split.pane.device,x,y) { return pages_hit(&f.pages,x,y) }
+    if !contains(f.commands.content.device,x,y) { return command_hit(&f.commands,x,y) }
+    if f.scroll.enabled && contains(f.scroll.track.device,x,y) { return track }
+    let combo = combo_hit(&f.combo,x,y)
+    if valid_key(combo) { return combo }
+    let swatch = choice_hit(&f.colors,x,y)
+    if valid_key(swatch) { return swatch }
+    let check = choice_hit(&f.check,x,y)
+    if valid_key(check) { return check }
+    return spin_hit(&f.number,x,y)
+}
+fn sheet_reveal(f: *const Sheet, key: ControlKey) -> ScrollMove {
+    var b: Box
+    if same_key(f.combo.node.key,key) { b = f.combo.box.logical }
+    for i in 0..f.colors.count {
+        if same_key(f.colors.items[i].model.key,key) { b = f.colors.items[i].outer.logical }
+    }
+    if same_key(f.check.items[0].model.key,key) { b = f.check.items[0].outer.logical }
+    if same_key(f.number.spec.key,key) || same_key(spin_key(f.number.spec,0),key) ||
+        same_key(spin_key(f.number.spec,1),key) { b = f.number.outer.logical }
+    if b.h == 0 { return ScrollMove { preferred:f.scroll.preferred } }
+    let margin = f.form.metrics.mark_gap
+    return scroll_reveal(f.scroll,b.y-f.body.clip.y+f.scroll.offset-margin,b.h+2*margin)
+}
+fn paint_pages(c: *const Canvas, t: *const Theme, p: *const SheetPages, s: *const SheetState, input: *const InputState) {
+    paint_pane(c,t,p)
+    paint_field(c,t,&p.search,&s.search,input)
+    paint_collection(c,t,&p.tree,input)
+}
+fn paint_sheet(c: *const Canvas, t: *const Theme, f: *const Sheet, s: *const SheetState,
+               input: *const InputState, expanded: bool) {
+    let v = f.body
+    let nodes = nodes[..count]
+    device_fill(c,f.split.content.device,v.percent,t.base)
+    if !f.split.collapsed {
+        paint_pages(c,t,&f.pages,s,input)
+    }
+    paint_commands(c,t,&f.commands,input)
+    if !f.split.collapsed { paint_splitter(c,t,f.split,same_key(input.focus,divider)) }
+    device_clip(c,f.commands.content.device,v.percent)
+    defer restore(c)
+    paint_combo(c,t,&f.combo,input,nodes,expanded)
+    paint_choices(c,t,&f.colors,input,nodes)
+    paint_spin(c,t,&f.number,&s.number,input,nodes)
+    paint_choices(c,t,&f.check,input,nodes)
+    paint_page(c,t,f)
+    if f.scroll.enabled { paint_scroll(c,t,f.scroll,same_key(input.focus,track)) }
+}
