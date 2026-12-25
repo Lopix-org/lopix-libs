@@ -1,0 +1,256 @@
+// Where the kit gets its colors and sizes, without a display: the text of the
+// Lopix session, XSETTINGS and the settings portal on a bus of its own.
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import app.portal_mock as mock
+import lopix.app.kit as kit
+import lopix.app.look as look
+import lopix.app.surface as surface
+import lopix.app.trial as trial
+import lopix.theme.elsewhere as elsewhere
+import lopix.theme.index
+import lopix.theme.published as published
+import lopix.theme.roles
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+fn silver(accent: i64) -> Theme {
+    var t: Theme
+    resolve(Appearance { light:true,accent:accent,scale:150,reduced_motion:true },&t)
+    return t
+}
+fn reads(s: []const u8) -> bool { var p: published.Published; return published.theme_read(s,&p) }
+
+// ---- The session's text ----
+
+fn text() {
+    var buf: [4096]u8
+    var t = silver(Accent.Iris)
+    t.font = "DejaVu Sans"
+    t.text_size = 18
+    t.radius = 0
+    t.override_border = true
+    t.border = 2
+    let n = published.theme_write(&t,true,true,buf[..])
+    var p: published.Published
+    check(n > 0 && published.theme_read(buf[..n],&p),"comes back")
+    let r = &p.theme
+    check(r.ink == t.ink && r.key == t.key && r.on_action == t.on_action && r.tint == t.tint && r.scrim_alpha == t.scrim_alpha,"colors")
+    check(r.scale == 1.5 && r.text_size == 18 && r.motion_ms == 0 && r.radius == 0 && r.override_border && r.border == 2,"sizes")
+    check(p.compact && p.rtl && str_equal(&p.family,"DejaVu Sans"),"density, direction and font")
+    // Every entry of the list makes the way there and back.
+    var odd = t
+    for i, e in published.theme_entries(&odd) { if e.kind == published.EntryKind.Color { *e.color = 0x101010u32*(i%15) as u32+i as u32 } }
+    let m = published.theme_write(&odd,false,false,buf[..])
+    check(published.theme_read(buf[..m],&p),"all entries")
+    let want = published.theme_entries(&odd)
+    for i, e in published.theme_entries(&p.theme) { if e.kind == published.EntryKind.Color { check(*e.color == *want[i].color,e.name) } }
+    check(published.theme_write(&t,true,true,buf[..100]) == -1,"no room")
+    for i in 0..n { if reads(buf[..i]) && buf[i-1] != 10 { check(false,"cut off"); break } }
+}
+fn versions() {
+    var p: published.Published
+    check(published.theme_read("lopix-theme 7 1\nglow=soft\nlight=1\nink=#102030\nwords only\nradius=900\ntext=3\n"[..],&p),"a newer session")
+    let plain = silver(0)
+    check(p.theme.ink == 0x102030 && p.theme.base == plain.base && p.theme.sub == plain.sub,"what is missing is Silver")
+    check(p.theme.radius == 16 && p.theme.text_size == 10,"beyond the limits")
+    check(!reads("lopix-theme 7 2\nink=#102030\n"[..]),"too new for this reader")
+    for s in ["","\n","lopix-theme\nink=#102030\n","lopix-theme 1\nink=#102030\n","lopix-theme x 1\nink=#102030\n","lopix-theme 0 0\nink=#102030\n",
+        "lopix-theme 1 1\n","lopix-theme 1 1\nglow=soft\n","lopix-theme 1 1\nink=#10203\n","lopix-theme 1 1\nink=#10203g\n","lopix-theme 1 1\nink=red\n",
+        "lopix-theme 1 1\ntext=\n","lopix-theme 1 1\ntext=-4\n","lopix-theme 1 1\nscale=big\n","lopix-theme 1 1\nfont=\n","lopix-theme 1 1\nfont=\xff\n","lopix-theme 1 1\nborder=1.5\n"] {
+        p.theme.ink = 7
+        check(!published.theme_read(s[..str_len(s)],&p) && p.theme.ink == 7,s)
+    }
+    check(published.theme_read("lopix-theme 1 1\nscale=99999999999999999999999999\n"[..],&p) && p.theme.scale == 4.0,"a very long number")
+    let long = "lopix-theme 1 1\nfont=First Family With A Name,Second Family With A Name,Third Family With A Name\n"[..]
+    check(published.theme_read(long,&p) && str_equal(&p.family,"First Family With A Name,Second Family With A Name"),"a long list of fonts")
+    let big = heap_alloc_zeroed(100000)
+    if big == null { return }
+    defer heap_free(big)
+    let head = "lopix-theme 1 1\nink=#102030\n"[..]
+    mem_copy_bytes(big,head.ptr,head.len)
+    for i in head.len..100000 { big[i] = 10 }
+    check(!reads(big[..100000]) && reads(big[..published.THEME_BYTES]),"huge")
+}
+
+// ---- XSETTINGS ----
+
+struct Packet { bytes: [1024]u8, n: i64, big: bool }
+fn word(p: *Packet, v: u32, size: i64) {
+    for i in 0..size {
+        var shift = 8*i
+        if p.big { shift = 8*(size-1-i) }
+        p.bytes[p.n] = (v >> shift as u32) as u8
+        p.n += 1
+    }
+}
+fn put(p: *Packet, s: *const u8) { for i in 0..str_len(s) { p.bytes[p.n] = s[i]; p.n += 1 }; while p.n%4 != 0 { p.n += 1 } }
+fn entry(p: *Packet, kind: u8, name: *const u8) {
+    p.bytes[p.n] = kind
+    p.n += 2
+    word(p,str_len(name) as u32,2)
+    put(p,name)
+    word(p,1,4)
+}
+fn number(p: *Packet, name: *const u8, v: u32) { entry(p,0,name); word(p,v,4) }
+fn packet(big: bool) -> Packet {
+    var p = Packet { big:big }
+    p.bytes[0] = big as u8
+    p.n = 4
+    word(&p,9,4)
+    word(&p,5,4)
+    entry(&p,2,"Some/Color")
+    word(&p,1,4)
+    word(&p,2,4)
+    entry(&p,1,"Gtk/FontName")
+    word(&p,17,4)
+    put(&p,"Noto Sans Bold 12")
+    number(&p,"Xft/DPI",147456u32)
+    number(&p,"Gtk/EnableAnimations",0)
+    number(&p,"Some/Number",4)
+    return p
+}
+fn shared() {
+    for big in [false,true] {
+        let p = packet(big)
+        var w: elsewhere.Wishes
+        check(elsewhere.xsettings_read(p.bytes[..p.n],&w) && w.scale == 150 && w.calm && w.text == 16 && str_equal(&w.family,"Noto Sans"),"xsettings")
+        for i in 0..p.n {
+            w.scale = 7
+            if elsewhere.xsettings_read(p.bytes[..i],&w) || w.scale != 7 { check(false,"cut off xsettings"); break }
+        }
+        // Lengths that lead far away.
+        for i in 0..p.n { var q = p; q.bytes[i] = 0xff; elsewhere.xsettings_read(q.bytes[..q.n],&w) }
+    }
+    var w: elsewhere.Wishes
+    var p = Packet { n:8 }
+    word(&p,2,4)
+    number(&p,"Gdk/WindowScalingFactor",2)
+    number(&p,"Gdk/UnscaledDPI",98304u32)
+    check(elsewhere.xsettings_read(p.bytes[..p.n],&w) && w.scale == 200,"factor and plain dots")
+    elsewhere.wish_qt_font(&w,"Noto Sans,10,-1,5,50,0,0,0,0,0"[..])
+    check(w.text == 13 && str_equal(&w.family,"Noto Sans"),"a font of Qt")
+}
+fn colors() {
+    for light in [false,true] {
+        for rgb in [0x000000u32,0xffffff,0x3daee9,0xffff00,0x0000ff,0x7f7f7f,0xff0000] {
+            var w = elsewhere.Wishes { has_accent:true,accent:rgb }
+            if light { w.scheme = elsewhere.WishScheme.Light }
+            var p: published.Published
+            elsewhere.elsewhere_theme(&w,&p)
+            let t = &p.theme
+            check(contrast(t.key,t.base) >= 4.5 && contrast(t.key,t.control) >= 4.5 && contrast(t.action,t.base) >= 3.0 &&
+                contrast(t.on_action,t.action) >= 4.5 && contrast(t.on_tint,t.tint) >= 4.5,"every accent can be read")
+        }
+    }
+    var p: published.Published
+    var none: elsewhere.Wishes
+    elsewhere.elsewhere_theme(&none,&p)
+    var graphite: Theme
+    resolve(Appearance { scale:100 },&graphite)
+    check(p.theme.base == graphite.base && p.theme.key == graphite.key && p.theme.text_size == 14 && !p.compact,"Graphite without wishes")
+}
+
+// ---- A window that follows ----
+
+var app: kit.App
+var views: i64
+fn view(data: *void, w: *kit.Window) { views += 1 }
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+fn say(t: *const Theme, compact: bool) -> bool {
+    var buf: [4096]u8
+    let n = published.theme_write(t,compact,false,buf[..])
+    let news = look.session(&app,buf[..n],true)
+    if news { surface.restyle_all(&app) }
+    return news
+}
+fn follows(w: *kit.Window, m: *mock.Mock) {
+    app.look.on = true
+    check(!look.session(&app,""[..],false) && w.theme.base == 0x222326,"no session: Graphite")
+    check(turns(m,1) && w.theme.base == silver(0).base && w.theme.action != silver(0).action,"light and the accent of the portal")
+    check(str_equal(w.theme.font,"Cantarell") && w.theme.text_size == 15,"its font")
+    m.scheme = 1
+    m.contrast = 1
+    check(mock.tell(m) && turns(m,2) && w.theme.base == 0x222326 && w.theme.key == w.theme.ink,"dark and contrast, live")
+    let p = packet(false)
+    check(look.xsettings(&app,p.bytes[..p.n]) && app.style.theme.scale == 1.5 && str_equal(app.style.theme.font,"Noto Sans"),"xsettings has the font and the scale")
+    check(!look.xsettings(&app,p.bytes[..p.n]),"the same again is no news")
+
+    // Now a Lopix session starts.
+    var t = silver(Accent.Leaf)
+    check(say(&t,true) && w.theme.key == t.key && w.compact && !app.look.portal.open,"the session comes first")
+    check(!say(&t,true),"nothing new")
+    check(!look.session(&app,"garbage\n"[..],true) && !look.xsettings(&app,p.bytes[..p.n]) && app.style.theme.key == t.key,"garbage keeps the last look")
+    t = silver(Accent.Sky)
+    t.scale = 1.0
+    let before = views
+    check(say(&t,false) && w.theme.key == t.key && !w.compact && w.view.percent == 100,"another accent and scale")
+    trial.settle(w)
+    check(views > before,"a new picture")
+    check(look.session(&app,""[..],false) && app.look.portal.open,"the session is gone")
+    let own = kit.Style { theme:t,compact:true }
+    kit.set_theme(&app,&own)
+    let other = silver(0)
+    check(!app.look.on && !say(&other,false) && w.theme.key == t.key,"a style of the application stays")
+}
+// Turns both sides until the portal was asked so often and the look came.
+fn turns(m: *mock.Mock, asked: i64) -> bool {
+    for i in 0..3000 {
+        if !mock.pump(m) { return false }
+        if look.pump(&app) { surface.restyle_all(&app); if m.asked >= asked { return true } }
+        os_sleep_ms(1)
+    }
+    return false
+}
+fn silent(m: *mock.Mock) {
+    m.quiet = true
+    let asked = m.asked
+    app.look = look.Look { on:true }
+    let start = os_clock_ns()
+    look.session(&app,""[..],false)
+    check(os_clock_ns()-start < 500000000,"starts at once")
+    for i in 0..2000 { mock.pump(m); if look.pump(&app) { check(false,"no answer, no news") }; if m.asked > asked { break }; os_sleep_ms(1) }
+    check(m.asked > asked && app.look.portal.open,"asked and waits beside the work")
+    m.quiet = false
+    check(mock.tell(m) && turns(m,asked+2),"a change ends the waiting")
+    look.stop(&app)
+}
+fn bus() {
+    let _ = env_set("DBUS_SESSION_BUS_ADDRESS","unix:path=/tmp/none")
+    app.look = look.Look { on:true }
+    look.session(&app,""[..],false)
+    check(!look.pump(&app) && !app.look.portal.open,"no bus")
+    let _ = env_set("DBUS_SESSION_BUS_ADDRESS","unix:path=/tmp/home/bus")
+    let args = ["/usr/bin/dbus-daemon","--session","--nofork","--nosyslog","--address=unix:path=/tmp/home/bus"]
+    let daemon = proc_spawn(args[..],null)
+    if daemon == null { check(false,"bus"); return }
+    defer { proc_kill(daemon); proc_close(daemon) }
+    for i in 0..3000 { if fs_exists("/tmp/home/bus") { break }; os_sleep_ms(1) }
+    var m = mock.Mock { scheme:2,accent:[0.0,0.5,0.25],font:"Cantarell 11" }
+    if !mock.open(&m) { check(false,"mock"); return }
+    defer mock.close(&m)
+    app = kit.App {}
+    let p = kit.Program { id:"org.example.Look",name:"Look",view:view,act:act,forget:true }
+    let w = trial.open(&app,&p,null,400,300)
+    if w == null { check(false,"window"); return }
+    follows(w,&m)
+    silent(&m)
+    trial.close(w)
+}
+fn main() -> i64 {
+    text()
+    versions()
+    shared()
+    colors()
+    bus()
+    if failures > 0 { return 1 }
+    return 0
+}
