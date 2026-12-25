@@ -5,6 +5,7 @@ import std.mem
 import lopix.app.image as images
 import lopix.app.kit as kit
 import lopix.app.layouts as layouts
+import lopix.app.notes as notes
 import lopix.app.trial as trial
 import lopix.app.drops as drops
 import lopix.app.panel_rows as rows
@@ -19,7 +20,9 @@ import lopix.ui.long_rows
 import lopix.ui.menu
 import lopix.ui.push_button
 import lopix.ui.slider
+import lopix.config.bytes
 import lopix.config.file
+import lopix.ui.text_edit
 
 enum Id { Plants = 1, Name, Add, Remove, Sure, Leave, Tick, Clock, Paste }
 struct Plant { name: [64]u8, water: *const u8, place: *const u8 }
@@ -283,6 +286,59 @@ fn panels_of_the_page() {
     trial.close(w)
 }
 
+// ---- What was open ----
+
+struct Letter { text: TextState, path: [256]u8 }
+fn remember(data: *void, w: *kit.Window, n: *notes.Notes) {
+    let m = data as *Letter
+    kit.note_file(n,"file",&m.path)
+    if text_unsaved(&m.text) { kit.note_text(n,"text",&m.text) }
+    kit.note_number(n,"cursor",m.text.caret)
+    kit.note_number(n,"top",text_top(&m.text))
+}
+fn come_back(m: *Letter, w: *kit.Window) {
+    var n: notes.Note
+    while kit.next_note(w,&n) {
+        if kit.is_note(&n,"file") { load(m,n.text.ptr) }
+        if kit.is_note(&n,"text") { text_put_back(&m.text,n.text) }
+        if kit.is_note(&n,"cursor") { text_select(&m.text,n.number,n.number) }
+        if kit.is_note(&n,"top") { text_show(&m.text,n.number) }
+    }
+}
+fn load(m: *Letter, path: *const u8) {
+    var b: Bytes
+    if !bytes_read(&b,path,true) { check(false,"the letter") }
+    text_load(&m.text,bytes_of(&b))
+    bytes_close(&b)
+    mem_copy_bytes(&m.path,path,str_len(path)+1)
+}
+fn letter_view(data: *void, w: *kit.Window) {
+    let spec = TextSpec { name:"Text" }
+    kit.text_area(w,1,kit.page(w,w.area),&spec,&(data as *Letter).text)
+}
+fn letter_act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Letter
+    if a.kind == kit.ActionKind.Again { come_back(m,w) }
+    if a.kind == kit.ActionKind.Stop { text_close(&m.text); return }
+    kit.unsaved(w,text_unsaved(&m.text))
+}
+var letters: [2]Letter
+fn opened_again() {
+    check(atomic_write("/tmp/home/letter","one\ntwo\n"[..]),"letter")
+    load(&letters[0],"/tmp/home/letter")
+    let p = kit.Program { id:"org.example.Letter",name:"Letter",width:300,height:200,view:letter_view,act:letter_act,remember:remember }
+    var w = trial.open(&app,&p,&letters[0],300,200)
+    if w == null { check(false,"window"); return }
+    kit.focus(w,1)
+    trial.settle(w)
+    trial.type_text(w,"new "[..])
+    w = trial.again(w,&letters[1])
+    if w == null { check(false,"window again"); return }
+    let t = &letters[1].text
+    check(text_size(t) == 12 && t.caret == 4 && kit.is_unsaved(w) && str_equal(&letters[1].path,"/tmp/home/letter"),"what was open")
+    trial.close(w)
+}
+
 // ---- The pages say the same ----
 
 struct Lines { all: [4096][]const u8, count: i64 }
@@ -310,7 +366,7 @@ fn stands(part: [][]const u8, here: *const Lines) -> bool {
 }
 var source: Lines
 var page: Lines
-var bytes: [2][65536]u8
+var blocks_of: [2][65536]u8
 fn read(name: *const u8, room: []u8, out: *Lines) -> bool {
     let n = read_file(name,room)
     if n <= 0 { check(false,name); return false }
@@ -319,10 +375,10 @@ fn read(name: *const u8, room: []u8, out: *Lines) -> bool {
     return true
 }
 fn pages() {
-    if !read("/guide.fsc",bytes[0][..],&source) { return }
+    if !read("/guide.fsc",blocks_of[0][..],&source) { return }
     var blocks: i64
-    for name in ["/guide/starter.md","/guide/app.md","/guide/app-layouts.md","/guide/shared-parts.md","/guide/long-lists.md","/guide/pictures.md","/guide/quick.md","/guide/panels.md"] {
-        if !read(name,bytes[1][..],&page) { continue }
+    for name in ["/guide/starter.md","/guide/app.md","/guide/app-layouts.md","/guide/shared-parts.md","/guide/long-lists.md","/guide/pictures.md","/guide/quick.md","/guide/open-again.md","/guide/panels.md"] {
+        if !read(name,blocks_of[1][..],&page) { continue }
         var begin = -1
         for i in 0..page.count {
             if begin < 0 { if same(page.all[i],"```ficsh"[..]) { begin = i+1 }; continue }
@@ -332,7 +388,7 @@ fn pages() {
             begin = -1
         }
     }
-    check(blocks >= 11,"the pages have their examples")
+    check(blocks >= 13,"the pages have their examples")
 }
 fn main() -> i64 {
     kit.picture_helper()
@@ -344,6 +400,7 @@ fn main() -> i64 {
     trial.close(w)
     pictures()
     panels_of_the_page()
+    opened_again()
     pages()
     if failures > 0 { return 1 }
     return 0

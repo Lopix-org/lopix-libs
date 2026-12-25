@@ -1,0 +1,515 @@
+// What was open comes back, without a display. Each start of the program is a new App,
+// and a crash is one that nobody ends: only its lock goes, as the kernel does it.
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import lopix.app.again as again
+import lopix.app.kept_files as files
+import lopix.app.kit as kit
+import lopix.app.notes as notes
+import lopix.app.trial as trial
+import lopix.config.bytes
+import lopix.config.file
+import lopix.ui.commands
+import lopix.ui.text_edit
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+
+// ---- The bytes ----
+
+fn sample_file(b: *Bytes) {
+    var one: notes.Notes
+    var two: notes.Notes
+    notes.add_all(&one,notes.Kind.Bytes,"tab","first"[..])
+    notes.add_number(&one,"top",-7)
+    notes.add_all(&two,notes.Kind.Unsaved,"text","never saved"[..])
+    notes.file_begin(b,1,"client"[..])
+    notes.file_add(b,1,bytes_of(&one.bytes))
+    notes.file_add(b,2,bytes_of(&two.bytes))
+    notes.file_seal(b)
+    bytes_close(&one.bytes)
+    bytes_close(&two.bytes)
+}
+// How many windows are left. Each of them must be as it was.
+fn windows_in(s: []const u8, bad: *bool) -> i64 {
+    var at: i64
+    var f: notes.File
+    var w: notes.Window
+    var n: notes.Note
+    var count: i64
+    if !notes.file_open(s,&at,&f) { return -1 }
+    while notes.file_next(s,&at,&w,bad) {
+        count += 1
+        var i: i64
+        if notes.next(w.notes,&i,&n) && str_equal(n.name,"tab") {
+            check(bytes_same(n.text,"first"[..]) && !n.unsaved && notes.next(w.notes,&i,&n) && n.number == -7 && !notes.next(w.notes,&i,&n),"first window whole")
+        } else { check(str_equal(n.name,"text") && bytes_same(n.text,"never saved"[..]) && n.unsaved && notes.has_unsaved(w.notes),"second window whole") }
+    }
+    return count
+}
+fn damage() {
+    var b: Bytes
+    defer bytes_close(&b)
+    sample_file(&b)
+    var bad = false
+    check(windows_in(bytes_of(&b),&bad) == 2 && !bad,"two windows written and read")
+    // Cut anywhere, as by a full disk. Only between two windows nobody can tell.
+    let first = 25+20+bytes_number(bytes_of(&b),29,8)
+    for n in 0..b.len {
+        bad = false
+        let found = windows_in(b.data[0..n],&bad)
+        check(found < 2 && (found < 0 || bad || n == 25 || n == first),"cut file is known as such")
+    }
+    // Any one byte wrong. At most the number of a window is, which harms nothing.
+    var kept: i64
+    for i in 0..b.len {
+        let old = b.data[i]
+        b.data[i] = old ^ 0x81u8
+        bad = false
+        if windows_in(bytes_of(&b),&bad) >= 1 { kept += 1 }
+        b.data[i] = old
+    }
+    check(kept > b.len/2,"the window that is not damaged is kept")
+    // Lengths that lie.
+    for value in [-1,1 << 62,1 << 31,b.len] {
+        var copy: Bytes
+        bytes_add(&copy,bytes_of(&b))
+        for i in 0..8 { copy.data[29+i] = (value >> 8*i & 255) as u8 }
+        bad = false
+        check(windows_in(bytes_of(&copy),&bad) == 0 && bad,"wrong length")
+        bytes_close(&copy)
+    }
+}
+
+// ---- A program ----
+
+struct Doc { open: bool, unread: bool, text: TextState, path: [256]u8, gone: bool, changed: bool, number: i64, answered: i64 }
+struct Life { app: kit.App, docs: [kit.WINDOW_LIMIT]Doc, deaf: bool }
+var store: [4]Life
+var lives: [4]*Life
+fn fresh(slot: i64) -> *Life {
+    mem_set_bytes(&store[slot] as *u8,0,sizeof(Life))
+    lives[slot] = &store[slot]
+    now_in = &store[slot]
+    now_in.app.single.socket = -1
+    return now_in
+}
+var now_in: *Life
+fn view(data: *void, w: *kit.Window) {
+    let d = data as *Doc
+    let room = kit.page(w,w.area)
+    let spec = TextSpec { name:"Text" }
+    kit.text_area(w,1,room,&spec,&d.text)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let d = data as *Doc
+    if a.kind == kit.ActionKind.Start { d.open = true }
+    if a.kind == kit.ActionKind.Stop { text_close(&d.text); *d = Doc {}; return }
+    if a.kind == kit.ActionKind.Window && !now_in.deaf { more(now_in) }
+    if a.kind == kit.ActionKind.Again {
+        var n: notes.Note
+        while kit.next_note(w,&n) {
+            if kit.is_note(&n,"file") {
+                d.gone = n.gone
+                d.changed = n.changed
+                mem_copy_bytes(&d.path,n.text.ptr,n.text.len+1)
+                load(d)
+            }
+            if kit.is_note(&n,"text") { text_put_back(&d.text,n.text) }
+            if kit.is_note(&n,"number") { d.number = n.number }
+        }
+    }
+    kit.unsaved(w,text_unsaved(&d.text))
+}
+fn load(d: *Doc) {
+    var b: Bytes
+    let _ = bytes_read(&b,&d.path,true)
+    text_load(&d.text,bytes_of(&b))
+    bytes_close(&b)
+}
+fn remember(data: *void, w: *kit.Window, n: *notes.Notes) {
+    let d = data as *Doc
+    kit.note_file(n,"file",&d.path)
+    if text_unsaved(&d.text) { kit.note_text(n,"text",&d.text) }
+    kit.note_number(n,"number",d.number)
+}
+const ID = "org.example.Again"
+var folder: [files.PATH]u8
+fn program() -> kit.Program { return kit.Program { id:ID,name:"Again",many:true,view:view,act:act,remember:remember } }
+fn more(s: *Life) -> *kit.Window {
+    let p = program()
+    for &d in s.docs { if !d.open { return trial.open(&s.app,&p,d as *void,400,300) } }
+    return null
+}
+// word: the name in the word of the kit, or null.
+fn begin(slot: i64, p: *const kit.Program, word: *const u8) -> *Life {
+    let s = fresh(slot)
+    if word != null {
+        var line: [64]u8
+        mem_copy_bytes(&line,again.OPTION,13)
+        mem_copy_bytes(&line[13],word,33)
+        var words = ["again" as *const u8,&line,"file",null]
+        check(kit.arguments(3,&words as **u8) == 2 && str_equal(words[1],"file") && words[2] == null,"the word of the kit is taken out")
+    }
+    again.begin(&s.app,p)
+    let w = trial.open(&s.app,p,&s.docs[0],400,300)
+    check(w != null,"window")
+    again.ready(&s.app)
+    return s
+}
+fn start(slot: i64, word: *const u8) -> *Life { let p = program(); return begin(slot,&p,word) }
+// After a life that was long enough.
+fn write(s: *Life) { s.app.again.tries = 0; s.app.again.dirty = true; again.flush(&s.app) }
+fn name_of(s: *Life, out: []u8) { mem_copy_bytes(out.ptr,&s.app.again.name,files.NAME+1) }
+// Killed. Nothing of the program runs any more.
+fn crash(slot: i64) {
+    let s = lives[slot]
+    files.let_go(s.app.again.lock)
+    s.app.again.on = false
+    free(slot)
+}
+fn free(slot: i64) {
+    let s = lives[slot]
+    while s.app.count > 0 { trial.close(s.app.windows[0]) }
+    again.stop(&s.app)
+    // What stop does not see after a crash.
+    while s.app.again.waiting != null { let q = s.app.again.waiting; s.app.again.waiting = q.next; bytes_close(&q.bytes); heap_free(q as *u8) }
+    bytes_close(&s.app.again.client)
+    lives[slot] = null
+}
+// The normal end: the person closed the last window.
+fn leave(slot: i64) {
+    let s = lives[slot]
+    while s.app.count > 0 { trial.close(s.app.windows[0]) }
+    free(slot)
+}
+fn left() -> i64 {
+    var all: files.Entries
+    files.read_folder(&folder,&all)
+    let n = all.count
+    files.close_entries(&all)
+    return n
+}
+fn is_text(d: *Doc, s: *const u8) -> bool {
+    var b: [128]u8
+    let n = text_size(&d.text)
+    if n != str_len(s) || n > 128 { return false }
+    if n > 0 { text_read(&d.text,0,n,&b) }
+    return n == 0 || mem_cmp_bytes(&b,s,n) == 0
+}
+fn put(path: *const u8, s: *const u8) { check(atomic_write(path,s[..str_len(s)]),"test file") }
+fn holds(path: *const u8, s: *const u8) -> bool {
+    var b: Bytes
+    let good = bytes_read(&b,path,true) && bytes_same(bytes_of(&b),s[..str_len(s)])
+    bytes_close(&b)
+    return good
+}
+fn type_in(s: *Life, at: i64, words: *const u8) {
+    let w = s.app.windows[at]
+    kit.focus(w,1)
+    trial.settle(w)
+    trial.type_text(w,words[..str_len(words)])
+    trial.settle(w)
+}
+
+// ---- Lives ----
+
+fn crashed() {
+    put("/tmp/home/letter.txt","on disk")
+    var name: files.Name
+    var s = start(0,null)
+    check(left() == 0 && s.app.again.on,"a first start finds nothing")
+    mem_copy_bytes(&s.docs[0].path,"/tmp/home/letter.txt",21)
+    load(&s.docs[0])
+    s.docs[0].number = 11
+    more(s)
+    type_in(s,1,"never saved")
+    s.docs[1].number = -22
+    write(s)
+    name_of(s,name[..])
+    var st: FsStat
+    var path: [files.PATH]u8
+    files.path_of(&folder,&name,"",path[..])
+    check(fs_stat(&path,&st) == 0 && (st.mode & 0x1ff) == 0x180,"only this user reads the file")
+    check(fs_stat(&folder,&st) == 0 && (st.mode & 0x1ff) == 0x1c0,"and the folder")
+    crash(0)
+    s = start(0,&name)
+    check(s.app.count == 2 && s.docs[0].open && s.docs[1].open,"both windows come back")
+    check(is_text(&s.docs[0],"on disk") && !text_unsaved(&s.docs[0].text) && s.docs[0].number == 11 && !s.docs[0].gone && !s.docs[0].changed,"the file")
+    check(is_text(&s.docs[1],"never saved") && text_unsaved(&s.docs[1].text) && s.docs[1].number == -22 && kit.is_unsaved(s.app.windows[1]),"the text that was never saved")
+    check(str_equal(&s.app.again.name,&name) && left() == 1,"under the same name")
+    // Over a file, too, and never into it.
+    type_in(s,0,"new ")
+    write(s)
+    crash(0)
+    s = start(0,&name)
+    check(is_text(&s.docs[0],"new on disk") && text_unsaved(&s.docs[0].text) && holds("/tmp/home/letter.txt","on disk"),"changes come back, the file is as it was")
+    text_undo(&s.docs[0].text)
+    check(is_text(&s.docs[0],"on disk"),"undo goes back to the file")
+    // The person closes one, then all.
+    trial.close(s.app.windows[1])
+    write(s)
+    crash(0)
+    s = start(0,&name)
+    check(s.app.count == 1 && s.docs[0].path[0] != 0,"a closed window stays closed")
+    leave(0)
+    check(left() == 0,"nothing is left after the last window was closed")
+}
+fn by_hand() {
+    // Without anything unsaved a start by hand begins empty, one by the desktop does not.
+    var s = start(0,null)
+    s.docs[0].number = 5
+    write(s)
+    crash(0)
+    s = start(0,null)
+    check(s.docs[0].number == 0 && left() == 1,"a start by hand begins new")
+    leave(0)
+    check(env_set(again.VARIABLE,"1") == 0,"variable")
+    s = start(0,null)
+    check(s.docs[0].number == 5 && !env_has(again.VARIABLE),"the desktop gets it back, and children do not hear of it")
+    type_in(s,0,"kept")
+    write(s)
+    crash(0)
+    s = start(0,null)
+    check(is_text(&s.docs[0],"kept") && s.docs[0].number == 5 && s.app.count == 1,"by hand what was never saved comes back")
+    leave(0)
+    check(left() == 0,"and is gone when that was closed")
+}
+fn copies() {
+    var a: files.Name
+    var b: files.Name
+    let one = start(0,null)
+    type_in(one,0,"one")
+    write(one)
+    name_of(one,a[..])
+    let two = start(1,null)
+    check(is_text(&two.docs[0],"") && two.app.count == 1,"a running copy keeps its own")
+    type_in(two,0,"two")
+    write(two)
+    name_of(two,b[..])
+    check(left() == 2 && !str_equal(&a,&b),"two copies, two files")
+    crash(1)
+    crash(0)
+    // The desktop starts both, in any order.
+    let s = start(1,&b)
+    check(is_text(&s.docs[0],"two") && s.app.count == 1,"the second gets its own")
+    let t = start(0,&a)
+    check(is_text(&t.docs[0],"one") && t.app.count == 1,"and the first its own")
+    let third = start(2,&a)
+    check(is_text(&third.docs[0],"") && !str_equal(&third.app.again.name,&a),"the same word twice takes nothing away")
+    leave(2)
+    crash(0)
+    crash(1)
+    // One start by hand collects everything that is lost.
+    let all = start(0,null)
+    check(all.app.count == 2 && left() == 1,"both come back in one copy")
+    leave(0)
+    check(left() == 0,"nothing twice")
+}
+fn ends() {
+    var name: files.Name
+    var s = start(0,null)
+    s.docs[0].number = 9
+    type_in(s,0,"x")
+    name_of(s,name[..])
+    again.end_session(&s.app)
+    for w in s.app.windows[..s.app.count] { w.done = true }
+    leave(0)
+    check(left() == 1,"the end of the session keeps the file")
+    s = start(0,&name)
+    check(s.docs[0].number == 9 && is_text(&s.docs[0],"x"),"and it comes back")
+    // Do not save.
+    s.app.windows[0].kept.dropped = true
+    again.end_session(&s.app)
+    leave(0)
+    s = start(0,&name)
+    check(s.docs[0].number == 9 && is_text(&s.docs[0],""),"what was not to be saved does not come back, the rest does")
+    leave(0)
+    // Files change while nothing runs.
+    put("/tmp/home/a.txt","a")
+    put("/tmp/home/b.txt","b")
+    s = start(0,null)
+    mem_copy_bytes(&s.docs[0].path,"/tmp/home/a.txt",16)
+    more(s)
+    mem_copy_bytes(&s.docs[1].path,"/tmp/home/b.txt",16)
+    write(s)
+    name_of(s,name[..])
+    crash(0)
+    let _ = fs_unlink("/tmp/home/a.txt")
+    put("/tmp/home/b.txt","longer")
+    s = start(0,&name)
+    check(s.app.count == 2 && s.docs[0].gone && s.docs[0].changed,"a file that is gone")
+    check(!s.docs[1].gone && s.docs[1].changed && is_text(&s.docs[1],"longer"),"and one that another program changed")
+    leave(0)
+}
+fn asks() {
+    var name: files.Name
+    var s = start(0,null)
+    type_in(s,0,"bad")
+    write(s)
+    name_of(s,name[..])
+    crash(0)
+    for i in 0..2 { s = start(0,&name); check(is_text(&s.docs[0],"bad"),"comes back"); crash(0) }
+    s = start(0,&name)
+    trial.settle(s.app.windows[0])
+    check(is_text(&s.docs[0],"") && trial.question(s.app.windows[0]) != null,"after two short lives it asks")
+    check(trial.answer(s.app.windows[0],0) && is_text(&s.docs[0],"") && s.app.count == 1,"not now")
+    again.flush(&s.app)
+    leave(0)
+    check(left() == 1,"is still there for later")
+    s = start(0,null)
+    trial.settle(s.app.windows[0])
+    check(trial.answer(s.app.windows[0],1) && s.app.count == 2 && is_text(&s.docs[1],"bad"),"open")
+    s.app.again.good_at = 1
+    s.app.again.due = 1
+    again.turn(&s.app)
+    again.flush(&s.app)
+    crash(0)
+    s = start(0,null)
+    check(s.app.count == 2 && s.app.again.tries == 1,"a life that lasted counts from the start again")
+    leave(0)
+    // A program that does not answer Window loses nothing.
+    s = start(0,null)
+    type_in(s,0,"one")
+    more(s)
+    type_in(s,1,"two")
+    write(s)
+    crash(0)
+    let p = program()
+    s = start_deaf(&p)
+    check(s.app.count == 1 && is_text(&s.docs[0],"one"),"only one window")
+    leave(0)
+    check(left() == 1,"the other text stays")
+    s = start(0,null)
+    check(s.app.count == 1 && is_text(&s.docs[0],"two"),"and comes next time")
+    leave(0)
+    check(left() == 0,"all gone")
+}
+fn start_deaf(p: *const kit.Program) -> *Life {
+    let s = fresh(0)
+    s.deaf = true
+    again.begin(&s.app,p)
+    trial.open(&s.app,p,&s.docs[0],400,300)
+    again.ready(&s.app)
+    return s
+}
+fn broken() {
+    var name: files.Name
+    var path: [files.PATH]u8
+    var beside: [files.PATH]u8
+    var b: Bytes
+    defer bytes_close(&b)
+    var s = start(0,null)
+    type_in(s,0,"first")
+    more(s)
+    type_in(s,1,"second")
+    write(s)
+    name_of(s,name[..])
+    crash(0)
+    files.path_of(&folder,&name,"",path[..])
+    files.path_of(&folder,&name,".damaged",beside[..])
+    check(bytes_read(&b,&path,false),"state")
+    b.data[b.len-3] ^= 1u8
+    check(atomic_write(&path,bytes_of(&b)),"state")
+    s = start(0,&name)
+    check(s.app.count == 1 && is_text(&s.docs[0],"first"),"the good window comes back")
+    check(fs_exists(&beside),"the damaged file is kept beside")
+    leave(0)
+    put(&path,"nonsense")
+    s = start(0,null)
+    check(s.app.count == 1 && is_text(&s.docs[0],"") && left() == 0,"nonsense harms nothing")
+    leave(0)
+    put(&path,"")
+    s = start(0,&name)
+    check(s.app.count == 1,"nor does nothing")
+    leave(0)
+    put(&path,"lopix-again 2\nfrom the future")
+    s = start(0,&name)
+    check(!str_equal(&s.app.again.name,&name) && holds(&path,"lopix-again 2\nfrom the future"),"a later kit's file is left alone")
+    leave(0)
+    check(fs_unlink(&path) == 0,"tidy")
+    s = start(0,"../../../../../../etc/passwd_______")
+    check(s.app.count == 1 && files.valid(s.app.again.name[..32]),"no path in a word")
+    leave(0)
+    check(fs_mkdir(&path,0x1c0) == 0,"a folder in its place")
+    s = start(0,null)
+    check(s.app.count == 1,"harms nothing")
+    leave(0)
+    let _ = fs_rmdir(&path)
+}
+fn nowhere() {
+    // The place for state is a file, so nothing can be written.
+    put("/tmp/home/blocked","")
+    check(env_set("XDG_STATE_HOME","/tmp/home/blocked") == 0,"variable")
+    let s = start(0,null)
+    type_in(s,0,"text")
+    write(s)
+    check(is_text(&s.docs[0],"text"),"works without a place")
+    leave(0)
+    check(env_set("XDG_STATE_HOME","/tmp/home/other") == 0,"variable")
+    var p = program()
+    p.remember = null
+    begin(0,&p,null)
+    write(lives[0])
+    leave(0)
+    check(!fs_exists("/tmp/home/other"),"a program that does not use it leaves no trace")
+    env_unset("XDG_STATE_HOME")
+}
+fn late() {
+    // Written by itself, soon after a change, by another thread.
+    let s = start(0,null)
+    s.app.rounds.wake = -1
+    type_in(s,0,"soon")
+    again.turn(&s.app)
+    check(again.deadline(&s.app) > kit.now() && left() == 0,"not at every key")
+    s.app.again.due = 1
+    again.turn(&s.app)
+    again.join(&s.app)
+    check(left() == 1,"written")
+    s.app.windows[0].kept.touched = false
+    s.app.again.due = 0
+    again.turn(&s.app)
+    check(again.deadline(&s.app) == 0,"rests when nothing happens")
+    leave(0)
+}
+fn on_trial() {
+    let s = fresh(0)
+    let p = program()
+    var w = trial.open(&s.app,&p,&s.docs[0],400,300)
+    type_in(s,0,"tried")
+    s.docs[0].number = 3
+    w = trial.again(w,&s.docs[1])
+    check(!s.docs[0].open && s.docs[1].number == 3 && is_text(&s.docs[1],"tried") && kit.is_unsaved(w),"trial.again")
+    // A place from a longer text of before.
+    let t = &s.docs[1].text
+    for at in [1 << 40,-5] {
+        text_select(t,at,at)
+        text_show(t,at)
+        trial.settle(w)
+        check(t.caret >= 0 && t.caret <= text_size(t) && text_top(t) >= 0 && text_top(t) <= text_size(t),"a place outside the text")
+    }
+    trial.close(w)
+}
+fn main() -> i64 {
+    mem_enable_mt()
+    damage()
+    check(files.folder(ID,folder[..]),"folder")
+    crashed()
+    by_hand()
+    copies()
+    ends()
+    asks()
+    broken()
+    late()
+    nowhere()
+    on_trial()
+    if failures > 0 { return 1 }
+    return 0
+}

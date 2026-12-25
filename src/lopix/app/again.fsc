@@ -1,0 +1,441 @@
+// What was open comes back: after a logout, a crash or a power cut. The program
+// says what its windows hold, this writes it down soon after a change and gives it
+// back at the next start. The session manager is in lopix.app.leaving, the bytes in
+// lopix.app.notes.
+import std.env
+import std.math
+import std.mem
+import std.sync
+import lopix.app.aside as aside
+import lopix.app.kept_files as files
+import lopix.app.kit as kit
+import lopix.app.leaving as leaving
+import lopix.app.notes as notes
+import lopix.app.parts as parts
+import lopix.app.surface as surface
+import lopix.config.bytes
+
+// The one word that the kit gives itself when it says how the program is started.
+const OPTION = "--open-again="
+// The desktop sets it for the programs that it starts again.
+const VARIABLE = "LOPIX_OPEN_AGAIN"
+const WAIT_MS = 2000
+// A start that lasted so long was a good one. After two that did not it asks first.
+const GOOD_MS = 10000
+const TRIES = 2
+// What nobody opened again for so long goes, unless something in it was never saved.
+const OLD_DAYS = 30
+
+// Of a window: what it wrote down last, whether something happened since, and that
+// the person did not want to save.
+struct Kept { bytes: Bytes, number: i64, at: i64, read: bool, giving: bool, touched: bool, dropped: bool }
+// A window that is not open yet.
+struct Waiting { next: *Waiting, number: i64, bytes: Bytes }
+struct Job { bytes: Bytes, where: [files.PATH]u8, name: files.Name, wake: i64, good: bool, done: i64 }
+struct Again {
+    on: bool, over: bool, where: [files.PATH]u8, name: files.Name, lock: i64,
+    client: Bytes, waiting: *Waiting, tries: i64, good_at: i64, asks: bool,
+    // Opened for a window that waits, or it wants that in itself.
+    offered: bool, here: *kit.Window, last: i64,
+    dirty: bool, due: i64, cost: i64, told: bool,
+    writer: Thread, writes: bool, job: Job,
+}
+
+// ---- The command line ----
+
+var wanted: [64]u8
+// Takes the word of the kit out. Returns the new number of words.
+fn strip(argc: i64, argv: **u8) -> i64 {
+    if argc < 2 || !ours(argv[1]) { return argc }
+    let s = argv[1]
+    let n = min_i64(63,str_len(s))
+    mem_copy_bytes(&wanted,s,n)
+    wanted[n] = 0
+    // Main ends with a null, which moves as well.
+    for i in 1..argc { argv[i] = argv[i+1] }
+    return argc-1
+}
+// The same for a program that gave its words on as they were.
+fn skip(names: []const *const u8) -> []const *const u8 {
+    if names.len == 0 || !ours(names[0]) { return names }
+    let n = min_i64(63,str_len(names[0]))
+    mem_copy_bytes(&wanted,names[0],n)
+    wanted[n] = 0
+    return names[1..]
+}
+fn word() -> *const u8 { if wanted[0] == 0 { return null }; return &wanted }
+fn ours(s: *const u8) -> bool {
+    let n = str_len(OPTION)
+    return s != null && str_len(s) >= n && mem_cmp_bytes(s,OPTION,n) == 0
+}
+fn name_in(s: *const u8) -> *const u8 {
+    let n = str_len(OPTION)
+    if !ours(s) || !files.valid(s[n..str_len(s)]) { return null }
+    return s+n
+}
+
+// ---- The start ----
+
+// Before the first window. For a second start of a running copy see come.
+fn begin(a: *kit.App, p: *const kit.Program) {
+    let g = &a.again
+    g.lock = -1
+    let by_desktop = env_has(VARIABLE)
+    // What this program starts is none of that.
+    env_unset(VARIABLE)
+    if p.remember == null || !files.folder(p.id,g.where[..]) { return }
+    g.on = true
+    let name = name_in(&wanted)
+    if name != null {
+        g.lock = files.hold(&g.where,name,files.PATIENCE_MS)
+        if g.lock >= 0 {
+            mem_copy_bytes(&g.name,name,files.NAME+1)
+            // One of a later kit is not ours to change.
+            if load(g,&g.name,true,true) == Found.Foreign { files.let_go(g.lock); g.lock = -1 }
+        }
+    }
+    if g.lock < 0 { g.lock = files.fresh(&g.where,g.name[..]) }
+    if g.lock < 0 { g.name[0] = 0 }
+    wanted[0] = 0
+    // The desktop starts the others itself. A start by hand looks for what is lost, one
+    // by the desktop without a word takes the newest.
+    var others: files.Entries
+    defer files.close_entries(&others)
+    if name == null { find(g,by_desktop,&others) }
+    if g.waiting == null { return }
+    g.asks = g.tries >= TRIES
+    g.tries += 1
+    // Until this is written the old files stay.
+    g.dirty = true
+    if !write(a,true) { for e in others.data[0..others.count] { files.let_go(e.time) }; return }
+    for e in others.data[0..others.count] { files.drop(&g.where,&e.name,e.time) }
+}
+enum Found { Nothing, Foreign, Some }
+// Its windows wait then. Without any only those count that hold something unsaved.
+fn load(g: *Again, name: *const u8, any: bool, own: bool) -> Found {
+    var b: Bytes
+    defer bytes_close(&b)
+    // One that cannot be read now may be read another time.
+    if !files.load(&g.where,name,&b) { if files.there(&g.where,name) { return Found.Foreign }; return Found.Nothing }
+    let s = bytes_of(&b)
+    var at: i64
+    var f: notes.File
+    if !notes.file_open(s,&at,&f) {
+        if s.len > 12 && mem_cmp_bytes(s.ptr,notes.FILE_HEAD,12) == 0 && s[12] != '1' { return Found.Foreign }
+        files.set_aside(&g.where,name)
+        return Found.Nothing
+    }
+    var one: notes.Window
+    var bad = false
+    var lost = false
+    let from = at
+    while notes.file_next(s,&at,&one,&bad) { if notes.has_unsaved(one.notes) { lost = true } }
+    if bad { files.set_aside(&g.where,name) }
+    if !any && !lost { return Found.Foreign }
+    at = from
+    var found = Found.Nothing
+    var short = false
+    while notes.file_next(s,&at,&one,&bad) { if wait_for(g,&one) { found = Found.Some } else { short = true } }
+    if short { files.set_aside(&g.where,name) }
+    g.tries = max_i64(g.tries,f.tries)
+    if own { bytes_add(&g.client,f.client) }
+    return found
+}
+fn wait_for(g: *Again, one: *const notes.Window) -> bool {
+    let q = heap_alloc_zeroed(sizeof(Waiting)) as *Waiting
+    if q == null { return false }
+    q.number = one.number
+    bytes_add(&q.bytes,one.notes)
+    if q.bytes.failed { bytes_close(&q.bytes); heap_free(q as *u8); return false }
+    var last = &g.waiting
+    while *last != null { last = &(*last).next }
+    *last = q
+    return true
+}
+// What other copies left behind. Taken ones are in out, with their lock as time.
+fn find(g: *Again, any: bool, out: *files.Entries) {
+    var all: files.Entries
+    defer files.close_entries(&all)
+    files.read_folder(&g.where,&all)
+    for &e in all.data[0..all.count] {
+        if any && out.count > 0 { break }
+        let lock = files.hold(&g.where,&e.name,0)
+        if lock < 0 { continue }
+        match load(g,&e.name,any,false) {
+            Found.Some => { var one = files.Entry { name:e.name,time:lock }; files.add_entry(out,&one) }
+            Found.Nothing => { files.drop(&g.where,&e.name,lock) }
+            Found.Foreign => {
+                if files.age_days(&g.where,&e.name) > OLD_DAYS && !holds_unsaved(g,&e.name) { files.drop(&g.where,&e.name,lock) }
+                else { files.let_go(lock) }
+            }
+        }
+    }
+}
+// Also when nobody here can tell.
+fn holds_unsaved(g: *Again, name: *const u8) -> bool {
+    var b: Bytes
+    defer bytes_close(&b)
+    var at: i64
+    var f: notes.File
+    var one: notes.Window
+    var bad = false
+    if !files.load(&g.where,name,&b) || !notes.file_open(bytes_of(&b),&at,&f) { return true }
+    while notes.file_next(bytes_of(&b),&at,&one,&bad) { if notes.has_unsaved(one.notes) { return true } }
+    return bad
+}
+// Another start came with the word of the kit while this copy runs.
+fn come(a: *kit.App, word: *const u8) {
+    let g = &a.again
+    let name = name_in(word)
+    if !g.on || name == null { return }
+    let lock = files.hold(&g.where,name,0)
+    if lock < 0 { return }
+    match load(g,name,true,false) {
+        Found.Some => { g.dirty = true; if write(a,true) { files.drop(&g.where,name,lock) } else { files.let_go(lock) } }
+        Found.Nothing => { files.drop(&g.where,name,lock) }
+        Found.Foreign => { files.let_go(lock) }
+    }
+    ready(a)
+}
+
+// ---- Giving it back ----
+
+// A window has begun and is not to be seen yet.
+fn began(w: *kit.Window) {
+    let g = &w.app.again
+    if !g.on || w.program.remember == null { return }
+    if g.waiting != null && !g.asks && (g.offered || w.app.count == 1) { g.offered = false; give(w) }
+    if w.kept.number == 0 { g.last += 1; w.kept.number = g.last }
+    surface.say_role(w,w.kept.number)
+    w.kept.touched = true
+}
+fn give(w: *kit.Window) {
+    let g = &w.app.again
+    let q = g.waiting
+    if q == null { return }
+    g.waiting = q.next
+    let k = &w.kept
+    if k.number == 0 {
+        k.number = q.number
+        for o in w.app.windows[..w.app.count] { if o != w && o.kept.number == q.number { k.number = 0 } }
+        g.last = max_i64(g.last,k.number)
+    }
+    let own = k.bytes
+    k.bytes = q.bytes
+    k.at = 0
+    k.read = false
+    k.giving = true
+    parts.act(w,kit.Action { kind:kit.ActionKind.Again })
+    k.giving = false
+    if k.read {
+        var old = own
+        bytes_close(&old)
+        heap_free(q as *u8)
+    } else {
+        // Nobody looked at it, so it stays for another time.
+        q.bytes = k.bytes
+        k.bytes = own
+        q.next = g.waiting
+        g.waiting = q
+    }
+    k.touched = true
+    g.dirty = true
+}
+fn next(w: *kit.Window, out: *notes.Note) -> bool {
+    if !w.kept.giving { return false }
+    w.kept.read = true
+    return notes.next(bytes_of(&w.kept.bytes),&w.kept.at,out)
+}
+// The first window gets the word for each of the others.
+fn open_rest(a: *kit.App) {
+    let g = &a.again
+    if !g.on || g.asks { ask(a); return }
+    while g.waiting != null && a.count > 0 {
+        let q = g.waiting
+        let w = a.windows[0]
+        g.offered = true
+        g.here = null
+        parts.act(w,kit.Action { kind:kit.ActionKind.Window })
+        g.offered = false
+        if g.here != null { let to = g.here; g.here = null; give(to) }
+        if g.waiting == q { return }
+    }
+}
+fn ask(a: *kit.App) {
+    if !a.again.asks || a.count == 0 { return }
+    let names = ["Not now","Open"]
+    let q = kit.Question { title:"Open what was open before?",
+        body:"The last two times this program ended soon after opening it. Nothing is lost if you wait.",buttons:names[..] }
+    kit.ask(a.windows[0],leaving.OPEN_AGAIN,&q)
+}
+fn chosen(w: *kit.Window, button: i64) {
+    let g = &w.app.again
+    if button != 1 { return }
+    g.asks = false
+    g.good_at = kit.now()+GOOD_MS
+    open_rest(w.app)
+}
+// All is open that can be.
+fn ready(a: *kit.App) {
+    let g = &a.again
+    if !g.on { return }
+    open_rest(a)
+    if g.tries > 0 && !g.asks { g.good_at = kit.now()+GOOD_MS }
+}
+
+// ---- Writing it down ----
+
+fn collect(w: *kit.Window) {
+    let g = &w.app.again
+    let k = &w.kept
+    k.touched = false
+    if w.program.remember == null { return }
+    var n = notes.Notes { without_unsaved:k.dropped }
+    w.program.remember(w.data,w,&n)
+    if n.bytes.failed { bytes_close(&n.bytes); trouble(w.app); return }
+    if k.bytes.data != null && bytes_same(bytes_of(&n.bytes),bytes_of(&k.bytes)) { bytes_close(&n.bytes); return }
+    bytes_close(&k.bytes)
+    k.bytes = n.bytes
+    g.dirty = true
+}
+fn collect_all(a: *kit.App, always: bool) {
+    for w in a.windows[..a.count] { if !w.done && w.started && (always || w.kept.touched) { collect(w) } }
+}
+fn compose(a: *kit.App, out: *Bytes) {
+    let g = &a.again
+    notes.file_begin(out,min_i64(255,g.tries),bytes_of(&g.client))
+    for w in a.windows[..a.count] {
+        if !w.done && w.started && w.kept.number > 0 && w.program.remember != null { notes.file_add(out,w.kept.number,bytes_of(&w.kept.bytes)) }
+    }
+    var q = g.waiting
+    while q != null { notes.file_add(out,q.number,bytes_of(&q.bytes)); q = q.next }
+}
+fn work(j: *Job) {
+    notes.file_seal(&j.bytes)
+    j.good = !j.bytes.failed && files.save(&j.where,&j.name,bytes_of(&j.bytes))
+    bytes_close(&j.bytes)
+    @atomic_store(&j.done,1,release)
+    var one = 1u64
+    if j.wake >= 0 { @syscall(1,j.wake,&one,8) }
+}
+// Without now another thread does it, because the disk may be slow.
+fn write(a: *kit.App, now: bool) -> bool {
+    let g = &a.again
+    join(a)
+    if !g.dirty { return true }
+    if g.name[0] == 0 { g.dirty = false; trouble(a); return false }
+    let j = &g.job
+    compose(a,&j.bytes)
+    if j.bytes.failed { bytes_close(&j.bytes); trouble(a); return false }
+    g.dirty = false
+    mem_copy_bytes(&j.where,&g.where,files.PATH)
+    j.name = g.name
+    j.done = 0
+    j.wake = -1
+    if now {
+        work(j)
+        if !j.good { g.dirty = true; trouble(a) }
+        return j.good
+    }
+    j.wake = a.rounds.wake
+    g.writer = thread_spawn(work,j)
+    g.writes = g.writer.valid
+    if !g.writes { j.wake = -1; work(j) }
+    return true
+}
+fn join(a: *kit.App) {
+    let g = &a.again
+    if !g.writes { return }
+    g.writes = false
+    if !thread_join(&g.writer) || !g.job.good { trouble(a) }
+}
+// Said once, and only when something could be lost.
+fn trouble(a: *kit.App) {
+    let g = &a.again
+    if g.told || g.over { return }
+    for w in a.windows[..a.count] {
+        if w.done || !(w.closing.unsaved || notes.has_unsaved(bytes_of(&w.kept.bytes))) { continue }
+        g.told = true
+        aside.notice(w,0,"What is not saved cannot be kept for after a crash. Save soon.",null)
+        return
+    }
+}
+
+// ---- In the loop ----
+
+// Something happened in it.
+fn touch(w: *kit.Window) { w.kept.touched = true }
+fn turn(a: *kit.App) -> bool {
+    let g = &a.again
+    if !g.on || g.over { return false }
+    let now = kit.now()
+    if g.writes && @atomic_load(&g.job.done,acquire) == 1 { join(a) }
+    if g.good_at != 0 && now >= g.good_at { g.good_at = 0; g.tries = 0; g.dirty = true }
+    var stirred = g.dirty
+    for w in a.windows[..a.count] { if w.kept.touched { stirred = true } }
+    // A long text takes longer, so it is written less often.
+    if stirred && g.due == 0 { g.due = now+WAIT_MS+20*g.cost }
+    if g.due == 0 || now < g.due || g.writes { return false }
+    g.due = 0
+    collect_all(a,false)
+    write(a,false)
+    g.cost = kit.now()-now
+    return false
+}
+fn deadline(a: *const kit.App) -> i64 {
+    let g = &a.again
+    if !g.on || g.over { return 0 }
+    // The thread wakes the loop at its end.
+    var due = g.due
+    if g.writes { due = 0 }
+    if g.good_at != 0 && (due == 0 || g.good_at < due) { due = g.good_at }
+    return due
+}
+// Now, and to the end.
+fn flush(a: *kit.App) {
+    if !a.again.on || a.again.over { return }
+    collect_all(a,true)
+    write(a,true)
+}
+// The person closed this window.
+fn closed(w: *kit.Window) {
+    let g = &w.app.again
+    bytes_close(&w.kept.bytes)
+    if g.on && !g.over { g.dirty = true; g.due = 1 }
+}
+// The session ends. From here on nothing changes the file.
+fn end_session(a: *kit.App) {
+    let g = &a.again
+    g.tries = 0
+    g.dirty = true
+    flush(a)
+    g.over = true
+}
+// The end of the program, before its windows are taken away. Those that are still there
+// were not closed by the person.
+fn stop(a: *kit.App) {
+    let g = &a.again
+    defer bytes_close(&g.client)
+    if !g.on { return }
+    join(a)
+    if !g.over {
+        var keeps = a.failed && a.count > 0
+        if a.count > 0 { collect_all(a,true) }
+        for w in a.windows[..a.count] { if notes.has_unsaved(bytes_of(&w.kept.bytes)) { keeps = true } }
+        // Also what never found a window.
+        var q = g.waiting
+        while q != null { if notes.has_unsaved(bytes_of(&q.bytes)) { keeps = true }; q = q.next }
+        g.dirty = true
+        g.over = true
+        if keeps { write(a,true) } else if g.name[0] != 0 { files.drop(&g.where,&g.name,g.lock); g.lock = -1 }
+    }
+    files.let_go(g.lock)
+    g.lock = -1
+    while g.waiting != null {
+        let q = g.waiting
+        g.waiting = q.next
+        bytes_close(&q.bytes)
+        heap_free(q as *u8)
+    }
+    g.on = false
+}

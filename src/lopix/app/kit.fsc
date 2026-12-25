@@ -4,6 +4,7 @@
 import std.mem
 import std.math
 import std.os
+import lopix.app.again as again_part
 import lopix.app.aside as aside
 import lopix.app.dragging as dragging
 import lopix.app.drops as drops
@@ -11,11 +12,13 @@ import lopix.app.files as file_board
 import lopix.app.image as images
 import lopix.app.input as input
 import lopix.app.layouts as layouts
+import lopix.app.leaving as leaving
 import lopix.app.long_list as long_lists
 import lopix.app.look as look
 import lopix.app.rounds as rounds
 import lopix.app.memory as memory
 import lopix.app.menu as menu_part
+import lopix.app.notes as notes
 import lopix.app.panels as panels
 import lopix.app.parts as parts
 import lopix.app.rules as rules
@@ -68,6 +71,9 @@ struct Program {
     view: View, act: Act,
     // Optional. True lets the window close. Replaces the question of the kit.
     closing: fn(*void, *Window) -> bool,
+    // Optional. Writes down what is open in this window, so that it comes back after a
+    // logout or a crash.
+    remember: fn(*void, *Window, *notes.Notes),
     // Without a style the window follows the desktop.
     style: *const Style,
     // Several copies may run. Do not remember size and place.
@@ -84,6 +90,9 @@ enum ActionKind { Start, Stop, Press, Context, Change, Toggle, Submit, Answer, O
     Close, Move,
     // Value is one of ImageNews.
     Image,
+    // Again: read the notes with next_note. Window: one more
+    // window was open. Stay: the session goes on, after closing had agreed to its end.
+    Again, Window, Stay,
     // The chosen row of the list below a field, and the one taken.
     Choose, Pick }
 struct Action {
@@ -194,14 +203,14 @@ struct Window {
     rebuild: bool, repaint: bool, reveal: bool, done: bool, started: bool,
     refocus: ControlKey, neighbour: ControlKey, touched: Box, area_focus: ControlKey, paste_id: i64, quiet: bool,
     title: [512]u8, native: surface.Native, voice: voice.Voice, guest: dragging.Guest,
-    rooms: wrong.Rooms, panels: panels.Panels, sheets: sheets.Sheets,
+    rooms: wrong.Rooms, kept: again_part.Kept, panels: panels.Panels, sheets: sheets.Sheets,
 }
 const WINDOW_LIMIT = 16
 struct App {
     windows: [WINDOW_LIMIT]*Window, count: i64, style: Style, failed: bool,
     native: surface.Connection, rounds: rounds.Rounds, single: single.Copy, look: look.Look,
     menu: menu_part.Shown, aside: aside.Aside, dragging: dragging.Dragging, files: file_board.Files,
-    tip: tips.Tip, images: images.Images, glass: sheets.Glass,
+    tip: tips.Tip, images: images.Images, again: again_part.Again, leaving: leaving.Leaving, glass: sheets.Glass,
 }
 
 fn now() -> i64 { return os_clock_ns()/1000000 }
@@ -215,9 +224,13 @@ fn nodes(w: *Window) -> []InputNode {
 
 // Files as the command line gave them, without the program's name.
 fn files(argc: i64, argv: **u8) -> []const *const u8 {
-    if argc < 2 { return (argv as **const u8)[0..0] }
-    return (argv as **const u8)[1..argc]
+    let n = arguments(argc,argv)
+    if n < 2 { return (argv as **const u8)[0..0] }
+    return (argv as **const u8)[1..n]
 }
+// For a program that looks at its words itself, before it does: takes out the one that
+// the kit gives itself after a logout, and returns the new argc.
+fn arguments(argc: i64, argv: **u8) -> i64 { return again_part.strip(argc,argv) }
 // Returns when the last window is closed. 0 is a normal end.
 fn run(p: *const Program, data: *void, names: []const *const u8) -> i64 {
     let a = heap_alloc_zeroed(sizeof(App)) as *App
@@ -275,9 +288,10 @@ fn focused(w: *Window) -> i64 { return w.state.focus.name }
 fn title(w: *Window, name: *const u8) { surface.title(w,name) }
 // As if the person had closed it, with the question. close_now has none.
 fn close(w: *Window) { input.leave(w) }
-fn close_now(w: *Window) { w.done = true }
+fn close_now(w: *Window) { if !leaving.agrees(w) { w.done = true } }
 fn unsaved(w: *Window, yes: bool) {
     if rules.saved_state(&w.closing,yes) == rules.Leave.Close { w.done = true }
+    if !yes { leaving.saved(w) }
 }
 fn is_unsaved(w: *const Window) -> bool { return w.closing.unsaved }
 // Used for every window from the next picture on. The theme's scale is the
@@ -287,6 +301,29 @@ fn set_theme(a: *App, s: *const Style) {
     a.style = *s
     surface.restyle_all(a)
 }
+
+// ---- What was open. ----
+
+// Within remember. A file that is gone or changed is known as such next time.
+fn note(n: *notes.Notes, name: *const u8, s: []const u8) { notes.add_all(n,notes.Kind.Bytes,name,s) }
+fn note_number(n: *notes.Notes, name: *const u8, value: i64) { notes.add_number(n,name,value) }
+fn note_file(n: *notes.Notes, name: *const u8, path: *const u8) { notes.add_file(n,name,path) }
+// What exists nowhere else. It comes back even when nobody starts the program again
+// but the person, and is left out when they choose Do not save.
+fn note_unsaved(n: *notes.Notes, name: *const u8, s: []const u8) { notes.add_all(n,notes.Kind.Unsaved,name,s) }
+// The same for a whole text_area. Give it back with text_put_back.
+fn note_text(n: *notes.Notes, name: *const u8, s: *const TextState) {
+    let size = text_size(s)
+    let out = notes.add_room(n,notes.Kind.Unsaved,name,size)
+    if out != null { text_read(s,0,size,out) }
+}
+// Within Again: the next note, in the order they were written. Its text is valid
+// during the action.
+fn next_note(w: *Window, out: *notes.Note) -> bool { return again_part.next(w,out) }
+fn is_note(n: *const notes.Note, name: *const u8) -> bool { return str_equal(n.name,name) }
+// Within Window, for a program that has a place for more in its window: Again comes
+// to this one, in place of a new window.
+fn again_here(w: *Window) { w.app.again.here = w }
 
 // ---- Questions, menus, panels ----
 
