@@ -1,0 +1,181 @@
+// The wishes of another desktop from the settings portal. Asks, never waits: the
+// answer comes in a later turn of the event loop, or never.
+import std.math
+import std.mem
+import lopix.service.bus
+import lopix.service.client as svc
+import lopix.theme.elsewhere as elsewhere
+
+extern "libsystemd.so.0" fn sd_bus_message_skip(m: *void, types: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_peek_type(m: *void, kind: *u8, contents: **const u8) -> i32
+
+const NAME = "org.freedesktop.portal.Desktop"
+const PATH = "/org/freedesktop/portal/desktop"
+const SETTINGS = "org.freedesktop.portal.Settings"
+const COMMON = "org.freedesktop.appearance"
+const GNOME = "org.gnome.desktop.interface"
+const KDE = "org.kde.kdeglobals.General"
+const CHANGES = "type='signal',path='/org/freedesktop/portal/desktop',interface='org.freedesktop.portal.Settings',member='SettingChanged'"
+// The portal may have to start first. Nobody waits for it meanwhile.
+const ANSWER_MS = 30000
+const AGAIN_MS = 10000
+const TRIES = 3
+
+struct Portal {
+    client: svc.Client, open: bool, started: bool,
+    // The owner that was asked last, and whether its settings changed since.
+    asked: u64, again: bool,
+    tries: i64, retry: i64,
+}
+
+// The Portal must not move while it is open.
+fn begin(p: *Portal) {
+    p.retry = 0
+    p.tries += 1
+    p.open = svc.open(&p.client,NAME,false) == svc.Error.None && sd_bus_add_match_async(p.client.bus,null,CHANGES,changed,ignore,p) >= 0
+    if !p.open { svc.close(&p.client) }
+}
+fn end(p: *Portal) {
+    svc.close(&p.client)
+    *p = Portal {}
+}
+fn ignore(m: *void, data: *void, err: *void) -> i32 { return 1 }
+// Only a hint to ask again. What it says is not used, because anybody can send it.
+fn changed(m: *void, data: *void, err: *void) -> i32 {
+    let p = data as *Portal
+    var name: *const u8
+    if sd_bus_message_read_basic(m,'s',&name) > 0 && (str_equal(name,COMMON) || str_equal(name,GNOME) || str_equal(name,KDE)) { p.again = true }
+    return 0
+}
+
+// True when wishes arrived. Never waits.
+fn pump(p: *Portal, now: i64, out: *elsewhere.Wishes) -> bool {
+    if p.retry != 0 && now >= p.retry { begin(p) }
+    if !p.open { return false }
+    var news = false
+    for i in 0..64 {
+        let rc = svc.dispatch(&p.client)
+        if rc < 0 {
+            // A slow bus at the start of a session deserves another try.
+            let slow = p.client.error == svc.Error.Timeout && p.tries < TRIES
+            svc.close(&p.client)
+            p.open = false
+            p.started = false
+            p.asked = 0
+            if slow { p.retry = now+AGAIN_MS }
+            return news
+        }
+        if step(p,out) { news = true }
+        if rc == 0 { break }
+    }
+    return news
+}
+fn step(p: *Portal, out: *elsewhere.Wishes) -> bool {
+    let c = &p.client
+    if c.state == svc.State.Absent && !p.started { p.started = true; start(p) }
+    // The answer on its way is old, or it never comes.
+    if p.again { svc.cancel(c) }
+    if !svc.available(c) || c.state == svc.State.Pending { return false }
+    var news = false
+    if c.state == svc.State.Complete && c.reply != null {
+        news = c.error == svc.Error.None && read(c.reply,out)
+        c.reply = sd_bus_message_unref(c.reply)
+    }
+    if p.asked != c.generation || p.again {
+        p.asked = c.generation
+        p.again = false
+        svc.request(c,svc.Method { path:PATH,interface:SETTINGS,member:"ReadAll",signature:"a{sa{sv}}",encode:names },ANSWER_MS)
+    }
+    return news
+}
+fn names(m: *void, data: *void) -> bool {
+    if sd_bus_message_open_container(m,'a',"s") < 0 { return false }
+    for name in [COMMON,GNOME,KDE] { if sd_bus_message_append_basic(m,'s',name as *const void) < 0 { return false } }
+    return sd_bus_message_close_container(m) >= 0
+}
+// The bus starts it when it is installed. Its name appears then.
+fn start(p: *Portal) {
+    var m: *void
+    if sd_bus_message_new_method_call(p.client.bus,&m,svc.DRIVER,svc.DRIVER_PATH,svc.DRIVER,"StartServiceByName") < 0 { return }
+    defer sd_bus_message_unref(m)
+    var flags: u32
+    if sd_bus_message_append_basic(m,'s',NAME as *const void) < 0 || sd_bus_message_append_basic(m,'u',&flags) < 0 { return }
+    sd_bus_call_async(p.client.bus,null,m,ignore,p,0xffffffffffffffffu64)
+}
+fn interest(p: *Portal, out: *svc.Interest) -> bool { return p.open && svc.interest(&p.client,out) }
+
+// ---- The answer ----
+
+// Out stays as it is when the answer makes no sense.
+fn read(m: *void, out: *elsewhere.Wishes) -> bool {
+    var w: elsewhere.Wishes
+    if sd_bus_message_enter_container(m,'a',"{sa{sv}}") <= 0 { return false }
+    loop {
+        let rc = sd_bus_message_enter_container(m,'e',"sa{sv}")
+        if rc < 0 { return false }
+        if rc == 0 { break }
+        var space: *const u8
+        if sd_bus_message_read_basic(m,'s',&space) <= 0 || sd_bus_message_enter_container(m,'a',"{sv}") < 0 { return false }
+        loop {
+            let more = sd_bus_message_enter_container(m,'e',"sv")
+            if more < 0 { return false }
+            if more == 0 { break }
+            var key: *const u8
+            if sd_bus_message_read_basic(m,'s',&key) <= 0 || !value(m,space,key,&w) || sd_bus_message_exit_container(m) < 0 { return false }
+        }
+        if sd_bus_message_exit_container(m) < 0 || sd_bus_message_exit_container(m) < 0 { return false }
+    }
+    *out = w
+    return true
+}
+// An unknown setting, or one of an unknown kind, is skipped.
+fn value(m: *void, space: *const u8, key: *const u8, w: *elsewhere.Wishes) -> bool {
+    var kind: u8
+    var kinds: *const u8
+    if sd_bus_message_peek_type(m,&kind,&kinds) <= 0 || kind != 'v' { return false }
+    let common = str_equal(space,COMMON)
+    let gnome = str_equal(space,GNOME)
+    if common && str_equal(kinds,"u") {
+        var n: u32
+        if !enter(m,"u") || sd_bus_message_read_basic(m,'u',&n) <= 0 { return false }
+        if str_equal(key,"color-scheme") && n <= 2 { w.scheme = n as i64 as elsewhere.WishScheme }
+        if str_equal(key,"contrast") { w.contrast = n == 1 }
+        if str_equal(key,"reduced-motion") && n == 1 { w.calm = true }
+        return sd_bus_message_exit_container(m) >= 0
+    }
+    if common && str_equal(kinds,"(ddd)") && str_equal(key,"accent-color") {
+        var part: [3]f64
+        if !enter(m,"(ddd)") || sd_bus_message_enter_container(m,'r',"ddd") <= 0 { return false }
+        for i in 0..3 { if sd_bus_message_read_basic(m,'d',&part[i]) <= 0 { return false } }
+        // Outside of 0 to 1 means that there is none.
+        var good = true
+        var rgb: u32
+        for c in part {
+            if !(c >= 0.0 && c <= 1.0) { good = false; break }
+            rgb = rgb << 8 | (c*255.0+0.5) as u32
+        }
+        w.has_accent = good
+        if good { w.accent = rgb }
+        return sd_bus_message_exit_container(m) >= 0 && sd_bus_message_exit_container(m) >= 0
+    }
+    if gnome && str_equal(kinds,"d") && str_equal(key,"text-scaling-factor") {
+        var f: f64
+        if !enter(m,"d") || sd_bus_message_read_basic(m,'d',&f) <= 0 { return false }
+        if f >= 0.5 && f <= 3.0 { w.text_percent = (f*100.0+0.5) as i64 }
+        return sd_bus_message_exit_container(m) >= 0
+    }
+    if gnome && str_equal(kinds,"b") && str_equal(key,"enable-animations") {
+        var on: i32
+        if !enter(m,"b") || sd_bus_message_read_basic(m,'b',&on) <= 0 { return false }
+        if on == 0 { w.calm = true }
+        return sd_bus_message_exit_container(m) >= 0
+    }
+    if str_equal(kinds,"s") && ((gnome && str_equal(key,"font-name")) || (str_equal(space,KDE) && str_equal(key,"font"))) {
+        var s: *const u8
+        if !enter(m,"s") || sd_bus_message_read_basic(m,'s',&s) <= 0 { return false }
+        if gnome { elsewhere.wish_font(w,s) } else { elsewhere.wish_qt_font(w,s[..str_len(s)]) }
+        return sd_bus_message_exit_container(m) >= 0
+    }
+    return sd_bus_message_skip(m,"v") >= 0
+}
+fn enter(m: *void, kinds: *const u8) -> bool { return sd_bus_message_enter_container(m,'v',kinds) > 0 }
