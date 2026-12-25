@@ -4,12 +4,14 @@ import std.env
 import std.math
 import std.mem
 import std.sync
+import lopix.app.again as again
 import lopix.app.aside as aside
 import lopix.app.dragging as dragging
 import lopix.app.files as file_board
 import lopix.app.image as images
 import lopix.app.input as input
 import lopix.app.kit as kit
+import lopix.app.leaving as leaving
 import lopix.app.long_list as long_lists
 import lopix.app.look as look
 import lopix.app.menu as menu
@@ -43,7 +45,8 @@ struct Rounds {
 // Linux x86-64 poll(2).
 struct PollFd { fd: i32, events: i16, returned: i16 }
 
-fn start(a: *kit.App, p: *const kit.Program, data: *void, names: []const *const u8) -> i64 {
+fn start(a: *kit.App, p: *const kit.Program, data: *void, all: []const *const u8) -> i64 {
+    let names = again.skip(all)
     images.gate()
     // Allocations of the application's threads need this from the start on.
     mem_enable_mt()
@@ -52,7 +55,7 @@ fn start(a: *kit.App, p: *const kit.Program, data: *void, names: []const *const 
     if p == null || p.id == null || !single.valid_id(p.id) { return 2 }
     if p.style != null { a.style = *p.style }
     else if !resolve(Appearance { scale:100 },&a.style.theme) { return 2 }
-    if !p.many && single.claim(&a.single,p.id,names) { return -1 }
+    if !p.many && single.claim(&a.single,p.id,again.word(),names) { return -1 }
     // Close on exec, no waiting.
     a.rounds.wake = @syscall(290,0,0x80800)
     if a.rounds.wake < 0 { return 2 }
@@ -60,6 +63,8 @@ fn start(a: *kit.App, p: *const kit.Program, data: *void, names: []const *const 
     if !surface.connect(a) { return 3 }
     a.look.on = p.style == null
     if a.look.on && !surface.follow_look(a) { return 3 }
+    again.begin(a,p)
+    leaving.begin(a)
     let w = surface.open(a,p,data)
     if w == null { return 4 }
     var path: [4096]u8
@@ -68,6 +73,7 @@ fn start(a: *kit.App, p: *const kit.Program, data: *void, names: []const *const 
     for name in names {
         if rules.whole_path(&folder,name,path[..]) { give(w,&path) }
     }
+    again.ready(a)
     return 0
 }
 // One file from the command line or a second start.
@@ -75,6 +81,8 @@ fn give(w: *kit.Window, path: *const u8) {
     parts.act(w,kit.Action { kind:kit.ActionKind.Open,text:path[..str_len(path)] })
 }
 fn stop(a: *kit.App) {
+    again.stop(a)
+    leaving.stop(a)
     while a.count > 0 { surface.close(a.windows[a.count-1],true) }
     let l = &a.rounds
     mutex_lock(&l.lock)
@@ -194,6 +202,7 @@ fn settle(a: *kit.App) -> bool {
         let w = a.windows[i]
         if w.done { continue }
         input.follow(w)
+        if w.repaint || w.touched.w > 0 { again.touch(w) }
         if ready && !w.done && !surface.paint(w) { a.failed = true }
     }
     var i = 0
@@ -219,6 +228,8 @@ fn turn(a: *kit.App, block: bool) -> bool {
     if aside.turn(a) { busy = true }
     if file_board.turn(a) { busy = true }
     if images.turn(a) { busy = true }
+    if leaving.turn(a) { busy = true }
+    if again.turn(a) { busy = true }
     if look.pump(a) { surface.restyle_all(a); busy = true }
     if settle(a) { busy = true }
     for w in a.windows[..a.count] { if voice.pump(w) { busy = true } }
@@ -232,7 +243,7 @@ fn turn(a: *kit.App, block: bool) -> bool {
 }
 fn wait(a: *kit.App, block: bool) -> bool {
     let l = &a.rounds
-    var fds: [WATCH_LIMIT+kit.WINDOW_LIMIT+PICTURE_LIMIT+6]PollFd
+    var fds: [WATCH_LIMIT+kit.WINDOW_LIMIT+PICTURE_LIMIT+7]PollFd
     var asked: [WATCH_LIMIT]Watch
     var n = 0
     for i, t in l.watches {
@@ -246,7 +257,9 @@ fn wait(a: *kit.App, block: bool) -> bool {
     fds[n+2] = PollFd { fd:a.single.socket as i32,events:1 }
     fds[n+3] = PollFd { fd:a.single.client as i32,events:1 }
     let wake = n+1
-    n += 4
+    let session = leaving.poll(a)
+    fds[n+4] = PollFd { fd:session.fd,events:session.events }
+    n += 5
     var due = earliest(surface.deadline(a),single.deadline(&a.single))
     for t in l.timers { if t.window != null { due = earliest(due,max_i64(1,t.due)) } }
     for w in a.windows[..a.count] {
@@ -257,7 +270,7 @@ fn wait(a: *kit.App, block: bool) -> bool {
         n += 1
         if q.deadline_us != 0xffffffffffffffffu64 { due = earliest(due,max_i64(1,(q.deadline_us as i64+999)/1000)) }
     }
-    for next in [look.deadline(a),menu.deadline(a),dragging.deadline(a),aside.deadline(a),file_board.deadline(a),images.deadline(a),tips.deadline(a)] { due = earliest(due,next) }
+    for next in [look.deadline(a),menu.deadline(a),dragging.deadline(a),aside.deadline(a),file_board.deadline(a),images.deadline(a),tips.deadline(a),again.deadline(a),leaving.deadline(a)] { due = earliest(due,next) }
     var talks: [PICTURE_LIMIT]i64
     var more = false
     let pictures = images.waits(a,talks[..],&more)
@@ -311,7 +324,7 @@ fn opened(a: *kit.App) {
         loop {
             let path = rules.request_next(r,&at_byte)
             if path == null { break }
-            if path[0] == '/' { give(w,path) }
+            if path[0] == '/' { give(w,path) } else { again.come(a,path) }
         }
         surface.activate(w,rules.startup_time(startup))
     }

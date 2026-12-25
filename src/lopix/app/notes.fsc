@@ -1,0 +1,174 @@
+// What a window writes down to be opened again, as bytes, and the file with all
+// windows of a program. No window, no clock. What is read may be damaged: whatever
+// does not hold together is left out.
+import std.fs
+import std.mem
+import lopix.config.bytes
+
+// Unsaved is what exists nowhere else.
+enum Kind { Bytes = 1, Number, File, Unsaved }
+struct Note {
+    // Of note_number, and of a file whether it is not there any more, or another one
+    // since this was written.
+    name: *const u8, number: i64, gone: bool, changed: bool,
+    // The bytes, or the whole path. A zero stands behind them.
+    text: []const u8,
+    // It was never saved.
+    unsaved: bool,
+}
+struct Notes { bytes: Bytes, without_unsaved: bool }
+
+// ---- One window ----
+
+// A note is: kind, length of the name, name, 0, length, bytes, 0.
+fn add(n: *Notes, kind: Kind, name: *const u8, size: i64) -> bool {
+    if n.without_unsaved && kind == Kind.Unsaved { return false }
+    let b = &n.bytes
+    let long = str_len(name)
+    bytes_add_byte(b,kind as i64)
+    bytes_add_number(b,long,4)
+    bytes_add(b,name[..long+1])
+    bytes_add_number(b,size,8)
+    return bytes_room(b,size+1)
+}
+fn add_all(n: *Notes, kind: Kind, name: *const u8, s: []const u8) {
+    if !add(n,kind,name,s.len) { return }
+    bytes_add(&n.bytes,s)
+    bytes_add_byte(&n.bytes,0)
+}
+fn add_number(n: *Notes, name: *const u8, value: i64) {
+    if !add(n,Kind.Number,name,8) { return }
+    bytes_add_number(&n.bytes,value,8)
+    bytes_add_byte(&n.bytes,0)
+}
+fn add_file(n: *Notes, name: *const u8, path: *const u8) {
+    if path == null || path[0] == 0 { return }
+    var st: FsStat
+    var size = -1
+    if fs_stat(path,&st) == 0 { size = st.size }
+    let long = str_len(path)
+    if !add(n,Kind.File,name,16+long) { return }
+    bytes_add_number(&n.bytes,st.mtime_ns,8)
+    bytes_add_number(&n.bytes,size,8)
+    bytes_add(&n.bytes,path[..long+1])
+}
+// Room for so many bytes at the end, for a text that is not in one piece. Null when
+// it is not written down.
+fn add_room(n: *Notes, kind: Kind, name: *const u8, size: i64) -> *u8 {
+    if !add(n,kind,name,size) { return null }
+    let b = &n.bytes
+    let at = b.data+b.len
+    at[size] = 0
+    b.len += size+1
+    return at
+}
+
+struct Piece { kind: Kind, name: *const u8, text: []const u8 }
+// The next one. False at the end, and with at -1 when this is no note.
+fn piece(s: []const u8, at: *i64, out: *Piece) -> bool {
+    let from = *at
+    if from == s.len || from < 0 { return false }
+    *at = -1
+    if s.len-from < 6 { return false }
+    let kind = s[from] as i64
+    let long = bytes_number(s,from+1,4)
+    var i = from+5
+    if kind < Kind.Bytes as i64 || kind > Kind.Unsaved as i64 || long > s.len-i-10 || s[i+long] != 0 { return false }
+    out.kind = kind as Kind
+    out.name = &s[i]
+    i += long+1
+    let size = bytes_number(s,i,8)
+    i += 8
+    if size < 0 || size >= s.len-i || s[i+size] != 0 { return false }
+    if (out.kind == Kind.Number && size != 8) || (out.kind == Kind.File && size < 17) { return false }
+    out.text = s[i..i+size]
+    *at = i+size+1
+    return true
+}
+fn next(s: []const u8, at: *i64, out: *Note) -> bool {
+    var p: Piece
+    if !piece(s,at,&p) { return false }
+    *out = Note { name:p.name,text:p.text,unsaved:p.kind == Kind.Unsaved }
+    if p.kind == Kind.Number { out.number = bytes_number(p.text,0,8); out.text = ""[..0] }
+    if p.kind == Kind.File {
+        out.text = p.text[16..]
+        var st: FsStat
+        let size = bytes_number(p.text,8,8)
+        out.gone = fs_stat(out.text.ptr,&st) != 0
+        out.changed = out.gone != (size < 0) || (!out.gone && (st.size != size || st.mtime_ns != bytes_number(p.text,0,8)))
+    }
+    return true
+}
+fn whole(s: []const u8) -> bool {
+    var at: i64
+    var p: Piece
+    while piece(s,&at,&p) {}
+    return at >= 0
+}
+// Something in it exists nowhere else.
+fn has_unsaved(s: []const u8) -> bool {
+    var at: i64
+    var p: Piece
+    while piece(s,&at,&p) { if p.kind == Kind.Unsaved { return true } }
+    return false
+}
+
+// ---- The file ----
+
+// Head, how often it was begun without lasting, the name at the session manager, then
+// each window: number, length, sum, notes.
+const FILE_HEAD = "lopix-again 1\n"
+const HEAD = 14
+fn file_begin(b: *Bytes, tries: i64, client: []const u8) {
+    bytes_add(b,FILE_HEAD[..HEAD])
+    bytes_add_byte(b,tries)
+    bytes_add_number(b,client.len,4)
+    bytes_add(b,client)
+}
+fn file_add(b: *Bytes, number: i64, notes: []const u8) {
+    bytes_add_number(b,number,4)
+    bytes_add_number(b,notes.len,8)
+    bytes_add_number(b,0,8)
+    bytes_add(b,notes)
+}
+// The sums take time for a long text, so they come last.
+fn file_seal(b: *Bytes) {
+    if b.failed { return }
+    var at: i64
+    var f: File
+    if !file_open(bytes_of(b),&at,&f) { return }
+    while at < b.len {
+        let size = bytes_number(bytes_of(b),at+4,8)
+        let sum = hash_fnv1a(b.data+at+20,size)
+        for i in 0..8 { b.data[at+12+i] = (sum >> 8*i & 255u64) as u8 }
+        at += 20+size
+    }
+}
+struct File { tries: i64, client: []const u8 }
+struct Window { number: i64, notes: []const u8 }
+// False when this is another kind of file, or one of a later kit.
+fn file_open(s: []const u8, at: *i64, out: *File) -> bool {
+    if s.len < HEAD+5 || mem_cmp_bytes(s.ptr,FILE_HEAD,HEAD) != 0 { return false }
+    out.tries = s[HEAD] as i64
+    let n = bytes_number(s,HEAD+1,4)
+    if n > s.len-HEAD-5 { return false }
+    out.client = s[HEAD+5..HEAD+5+n]
+    *at = HEAD+5+n
+    return true
+}
+// False at the end. Damaged windows are left out, and bad says that there were some.
+fn file_next(s: []const u8, at: *i64, out: *Window, bad: *bool) -> bool {
+    while *at < s.len {
+        let i = *at
+        if s.len-i < 20 { break }
+        let size = bytes_number(s,i+4,8)
+        if size < 0 || size > s.len-i-20 { break }
+        *at = i+20+size
+        out.number = bytes_number(s,i,4)
+        out.notes = s[i+20..i+20+size]
+        if hash_fnv1a(out.notes.ptr,size) as i64 == bytes_number(s,i+12,8) && whole(out.notes) { return true }
+        *bad = true
+    }
+    if *at != s.len { *bad = true; *at = s.len }
+    return false
+}

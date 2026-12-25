@@ -4,12 +4,14 @@
 import std.env
 import std.mem
 import std.math
+import lopix.app.again as again
 import lopix.app.aside as aside
 import lopix.app.dragging as dragging
 import lopix.app.files as file_board
 import lopix.app.input as input
 import lopix.app.image as image_part
 import lopix.app.kit as kit
+import lopix.app.leaving as leaving
 import lopix.app.look as look
 import lopix.app.menu as menu
 import lopix.app.parts as parts
@@ -22,6 +24,7 @@ import lopix.app.text_area as text_areas
 import lopix.app.tip as tips
 import lopix.access.bridge as at
 import lopix.access.text as tx
+import lopix.config.bytes
 import lopix.draw.backing
 import lopix.draw.canvas
 import lopix.draw.damage
@@ -64,7 +67,7 @@ const FOCUS_CHANGE = 0x200000u32
 
 struct Connection {
     display: x.Display, keymap: kb.Keyboard, exchange: clip.Exchange, open: bool,
-    protocols: u32, delete: u32, utf8: u32, name: u32, state: u32, wide: u32, tall: u32, whole: u32, activate: u32,
+    protocols: u32, delete: u32, utf8: u32, name: u32, state: u32, wide: u32, tall: u32, whole: u32, activate: u32, clock: u32,
     pinch: fingers.PinchWatch,
     // Of the last key or button, for the clipboard.
     time: u32,
@@ -72,6 +75,8 @@ struct Connection {
     pace: pace.Pace, sent: bool, desk: desk.SettingsWatch,
     // The pointer over an edge that can be dragged. Loaded when it is first needed.
     across: u32, asked: bool,
+    // Stands for all windows at the session manager. Never shown.
+    leader: u32,
 }
 struct Native {
     id: u32, client: Box, work: Box, backing: Backing, active: bool, mapped: bool, full: bool,
@@ -116,6 +121,7 @@ fn connect(a: *kit.App) -> bool {
     c.tall = prop.atom(d,"_NET_WM_STATE_MAXIMIZED_VERT"[..])
     c.whole = prop.atom(d,"_NET_WM_STATE_FULLSCREEN"[..])
     c.activate = prop.atom(d,"_NET_ACTIVE_WINDOW"[..])
+    c.clock = prop.atom(d,"_LOPIX_APP_CLOCK"[..])
     let _ = fingers.pinch_open(&c.pinch,d)
     return true
 }
@@ -130,6 +136,7 @@ fn disconnect(a: *kit.App) {
     file_board.stop(a)
     if c.across != 0 { cursors.free_cursor(&c.display,c.across); c.across = 0 }
     c.asked = false
+    if c.leader != 0 { x.destroy(&c.display,c.leader); c.leader = 0 }
     kb.close(&c.keymap)
     clip.close_exchange(&c.exchange)
     x.disconnect(&c.display)
@@ -225,6 +232,7 @@ fn open(a: *kit.App, p: *const kit.Program, data: *void) -> *kit.Window {
     if !create(w) { close(w,false); return null }
     w.started = true
     parts.act(w,kit.Action { kind:kit.ActionKind.Start })
+    again.began(w)
     input.follow(w)
     if !x.map_window(&a.native.display,w.native.id) || !paint(w) { close(w,true); return null }
     return w
@@ -295,6 +303,7 @@ fn create(w: *kit.Window) -> bool {
         prop.put8(d,n.id,prop.atom(d,"_NET_STARTUP_ID"[..]),c.utf8,startup[..length])
         env_unset("DESKTOP_STARTUP_ID")
     }
+    say_client(w.app)
     if p.title != null { title(w,p.title) } else { title(w,p.name) }
     if !resize(w,width,height) { return false }
     voice.open(w)
@@ -313,6 +322,8 @@ fn close(w: *kit.Window, tell: bool) {
         let last = kit.Action { kind:kit.ActionKind.Stop }
         w.program.act(w.data,w,&last)
     }
+    again.closed(w)
+    leaving.forget(w)
     voice.close(w)
     menu.forget(w)
     aside.forget(w)
@@ -358,10 +369,46 @@ fn title(w: *kit.Window, name: *const u8) {
     prop.put8(&c.display,w.native.id,c.name,c.utf8,w.title[..end])
     w.repaint = true
 }
-fn activate(w: *kit.Window, time: u32) {
+// Under which name the session manager knows the program, so that the window manager
+// knows its windows again next time. Nothing without a session manager.
+fn say_client(a: *kit.App) {
+    let c = &a.native
+    let d = &c.display
+    let id = bytes_of(&a.again.client)
+    if !c.open || id.len == 0 { return }
+    let key = prop.atom(d,"WM_CLIENT_LEADER"[..])
+    if c.leader == 0 { c.leader = x.window(d,d.screen.root,-10,-10,1,1,0,0,false) }
+    if c.leader == 0 { return }
+    let ids = [c.leader]
+    prop.put8(d,c.leader,prop.atom(d,"SM_CLIENT_ID"[..]),31,id)
+    prop.put32(d,c.leader,key,33,ids[..])
+    for w in a.windows[..a.count] { if w.native.id != 0 { prop.put32(d,w.native.id,key,33,ids[..]) } }
+}
+// Which of its windows it is, the same number next time.
+fn say_role(w: *kit.Window, number: i64) {
     let c = &w.app.native
-    let m = ev.Message { window:w.native.id,atom:c.activate,data:[1,time,0,0,0] }
+    if !c.open { return }
+    var s: [32]u8
+    mem_copy_bytes(&s,"window-",7)
+    var n = 7
+    if !rules.add_number(s[..],&n,number) { return }
+    prop.put8(&c.display,w.native.id,prop.atom(&c.display,"WM_WINDOW_ROLE"[..]),31,s[..n-1])
+}
+fn activate(w: *kit.Window, time: u32) { activate_from(w,time,0) }
+// Front is the window that has the keyboard now, as far as this program knows.
+fn activate_from(w: *kit.Window, time: u32, front: u32) {
+    let c = &w.app.native
+    if !c.open { return }
+    let m = ev.Message { window:w.native.id,atom:c.activate,data:[1,time,front,0,0] }
     ev.send_message(&c.display,c.display.screen.root,ev.REDIRECT|ev.SUBSTRUCTURE,&m)
+}
+
+// To the front for something that the person started elsewhere just now, such as a
+// logout. The window manager wants a time for that and who is in front. The last key here
+// may be old, so the server says the time first, with the event of this property.
+fn come_forward(w: *kit.Window) {
+    let c = &w.app.native
+    if c.open { prop.put8(&c.display,w.native.id,c.clock,31,""[..0]) }
 }
 
 // False when the window manager does not know it. The state says when it is so.
@@ -928,7 +975,14 @@ fn window_event(w: *kit.Window, e: *const ev.Event, old: ControlKey) {
                 input.leave(w)
             }
         }
-        28 => { if e.atom == c.state { read_state(w) } }
+        28 => {
+            if e.atom == c.state { read_state(w) }
+            if e.atom == c.clock && e.state == 0 {
+                var front: [1]u32
+                if prop.get32(&c.display,c.display.screen.root,c.activate,33,front[..]) != 1 { front[0] = 0 }
+                activate_from(w,e.time,front[0])
+            }
+        }
         17 => { n.id = 0; w.done = true }
         19 => { n.mapped = true; w.repaint = true; locate(w) }
         18 => {
@@ -989,7 +1043,7 @@ fn event(w: *kit.Window, e: *const ev.Event, repeat: bool) {
     }
     if mine { window_event(w,e,old) }
     if e.kind < 2 || e.kind > 6 || e.synthetic || (!mine && (n.child == 0 || e.window != n.child)) { return }
-    if e.kind == 2 || e.kind == 4 { rules.leave_continue(&w.closing) }
+    if e.kind == 2 || e.kind == 4 { leaving.went_on(w) }
     if r.action == fields.FieldAction.Context {
         let p = parts.of(w,editing)
         if e.kind == 4 { w.drag.button = e.detail } else { w.drag.button = 0 }

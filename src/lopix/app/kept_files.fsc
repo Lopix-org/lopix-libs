@@ -1,0 +1,158 @@
+// The files of lopix.app.again: one for each running copy, in a folder of the
+// program that only this user can read. Its name is a number made by chance. Beside
+// it lies a lock that the copy holds as long as it lives, so a file without a holder
+// is what a copy left behind. No display.
+import std.fs
+import std.mem
+import std.os
+import lopix.app.single as single
+import lopix.config.bytes
+import lopix.config.file
+
+const PATH = 4096
+const NAME = 32
+type Name = [33]u8
+const PATIENCE_MS = 1000
+const HEX = "0123456789abcdef"
+
+fn valid(s: []const u8) -> bool {
+    if s.len != NAME { return false }
+    for c in s { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    return true
+}
+fn folder(id: *const u8, out: []u8) -> bool {
+    var n: i64
+    if !single.own_folder("XDG_STATE_HOME","/.local/state",id,out,true) { return false }
+    n = str_len(out.ptr)
+    if !single.join(out,&n,"/open") { return false }
+    @syscall(83,out.ptr,0x1c0)
+    return true
+}
+fn path_of(where: *const u8, name: *const u8, end: *const u8, out: []u8) -> bool {
+    var n: i64
+    return single.join(out,&n,where) && single.join(out,&n,"/") && single.join(out,&n,name) && single.join(out,&n,end)
+}
+// The lock of this name, or -1 when another copy lives under it.
+fn hold(where: *const u8, name: *const u8, patience: i64) -> i64 {
+    var path: [PATH]u8
+    if !path_of(where,name,".lock",path[..]) { return -1 }
+    let end = single.now()+patience
+    loop {
+        // Create, read and write, close on exec, no symbolic link.
+        let fd = @syscall(2,&path,0xa0042,0x180)
+        if fd < 0 { return -1 }
+        if @syscall(73,fd,6) == 0 {
+            // The copy before may have taken the file away in between.
+            var mine: FsStat
+            var there: FsStat
+            if fs_fstat(fd,&mine) == 0 && fs_lstat(&path,&there) == 0 && mine.ino == there.ino { return fd }
+            @syscall(3,fd)
+            continue
+        }
+        @syscall(3,fd)
+        if single.now() >= end { return -1 }
+        os_sleep_ms(20)
+    }
+    return -1
+}
+fn let_go(lock: i64) { if lock >= 0 { @syscall(3,lock) } }
+fn fresh(where: *const u8, out: []u8) -> i64 {
+    for i in 0..8 {
+        var chance: [16]u8
+        if @syscall(318,&chance,16,0) != 16 { return -1 }
+        for j, c in chance { out[2*j] = HEX[(c >> 4) as i64]; out[2*j+1] = HEX[(c & 15) as i64] }
+        out[NAME] = 0
+        let lock = hold(where,out.ptr,0)
+        if lock >= 0 { return lock }
+    }
+    out[0] = 0
+    return -1
+}
+fn load(where: *const u8, name: *const u8, out: *Bytes) -> bool {
+    var path: [PATH]u8
+    return path_of(where,name,"",path[..]) && bytes_read(out,&path,false)
+}
+fn there(where: *const u8, name: *const u8) -> bool {
+    var path: [PATH]u8
+    var st: FsStat
+    return path_of(where,name,"",path[..]) && fs_lstat(&path,&st) == 0
+}
+// Whole or not at all, and only for this user.
+fn save(where: *const u8, name: *const u8, s: []const u8) -> bool {
+    var path: [PATH]u8
+    return path_of(where,name,"",path[..]) && atomic_write(&path,s)
+}
+// Nothing of it is needed any more. Ends the lock, too.
+fn drop(where: *const u8, name: *const u8, lock: i64) {
+    var path: [PATH]u8
+    if path_of(where,name,"",path[..]) { let _ = fs_unlink(&path) }
+    if path_of(where,name,".lock",path[..]) { let _ = fs_unlink(&path) }
+    let_go(lock)
+}
+// Out of the way, but not away.
+fn set_aside(where: *const u8, name: *const u8) {
+    var path: [PATH]u8
+    var to: [PATH]u8
+    if path_of(where,name,"",path[..]) && path_of(where,name,".damaged",to[..]) { let _ = fs_rename(&path,&to) }
+}
+fn age_days(where: *const u8, name: *const u8) -> i64 {
+    var path: [PATH]u8
+    var st: FsStat
+    var now: [2]i64
+    if !path_of(where,name,"",path[..]) || fs_lstat(&path,&st) != 0 || @syscall(228,0,&now) != 0 { return 0 }
+    return (now[0]-st.mtime_ns/1000000000)/86400
+}
+
+// ---- What is in the folder ----
+
+// The names of all files there, the newest first. The caller frees data.
+struct Entry { name: Name, time: i64 }
+struct Entries { data: *Entry, count: i64, room: i64 }
+fn close_entries(e: *Entries) {
+    if e.data != null { heap_free(e.data as *u8) }
+    *e = Entries {}
+}
+fn add_entry(e: *Entries, one: *const Entry) {
+    if e.count == e.room {
+        var room = 2*e.room
+        if room < 16 { room = 16 }
+        if room > 1 << 30 { return }
+        let next = heap_alloc_zeroed(room*sizeof(Entry)) as *Entry
+        if next == null { return }
+        if e.data != null {
+            mem_copy_bytes(next as *u8,e.data as *const u8,e.count*sizeof(Entry))
+            heap_free(e.data as *u8)
+        }
+        e.data = next
+        e.room = room
+    }
+    var at = e.count
+    while at > 0 && e.data[at-1].time < one.time { e.data[at] = e.data[at-1]; at -= 1 }
+    e.data[at] = *one
+    e.count += 1
+}
+// What a copy that was killed while it wrote left beside its file goes away here.
+fn read_folder(where: *const u8, out: *Entries) {
+    let d = fs_dir_open(where)
+    if d == null { return }
+    defer fs_dir_close(d)
+    var it: FsDirEntry
+    while fs_dir_next(d,&it) {
+        if it.name_len < NAME || !valid(it.name[..NAME]) { continue }
+        var one: Entry
+        var path: [PATH]u8
+        var st: FsStat
+        mem_copy_bytes(&one.name,&it.name,NAME)
+        one.name[NAME] = 0
+        if !path_of(where,&it.name,"",path[..]) || fs_lstat(&path,&st) != 0 { continue }
+        if it.name_len == NAME { one.time = st.mtime_ns; add_entry(out,&one); continue }
+        if str_equal(&it.name[NAME],".damaged") { continue }
+        let lock = hold(where,&one.name,0)
+        if lock < 0 { continue }
+        var main: [PATH]u8
+        let alone = path_of(where,&one.name,"",main[..]) && fs_lstat(&main,&st) != 0
+        if alone { drop(where,&one.name,lock); let _ = fs_unlink(&path); continue }
+        if !str_equal(&it.name[NAME],".lock") { let _ = fs_unlink(&path) }
+        let_go(lock)
+    }
+}
