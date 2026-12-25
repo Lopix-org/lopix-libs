@@ -29,7 +29,9 @@ import lopix.ui.state
 import lopix.x11.core as x
 import lopix.x11.cursors as cursors
 import lopix.x11.events as ev
+import lopix.x11.graphics as graphics
 import lopix.x11.pace as pace
+import lopix.x11.pixmap as pixmap
 import lopix.x11.shm as shm
 
 extern "libcairo.so.2" fn cairo_surface_flush(surface: *void)
@@ -58,7 +60,12 @@ enum StageKind {
     // Neither the kit nor the server reads the buffer with this number any more.
     Released,
     // Pictures cannot be shown here. Once, with the reason in text.
-    Failed }
+    Failed,
+    // Graphics memory does not work, or not any more. Once, with the reason in text. The
+    // application goes on with shared memory.
+    NoGraphics,
+    // A picture in graphics memory is on the screen since ust, the refresh number msc.
+    Shown }
 // How the keyboard came: with the pointer, with Tab, back with Shift+Tab, or otherwise.
 enum StageWay { Other, Click, Forward, Back }
 struct StageEvent {
@@ -77,6 +84,8 @@ struct StageEvent {
     // Valid during the call.
     text: []const u8, caret: i64,
     way: StageWay, number: i64, time: u32,
+    // Microseconds on the clock of the server.
+    ust: u64, msc: u64,
 }
 type Hear = fn(*void, *kit.Window, *const StageEvent) -> bool
 struct StageSpec {
@@ -101,6 +110,8 @@ struct Stage {
     width: i64, height: i64, percent: i64,
     inside: bool, focused: bool, composing: bool, buttons: u32, last: u8, keys: [4]u64,
     shape: [SHAPE_BYTES]u8, caret: Box, told: bool,
+    // Graphics memory was asked for, and why it does not work.
+    graphics: bool, lost: *const u8, lost_told: bool,
 }
 // The inner window of one control. Off is the corner of the surface that shows.
 struct Host {
@@ -110,6 +121,11 @@ struct Host {
     busy: bool, again: bool, pace: pace.Pace, reads: *Stage,
     // A copy with what lies above the surface, such as a question.
     veil: Backing, veiled: bool,
+    // For graphics memory. Fresh: the front picture was not shown yet. Flying: the picture
+    // with this serial waits for the refresh, of the surface flier. Request is its number
+    // on the wire. Gone was this window, and the server may not know yet.
+    fresh: bool, listens: u32, valid: u32, update: u32, serial: u32, flying: bool, request: u32,
+    flier: *Stage, number: i64, gone: u32,
 }
 const HOST_LIMIT = 32
 const CURSOR_LIMIT = 40
@@ -119,6 +135,9 @@ struct Stages {
     shapes: [CURSOR_LIMIT]Shape, shape_count: i64,
     // The last key or button, for the way the keyboard came.
     pressed: bool, sym: u32, mods: u32,
+    // Graphics memory: the application wants it, the opcode of Present, what the server
+    // offers, and that it refused a picture it had taken.
+    allowed: bool, present: u8, offer: graphics.GraphicsOffer, broken: bool,
 }
 
 // ---- What an application calls ----
@@ -142,6 +161,7 @@ fn close(s: *Stage) {
     for &h in l.hosts {
         if h.stage == s { h.stage = null }
         if h.reads == s { h.reads = null }
+        if h.flier == s { h.flier = null }
     }
     for i in 0..reels.BUFFER_LIMIT { drop_slot(w.app,s,i) }
     // It may still be named by the picture that is arranged.
@@ -187,11 +207,53 @@ fn add_buffer(s: *Stage, b: *const StageBuffer) -> bool {
     if a.native.open && prepare(a) && a.stages.opcode != 0 { slot.segment = shm.shm_attach(&a.native.display,own) }
     return true
 }
+// What the other program needs to know before it makes buffers in graphics memory, or
+// null. Then NoGraphics follows. Waits for the server a few times.
+fn ask_graphics(s: *Stage) -> *const graphics.GraphicsOffer {
+    let w = s.window
+    if w == null { return null }
+    let l = &w.app.stages
+    s.graphics = true
+    if !l.allowed { s.lost = "This program does not use graphics memory." }
+    else if l.broken { s.lost = "The X server refused a picture in graphics memory." }
+    else if !w.app.native.open || !prepare(w.app) { s.lost = "This needs a screen with 24 bits for each dot." }
+    else {
+        let d = &w.app.native.display
+        if l.present == 0 { l.present = graphics.present_open(d) }
+        if l.present == 0 { s.lost = "The X server has no Present." }
+        else if !graphics.dri3_open(d) { s.lost = "The X server has no DRI3 1.2, or is on another computer." }
+        else if !graphics.dri3_node(d,w.native.id,&l.offer) { s.lost = "The X server names no render node." }
+        else if !graphics.dri3_modifiers(d,w.native.id,&l.offer) { s.lost = "The X server names no layout for graphics memory." }
+        else { return &l.offer }
+    }
+    return null
+}
+// Waits once for the answer of the server. False: a wrong number, or NoGraphics follows.
+fn add_graphics(s: *Stage, b: *const graphics.GraphicsBuffer) -> bool {
+    let w = s.window
+    if w == null || !s.graphics || s.lost != null { return false }
+    let l = &w.app.stages
+    if l.broken || !l.allowed || !graphics.graphics_offers(&l.offer,b.modifier) || b.count < 1 || b.count > graphics.PLANE_LIMIT { return false }
+    var bytes: [graphics.PLANE_LIMIT]i64
+    for i in 0..b.count { bytes[i] = @syscall(8,b.planes[i].file,0,2) }
+    if !graphics.graphics_fits(b,bytes[..]) || reels.reel_find(&s.reel,b.number) >= 0 { return false }
+    let id = graphics.dri3_pixmap(&w.app.native.display,w.native.id,b)
+    if id == 0 { s.lost = "The X server does not take this graphics memory."; return false }
+    return adopt(s,b.number,id,b.width,b.height)
+}
+// A pixmap with 24 bits becomes a buffer and belongs to the surface.
+fn adopt(s: *Stage, number: i64, id: u32, width: i64, height: i64) -> bool {
+    let i = reels.reel_add(&s.reel,number,width,height,0,0)
+    if i < 0 { xcb_free_pixmap(s.window.app.native.display.conn,id); return false }
+    s.reel.slots[i].pixmap = id
+    return true
+}
 fn drop_slot(a: *kit.App, s: *Stage, i: i64) {
     let slot = &s.reel.slots[i]
     if !slot.used { return }
     // The server reads in order, so what was sent before still works.
     if slot.segment != 0 && a.native.open { shm.xcb_shm_detach(a.native.display.conn,slot.segment) }
+    if slot.pixmap != 0 && a.native.open { xcb_free_pixmap(a.native.display.conn,slot.pixmap) }
     if slot.file > 0 { @syscall(3,slot.file-1) }
     *slot = reels.Slot {}
 }
@@ -544,13 +606,27 @@ fn prepare(a: *kit.App) -> bool {
     }
     return l.gc != 0
 }
+// Asks whether the server has read everything until here. One question at a time: what
+// is sent while one is on the way needs another one after it.
+fn mark(a: *kit.App, h: *Host) {
+    if h.busy { h.again = true }
+    else { h.busy = true; pace.pace_mark(&h.pace,&a.native.display) }
+}
 // The server reads for a closed window, too, so its place waits for the answer.
 fn retire(a: *kit.App, h: *Host) {
     if h.id != 0 {
+        let c = a.native.display.conn
         if h.veiled { backing_close(&h.veil) }
-        xcb_destroy_window(a.native.display.conn,h.id)
+        xcb_destroy_window(c,h.id)
+        // It says nothing more, so the answer after its end counts for its pictures.
+        if h.listens != 0 {
+            graphics.xcb_xfixes_destroy_region(c,h.valid)
+            graphics.xcb_xfixes_destroy_region(c,h.update)
+            h.gone = h.id
+            mark(a,h)
+        }
     }
-    *h = Host { busy:h.busy,again:h.again,pace:h.pace,reads:h.reads }
+    *h = Host { busy:h.busy,again:h.again,pace:h.pace,reads:h.reads,gone:h.gone }
 }
 // Whether something of the window lies above the surface, which its inner window would hide.
 fn above(p: *const parts.Part, q: *const parts.Part) -> bool {
@@ -660,10 +736,12 @@ fn draw(a: *kit.App, h: *Host) -> bool {
     let l = &a.stages
     let r = &s.reel
     var from: shm.ShmPicture
+    var card: u32
     if r.front != 0 {
         let q = &r.slots[r.front-1]
+        card = q.pixmap
         from = shm.ShmPicture { file:q.file-1,id:q.segment,width:q.width,height:q.height,stride:q.stride,offset:q.offset }
-        if from.id == 0 && l.strip == null { l.strip = heap_alloc(shm.STRIP_BYTES) }
+        if from.id == 0 && card == 0 && l.strip == null { l.strip = heap_alloc(shm.STRIP_BYTES) }
     }
     var to = h.id
     if h.veiled {
@@ -671,13 +749,27 @@ fn draw(a: *kit.App, h: *Host) -> bool {
         to = h.veil.storage.id
         cairo_surface_flush(h.veil.canvas.surface)
     }
+    // At the next refresh, once for each picture. What has to be shown again is copied.
+    let fly = card != 0 && h.fresh && !h.veiled && !h.flying && !l.broken && l.present != 0
+    h.fresh = false
+    var rects: [DAMAGE_LIMIT]pixmap.Rectangle
+    var count: i64
     for b in h.ink.boxes[..h.ink.count] {
         let p = reels.reel_pieces(b,r.width-h.off_x,r.height-h.off_y)
         let i = p.picture
-        if r.front != 0 { shm.shm_put(d,to,l.gc,&from,i.x+h.off_x,i.y+h.off_y,i.w,i.h,i.x,i.y,l.strip) }
+        if card != 0 {
+            if i.w > 0 && fly {
+                rects[count] = pixmap.Rectangle { x:(i.x+h.off_x) as i16,y:(i.y+h.off_y) as i16,w:i.w as u16,h:i.h as u16 }
+                count += 1
+            } else if i.w > 0 {
+                pixmap.xcb_copy_area(d.conn,card,to,l.gc,(i.x+h.off_x) as i16,(i.y+h.off_y) as i16,i.x as i16,i.y as i16,i.w as u16,i.h as u16)
+            }
+        }
+        else if r.front != 0 { shm.shm_put(d,to,l.gc,&from,i.x+h.off_x,i.y+h.off_y,i.w,i.h,i.x,i.y,l.strip) }
         shm.fill_box(d,to,l.gc,s.spec.background,p.right.x,p.right.y,p.right.w,p.right.h)
         shm.fill_box(d,to,l.gc,s.spec.background,p.below.x,p.below.y,p.below.w,p.below.h)
     }
+    if count > 0 { present(a,h,card,rects[..count]) }
     if h.veiled {
         let sheet = h.veil.canvas.surface
         cairo_surface_mark_dirty(sheet)
@@ -697,17 +789,84 @@ fn draw(a: *kit.App, h: *Host) -> bool {
         let none = 0u32
         xcb_change_window_attributes(d.conn,h.id,1,&none)
     }
-    // One question at a time. What is sent now needs another one after it.
-    if h.busy { h.again = true }
-    else { h.busy = true; pace.pace_mark(&h.pace,d) }
+    mark(a,h)
     h.reads = s
     x.xcb_flush(d.conn)
     return true
 }
-// Events of the inner windows and errors of the extension.
+// The front picture goes to the server for the next refresh. Rects changed, in dots of
+// the pixmap. Nothing of them is needed when everything is new: then the server may show
+// the memory itself instead of a copy.
+fn present(a: *kit.App, h: *Host, card: u32, rects: []const pixmap.Rectangle) {
+    let c = a.native.display.conn
+    let s = h.stage
+    let r = &s.reel
+    if h.listens == 0 {
+        h.listens = x.xcb_generate_id(c)
+        h.valid = x.xcb_generate_id(c)
+        h.update = x.xcb_generate_id(c)
+        graphics.xcb_present_select_input(c,h.listens,h.id,6)
+        graphics.xcb_xfixes_create_region(c,h.valid,0,null)
+        graphics.xcb_xfixes_create_region(c,h.update,0,null)
+    }
+    var valid: u32
+    var update: u32
+    if h.off_x+h.box.w > r.width || h.off_y+h.box.h > r.height {
+        let all = pixmap.Rectangle { w:r.width as u16,h:r.height as u16 }
+        valid = h.valid
+        graphics.xcb_xfixes_set_region(c,valid,1,&all)
+    }
+    let one = rects[0]
+    if valid != 0 || rects.len > 1 || one.x as i64 != h.off_x || one.y as i64 != h.off_y || one.w as i64 != h.box.w || one.h as i64 != h.box.h {
+        update = h.update
+        graphics.xcb_xfixes_set_region(c,update,rects.len as u32,rects.ptr)
+    }
+    h.serial += 1
+    h.flying = true
+    h.flier = s
+    let slot = &r.slots[r.front-1]
+    h.number = slot.number
+    slot.reader = h.id
+    h.request = graphics.xcb_present_pixmap(c,h.id,card,h.serial,valid,update,(-h.off_x) as i16,(-h.off_y) as i16,0,0,0,0,0,0,0,0,null)
+}
+// The pictures that this window had are read no more. Card zero: all of them.
+fn idle(l: *Stages, id: u32, card: u32) {
+    var s = l.first
+    while s != null {
+        for i, &q in s.reel.slots { if q.used && q.reader == id && (card == 0 || q.pixmap == card) { reels.reel_idle(&s.reel,i) } }
+        s = s.next
+    }
+}
+fn graphics_event(a: *kit.App, e: *const ev.Event) -> bool {
+    let l = &a.stages
+    if l.present == 0 { return false }
+    if e.kind == 0 && e.raw.bytes[10] == l.present {
+        // It would not take the next one either. What it has already is copied from now on.
+        for &h in l.hosts {
+            if !h.flying || h.request as u16 != e.raw.shorts[1] { continue }
+            l.broken = true
+            h.flying = false
+            if h.flier != null { let i = reels.reel_find(&h.flier.reel,h.number); if i >= 0 { idle(l,h.id,h.flier.reel.slots[i].pixmap) } }
+            cover(h)
+        }
+        return true
+    }
+    let p = graphics.present_event(l.present,e)
+    if p.kind == graphics.PresentKind.Idle { idle(l,p.window,p.pixmap); return true }
+    if p.kind != graphics.PresentKind.Complete { return false }
+    for &h in l.hosts {
+        if h.id != p.window || !h.flying || h.serial != p.serial { continue }
+        h.flying = false
+        if h.flier != null { tell(h.flier,StageEvent { kind:StageKind.Shown,number:h.number,ust:p.ust,msc:p.msc }) }
+        return true
+    }
+    return true
+}
+// Events of the inner windows and errors of the extensions.
 fn event(a: *kit.App, e: *const ev.Event) -> bool {
     let l = &a.stages
     if l.first == null { return false }
+    if graphics_event(a,e) { return true }
     if e.kind == 0 {
         if l.opcode == 0 || e.raw.bytes[10] != l.opcode { return false }
         // The file is shorter now, or the server does not want it. Read it ourselves from
@@ -749,16 +908,19 @@ fn turn(a: *kit.App) -> bool {
             if h.again { h.again = false; pace.pace_mark(&h.pace,d); continue }
             h.busy = false
             h.reads = null
+            if h.gone != 0 { idle(l,h.gone,0); h.gone = 0 }
         }
     }
     var s = l.first
     while s != null {
-        if s.reel.next != 0 && !reading(l,s) {
+        let shows = host_of(s)
+        if s.reel.next != 0 && !reading(l,s) && (shows == null || !shows.flying) {
             let size_w = s.reel.width
             let size_h = s.reel.height
             reels.reel_take(&s.reel)
-            let h = host_of(s)
+            let h = shows
             if h != null {
+                h.fresh = true
                 if s.reel.whole || size_w != s.reel.width || size_h != s.reel.height { cover(h) }
                 else { for b in s.reel.damage.boxes[..s.reel.damage.count] { damage_add(&h.ink,h.box.w,h.box.h,Box { x:b.x-h.off_x,y:b.y-h.off_y,w:b.w,h:b.h }) } }
             }
@@ -769,6 +931,15 @@ fn turn(a: *kit.App) -> bool {
     }
     if a.native.open { for &h in l.hosts { if draw(a,h) { did = true } } }
     // Hear may close any surface, so begin again after each.
+    s = l.first
+    while s != null {
+        if l.broken && s.graphics && s.lost == null { s.lost = "The X server refused a picture in graphics memory." }
+        if s.lost == null || s.lost_told { s = s.next; continue }
+        s.lost_told = true
+        did = true
+        tell(s,StageEvent { kind:StageKind.NoGraphics,text:s.lost[..str_len(s.lost)] })
+        s = l.first
+    }
     s = l.first
     while s != null {
         let i = reels.reel_told(&s.reel)
