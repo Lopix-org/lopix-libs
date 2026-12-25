@@ -5,10 +5,12 @@
 import lopix.access.bridge as at
 import lopix.access.menu_rows
 import lopix.draw.canvas
+import lopix.draw.damage
 import lopix.draw.xcb as render
 import lopix.theme.index
 import lopix.ui.commands
 import lopix.ui.control
+import lopix.ui.cue
 import lopix.ui.layout
 import lopix.ui.menu
 import lopix.ui.paint
@@ -86,13 +88,19 @@ struct PopupMenuRequest {
 // this connection, rewritten for that window. Open its menu from it.
 struct PopupMenuResult { handled: bool, again: bool, event: ev.Event }
 
-struct PopupMenuLevel { window: u32, composited: bool, parent: ControlKey, target: ControlKey }
+// Stale is newer than its picture: all of it, or only the rows in area.
+struct PopupMenuLevel {
+    window: u32, composited: bool, parent: ControlKey, target: ControlKey,
+    stale: bool, whole: bool, area: Box,
+}
 
 struct PopupMenuStamp {
     focus: ControlKey, hover: ControlKey, capture: ControlKey, held: u32, repeated: bool, levels: i64,
     offsets: [PM_LEVELS]i64, scrolls: [PM_LEVELS]bool, drags: [PM_LEVELS]bool,
     // The first arrow only shows which row has the keyboard already.
     keyboards: [PM_LEVELS]bool,
+    // Not a change by itself, but every row may look different after it.
+    cue: bool,
 }
 
 // Do not copy or move while live.
@@ -129,7 +137,7 @@ fn pm_rebuild(p: *PopupMenu) {
 
 fn pm_stamp(p: *const PopupMenu) -> PopupMenuStamp {
     var s = PopupMenuStamp { focus:p.input.focus,hover:p.input.hover,capture:p.input.capture,
-        held:p.input.held as u32,repeated:p.input.repeated,levels:p.level_count }
+        held:p.input.held as u32,repeated:p.input.repeated,levels:p.level_count,cue:focus_shown() }
     for i in 0..p.level_count {
         s.offsets[i] = p.views[i].scroll.offset
         s.scrolls[i] = p.views[i].scroll.enabled
@@ -167,8 +175,24 @@ fn pm_backdrop(p: *PopupMenu, whole: *const Canvas, b: Box) -> bool {
     return true
 }
 
+fn pm_clip(c: *const Canvas, b: Box) {
+    cairo_identity_matrix(c.cr)
+    cairo_rectangle(c.cr,b.x as f64,b.y as f64,b.w as f64,b.h as f64)
+    cairo_clip(c.cr)
+}
+
+// All of a level, or only what is stale of it.
 fn pm_paint(p: *PopupMenu, level: i64) -> bool {
+    p.levels[level].whole = true
+    return pm_paint_stale(p,level)
+}
+fn pm_paint_stale(p: *PopupMenu, level: i64) -> bool {
     let a = &p.levels[level]
+    let part = !a.whole
+    var area = a.area
+    a.stale = false
+    a.whole = false
+    a.area = Box {}
     if p.request.dry { p.paints += 1; return true }
     if a.window == 0 { return false }
     let v = &p.views[level]
@@ -183,6 +207,14 @@ fn pm_paint(p: *PopupMenu, level: i64) -> bool {
     var whole: Canvas
     if !begin(cairo_surface_create_similar(c.surface,0x3000,b.w as i32,b.h as i32),p.theme.scale,&whole) { return false }
     defer finish(&whole)
+    if part {
+        // Area begins at the menu, and the window at its shadow.
+        area.x += v.bounds.x-b.x
+        area.y += v.bounds.y-b.y
+        pm_clip(&whole,area)
+        cairo_scale(whole.cr,p.theme.scale,p.theme.scale)
+        pm_clip(&c,area)
+    }
     paint_menu_window(&whole,&p.theme,v,&p.input,pm_child(p,level),a.composited)
     if a.composited && p.request.layer != 0 && !pm_backdrop(p,&whole,b) { return false }
     cairo_identity_matrix(c.cr)
@@ -198,6 +230,52 @@ fn pm_paint_all(p: *PopupMenu) -> bool {
     var ok = true
     for i in 0..p.level_count { if !pm_paint(p,i) { ok = false } }
     return ok
+}
+
+fn pm_stale(p: *const PopupMenu) -> bool {
+    for i in 0..p.level_count { if p.levels[i].stale { return true } }
+    return false
+}
+
+fn pm_stale_row(p: *PopupMenu, level: i64, key: ControlKey) {
+    if !valid_key(key) { return }
+    let i = pm_row(p,level,key)
+    if i < 0 { return }
+    let b = menu_box(&p.views[level],i).device
+    if b.w <= 0 || b.h <= 0 { return }
+    // The focus outline lies around its row.
+    let ring = max_i64(1,snap_edge(1,p.percent))+max_i64(1,snap_edge(p.theme.ring,p.percent))+1
+    let a = &p.levels[level]
+    let row = inset(b,-ring)
+    if a.area.w > 0 { a.area = damage_union(a.area,row) } else { a.area = row }
+    a.stale = true
+}
+
+// What looks different between two states.
+fn pm_note(p: *PopupMenu, a: *const PopupMenuStamp, b: *const PopupMenuStamp) {
+    let press = !same_key(a.capture,b.capture) || a.held != b.held || a.repeated != b.repeated
+    for i in 0..p.level_count {
+        if a.levels != b.levels || a.cue != b.cue || a.offsets[i] != b.offsets[i] || a.scrolls[i] != b.scrolls[i] ||
+            a.drags[i] != b.drags[i] || a.keyboards[i] != b.keyboards[i] {
+            p.levels[i].stale = true
+            p.levels[i].whole = true
+            continue
+        }
+        if press || !same_key(a.focus,b.focus) { pm_stale_row(p,i,a.focus); pm_stale_row(p,i,b.focus) }
+        if press || !same_key(a.hover,b.hover) { pm_stale_row(p,i,a.hover); pm_stale_row(p,i,b.hover) }
+        if press { pm_stale_row(p,i,a.capture); pm_stale_row(p,i,b.capture) }
+    }
+}
+
+// Paint what is stale, unless the server still paints. Then it waits, and what
+// changes meanwhile joins it. False when nothing was painted.
+fn pm_show(p: *PopupMenu) -> bool {
+    if !p.live || !pm_stale(p) || (!p.request.dry && !pace_idle(&p.moves,p.display)) { return false }
+    var ok = true
+    for i in 0..p.level_count { if p.levels[i].stale && !pm_paint_stale(p,i) { ok = false } }
+    if !ok { pm_end(p) }
+    else if !p.request.dry { pace_mark(&p.moves,p.display) }
+    return true
 }
 
 fn pm_arrange(p: *PopupMenu, level: i64, token: i64, anchor: ControlKey, box: Box, edge: i64, keyboard: bool) -> bool {
@@ -452,6 +530,7 @@ fn pm_act(p: *PopupMenu, r: MenuResult, time: u32) -> bool {
     if !pm_apply(p,r.change) { return true }
     if r.action == MenuAction.Expand { pm_release(p); pm_expand(p,r); return true }
     if r.action != MenuAction.Invoke { return false }
+    if !pm_viewable(p) { pm_end(p); return true }
     let accept = p.model.accept
     if accept != null && !accept(p.model.data,r.target,time) { return false }
     let chosen = p.model.chosen
@@ -471,7 +550,8 @@ fn pm_repaint(p: *PopupMenu, before: *const PopupMenuStamp) -> bool {
     if !p.live || p.level_count == 0 { return false }
     let after = pm_stamp(p)
     if pm_same(before,&after) { return false }
-    if !pm_paint_all(p) { pm_end(p) }
+    pm_note(p,before,&after)
+    pm_show(p)
     return true
 }
 
@@ -551,21 +631,26 @@ fn pm_follow(p: *PopupMenu) -> bool {
     if p.request.dry { return false }
     pace_settle(&p.moves,p.display)
     if !p.moves.holding || !pace_idle(&p.moves,p.display) || !pace_release(&p.moves,&e) { return false }
-    let paints = p.paints
+    let before = pm_stamp(p)
     pm_input(p,&e,p.moved)
-    if p.live { pace_mark(&p.moves,p.display) }
-    return !p.live || p.paints != paints
+    if !p.live { return true }
+    pace_settle(&p.moves,p.display)
+    let after = pm_stamp(p)
+    return !pm_same(&before,&after)
 }
 fn pm_catch_up(p: *PopupMenu) {
     var e: ev.Event
     if !pace_take(&p.moves,&e) { return }
     pm_input(p,&e,p.moved)
-    if p.live { pace_mark(&p.moves,p.display) }
+    if p.live { pace_settle(&p.moves,p.display) }
 }
 
 fn pm_input(p: *PopupMenu, e: *const ev.Event, now: i64) -> PopupMenuResult {
     let handled = PopupMenuResult { handled:true }
-    if !pm_viewable(p) { pm_end(p); return handled }
+    // The question waits for the server. For keys and the wheel it is asked only
+    // when nothing is on the way, or each of them would wait for a picture.
+    let ask = e.kind == 6 || ((e.kind == 4 || e.kind == 5) && (e.detail < 4 || e.detail > 7)) || pace_idle(&p.moves,p.display)
+    if ask && !pm_viewable(p) { pm_end(p); return handled }
     var event: InputEvent
     var button: u8
     match e.kind {
@@ -620,9 +705,10 @@ fn popup_menu_input(p: *PopupMenu, event: InputEvent, mods: u32, rx: i64, ry: i6
 fn popup_menu_timeout(p: *const PopupMenu, now: i64) -> i32 {
     if !p.live { return -1 }
     // The reply of the server wakes the loop too. It may have been read already.
-    if p.moves.holding && !p.moves.busy { return 0 }
+    let waits = p.moves.holding || pm_stale(p)
+    if waits && !p.moves.busy { return 0 }
     var wait: i32 = -1
-    if p.moves.holding { wait = PM_LOOK }
+    if waits { wait = PM_LOOK }
     if !popup_menu_shown(p) { return wait }
     let due = menu_deadline(p.views[..p.level_count])
     if due == 0 { return wait }
@@ -635,6 +721,7 @@ fn popup_menu_timeout(p: *const PopupMenu, now: i64) -> i32 {
 fn popup_menu_tick(p: *PopupMenu, now: i64) -> bool {
     if !popup_menu_sync(p) { return false }
     let followed = pm_follow(p)
+    pm_show(p)
     if !p.live || p.stack.count == 0 { return followed }
     let before = pm_stamp(p)
     let r = menu_tick(&p.stack,&p.input,pm_nodes(p),p.views[..p.level_count],now)
