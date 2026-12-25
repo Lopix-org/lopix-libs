@@ -1,0 +1,135 @@
+// The kinds of files that the file window offers to show, as the desktop portal wants
+// them. Endings and MIME types may come from a website: what is none is left out.
+import std.mem
+import lopix.service.bus
+import lopix.service.portal_client as portal
+
+extern "libgio-2.0.so.0" fn g_content_type_guess(name: *const u8, data: *const u8, size: u64, unsure: *i32) -> *u8
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+
+const TYPES = 16
+// Endings and MIME types of all kinds together, and the bytes of all words.
+const PATTERNS = 128
+const TYPE_BYTES = 8192
+const ALL_FILES = "All files"
+// Name "Pictures", endings "png" or ".tar.gz", MIME types "image/png" or "image/*".
+struct FileType { name: *const u8, endings: []const *const u8, mimes: []const *const u8 }
+// One after the other, each with a zero: N and a name, then E and an ending or M and a type.
+struct FileTypes { text: [TYPE_BYTES]u8, size: i64, count: i64, patterns: i64 }
+
+fn word(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '+' || c >= 128
+}
+fn good_ending(s: *const u8) -> bool {
+    let n = str_len(s)
+    if n < 1 || n > 32 || !portal.utf8_valid(s,n) { return false }
+    for i in 0..n { if !word(s[i]) && !(s[i] == '.' && i > 0 && i+1 < n && s[i-1] != '.') { return false } }
+    return true
+}
+fn good_mime(s: *const u8) -> bool {
+    let n = str_len(s)
+    if n < 3 || n > 127 { return false }
+    var slash = -1
+    for i in 0..n {
+        let c = s[i]
+        if c == '/' && slash < 0 && i > 0 && i+1 < n { slash = i; continue }
+        // The star stands alone at the end. That for everything is no kind.
+        if c == '*' && slash > 0 && i == slash+1 && i+1 == n { continue }
+        if c >= 128 || (!word(c) && c != '.' && c != '!' && c != '#' && c != '$' && c != '&' && c != '^') { return false }
+    }
+    return slash > 0
+}
+fn put(t: *FileTypes, kind: u8, s: *const u8) -> bool {
+    let n = str_len(s)+1
+    if t.size+1+n > TYPE_BYTES { return false }
+    t.text[t.size] = kind
+    mem_copy_bytes(&t.text[t.size+1],s,n)
+    t.size += 1+n
+    return true
+}
+// The MIME type of files with this ending. False when this computer knows none.
+fn put_as_mime(t: *FileTypes, ending: *const u8, fits: *bool) -> bool {
+    var name: [40]u8
+    mem_copy_bytes(&name,"a.",2)
+    mem_copy_bytes(&name[2],ending,str_len(ending)+1)
+    var unsure: i32
+    let kind = g_content_type_guess(&name,null,0,&unsure)
+    if kind == null { return false }
+    defer g_free(kind as *void)
+    if unsure != 0 || !good_mime(kind) { return false }
+    *fits = *fits && put(t,'M',kind)
+    return true
+}
+fn keep(t: *FileTypes, all: []const FileType) {
+    *t = FileTypes {}
+    for one in all {
+        if t.count == TYPES || !portal.valid_name(one.name) { continue }
+        let before = *t
+        var fits = put(t,'N',one.name)
+        // The file window of KDE shows only what fits both an ending and a type, so a kind
+        // with both, as websites give them, becomes one of types alone.
+        var mixed = false
+        for s in one.mimes { if s != null && good_mime(s) { mixed = true } }
+        for s in one.endings {
+            if s == null { continue }
+            var e = s
+            if e[0] == '.' { e = e+1 }
+            if !good_ending(e) { continue }
+            t.patterns += 1
+            if !mixed || !put_as_mime(t,e,&fits) { fits = fits && put(t,'E',e) }
+        }
+        for s in one.mimes { if s != null && good_mime(s) { fits = fits && put(t,'M',s); t.patterns += 1 } }
+        // A kind with a part of its endings would hide files.
+        if !fits || t.patterns == before.patterns || t.patterns > PATTERNS { *t = before } else { t.count += 1 }
+    }
+}
+
+// ---- The message ----
+
+fn pattern(m: *void, kind: u32, s: *const u8) -> bool {
+    return sd_bus_message_open_container(m,'r',"us") >= 0 && sd_bus_message_append_basic(m,'u',&kind) >= 0 &&
+        sd_bus_message_append_basic(m,'s',s) >= 0 && sd_bus_message_close_container(m) >= 0
+}
+// Patterns count large and small letters as different, and cameras write JPG.
+fn ending(m: *void, s: *const u8) -> bool {
+    var low: [40]u8
+    var high: [40]u8
+    mem_copy_bytes(&low,"*.",2)
+    mem_copy_bytes(&high,"*.",2)
+    let n = str_len(s)
+    for i in 0..n {
+        let c = s[i]
+        low[i+2] = c
+        high[i+2] = c
+        if c >= 'A' && c <= 'Z' { low[i+2] = c+32 }
+        if c >= 'a' && c <= 'z' { high[i+2] = c-32 }
+    }
+    return pattern(m,0,&low) && (str_equal(&low,&high) || pattern(m,0,&high))
+}
+// The kind that begins at this byte, and where the next one does.
+fn kind_at(m: *void, t: *const FileTypes, at: *i64) -> bool {
+    if sd_bus_message_open_container(m,'r',"sa(us)") < 0 || sd_bus_message_append_basic(m,'s',&t.text[*at+1]) < 0 ||
+        sd_bus_message_open_container(m,'a',"(us)") < 0 { return false }
+    *at += str_len(&t.text[*at+1])+2
+    while *at < t.size && t.text[*at] != 'N' {
+        let s = &t.text[*at+1]
+        if t.text[*at] == 'E' { if !ending(m,s) { return false } } else if !pattern(m,1,s) { return false }
+        *at += str_len(s)+2
+    }
+    return sd_bus_message_close_container(m) >= 0 && sd_bus_message_close_container(m) >= 0
+}
+fn option(m: *void, name: *const u8, kind: *const u8) -> bool {
+    return sd_bus_message_open_container(m,'e',"sv") >= 0 && sd_bus_message_append_basic(m,'s',name) >= 0 && sd_bus_message_open_container(m,'v',kind) >= 0
+}
+fn done(m: *void) -> bool { return sd_bus_message_close_container(m) >= 0 && sd_bus_message_close_container(m) >= 0 }
+// Two options of the portal: all kinds with "All files" at the end, and the first one chosen.
+fn append(m: *void, t: *const FileTypes) -> bool {
+    if t.count == 0 { return true }
+    if !option(m,"filters","a(sa(us))") || sd_bus_message_open_container(m,'a',"(sa(us))") < 0 { return false }
+    var at = 0
+    while at < t.size { if !kind_at(m,t,&at) { return false } }
+    if sd_bus_message_open_container(m,'r',"sa(us)") < 0 || sd_bus_message_append_basic(m,'s',ALL_FILES) < 0 ||
+        sd_bus_message_open_container(m,'a',"(us)") < 0 || !pattern(m,0,"*") || !done(m) || sd_bus_message_close_container(m) < 0 || !done(m) { return false }
+    at = 0
+    return option(m,"current_filter","(sa(us))") && kind_at(m,t,&at) && done(m)
+}

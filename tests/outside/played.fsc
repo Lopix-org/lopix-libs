@@ -1,0 +1,173 @@
+// Played services for the test: notifications, the file manager and the file window of a
+// portal, on one connection of its own to the private bus. It answers only while the test
+// calls pump, so one that hangs needs no waiting. Only the raw bus is shared with the kit.
+import std.math
+import std.mem
+import lopix.service.bus
+
+extern "libsystemd.so.0" fn sd_bus_request_name(bus: *void, name: *const u8, flags: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_is_method_call(m: *void, interface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_method_return(m: *void, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_signal(bus: *void, out: **void, path: *const u8, interface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_read_array(m: *void, kind: i8, data: **const void, size: *u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_skip(m: *void, types: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_reply_method_error(m: *void, e: *const BusError) -> i32
+extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_flush(bus: *void) -> i32
+
+const NOTES = "org.freedesktop.Notifications"
+const NOTES_PATH = "/org/freedesktop/Notifications"
+const FILES = "org.freedesktop.FileManager1"
+const PORTAL = "org.freedesktop.portal.Desktop"
+struct Played {
+    bus: *void,
+    // The last notification.
+    app: [64]u8, replaced: u32, icon: [128]u8, title: [512]u8, body: [16384]u8, actions: [128]u8, entry: [64]u8,
+    wide: i32, high: i32, row: i32, dots: [16]u8, bytes: i64,
+    markup: bool, number: u32, notes: i64, asked: i64, closed: u32,
+    // What was shown, and the kinds of files, as "Name:0*.png,1image/png;".
+    uri: [256]u8, filters: [2048]u8, first: [512]u8,
+}
+
+fn open(p: *Played, name: *const u8) -> bool {
+    *p = Played { number:40 }
+    return sd_bus_open_user(&p.bus) >= 0 && (name == null || sd_bus_request_name(p.bus,name,4) > 0)
+}
+fn close(p: *Played) { p.bus = sd_bus_close_unref(p.bus) }
+fn keep(out: []u8, s: *const u8) {
+    let n = min_i64(out.len-1,str_len(s))
+    mem_copy_bytes(out.ptr,s,n)
+    out[n] = 0
+}
+fn add(out: []u8, s: *const u8) { let n = str_len(out.ptr); keep(out[n..],s) }
+fn word(m: *void, out: []u8) -> bool {
+    var s: *const u8
+    if sd_bus_message_read_basic(m,'s',&s) <= 0 { return false }
+    keep(out,s)
+    return true
+}
+fn pump(p: *Played) -> bool {
+    for i in 0..100 {
+        var q: *void
+        let rc = sd_bus_process(p.bus,&q)
+        if rc < 0 { return false }
+        if rc == 0 { return true }
+        if q == null { continue }
+        let ok = call(p,q)
+        sd_bus_message_unref(q)
+        if !ok { return false }
+    }
+    return true
+}
+fn call(p: *Played, q: *void) -> bool {
+    if sd_bus_message_is_method_call(q,null,null) <= 0 { return true }
+    if sd_bus_message_is_method_call(q,PORTAL,null) <= 0 && sd_bus_message_is_method_call(q,"org.freedesktop.portal.FileChooser",null) > 0 {
+        if !chooser(p,q) { return false }
+        return refuse(q)
+    }
+    var r: *void
+    if sd_bus_message_new_method_return(q,&r) < 0 { return false }
+    defer sd_bus_message_unref(r)
+    if sd_bus_message_is_method_call(q,NOTES,"GetCapabilities") > 0 {
+        p.asked += 1
+        if sd_bus_message_open_container(r,'a',"s") < 0 || sd_bus_message_append_basic(r,'s',"body") < 0 { return false }
+        if p.markup { for s in ["body-markup","actions"] { if sd_bus_message_append_basic(r,'s',s) < 0 { return false } } }
+        if sd_bus_message_close_container(r) < 0 { return false }
+    } else if sd_bus_message_is_method_call(q,NOTES,"Notify") > 0 {
+        if !note(p,q) { return false }
+        p.notes += 1
+        if p.replaced == 0 { p.number += 1 }
+        if sd_bus_message_append_basic(r,'u',&p.number) < 0 { return false }
+    } else if sd_bus_message_is_method_call(q,NOTES,"CloseNotification") > 0 {
+        if sd_bus_message_read_basic(q,'u',&p.closed) <= 0 { return false }
+    } else if sd_bus_message_is_method_call(q,FILES,"ShowItems") > 0 {
+        if sd_bus_message_has_signature(q,"ass") <= 0 || sd_bus_message_enter_container(q,'a',"s") <= 0 || !word(q,p.uri[..]) { return false }
+    } else if sd_bus_message_is_method_call(q,"org.freedesktop.DBus.Properties","Get") > 0 {
+        let version = 4u32
+        if sd_bus_message_open_container(r,'v',"u") < 0 || sd_bus_message_append_basic(r,'u',&version) < 0 || sd_bus_message_close_container(r) < 0 { return false }
+    } else { return refuse(q) }
+    return sd_bus_send(p.bus,r,null) >= 0 && sd_bus_flush(p.bus) >= 0
+}
+fn refuse(q: *void) -> bool {
+    let e = BusError { name:"org.freedesktop.DBus.Error.UnknownMethod",message:"Not played" }
+    return sd_bus_reply_method_error(q,&e) >= 0
+}
+fn note(p: *Played, q: *void) -> bool {
+    var usual: i32
+    p.actions[0] = 0
+    p.bytes = 0
+    p.entry[0] = 0
+    if sd_bus_message_has_signature(q,"susssasa{sv}i") <= 0 || !word(q,p.app[..]) || sd_bus_message_read_basic(q,'u',&p.replaced) <= 0 ||
+        !word(q,p.icon[..]) || !word(q,p.title[..]) || !word(q,p.body[..]) || sd_bus_message_enter_container(q,'a',"s") < 0 { return false }
+    var s: *const u8
+    while sd_bus_message_read_basic(q,'s',&s) > 0 { add(p.actions[..],s); add(p.actions[..],";") }
+    if sd_bus_message_exit_container(q) < 0 || sd_bus_message_enter_container(q,'a',"{sv}") < 0 { return false }
+    while sd_bus_message_enter_container(q,'e',"sv") > 0 {
+        if sd_bus_message_read_basic(q,'s',&s) <= 0 { return false }
+        if str_equal(s,"image-data") {
+            var data: *const void
+            var size: u64
+            var has: [3]i32
+            if sd_bus_message_enter_container(q,'v',"(iiibiiay)") <= 0 || sd_bus_message_enter_container(q,'r',"iiibiiay") <= 0 ||
+                sd_bus_message_read_basic(q,'i',&p.wide) <= 0 || sd_bus_message_read_basic(q,'i',&p.high) <= 0 || sd_bus_message_read_basic(q,'i',&p.row) <= 0 ||
+                sd_bus_message_read_basic(q,'b',&has[0]) <= 0 || sd_bus_message_read_basic(q,'i',&has[1]) <= 0 || sd_bus_message_read_basic(q,'i',&has[2]) <= 0 ||
+                has[0] != 1 || has[1] != 8 || has[2] != 4 || sd_bus_message_read_array(q,'y',&data,&size) <= 0 { return false }
+            p.bytes = size as i64
+            mem_copy_bytes(&p.dots,data as *const u8,min_i64(16,p.bytes))
+            if sd_bus_message_exit_container(q) < 0 || sd_bus_message_exit_container(q) < 0 { return false }
+        } else if str_equal(s,"desktop-entry") {
+            if sd_bus_message_enter_container(q,'v',"s") <= 0 || !word(q,p.entry[..]) || sd_bus_message_exit_container(q) < 0 { return false }
+        } else if sd_bus_message_skip(q,"v") < 0 { return false }
+        if sd_bus_message_exit_container(q) < 0 { return false }
+    }
+    return sd_bus_message_exit_container(q) >= 0 && sd_bus_message_read_basic(q,'i',&usual) > 0 && usual == -1
+}
+// One kind of file, which was entered.
+fn kind(q: *void, out: []u8) -> bool {
+    var s: *const u8
+    var n: u32
+    if sd_bus_message_read_basic(q,'s',&s) <= 0 { return false }
+    add(out,s)
+    if sd_bus_message_enter_container(q,'a',"(us)") < 0 { return false }
+    var mark = ":"
+    while sd_bus_message_enter_container(q,'r',"us") > 0 {
+        if sd_bus_message_read_basic(q,'u',&n) <= 0 || n > 1 || sd_bus_message_read_basic(q,'s',&s) <= 0 || sd_bus_message_exit_container(q) < 0 { return false }
+        add(out,mark)
+        if n == 0 { add(out,"0") } else { add(out,"1") }
+        add(out,s)
+        mark = ","
+    }
+    add(out,";")
+    return sd_bus_message_exit_container(q) >= 0 && sd_bus_message_exit_container(q) >= 0
+}
+fn chooser(p: *Played, q: *void) -> bool {
+    var s: *const u8
+    p.filters[0] = 0
+    p.first[0] = 0
+    if sd_bus_message_has_signature(q,"ssa{sv}") <= 0 || sd_bus_message_skip(q,"ss") < 0 || sd_bus_message_enter_container(q,'a',"{sv}") < 0 { return false }
+    while sd_bus_message_enter_container(q,'e',"sv") > 0 {
+        if sd_bus_message_read_basic(q,'s',&s) <= 0 { return false }
+        if str_equal(s,"filters") {
+            if sd_bus_message_enter_container(q,'v',"a(sa(us))") <= 0 || sd_bus_message_enter_container(q,'a',"(sa(us))") <= 0 { return false }
+            while sd_bus_message_enter_container(q,'r',"sa(us)") > 0 { if !kind(q,p.filters[..]) { return false } }
+            if sd_bus_message_exit_container(q) < 0 || sd_bus_message_exit_container(q) < 0 { return false }
+        } else if str_equal(s,"current_filter") {
+            if sd_bus_message_enter_container(q,'v',"(sa(us))") <= 0 || sd_bus_message_enter_container(q,'r',"sa(us)") <= 0 ||
+                !kind(q,p.first[..]) || sd_bus_message_exit_container(q) < 0 { return false }
+        } else if sd_bus_message_skip(q,"v") < 0 { return false }
+        if sd_bus_message_exit_container(q) < 0 { return false }
+    }
+    return true
+}
+// The signals of the server. Without a word it is NotificationClosed.
+fn tell(p: *Played, name: *const u8, number: u32, key: *const u8) -> bool {
+    var s: *void
+    if sd_bus_message_new_signal(p.bus,&s,NOTES_PATH,NOTES,name) < 0 { return false }
+    defer sd_bus_message_unref(s)
+    var id = number
+    let why = 2u32
+    if sd_bus_message_append_basic(s,'u',&id) < 0 { return false }
+    if key != null { if sd_bus_message_append_basic(s,'s',key) < 0 { return false } }
+    else if sd_bus_message_append_basic(s,'u',&why) < 0 { return false }
+    return sd_bus_send(p.bus,s,null) >= 0 && sd_bus_flush(p.bus) >= 0
+}

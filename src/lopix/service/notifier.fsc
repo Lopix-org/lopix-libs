@@ -1,0 +1,437 @@
+// Notifications of the desktop, over org.freedesktop.Notifications. Nothing here waits:
+// call notifier_next until it returns false, once per turn of the event loop, and again
+// when notifier_interest or notifier_deadline say so. Words may come from anywhere, such
+// as a website, so they are cleaned and cut here.
+import std.math
+import std.mem
+import lopix.service.bus as bus
+import lopix.service.client as svc
+import lopix.service.portal_client as portal
+import lopix.service.wake as waker
+
+extern "libsystemd.so.0" fn sd_bus_message_append_array(m: *void, kind: i8, data: *const void, size: u64) -> i32
+
+const NOTIFY = "org.freedesktop.Notifications"
+const NOTIFY_PATH = "/org/freedesktop/Notifications"
+const NOTIFY_RULE = "type='signal',path='/org/freedesktop/Notifications',interface='org.freedesktop.Notifications'"
+const ANSWER_MS = 10000
+const NOTES = 32
+const RING = 80
+// Bytes. Longer words end with an ellipsis.
+const TITLE = 256
+const BODY = 2000
+const LABEL = 64
+const ICON = 128
+// Dots of a picture. A larger one is made smaller, and one of more than MOST is refused.
+const PICTURE = 256
+const MOST = 8192
+
+enum NoteEvent { Clicked, Action, Closed, Failed }
+enum NoteState { Free, Waiting, Sent, Shown }
+// Owner and id are the caller's. The same pair again replaces the notification.
+struct NoteNews { owner: *void, id: i64, event: NoteEvent }
+// Only a title is needed. Icon is a name of the icon theme. Dots are premultiplied ARGB
+// without gaps between the rows, and count before the icon. Action is the label of a button.
+struct NoteWish { title: *const u8, body: *const u8, icon: *const u8, action: *const u8, dots: *const u32, wide: i64, high: i64 }
+struct Note {
+    owner: *void, id: i64, state: NoteState, order: i64,
+    // The server's number, or zero.
+    number: u32,
+    // While its call is on its way: it has new words, or nobody wants it any more.
+    again: bool, gone: bool,
+    title: [TITLE+1]u8, body: [BODY+1]u8, icon: [ICON+1]u8, action: [LABEL+1]u8,
+    dots: *u8, wide: i64, high: i64,
+}
+struct Abilities { known: bool, body: bool, markup: bool, actions: bool }
+enum Asked { Nothing, Abilities, Note }
+// Must not move while it is in use. App is the name to show, entry that of the desktop
+// file without its ending. Both are borrowed. Mute: without a bus, for tests.
+struct Notifier {
+    app: *const u8, entry: *const u8, mute: bool,
+    client: svc.Client, open: bool, signals: *void, wake: waker.Wake, generation: u64,
+    // How long the server may take for one answer. Zero is the usual time.
+    patience: i64,
+    can: Abilities, asked: Asked, current: i64, orders: i64,
+    notes: [NOTES]Note, news: [RING]NoteNews, first: i64, count: i64,
+}
+
+// ---- Words and pictures ----
+
+// Without control characters. False when it is no UTF-8.
+fn clean(out: []u8, s: *const u8, lines: bool) -> bool {
+    out[0] = 0
+    if s == null { return true }
+    let n = str_len(s)
+    if !portal.utf8_valid(s,n) { return false }
+    let room = out.len-1
+    var k = 0
+    for i in 0..n {
+        var c = s[i]
+        if c == 0x7f || (c < 32 && !(lines && c == '\n')) { c = 32 }
+        if k == room {
+            // Back to the start of a letter, with room for the ellipsis.
+            k = room-3
+            while k > 0 && (out[k]&0xc0) == 0x80 { k -= 1 }
+            mem_copy_bytes(&out[k],"…",3)
+            k += 3
+            break
+        }
+        out[k] = c
+        k += 1
+    }
+    out[k] = 0
+    return true
+}
+fn blank(s: *const u8) -> bool {
+    var i = 0
+    while s[i] != 0 { if s[i] != 32 { return false }; i += 1 }
+    return true
+}
+// A plain name. A path would let whoever sends the words choose a file.
+fn icon_name(s: *const u8) -> bool {
+    if s == null || s[0] == 0 || s[0] == '.' || str_len(s) > ICON { return false }
+    for c in s[..str_len(s)] {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '+') { return false }
+    }
+    return true
+}
+// For a server that reads markup, the text as it is.
+fn escape(out: []u8, s: *const u8) {
+    var k = 0
+    for c in s[..str_len(s)] {
+        var word: *const u8
+        match c {
+            '&' => { word = "&amp;" }
+            '<' => { word = "&lt;" }
+            '>' => { word = "&gt;" }
+            '"' => { word = "&quot;" }
+            39 => { word = "&#39;" }
+            _ => {}
+        }
+        if k+7 > out.len { break }
+        if word == null { out[k] = c; k += 1; continue }
+        let n = str_len(word)
+        mem_copy_bytes(&out[k],word,n)
+        k += n
+    }
+    out[k] = 0
+}
+// The bytes R, G, B, A, not premultiplied, as the server wants them. Null: no picture.
+fn picture(q: *const NoteWish, wide: *i64, high: *i64) -> *u8 {
+    if q.dots == null || q.wide < 1 || q.high < 1 || q.wide > MOST || q.high > MOST { return null }
+    let by = (max_i64(q.wide,q.high)+PICTURE-1)/PICTURE
+    let w = max_i64(1,q.wide/by)
+    let h = max_i64(1,q.high/by)
+    let size = w*h*4
+    if size < 4 || size > PICTURE*PICTURE*4 { return null }
+    let out = heap_alloc(size)
+    if out == null { return null }
+    for y in 0..h { for x in 0..w {
+        // The middle color of the dots that become one.
+        var sum: [4]u64
+        var n = 0u64
+        for j in y*by..min_i64(q.high,(y+1)*by) { for i in x*by..min_i64(q.wide,(x+1)*by) {
+            let c = q.dots[j*q.wide+i]
+            for k in 0..4 { sum[k] += ((c>>(k*8) as u32)&255) as u64 }
+            n += 1
+        } }
+        let to = out+(y*w+x)*4
+        for k in 0..3 {
+            var v = 0u64
+            if sum[3] > 0 { v = (sum[2-k]*255+sum[3]/2)/sum[3] }
+            if v > 255 { v = 255 }
+            to[k] = v as u8
+        }
+        to[3] = (sum[3]/n) as u8
+    } }
+    *wide = w
+    *high = h
+    return out
+}
+
+// ---- What the caller does ----
+
+fn find(n: *Notifier, owner: *void, id: i64) -> *Note {
+    for &q in n.notes { if q.state != NoteState.Free && !q.gone && q.owner == owner && q.id == id { return q } }
+    return null
+}
+fn free(q: *Note) {
+    if q.dots != null { heap_free(q.dots) }
+    *q = Note {}
+}
+fn tell(n: *Notifier, owner: *void, id: i64, event: NoteEvent) {
+    if n.count == RING { return }
+    n.news[(n.first+n.count)%RING] = NoteNews { owner:owner,id:id,event:event }
+    n.count += 1
+}
+fn oldest(n: *Notifier, state: NoteState) -> i64 {
+    var best = -1
+    for i in 0..NOTES { if n.notes[i].state == state && (best < 0 || n.notes[i].order < n.notes[best].order) { best = i } }
+    return best
+}
+// A free place. When all are taken the oldest one on the screen goes.
+fn place(n: *Notifier) -> *Note {
+    for &q in n.notes { if q.state == NoteState.Free { return q } }
+    let i = oldest(n,NoteState.Shown)
+    if i < 0 { return null }
+    let q = &n.notes[i]
+    withdraw(n,q.number)
+    tell(n,q.owner,q.id,NoteEvent.Closed)
+    free(q)
+    return q
+}
+// Words and dots are copied. False when they cannot be shown, or when too many wait. All
+// else is told by notifier_next.
+fn notifier_show(n: *Notifier, owner: *void, id: i64, wish: *const NoteWish) -> bool {
+    var title: [TITLE+1]u8
+    var body: [BODY+1]u8
+    var action: [LABEL+1]u8
+    if !clean(title[..],wish.title,false) || !clean(body[..],wish.body,true) || !clean(action[..],wish.action,false) || blank(&title) { return false }
+    if n.count > RING-NOTES-2 { return false }
+    var q = find(n,owner,id)
+    if q == null {
+        q = place(n)
+        if q == null { return false }
+    }
+    if q.dots != null { heap_free(q.dots); q.dots = null }
+    q.dots = picture(wish,&q.wide,&q.high)
+    q.title = title
+    q.body = body
+    q.action = action
+    q.icon[0] = 0
+    if icon_name(wish.icon) { mem_copy_bytes(&q.icon,wish.icon,str_len(wish.icon)+1) }
+    q.owner = owner
+    q.id = id
+    n.orders += 1
+    q.order = n.orders
+    if n.mute { q.state = NoteState.Shown }
+    else if q.state == NoteState.Sent { q.again = true }
+    else { q.state = NoteState.Waiting }
+    return true
+}
+// Nothing more is told about it.
+fn notifier_close(n: *Notifier, owner: *void, id: i64) {
+    for i in 0..n.count { let e = &n.news[(n.first+i)%RING]; if e.owner == owner && e.id == id { e.owner = null } }
+    let q = find(n,owner,id)
+    if q != null { leave(n,q) }
+}
+fn notifier_forget(n: *Notifier, owner: *void) {
+    for i in 0..n.count { let e = &n.news[(n.first+i)%RING]; if e.owner == owner { e.owner = null } }
+    for &q in n.notes { if q.state != NoteState.Free && q.owner == owner { leave(n,q) } }
+}
+fn leave(n: *Notifier, q: *Note) {
+    // Its number is not known yet.
+    if q.state == NoteState.Sent { q.gone = true; q.owner = null; return }
+    withdraw(n,q.number)
+    free(q)
+}
+fn number_only(m: *void, data: *void) -> bool { return sd_bus_message_append_basic(m,'u',data) >= 0 }
+fn withdraw(n: *Notifier, number: u32) {
+    if number == 0 || !n.open { return }
+    var id = number
+    let _ = svc.tell(&n.client,svc.Method { path:NOTIFY_PATH,interface:NOTIFY,member:"CloseNotification",encode:number_only,data:&id })
+}
+
+// ---- The server ----
+
+fn heard(m: *void, data: *void, err: *void) -> i32 {
+    let n = data as *Notifier
+    let sender = bus.sd_bus_message_get_sender(m)
+    // Anybody on the bus can send this signal.
+    if sender == null || !svc.available(&n.client) || !str_equal(sender,&n.client.owner) { return 0 }
+    var number: u32
+    let action = sd_bus_message_has_signature(m,"us") > 0
+    // The kit asks for no signal with these two that means something else.
+    if (!action && sd_bus_message_has_signature(m,"uu") <= 0) || sd_bus_message_read_basic(m,'u',&number) <= 0 || number == 0 { return 0 }
+    var q: *Note
+    for &e in n.notes { if e.number == number && e.state != NoteState.Free && !e.gone { q = e } }
+    if q == null { return 0 }
+    if action {
+        var key: *const u8
+        // The same shape has the token for a window that comes to the front.
+        if sd_bus_message_get_member(m) == null || !str_equal(sd_bus_message_get_member(m),"ActionInvoked") || sd_bus_message_read_basic(m,'s',&key) <= 0 { return 0 }
+        if str_equal(key,"default") { tell(n,q.owner,q.id,NoteEvent.Clicked) }
+        else if str_equal(key,"action") && q.action[0] != 0 { tell(n,q.owner,q.id,NoteEvent.Action) }
+        return 0
+    }
+    if q.state == NoteState.Shown { tell(n,q.owner,q.id,NoteEvent.Closed); free(q) }
+    // Its new words come as a new one.
+    else { q.number = 0 }
+    return 0
+}
+extern "libsystemd.so.0" fn sd_bus_message_get_member(m: *void) -> *const u8
+fn ignore(m: *void, data: *void, err: *void) -> i32 { return 1 }
+
+fn fail(n: *Notifier, q: *Note) {
+    if !q.gone { tell(n,q.owner,q.id,NoteEvent.Failed) }
+    free(q)
+}
+fn fail_all(n: *Notifier, state: NoteState) { for &q in n.notes { if q.state == state { fail(n,q) } } }
+fn begin(n: *Notifier) -> bool {
+    n.generation = 0
+    n.can = Abilities {}
+    n.asked = Asked.Nothing
+    if svc.open(&n.client,NOTIFY,false) != svc.Error.None { return false }
+    n.open = true
+    if sd_bus_add_match_async(n.client.bus,&n.signals,NOTIFY_RULE,heard,ignore,n) < 0 { end(n); return false }
+    return true
+}
+fn end(n: *Notifier) {
+    waker.rest(&n.wake)
+    n.signals = sd_bus_slot_unref(n.signals)
+    svc.close(&n.client)
+    n.open = false
+}
+fn notifier_stop(n: *Notifier) {
+    for &q in n.notes { free(q) }
+    end(n)
+    *n = Notifier {}
+}
+
+// True with something to tell. False when there is nothing more to do now.
+fn notifier_next(n: *Notifier, now: i64, out: *NoteNews) -> bool {
+    for i in 0..64 {
+        while n.count > 0 {
+            *out = n.news[n.first]
+            n.first = (n.first+1)%RING
+            n.count -= 1
+            if out.owner != null { return true }
+        }
+        if n.mute { return false }
+        if !n.open {
+            if oldest(n,NoteState.Waiting) < 0 { return false }
+            if !begin(n) { fail_all(n,NoteState.Waiting); continue }
+        }
+        let rc = svc.dispatch(&n.client)
+        if rc < 0 {
+            // The bus is gone, or says nothing. The next notification tries again.
+            end(n)
+            for state in [NoteState.Waiting,NoteState.Sent,NoteState.Shown] { fail_all(n,state) }
+            continue
+        }
+        // Before the next message, which may be about the number in this one.
+        step(n,now)
+        if rc == 0 && n.count == 0 { return false }
+    }
+    return false
+}
+fn step(n: *Notifier, now: i64) {
+    let c = &n.client
+    if n.generation != c.generation {
+        // Another server knows neither the numbers nor the same tricks.
+        n.generation = c.generation
+        n.can = Abilities {}
+        n.asked = Asked.Nothing
+        waker.rest(&n.wake)
+        fail_all(n,NoteState.Sent)
+        fail_all(n,NoteState.Shown)
+    }
+    let next = oldest(n,NoteState.Waiting)
+    if c.state == svc.State.Absent && next >= 0 {
+        if !n.wake.asked { waker.wake(&n.wake,c,now) }
+        else if waker.in_vain(&n.wake,now) { waker.rest(&n.wake); fail_all(n,NoteState.Waiting) }
+        return
+    }
+    if !svc.available(c) || c.state == svc.State.Pending { return }
+    if n.asked != Asked.Nothing { answered(n); return }
+    if next < 0 { return }
+    if !n.can.known {
+        if ask(n,"GetCapabilities","as",null) { n.asked = Asked.Abilities } else { fail(n,&n.notes[next]) }
+        return
+    }
+    n.current = next
+    if ask(n,"Notify","u",words) { n.asked = Asked.Note; n.notes[next].state = NoteState.Sent } else { fail(n,&n.notes[next]) }
+}
+fn ask(n: *Notifier, member: *const u8, signature: *const u8, encode: fn(*void, *void) -> bool) -> bool {
+    var ms = n.patience
+    if ms == 0 { ms = ANSWER_MS }
+    return svc.request(&n.client,svc.Method { path:NOTIFY_PATH,interface:NOTIFY,member:member,signature:signature,encode:encode,data:n },ms) == svc.Error.None
+}
+fn answered(n: *Notifier) {
+    let c = &n.client
+    let what = n.asked
+    n.asked = Asked.Nothing
+    // One that hangs would let each of them wait as long again.
+    let slow = c.error == svc.Error.Timeout
+    if what == Asked.Abilities {
+        if !slow { n.can = Abilities { known:true }; if c.error == svc.Error.None { abilities(c.reply,&n.can) } }
+    } else {
+        let q = &n.notes[n.current]
+        let old = q.number
+        var number: u32
+        if c.error != svc.Error.None || sd_bus_message_read_basic(c.reply,'u',&number) <= 0 || number == 0 {
+            withdraw(n,old)
+            fail(n,q)
+        } else if q.gone { withdraw(n,number); free(q) }
+        else {
+            q.number = number
+            q.state = NoteState.Shown
+            if q.again { q.again = false; q.state = NoteState.Waiting }
+        }
+    }
+    if slow { fail_all(n,NoteState.Waiting) }
+}
+fn abilities(m: *void, can: *Abilities) {
+    if sd_bus_message_enter_container(m,'a',"s") <= 0 { return }
+    var s: *const u8
+    while sd_bus_message_read_basic(m,'s',&s) > 0 {
+        if str_equal(s,"body") { can.body = true }
+        if str_equal(s,"body-markup") { can.markup = true }
+        if str_equal(s,"actions") { can.actions = true }
+    }
+}
+
+// ---- The call ----
+
+fn text(m: *void, s: *const u8) -> bool { return sd_bus_message_append_basic(m,'s',s) >= 0 }
+fn words(m: *void, data: *void) -> bool {
+    let n = data as *Notifier
+    let q = &n.notes[n.current]
+    var app = n.app
+    if app == null { app = "" }
+    // The picture of the program, unless there is another.
+    var icon = n.entry
+    if q.icon[0] != 0 { icon = &q.icon }
+    if icon == null { icon = "" }
+    var body: [BODY*6+8]u8
+    if n.can.markup { escape(body[..],&q.body) } else if n.can.body { mem_copy_bytes(&body,&q.body,str_len(&q.body)+1) }
+    if !text(m,app) || sd_bus_message_append_basic(m,'u',&q.number) < 0 || !text(m,icon) || !text(m,&q.title) || !text(m,&body) ||
+        sd_bus_message_open_container(m,'a',"s") < 0 { return false }
+    if n.can.actions {
+        if !text(m,"default") || !text(m,"Open") || (q.action[0] != 0 && (!text(m,"action") || !text(m,&q.action))) { return false }
+    }
+    if sd_bus_message_close_container(m) < 0 || sd_bus_message_open_container(m,'a',"{sv}") < 0 { return false }
+    if n.entry != null && (!hint(m,"desktop-entry","s") || !text(m,n.entry) || !hinted(m)) { return false }
+    if q.dots != null && !picture_hint(m,q) { return false }
+    // As long as the desktop shows them.
+    let usual = -1i32
+    return sd_bus_message_close_container(m) >= 0 && sd_bus_message_append_basic(m,'i',&usual) >= 0
+}
+fn hint(m: *void, key: *const u8, kind: *const u8) -> bool {
+    return sd_bus_message_open_container(m,'e',"sv") >= 0 && text(m,key) && sd_bus_message_open_container(m,'v',kind) >= 0
+}
+fn hinted(m: *void) -> bool { return sd_bus_message_close_container(m) >= 0 && sd_bus_message_close_container(m) >= 0 }
+fn picture_hint(m: *void, q: *const Note) -> bool {
+    let kind = "(iiibiiay)"
+    if !hint(m,"image-data",kind) || sd_bus_message_open_container(m,'r',"iiibiiay") < 0 { return false }
+    let head: [6]i32 = [q.wide as i32,q.high as i32,(q.wide*4) as i32,1,8,4]
+    for i in 0..6 {
+        var code = 'i' as u8
+        if i == 3 { code = 'b' }
+        if sd_bus_message_append_basic(m,code,&head[i]) < 0 { return false }
+    }
+    return sd_bus_message_append_array(m,'y',q.dots,(q.wide*q.high*4) as u64) >= 0 && sd_bus_message_close_container(m) >= 0 && hinted(m)
+}
+
+// ---- The loop ----
+
+fn notifier_interest(n: *Notifier, out: *svc.Interest) -> bool { return n.open && svc.interest(&n.client,out) }
+// In milliseconds, of the clock that notifier_next gets. Zero for none, one for now.
+fn notifier_deadline(n: *Notifier) -> i64 {
+    if n.count > 0 { return 1 }
+    if n.mute || oldest(n,NoteState.Waiting) < 0 { return 0 }
+    if !n.open || (n.asked == Asked.Nothing && svc.available(&n.client)) { return 1 }
+    if n.client.state != svc.State.Absent { return 0 }
+    if !n.wake.asked { return 1 }
+    return n.wake.since+waker.WAKE_MS+1
+}

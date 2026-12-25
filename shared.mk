@@ -19,3 +19,12 @@ xdnd-composite: $(XDND)
 portal-client: SANDBOX += --setenv XDG_DATA_HOME /tmp/home/.local/share $(foreach file,$(wildcard /usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service),--ro-bind /dev/null $(file))
 portal-client: $(PORTAL)
 	$(SANDBOX) /usr/bin/timeout 60 /usr/bin/dbus-run-session -- /suite/tests/portal_client/run
+# Notifications, the file manager and the kinds of files of the file window: an application
+# of the kit on the isolated X server, with played services on a private bus.
+#   make -f shared.mk outside
+.PHONY: outside
+outside: $(BUILD)/tests/outside/live $(BUILD)/tests/private $(BUILD)/tests/contracts/live
+	$(ISOLATE) --chdir /tmp/home --setenv PATH /usr/bin --symlink usr/bin /bin --setenv LANG C.UTF-8 --setenv LOPIX_READER_CLIENT 1 \
+		--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime --setenv XDG_DATA_HOME /tmp/home/.local/share \
+		--tmpfs /usr/share/dbus-1/services --ro-bind "$(abspath $(SERVER))" /server \
+		--ro-bind "$(abspath $(BUILD))/tests/outside/live" /suite/tests/contracts/live /suite/tests/private

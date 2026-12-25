@@ -18,6 +18,7 @@ import lopix.app.tab_list as tab_lists
 import lopix.app.look as look
 import lopix.app.menu as menu
 import lopix.app.methods as methods
+import lopix.app.outside as outside
 import lopix.app.parts as parts
 import lopix.app.rules as rules
 import lopix.app.single as single
@@ -28,6 +29,8 @@ import lopix.app.tip as tips
 import lopix.app.voice as voice
 import lopix.access.bridge as at
 import lopix.service.client as svc
+import lopix.service.notifier
+import lopix.service.show_file
 import lopix.theme.index
 
 const TIMER_LIMIT = 64
@@ -230,6 +233,7 @@ fn turn(a: *kit.App, block: bool) -> bool {
     if timers(a) { busy = true }
     if dragging.tick(a) { busy = true }
     if aside.turn(a) { busy = true }
+    if outside.turn(a) { busy = true }
     if file_board.turn(a) { busy = true }
     if images.turn(a) { busy = true }
     if leaving.turn(a) { busy = true }
@@ -249,7 +253,7 @@ fn turn(a: *kit.App, block: bool) -> bool {
 }
 fn wait(a: *kit.App, block: bool) -> bool {
     let l = &a.rounds
-    var fds: [WATCH_LIMIT+kit.WINDOW_LIMIT+PICTURE_LIMIT+8]PollFd
+    var fds: [WATCH_LIMIT+kit.WINDOW_LIMIT+PICTURE_LIMIT+10]PollFd
     var asked: [WATCH_LIMIT]Watch
     var n = 0
     for i, t in l.watches {
@@ -276,30 +280,19 @@ fn wait(a: *kit.App, block: bool) -> bool {
         n += 1
         if q.deadline_us != 0xffffffffffffffffu64 { due = earliest(due,max_i64(1,(q.deadline_us as i64+999)/1000)) }
     }
-    for next in [look.deadline(a),menu.deadline(a),dragging.deadline(a),aside.deadline(a),file_board.deadline(a),images.deadline(a),tips.deadline(a),again.deadline(a),leaving.deadline(a)] { due = earliest(due,next) }
+    for next in [look.deadline(a),menu.deadline(a),dragging.deadline(a),aside.deadline(a),outside.deadline(a),outside.show_deadline(a),file_board.deadline(a),images.deadline(a),tips.deadline(a),again.deadline(a),leaving.deadline(a)] { due = earliest(due,next) }
     var talks: [PICTURE_LIMIT]i64
     var more = false
     let pictures = images.waits(a,talks[..],&more)
     for fd in talks[..pictures] { fds[n] = PollFd { fd:fd as i32,events:1 }; n += 1 }
     if more { due = earliest(due,kit.now()+PICTURE_MS) }
-    var chooser: svc.Interest
-    if aside.interest(a,&chooser) {
-        fds[n] = PollFd { fd:chooser.fd,events:chooser.events }
-        n += 1
-        if chooser.deadline_us != 0xffffffffffffffffu64 { due = earliest(due,max_i64(1,(chooser.deadline_us as i64+999)/1000)) }
-    }
-    var desktop: svc.Interest
-    if look.interest(a,&desktop) {
-        fds[n] = PollFd { fd:desktop.fd,events:desktop.events }
-        n += 1
-        if desktop.deadline_us != 0xffffffffffffffffu64 { due = earliest(due,max_i64(1,(desktop.deadline_us as i64+999)/1000)) }
-    }
-    var writing: svc.Interest
-    if methods.interest(a,&writing) {
-        fds[n] = PollFd { fd:writing.fd,events:writing.events }
-        n += 1
-        if writing.deadline_us != 0xffffffffffffffffu64 { due = earliest(due,max_i64(1,(writing.deadline_us as i64+999)/1000)) }
-    }
+    // One service each.
+    var bus: svc.Interest
+    if aside.interest(a,&bus) { listen(&fds[n],&n,&due,&bus) }
+    if look.interest(a,&bus) { listen(&fds[n],&n,&due,&bus) }
+    if methods.interest(a,&bus) { listen(&fds[n],&n,&due,&bus) }
+    if notifier_interest(&a.outside.notes,&bus) { listen(&fds[n],&n,&due,&bus) }
+    if show_file_interest(&a.outside.show,&bus) { listen(&fds[n],&n,&due,&bus) }
     var timeout = 0
     if block {
         timeout = -1
@@ -325,6 +318,11 @@ fn wait(a: *kit.App, block: bool) -> bool {
     }
     settle(a)
     return !a.failed && a.count > 0
+}
+fn listen(to: *PollFd, n: *i64, due: *i64, q: *const svc.Interest) {
+    *to = PollFd { fd:q.fd,events:q.events }
+    *n += 1
+    if q.deadline_us != 0xffffffffffffffffu64 { *due = earliest(*due,max_i64(1,(q.deadline_us as i64+999)/1000)) }
 }
 fn block_not(due: *i64) { *due = 1 }
 fn opened(a: *kit.App) {

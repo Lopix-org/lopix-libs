@@ -1,0 +1,96 @@
+// The folder of a file in the file manager of the desktop, with the file selected, over
+// org.freedesktop.FileManager1. Without one the program for folders opens the folder.
+// Nothing here waits for the file manager.
+import std.mem
+import lopix.files.handlers as handlers
+import lopix.service.bus
+import lopix.service.client as svc
+import lopix.service.wake as waker
+
+extern "libglib-2.0.so.0" fn g_filename_to_uri(path: *const u8, host: *const u8, error: **void) -> *u8
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+
+const MANAGER = "org.freedesktop.FileManager1"
+const MANAGER_PATH = "/org/freedesktop/FileManager1"
+const SHOW_MS = 10000
+enum ShowEnd { None, Done, Failed }
+// Must not move while it is busy.
+struct ShowFile { busy: bool, asked: bool, client: svc.Client, wake: waker.Wake, path: [4096]u8 }
+
+// A whole path. False for another one, and while the last one is on its way.
+fn show_file_begin(s: *ShowFile, path: *const u8) -> bool {
+    if s.busy || path == null || path[0] != '/' || str_len(path) >= 4096 { return false }
+    mem_copy_bytes(&s.path,path,str_len(path)+1)
+    s.busy = true
+    s.asked = false
+    return true
+}
+fn show_file_stop(s: *ShowFile) {
+    waker.rest(&s.wake)
+    svc.close(&s.client)
+    s.busy = false
+}
+// Once per turn. After an answer other than None it is over.
+fn show_file_next(s: *ShowFile, now: i64) -> ShowEnd {
+    if !s.busy { return ShowEnd.None }
+    let c = &s.client
+    if c.bus == null && svc.open(c,MANAGER,false) != svc.Error.None { return instead(s) }
+    for i in 0..64 {
+        let rc = svc.dispatch(c)
+        if rc < 0 { return instead(s) }
+        if c.state == svc.State.Complete {
+            if c.error != svc.Error.None { return instead(s) }
+            show_file_stop(s)
+            return ShowEnd.Done
+        }
+        if svc.available(c) && c.state != svc.State.Pending {
+            // It went away with the question and another one came.
+            if s.asked { return instead(s) }
+            s.asked = true
+            if svc.request(c,svc.Method { path:MANAGER_PATH,interface:MANAGER,member:"ShowItems",signature:"",encode:items,data:s },SHOW_MS) != svc.Error.None { return instead(s) }
+            continue
+        }
+        if c.state == svc.State.Absent {
+            if s.asked || waker.in_vain(&s.wake,now) { return instead(s) }
+            if !s.wake.asked { waker.wake(&s.wake,c,now) }
+        }
+        if rc == 0 { break }
+    }
+    return ShowEnd.None
+}
+fn items(m: *void, data: *void) -> bool {
+    let uri = g_filename_to_uri(&(data as *ShowFile).path,null,null)
+    if uri == null { return false }
+    defer g_free(uri as *void)
+    return sd_bus_message_open_container(m,'a',"s") >= 0 && sd_bus_message_append_basic(m,'s',uri) >= 0 &&
+        sd_bus_message_close_container(m) >= 0 && sd_bus_message_append_basic(m,'s',"") >= 0
+}
+fn instead(s: *ShowFile) -> ShowEnd {
+    show_file_stop(s)
+    var end = str_len(&s.path)
+    while end > 1 && s.path[end-1] != '/' { end -= 1 }
+    if end > 1 { end -= 1 }
+    s.path[end] = 0
+    if open_folder(&s.path) { return ShowEnd.Done }
+    return ShowEnd.Failed
+}
+// Only a folder: anything else could be a program.
+fn open_folder(path: *const u8) -> bool {
+    let kind = handlers.local(path)
+    let folder = handlers.folder()
+    if !str_equal(&kind.key,&folder.key) { return false }
+    var all = handlers.discover(&folder)
+    defer handlers.release(&all)
+    var one: handlers.Candidate
+    var best: handlers.Candidate
+    while handlers.next_candidate(&all,&one) { if best.id == null || one.current { best = one } }
+    return best.id != null && handlers.open_local(path,best.id) == handlers.Result.Ok
+}
+fn show_file_interest(s: *ShowFile, out: *svc.Interest) -> bool { return s.busy && s.client.bus != null && svc.interest(&s.client,out) }
+// Milliseconds, zero for none, one for now.
+fn show_file_deadline(s: *const ShowFile) -> i64 {
+    if !s.busy { return 0 }
+    if s.client.bus == null { return 1 }
+    if s.wake.asked && s.client.state == svc.State.Absent { return s.wake.since+waker.WAKE_MS+1 }
+    return 0
+}

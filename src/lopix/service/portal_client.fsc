@@ -1,5 +1,6 @@
 import lopix.service.client as svc
 import lopix.service.bus as sd
+import lopix.service.file_types as types
 import std.mem
 import std.os as os
 import std.sync
@@ -59,6 +60,7 @@ struct Args {
     multiple: bool, has_extra: bool,
     // Where the window begins, or empty.
     folder: [4096]u8,
+    types: *const types.FileTypes,
 }
 struct Adapter {
     client: svc.Client, match_slot: *void, match_failed: bool,
@@ -68,6 +70,8 @@ struct Adapter {
     active: Request, result: Result, response_seen: bool,
     cancel_pending: bool, cancel_ended: bool, observed_generation: u64,
     req_args: Args,
+    // What the next file window offers to show, or null. Only read by open_file and save_file.
+    types: *const types.FileTypes,
 }
 
 var pc_counter: AtomicU64 = AtomicU64 { val: 0 }
@@ -356,7 +360,7 @@ fn encode_open_file(m: *void, data: *void) -> bool {
         if sd.sd_bus_message_append_basic(m, 'b', &v) < 0 ||
             sd.sd_bus_message_close_container(m) < 0 || sd.sd_bus_message_close_container(m) < 0 { return false }
     }
-    return append_folder(m, &args.folder[0]) && sd.sd_bus_message_close_container(m) >= 0
+    return append_folder(m, &args.folder[0]) && (args.types == null || types.append(m, args.types)) && sd.sd_bus_message_close_container(m) >= 0
 }
 fn encode_save_file(m: *void, data: *void) -> bool {
     let args = data as *Args
@@ -365,7 +369,7 @@ fn encode_save_file(m: *void, data: *void) -> bool {
         sd.sd_bus_message_open_container(m, 'a', "{sv}") < 0 ||
         !append_opt_str(m, "handle_token", &args.token[0]) { return false }
     if args.has_extra && !append_opt_str(m, "current_name", &args.extra[0]) { return false }
-    return append_folder(m, &args.folder[0]) && sd.sd_bus_message_close_container(m) >= 0
+    return append_folder(m, &args.folder[0]) && (args.types == null || types.append(m, args.types)) && sd.sd_bus_message_close_container(m) >= 0
 }
 fn encode_open_uri(m: *void, data: *void) -> bool {
     let args = data as *Args
@@ -471,7 +475,7 @@ fn open_file(a: *Adapter, parent_window: *const u8, title: *const u8, multiple: 
 // Folder is a whole path, or null.
 fn open_file_in(a: *Adapter, parent_window: *const u8, title: *const u8, folder: *const u8, multiple: bool, req: *Request) -> bool {
     if !valid_title(title) || !a.probed || !a.caps.has_file_chooser { a.status = Status.Failed; return false }
-    a.req_args = Args { multiple: multiple, has_extra: false }
+    a.req_args = Args { multiple: multiple, has_extra: false, types: a.types }
     if folder != null && folder[0] == '/' { copy_bounded(&a.req_args.folder[0], 4095, folder) }
     if !copy_opt_str(&a.req_args.parent[0], 127, parent_window) || !copy_bounded(&a.req_args.title[0], 255, title) { a.status = Status.Failed; return false }
     return issue(a, Kind.FileChooser, FILECHOOSER_IFACE, "OpenFile", encode_open_file, req)
@@ -481,7 +485,7 @@ fn save_file(a: *Adapter, parent_window: *const u8, title: *const u8, current_na
 }
 fn save_file_in(a: *Adapter, parent_window: *const u8, title: *const u8, folder: *const u8, current_name: *const u8, req: *Request) -> bool {
     if !valid_title(title) || !valid_name(current_name) || !a.probed || !a.caps.has_file_chooser { a.status = Status.Failed; return false }
-    a.req_args = Args { multiple: false, has_extra: true }
+    a.req_args = Args { multiple: false, has_extra: true, types: a.types }
     if folder != null && folder[0] == '/' { copy_bounded(&a.req_args.folder[0], 4095, folder) }
     if !copy_opt_str(&a.req_args.parent[0], 127, parent_window) || !copy_bounded(&a.req_args.title[0], 255, title) ||
         !copy_bounded(&a.req_args.extra[0], 511, current_name) { a.status = Status.Failed; return false }
