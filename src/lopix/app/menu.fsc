@@ -1,0 +1,165 @@
+// The right-click menu of an application: lopix.platform.popup_menu, the same one
+// as everywhere on the desktop. One at a time in the program. The rows are
+// copies. Fields and texts use it too, so a window has no other menu.
+import std.math
+import std.mem
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.memory as memory
+import lopix.app.parts as parts
+import lopix.app.surface as surface
+import lopix.app.text_area as text_areas
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.platform.popup_menu
+import lopix.ui.commands as strip
+import lopix.ui.layout
+import lopix.ui.menu as menus
+import lopix.ui.state
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+
+const SUBMENUS = 8
+// The rows behind a row with the role Submenu.
+struct Submenu { target: ControlKey, items: []menus.MenuItem }
+struct Shown {
+    popup: PopupMenu, window: *kit.Window, anchor: ControlKey, memory: memory.Memory,
+    items: []menus.MenuItem, subs: [SUBMENUS]Submenu, sub_count: i64, name: [128]u8,
+}
+
+fn shown(w: *const kit.Window) -> bool {
+    let m = &w.app.menu
+    return m.window == w && popup_menu_shown(&m.popup)
+}
+// The control whose menu is open, for the screen reader.
+fn open_at(w: *const kit.Window, k: ControlKey) -> bool { return shown(w) && same_key(w.app.menu.anchor,k) }
+
+fn rows(data: *void, level: i64, parent: ControlKey, out: []menus.MenuItem) -> i64 {
+    let m = data as *Shown
+    var from = m.items
+    if level > 0 {
+        from = m.items[..0]
+        for s in m.subs[..m.sub_count] { if same_key(s.target,parent) { from = s.items } }
+    }
+    let n = min_i64(from.len,out.len)
+    for i in 0..n { out[i] = from[i] }
+    return n
+}
+fn chosen(data: *void, k: ControlKey, time: u32) {
+    let w = (data as *Shown).window
+    if w == null || w.done { return }
+    if time != 0 { w.app.native.time = time }
+    if text_areas.choose(w,k) || surface.choose(w,k) { return }
+    parts.act(w,kit.Action { kind:kit.ActionKind.Press,key:k })
+}
+fn closed(data: *void) {
+    let w = (data as *Shown).window
+    if w == null { return }
+    // The next move says where the pointer is now.
+    w.state.hover = ControlKey {}
+    w.repaint = true
+}
+
+// Takes the words of the wish. At is the control or the pointer on the root.
+fn open(w: *kit.Window, t: *input.Want, at_box: Box, keyboard: bool) {
+    let m = &w.app.menu
+    close(w.app)
+    let old = m.memory
+    m.memory = t.memory
+    t.memory = old
+    m.items = t.items
+    m.subs = t.subs
+    m.sub_count = t.sub_count
+    m.anchor = t.anchor
+    m.window = w
+    let p = parts.of(w,t.anchor)
+    var name = "Menu"
+    if p != null { name = parts.name_of(p,t.anchor) }
+    let n = min_i64(127,str_len(name))
+    mem_copy_bytes(&m.name,name,n)
+    m.name[n] = 0
+    // What the pointer held belongs to the menu from here on.
+    cancel_input(&w.state)
+    let c = &w.app.native
+    let model = PopupModel { data:m as *void,rows:rows,chosen:chosen,closed:closed }
+    let r = PopupMenuRequest { owner:w.native.id,anchor:at_box,work:surface.workarea(w),monitor:w.native.work,rtl:w.view.rtl,
+        theme:&w.theme,compact:w.compact,keyboard:keyboard,button:w.drag.button,time:c.time,dry:!c.open }
+    if !popup_menu_open(&m.popup,&c.display,model,r) { m.window = null }
+    w.repaint = true
+}
+// Whatever is open goes, and its rows leave the screen reader.
+fn close(a: *kit.App) {
+    let m = &a.menu
+    popup_menu_cancel(&m.popup)
+    if m.window != null { tell(m.window) }
+}
+fn close_in(w: *kit.Window) { if w.app.menu.window == w { close(w.app) } }
+// The window goes, and its bridge has gone already.
+fn forget(w: *kit.Window) {
+    let m = &w.app.menu
+    if m.window != w { return }
+    popup_menu_cancel(&m.popup)
+    m.popup.published_count = 0
+    m.window = null
+}
+fn stop(a: *kit.App) {
+    popup_menu_cancel(&a.menu.popup)
+    memory.memory_close(&a.menu.memory)
+    a.menu.window = null
+}
+
+// ---- The loop ----
+
+// True when the menu used the event. It can put another one in its place: the
+// right press beside the menu that opens the next one.
+fn event(a: *kit.App, e: *ev.Event) -> bool {
+    let m = &a.menu
+    if !popup_menu_live(&m.popup) { return false }
+    if e.kind >= 2 && e.kind <= 5 && !e.synthetic { a.native.time = e.time }
+    let r = popup_menu_event(&m.popup,e,kit.now())
+    if !r.handled { return false }
+    kb.observe(&a.native.keymap,e)
+    if m.window != null { tell(m.window) }
+    if !r.again { return true }
+    *e = r.event
+    return false
+}
+fn tick(a: *kit.App) -> bool {
+    let m = &a.menu
+    if !popup_menu_live(&m.popup) || !popup_menu_tick(&m.popup,kit.now()) { return false }
+    if m.window != null { tell(m.window) }
+    return true
+}
+// When tick has something to do, zero for never.
+fn deadline(a: *const kit.App) -> i64 {
+    let now = kit.now()
+    let ms = popup_menu_timeout(&a.menu.popup,now) as i64
+    if ms < 0 { return 0 }
+    return now+ms
+}
+// One event of trial, which has no display.
+fn feed(w: *kit.Window, e: *const input.Event) -> bool {
+    if w.app.native.open || !shown(w) { return false }
+    var i = input.plain(e)
+    i.target = ControlKey {}
+    popup_menu_input(&w.app.menu.popup,i,e.mods,e.rx,e.ry,e.button,e.time,kit.now())
+    return true
+}
+
+// As if a person chose this row.
+fn press(w: *kit.Window, k: ControlKey) -> bool { return popup_menu_request(&w.app.menu.popup,k,at.Request.Activate) }
+
+// ---- Screen reader ----
+
+fn tell(w: *kit.Window) -> bool {
+    let m = &w.app.menu
+    if m.window != w || !w.voice.online { return true }
+    let c = w.native.client
+    if popup_menu_publish_in(&m.popup,&w.voice.bridge,&m.name,c.x,c.y) { return true }
+    w.voice.bridge.failed = true
+    return false
+}
+fn request(w: *kit.Window, k: ControlKey, r: at.Request) -> bool {
+    let ok = popup_menu_request(&w.app.menu.popup,k,r)
+    return tell(w) && ok
+}

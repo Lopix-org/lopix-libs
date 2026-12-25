@@ -1,0 +1,201 @@
+// Menu, message, dragging, drops and the file window of the kit without a display,
+// as an application uses them. Each check names itself when it fails.
+import std.io
+import std.mem
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.menu as menu_part
+import lopix.app.trial as trial
+import lopix.files.lists as lists
+import lopix.files.pictures as pictures
+import lopix.ui.collection
+import lopix.ui.fields
+import lopix.ui.menu
+import lopix.ui.state
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+
+enum Id { Files = 1, File, Name, Away, Open, With }
+enum Mode { Plain, Moves, Refuses, Nothing }
+struct Model {
+    last: kit.Action, count: i64, name: FieldState, offset: i64, mode: Mode, paths: i64, path: [64]u8, text: [64]u8,
+    at: kit.DropAt, how: kit.DropKind, lift: i64,
+}
+var model: Model
+var app: kit.App
+
+fn over(data: *void, w: *kit.Window, p: *const kit.DropAt) -> kit.DropKind {
+    model.at = *p
+    if model.mode == Mode.Nothing { return kit.DropKind.None }
+    if model.mode == Mode.Moves { return kit.DropKind.Move }
+    return kit.DropKind.Copy
+}
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    var room = w.area
+    kit.field(w,Id.Name,kit.cut_top(w,&room,40),"Name",&m.name)
+    let rows = [CollectionItem { key:kit.key(Id.File,1),name:"One" },CollectionItem { key:kit.key(Id.File,2),name:"Two" }]
+    kit.list(w,Id.Files,kit.cut_top(w,&room,200),"Files",rows[..],ControlKey {},&m.offset)
+    kit.drags(w,Id.File)
+    let all = kit.Drops { files:true,over:over }
+    let text = kit.Drops { text:true }
+    kit.takes(w,0,&text)
+    kit.takes(w,Id.Files,&all)
+    kit.takes(w,Id.File,&all)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Model
+    m.last = *a
+    m.count += 1
+    m.paths = a.files.len
+    if a.files.len > 0 { mem_copy_bytes(&m.path,a.files[0],min(63,str_len(a.files[0]))+1) }
+    if a.text.len < 64 { mem_copy_bytes(&m.text,a.text.ptr,a.text.len); m.text[a.text.len] = 0 }
+    if a.kind == kit.ActionKind.Drag {
+        let one = ["/usr/share"]
+        if m.lift == 1 { check(kit.drag_files(w,one[..],true),"files can be dragged") }
+        if m.lift == 2 { check(!kit.drag_text(w,"\xff\xfe"[..],false),"no text"); check(kit.drag_text(w,"word"[..],false),"text can be dragged") }
+    }
+    if a.kind == kit.ActionKind.Drop && m.mode == Mode.Refuses { kit.refuse_drop(w) }
+}
+fn min(a: i64, b: i64) -> i64 { if a < b { return a } return b }
+fn is(kind: kit.ActionKind, id: i64, row: i64) -> bool { return model.last.kind == kind && model.last.id == id && model.last.row == row }
+
+fn menus(w: *kit.Window) {
+    let m = &model
+    trial.right_click(w,Id.File,2)
+    check(is(kit.ActionKind.Context,Id.File,2),"right click on a row")
+    let rows = [MenuItem { target:kit.key(Id.Open,1),name:"Open" },MenuItem { role:MenuRole.Separator },
+        MenuItem { target:kit.key(Id.With,1),name:"Open with",role:MenuRole.Submenu },
+        MenuItem { target:kit.key(Id.Away,1),name:"Delete",reason:"Nothing is chosen" }]
+    let more = [MenuItem { target:kit.key(Id.With,7),name:"Editor" },MenuItem { target:kit.key(Id.With,8),name:"Browser" }]
+    kit.menu(w,0,rows[..])
+    kit.submenu(w,Id.With,1,more[..])
+    trial.settle(w)
+    check(menu_part.shown(w),"the menu is open")
+    let paints = w.app.menu.popup.paints
+    trial.key(w,0xff54,0)
+    check(w.app.menu.popup.paints > paints,"the first arrow shows the row")
+    let before = m.count
+    check(!trial.choose(w,Id.Away,1) && menu_part.shown(w) && m.count == before,"a row with a reason cannot be chosen")
+    check(trial.choose(w,Id.With,1) && w.app.menu.popup.level_count == 2,"submenu")
+    check(trial.choose(w,Id.With,8) && !menu_part.shown(w) && is(kit.ActionKind.Press,Id.With,8),"a row of the submenu")
+    kit.menu(w,0,rows[..])
+    trial.settle(w)
+    trial.key(w,0xff1b,0)
+    check(!menu_part.shown(w) && m.last.kind == kit.ActionKind.Press,"Escape closes the menu and nothing else")
+    trial.right_click(w,0,0)
+    check(is(kit.ActionKind.Context,0,0),"right click beside everything")
+    // The empty end of the list.
+    let e = input.Event { kind:InputKind.Down,button:3,x:100,y:230,rx:100,ry:230,time:1000 }
+    input.event(w,&e)
+    trial.settle(w)
+    check(is(kit.ActionKind.Context,Id.Files,0),"right click beside the rows of a list")
+    kit.focus(w,Id.Name)
+    trial.settle(w)
+    trial.type_text(w,"abc"[..])
+    let k = m.count
+    trial.right_click(w,Id.Name,1)
+    check(menu_part.shown(w) && m.count == k,"a field brings its own menu")
+    trial.key(w,0xff57,0)
+    trial.key(w,0xff0d,0)
+    check(!menu_part.shown(w) && m.name.edit.line.text.len == 0 && is(kit.ActionKind.Change,Id.Name,1),"Clear in the menu of the field")
+}
+fn message(w: *kit.Window) {
+    kit.notice(w,9,"The file is gone","Undo")
+    check(trial.undo(w) && is(kit.ActionKind.Undo,9,0),"Undo in the message")
+    check(!trial.undo(w),"only one time")
+    kit.notice(w,9,"Saved",null)
+    check(!trial.undo(w),"a message without a button")
+}
+fn away(w: *kit.Window) {
+    let m = &model
+    m.lift = 0
+    check(!trial.drag(w,Id.File,1) && is(kit.ActionKind.Drag,Id.File,1),"the application may say nothing")
+    m.lift = 1
+    check(trial.drag(w,Id.File,2) && is(kit.ActionKind.Drag,Id.File,2),"a row is dragged")
+    check(trial.end_drag(w,kit.DropKind.Move) && is(kit.ActionKind.Dragged,Id.File,2) && m.last.value == kit.DropKind.Move as i64,"moved away")
+    check(trial.drag(w,Id.File,1),"again")
+    trial.key(w,0xff1b,0)
+    check(is(kit.ActionKind.Dragged,Id.File,1) && m.last.value == 0,"Escape ends it")
+    m.lift = 2
+    check(trial.drag(w,Id.File,1) && trial.end_drag(w,kit.DropKind.Copy),"a text is dragged")
+    m.lift = 0
+    trial.click(w,Id.File,1)
+    check(is(kit.ActionKind.Press,Id.File,1),"a click is no drag")
+}
+fn drops(w: *kit.Window) {
+    let m = &model
+    let two = ["/tmp/a b","/tmp/c"]
+    let none = two[..0]
+    check(trial.drop(w,Id.File,2,two[..],""[..],kit.DropKind.Move) && is(kit.ActionKind.Drop,Id.File,2) && m.paths == 2 &&
+        str_equal(&m.path,"/tmp/a b"),"files fall on a row")
+    check(m.at.files && m.at.may_move && m.at.wish == kit.DropKind.Move && m.last.value == kit.DropKind.Copy as i64,"the application says copy")
+    m.mode = Mode.Moves
+    trial.drop(w,Id.File,2,two[..],""[..],kit.DropKind.Copy)
+    check(m.last.value == kit.DropKind.Copy as i64,"no move where the other program allows only a copy")
+    m.mode = Mode.Nothing
+    let k = m.count
+    check(!trial.drop(w,Id.File,1,two[..],""[..],kit.DropKind.Copy) && m.count == k,"a place that says no")
+    m.mode = Mode.Refuses
+    check(!trial.drop(w,Id.File,1,two[..],""[..],kit.DropKind.Copy) && m.count == k+1,"refused after the drop")
+    m.mode = Mode.Plain
+    check(!trial.drop(w,0,0,two[..],""[..],kit.DropKind.Copy),"the window takes no files")
+    check(trial.drop(w,0,0,none,"words"[..],kit.DropKind.Copy) && is(kit.ActionKind.Drop,0,0) && str_equal(&m.text,"words"),"but text")
+    check(trial.drop(w,Id.File,1,none,"words"[..],kit.DropKind.Copy) && is(kit.ActionKind.Drop,0,0),"text on a row that takes files")
+}
+fn files(w: *kit.Window) {
+    let m = &model
+    let f = kit.FileAsk { title:"Open",many:true }
+    let two = ["/tmp/a","/tmp/b"]
+    check(kit.open_file(w,31,&f) && !kit.open_file(w,32,&f),"one question at a time")
+    trial.answer_file(w,kit.FileEnd.Picked,two[..])
+    check(is(kit.ActionKind.File,31,0) && m.paths == 2 && str_equal(&m.text,"/tmp/a") && m.last.value == 0,"the files")
+    check(kit.save_file(w,33,&f),"save")
+    trial.answer_file(w,kit.FileEnd.Missing,two[..0])
+    check(is(kit.ActionKind.File,33,0) && m.last.value == kit.FileEnd.Missing as i64 && m.text[0] != 0,"a refusal says why")
+}
+fn read(text: *const u8, gnome: bool, out: *lists.List) -> bool {
+    var buf: [512]u8
+    let n = str_len(text)
+    mem_copy_bytes(&buf,text,n+1)
+    return lists.parse(&buf,n,gnome,out)
+}
+fn names() {
+    var l: lists.List
+    check(read("file:///tmp/a%20b\r\n# no\r\nfile://localhost/c\r\n",false,&l) && l.count == 2 && str_equal(l.paths[0],"/tmp/a b"),"addresses")
+    lists.free_list(&l)
+    check(!read("file:///tmp/a\r\nhttps://example.org/b\r\n",false,&l) && l.count == 0,"another computer")
+    check(read("cut\nfile:///tmp/a",true,&l) && l.cut && l.count == 1,"cut files")
+    lists.free_list(&l)
+    var t: lists.Texts
+    let paths = ["/tmp/a b","/tmp/\xc3\xa4"]
+    check(lists.write_texts(paths[..],true,&t) && str_equal(t.uris,"file:///tmp/a%20b\r\nfile:///tmp/%C3%A4\r\n") &&
+        str_equal(t.text,"/tmp/a b\n/tmp/\xc3\xa4"),"files as text")
+    lists.free_texts(&t)
+    let folder = kit.file_look("/usr")
+    check(folder.folder && !folder.missing && folder.thing == pictures.Thing.Folder && str_equal(&folder.name,"usr"),"look of a folder")
+    let song = kit.file_look("/nowhere/a\nsong.ogg")
+    check(song.missing && song.thing == pictures.Thing.Music && str_equal(&song.name,"a?song.ogg"),"look of a file that is not there")
+    let app_look = kit.app_look("org.example.Nobody.desktop")
+    check(app_look.missing && str_equal(&app_look.name,"org.example.Nobody.desktop"),"look of an application that is not there")
+}
+fn main() -> i64 {
+    let p = kit.Program { id:"org.example.Shared",name:"Shared",width:400,height:400,view:view,act:act }
+    let w = trial.open(&app,&p,&model,400,400)
+    if w == null { return 1 }
+    menus(w)
+    message(w)
+    away(w)
+    drops(w)
+    files(w)
+    trial.close(w)
+    names()
+    if failures > 0 { return 1 }
+    io_println("Shared parts passed")
+    return 0
+}

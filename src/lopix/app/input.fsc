@@ -4,7 +4,9 @@ import std.mem
 import std.math
 import std.io
 import lopix.app.kit as kit
+import lopix.app.dragging as dragging
 import lopix.app.memory as memory
+import lopix.app.menu as menu
 import lopix.app.parts as parts
 import lopix.app.rules as rules
 import lopix.app.surface as surface
@@ -32,19 +34,19 @@ const HOME = 4611686018427387904
 const PRIVATE = 4611686018427387905
 
 enum PopupKind { None, Combo, Menu, Question }
-// The open list, menu or question. Its words are copies, so a new picture does
-// not touch them. Only one at a time.
+// The open list or question. Its words are copies, so a new picture does not
+// touch them. Only one at a time. Menus are in menu.fsc.
 struct Popup {
     kind: PopupKind, token: i64, anchor: ControlKey, id: i64, leaving: bool,
     memory: memory.Memory, bounds: Box,
-    combo: ComboField, list: ComboList, menu: [1]menus.MenuView,
+    combo: ComboField, list: ComboList,
     prompt: dialogs.DialogView, decision: dialogs.DialogState,
     title: *const u8, body: *const u8, names: [3]*const u8, count: i64, reason: *const u8,
 }
 // What the application asked for. It opens after the next picture.
 struct Want {
     kind: PopupKind, panel: bool, id: i64, leaving: bool, memory: memory.Memory, anchor: ControlKey, first: ControlKey,
-    pointer: bool, items: []menus.MenuItem,
+    pointer: bool, items: []menus.MenuItem, subs: [menu.SUBMENUS]menu.Submenu, sub_count: i64,
     title: *const u8, body: *const u8, names: [3]*const u8, count: i64, reason: *const u8,
 }
 struct Panel { id: i64, token: i64, box: Placement, first: ControlKey, anchor: ControlKey }
@@ -53,6 +55,10 @@ struct Drag {
     clicked: u32, clicks: i64, cx: i64, cy: i64, target: ControlKey,
     // Where a menu without a control opens, in root pixels.
     spot: Box, known: bool, rx: i64, ry: i64,
+    // The button of the last press, zero after its release or a key.
+    button: u8,
+    // What may be dragged from here, once the pointer leaves the spot.
+    lift: ControlKey, lift_x: i64, lift_y: i64,
 }
 // One key or pointer event in device pixels. Client is relative to the window.
 struct Event {
@@ -65,9 +71,8 @@ fn client(w: *kit.Window) -> Box { return w.native.client }
 fn popup_nodes(w: *kit.Window) -> []const InputNode {
     let q = &w.popup
     if q.kind == PopupKind.Combo { return q.list.list.nodes }
-    if q.kind == PopupKind.Menu { return q.menu[0].nodes[..q.menu[0].node_count] }
     if q.kind == PopupKind.Question { return q.prompt.strip.nodes[..q.prompt.strip.count] }
-    return surface.editor_nodes(w)
+    return kit.nodes(w)[..0]
 }
 // Behind the nodes of the picture. Again after each change of an open popup.
 fn sync_popup(w: *kit.Window) {
@@ -108,7 +113,7 @@ fn arrange(w: *kit.Window) {
     w.repaint = true
     w.touched = Box {}
     // The control under a resting pointer may be another one now.
-    if w.drag.known && w.popup.kind == PopupKind.None && !valid_key(w.state.capture) && w.native.active {
+    if w.drag.known && w.popup.kind == PopupKind.None && !menu.shown(w) && !valid_key(w.state.capture) && w.native.active {
         dispatch_input(&w.state,kit.nodes(w),InputEvent { kind:InputKind.Move,
             target:parts.hit(w,w.drag.rx-client(w).x,w.drag.ry-client(w).y) })
     }
@@ -239,20 +244,6 @@ fn open_combo(w: *kit.Window, p: *parts.Part) {
     q.anchor = p.key
     mount(w,q.list.request)
 }
-fn open_menu(w: *kit.Window, anchor: ControlKey, at: Box, items: []const menus.MenuItem, keyboard: bool) {
-    if w.stack.draining || w.popup.kind != PopupKind.None { return }
-    let q = &w.popup
-    clear_popup(q)
-    let copy = (memory.memory_take(&q.memory,items.len*sizeof(menus.MenuItem)) as *menus.MenuItem)[..items.len]
-    copy_items(&q.memory,items,copy)
-    w.token += 1
-    let r = PopupRequest { token:w.token,anchor:anchor,measure:measure(w,at,w.native.work) }
-    if !menus.arrange_menu(surface.paper(w),&w.theme,w.view.percent,w.compact,r,copy,keyboard,&q.menu[0]) { return }
-    q.kind = PopupKind.Menu
-    q.token = w.token
-    q.anchor = anchor
-    mount(w,q.menu[0].request)
-}
 fn copy_items(m: *memory.Memory, from: []const menus.MenuItem, to: []menus.MenuItem) {
     for i, a in from {
         to[i] = a
@@ -267,10 +258,9 @@ fn copy_items(m: *memory.Memory, from: []const menus.MenuItem, to: []menus.MenuI
 fn open_overflow(w: *kit.Window, v: *const strip.CommandView, k: ControlKey) {
     var items: [strip.COMMAND_LIMIT]menus.MenuItem
     let n = menus.menu_overflow(v,items[..])
-    if n == 0 { return }
-    open_menu(w,k,screen(w,strip.describe_command(v,&w.state,k).bounds),items[..n],true)
+    if n > 0 { want_menu(w,k,false,items[..n]) }
 }
-// Combo or menu: a window of its own with grabs.
+// A window of its own with grabs.
 fn mount(w: *kit.Window, r: PopupRequest) {
     sync_popup(w)
     let change = open_popup(&w.stack,&w.state,kit.nodes(w),1,r)
@@ -311,6 +301,15 @@ fn want_menu(w: *kit.Window, anchor: ControlKey, pointer: bool, items: []const m
     t.items = (memory.memory_take(&t.memory,items.len*sizeof(menus.MenuItem)) as *menus.MenuItem)[..items.len]
     copy_items(&t.memory,items,t.items)
 }
+// Behind the row with this target of the menu that was asked for last.
+fn want_submenu(w: *kit.Window, under: ControlKey, items: []const menus.MenuItem) {
+    let t = &w.want
+    if t.kind != PopupKind.Menu || t.sub_count == menu.SUBMENUS { return }
+    let own = (memory.memory_take(&t.memory,items.len*sizeof(menus.MenuItem)) as *menus.MenuItem)[..items.len]
+    copy_items(&t.memory,items,own)
+    t.subs[t.sub_count] = menu.Submenu { target:under,items:own }
+    t.sub_count += 1
+}
 fn want_panel(w: *kit.Window, id: i64, opener: ControlKey, first: ControlKey) {
     if w.panel.id == id { w.refocus = first; return }
     let t = &w.want
@@ -325,12 +324,14 @@ fn begin_want(t: *Want) {
     t.kind = PopupKind.None
     t.panel = false
     t.leaving = false
+    t.sub_count = 0
 }
 fn open_wanted(w: *kit.Window) {
     let t = &w.want
     if (t.kind == PopupKind.None && !t.panel) || w.stack.draining || w.stack.pending { return }
     if w.popup.kind != PopupKind.None && w.popup.kind != PopupKind.Question { dismiss(w) }
-    if w.popup.kind != PopupKind.None || surface.editor_open(w) || w.stack.draining { return }
+    if w.popup.kind != PopupKind.None || w.stack.draining { return }
+    menu.close(w.app)
     let kind = t.kind
     t.kind = PopupKind.None
     if t.panel {
@@ -338,14 +339,12 @@ fn open_wanted(w: *kit.Window) {
         open_panel_now(w,t)
     } else if kind == PopupKind.Menu {
         var at = w.drag.spot
-        var anchor = home(w.state.scope)
         if !t.pointer {
-            anchor = t.anchor
-            let p = parts.of(w,anchor)
+            let p = parts.of(w,t.anchor)
             if p == null { return }
-            at = screen(w,part_box(w,p,anchor))
+            at = screen(w,part_box(w,p,t.anchor))
         }
-        open_menu(w,anchor,at,t.items,focus_shown())
+        menu.open(w,t,at,focus_shown())
     } else { open_question(w,t) }
 }
 fn part_box(w: *kit.Window, p: *parts.Part, k: ControlKey) -> Box {
@@ -489,6 +488,7 @@ fn changed(w: *kit.Window, r: PopupChange) {
 }
 // The lowest popup and with it all others. A question gets its answer: Cancel.
 fn dismiss(w: *kit.Window) {
+    menu.close_in(w)
     if w.stack.count == 0 { return }
     let asked = w.popup.kind == PopupKind.Question
     let leaving = w.popup.leaving
@@ -498,10 +498,10 @@ fn dismiss(w: *kit.Window) {
 }
 // Lists and menus go when the window loses the keyboard or moves. Questions stay.
 fn dismiss_light(w: *kit.Window) {
-    if w.popup.kind == PopupKind.Combo || w.popup.kind == PopupKind.Menu {
+    if w.popup.kind == PopupKind.Combo {
         changed(w,close_popup(&w.stack,&w.state,kit.nodes(w),w.popup.token))
     }
-    surface.close_editor_menu(w)
+    menu.close_in(w)
 }
 fn same_text(a: *const u8, b: *const u8) -> bool {
     if a == null || b == null { return a == b }
@@ -542,11 +542,6 @@ fn popup_event(w: *kit.Window, e: *const Event) -> bool {
         sync_popup(w)
         return true
     }
-    if q.kind == PopupKind.Menu {
-        let r = menus.dispatch_menu(&w.stack,&w.state,nodes,q.menu[..],a,e.mods,e.rx,e.ry,e.button,kit.now())
-        take_menu(w,r)
-        return true
-    }
     if a.kind <= InputKind.Up { a.target = strip.command_hit(&q.prompt.strip,e.rx-q.bounds.x,e.ry-q.bounds.y) }
     let leaving = q.leaving
     let id = q.id
@@ -559,15 +554,6 @@ fn popup_event(w: *kit.Window, e: *const Event) -> bool {
     changed(w,end.change)
     if end.action == dialogs.DialogAction.Choose { answer(w,leaving,id,button) }
     return true
-}
-fn take_menu(w: *kit.Window, r: menus.MenuResult) {
-    let accept = menus.current_menu(&w.popup.menu[0],&w.state,kit.nodes(w),r) && r.action == menus.MenuAction.Invoke
-    let target = r.target
-    changed(w,r.change)
-    if accept {
-        dismiss_light(w)
-        if !text_areas.choose(w,target) { parts.act(w,kit.Action { kind:kit.ActionKind.Press,key:target }) }
-    } else { sync_popup(w) }
 }
 fn plain(e: *const Event) -> InputEvent {
     return InputEvent { kind:e.kind,target:e.target,sym:e.sym,repeat:e.repeat,backwards:(e.mods & strip.COMMAND_SHIFT) != 0 }
@@ -596,7 +582,9 @@ fn close_memory(m: *memory.Memory) { memory.memory_close(m) }
 // Every key and pointer event that the text editor did not use.
 fn event(w: *kit.Window, e: *const Event) {
     let pointer_kind = e.kind <= InputKind.Up
+    if menu.feed(w,e) || dragging.feed(w,e) { return }
     if pointer_kind { w.drag.known = true; w.drag.rx = e.rx; w.drag.ry = e.ry }
+    if e.kind == InputKind.Down { w.drag.button = e.button } else if e.kind != InputKind.Move { w.drag.button = 0 }
     if e.kind == InputKind.Down || e.kind == InputKind.KeyDown { rules.leave_continue(&w.closing) }
     let old = w.state
     // An area that changed only its own pixels says so with kit.still.
@@ -674,6 +662,12 @@ fn pointer(w: *kit.Window, e: *const Event) {
         context(w,p,target)
         return
     }
+    if down && !busy && e.button == 3 {
+        d.spot = Box { x:e.rx,y:e.ry,w:1,h:1 }
+        empty_context(w,e.x,e.y)
+        return
+    }
+    if lift(w,e,target) { return }
     if e.kind != InputKind.Move && e.button != 1 {
         if down && (e.button == 8 || e.button == 9) { side_button(w,e.button) }
         return
@@ -725,7 +719,37 @@ fn pointer(w: *kit.Window, e: *const Event) {
 fn context(w: *kit.Window, p: *parts.Part, k: ControlKey) {
     if p.kind == parts.Kind.Scroll || p.kind == parts.Kind.Split || same_key(k,parts.track_key(p)) { return }
     if p.kind == parts.Kind.List { focus_input(&w.state,kit.nodes(w),k); w.reveal = true }
+    // On a display the editor asks for it, with the cursor in place.
+    if p.kind == parts.Kind.Field { surface.field_menu(w,p,Box { x:w.drag.spot.x-client(w).x,y:w.drag.spot.y-client(w).y,w:1,h:1 },false); return }
     parts.act(w,kit.Action { kind:kit.ActionKind.Context,key:k })
+}
+// Beside all controls. A list has its own empty place, with row zero.
+fn empty_context(w: *kit.Window, x: i64, y: i64) {
+    var id = 0
+    let k = kit.picture(w)
+    for &p in k.parts[..k.count] {
+        if p.kind == parts.Kind.List && p.scope == w.state.scope && parts.inside_scroll(w,p,x,y) && contains(p.box.device,x,y) { id = p.key.name }
+    }
+    parts.act(w,kit.Action { kind:kit.ActionKind.Context,id:id })
+}
+// Leaves the spot of the press with the button down: the drag begins.
+const APART = 4
+fn lift(w: *kit.Window, e: *const Event, target: ControlKey) -> bool {
+    let d = &w.drag
+    if e.kind == InputKind.Down {
+        d.lift = ControlKey {}
+        if e.button == 1 && dragging.may_leave(w,target) { d.lift = target; d.lift_x = e.rx; d.lift_y = e.ry }
+        return false
+    }
+    if e.kind == InputKind.Up { d.lift = ControlKey {}; return false }
+    if !valid_key(d.lift) || !same_key(d.lift,target) { return false }
+    if max_i64(abs_i64(e.rx-d.lift_x),abs_i64(e.ry-d.lift_y)) < APART*w.view.percent/100 { return true }
+    let k = d.lift
+    d.lift = ControlKey {}
+    cancel_input(&w.state)
+    d.clicked = 0
+    dragging.ask(w,k)
+    return true
 }
 fn side_button(w: *kit.Window, button: u8) {
     var sym = 0xff51u32
@@ -832,7 +856,12 @@ fn key(w: *kit.Window, e: *const Event) {
         }
         if sym == 0xff1b && clear_search(w) { return }
         let spot = menus.menu_context(plain(e),e.mods,0,0,0,Box { w:1,h:1 })
-        if spot.w > 0 && p != null {
+        if spot.w > 0 && p == null {
+            w.drag.spot = Box { x:client(w).x+client(w).w/2,y:client(w).y+client(w).h/2,w:1,h:1 }
+            parts.act(w,kit.Action { kind:kit.ActionKind.Context })
+            return
+        }
+        if spot.w > 0 {
             w.drag.spot = screen(w,part_box(w,p,w.state.focus))
             context(w,p,w.state.focus)
             return

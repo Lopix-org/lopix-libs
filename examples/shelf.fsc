@@ -1,0 +1,98 @@
+// A shelf for files. They come from the
+// file window or by dragging, and go again the same way.
+import lopix.app.kit as kit
+import lopix.files.looks as looks
+import lopix.ui.collection
+import lopix.ui.commands
+import lopix.ui.menu
+import lopix.ui.state
+import std.mem
+
+enum Id { Shelf = 1, File, Add, Remove, Place, First, Last }
+struct File { path: [4096]u8, look: looks.Look }
+struct Shelf { files: [64]File, count: i64, offset: i64, chosen: i64, taken: File, taken_from: i64 }
+var shelf: Shelf
+
+fn view(data: *void, w: *kit.Window) {
+    let s = data as *Shelf
+    let bar = [Command { key:kit.key(Id.Add,1),part:CommandPart.Trailing,name:"Add files",sym:'o',modifiers:COMMAND_CTRL,shortcut:"Ctrl+O" }]
+    let room = kit.page(w,kit.commands(w,bar[..]))
+    let rows = kit.many[CollectionItem](w,s.count)
+    for i in 0..s.count {
+        let l = &s.files[i].look
+        rows[i] = CollectionItem { key:kit.key(Id.File,i+1),name:&l.name,picture:kit.row_picture(w,l) }
+    }
+    kit.list(w,Id.Shelf,room,"Shelf",rows,kit.key(Id.File,s.chosen),&s.offset)
+    kit.drags(w,Id.File)
+    let drops = kit.Drops { files:true }
+    kit.takes(w,Id.Shelf,&drops)
+}
+fn put(s: *Shelf, at: i64, f: *const File) {
+    if s.count == s.files[..].len { return }
+    for i in at..s.count rev { s.files[i+1] = s.files[i] }
+    s.files[at] = *f
+    s.count += 1
+    s.chosen = at+1
+}
+fn take(s: *Shelf, at: i64) {
+    s.taken = s.files[at]
+    s.taken_from = at
+    for i in at..s.count-1 { s.files[i] = s.files[i+1] }
+    s.count -= 1
+    s.chosen = 0
+}
+fn add(s: *Shelf, paths: []const *const u8) {
+    for path in paths {
+        var f: File
+        if str_len(path) >= f.path[..].len { continue }
+        mem_copy_bytes(&f.path,path,str_len(path)+1)
+        f.look = kit.file_look(path)
+        put(s,s.count,&f)
+    }
+}
+fn right_click(s: *Shelf, w: *kit.Window, row: i64) {
+    if row == 0 {
+        let beside = [MenuItem { target:kit.key(Id.Add,1),name:"Add files" }]
+        kit.menu(w,0,beside[..])
+        return
+    }
+    var where: *const u8
+    if s.count == 1 { where = "There is only one file" }
+    let rows = [MenuItem { target:kit.key(Id.Place,row),name:"Move to",role:MenuRole.Submenu,reason:where },
+        MenuItem { role:MenuRole.Separator },
+        MenuItem { target:kit.key(Id.Remove,row),name:"Remove from the shelf" }]
+    let places = [MenuItem { target:kit.key(Id.First,row),name:"The top" },MenuItem { target:kit.key(Id.Last,row),name:"The end" }]
+    kit.menu(w,0,rows[..])
+    kit.submenu(w,Id.Place,row,places[..])
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let s = data as *Shelf
+    let at = a.row-1
+    match a.kind {
+        kit.ActionKind.Open => { let one = [a.text.ptr]; add(s,one[..]) }
+        kit.ActionKind.Context => { if a.id == Id.File { s.chosen = a.row; right_click(s,w,a.row) } else { right_click(s,w,0) } }
+        kit.ActionKind.Press => {
+            match a.id {
+                Id.File => { s.chosen = a.row }
+                Id.Add => { let f = kit.FileAsk { title:"Add files",many:true }; kit.open_file(w,Id.Add,&f) }
+                Id.Remove => { take(s,at); kit.notice(w,Id.Remove,"Removed from the shelf","Undo") }
+                Id.First => { take(s,at); put(s,0,&s.taken) }
+                Id.Last => { take(s,at); put(s,s.count,&s.taken) }
+                _ => {}
+            }
+        }
+        kit.ActionKind.Undo => { put(s,s.taken_from,&s.taken) }
+        // The answer of the file window, or why there is none.
+        kit.ActionKind.File => {
+            if a.value == kit.FileEnd.Picked as i64 { add(s,a.files) }
+            else if a.value != kit.FileEnd.Cancelled as i64 { kit.notice(w,0,a.text.ptr,null) }
+        }
+        kit.ActionKind.Drag => { let one = [&s.files[at].path as *const u8]; kit.drag_files(w,one[..],false) }
+        kit.ActionKind.Drop => { add(s,a.files) }
+        _ => {}
+    }
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    let p = kit.Program { id:"org.example.Shelf",name:"Shelf",width:480,height:320,view:view,act:act }
+    return kit.run(&p,&shelf,kit.files(argc,argv))
+}

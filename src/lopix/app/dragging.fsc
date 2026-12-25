@@ -1,0 +1,449 @@
+// Dragging files and text out of a window and taking them in, with XDND. The
+// protocol is in lopix.platform.drag_source and lopix.x11.xdnd. A drag within the
+// application takes the same way, so it needs nothing of its own.
+import std.math
+import std.mem
+import lopix.app.aside as aside
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.surface as surface
+import lopix.draw.canvas
+import lopix.files.lists as lists
+import lopix.files.looks as looks
+import lopix.files.pictures as pictures
+import lopix.platform.drag_picture
+import lopix.platform.drag_source
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.state
+import lopix.x11.events as ev
+import lopix.x11.grabs
+import lopix.x11.keyboard as kb
+import lopix.x11.properties as prop
+import lopix.x11.xdnd as dnd
+
+const TICK_MS = 500
+const TEXT_MAX = 1048576
+// What leaves. On: it is at the pointer. After the drop the source goes on until
+// the other program has it.
+struct Dragging {
+    source: DragSource, window: *kit.Window, from: ControlKey, asked: bool,
+    on: bool, let_go: bool, stirred: bool, can: i64, x: i64, y: i64,
+    files: lists.Texts, text: *u8, grabs: ActiveGrabs, picture: DragPicture, look: looks.Look,
+}
+// What comes. Spot is where it would go now.
+struct Guest { target: dnd.Target, on: bool, spot: Spot, refused: bool }
+struct Spot { key: ControlKey, at: kit.DropAt, kind: kit.DropKind }
+
+fn active(a: *const kit.App) -> bool { return a.dragging.on }
+
+// ---- Out ----
+
+fn may_leave(w: *kit.Window, k: ControlKey) -> bool {
+    let c = kit.picture(w)
+    if !valid_key(k) { return false }
+    for &p in c.parts[..c.count] { if p.kind == parts.Kind.Drags && p.key.name == k.name { return true } }
+    return false
+}
+// The application answers with kit.drag_files or kit.drag_text, or not at all.
+fn ask(w: *kit.Window, k: ControlKey) {
+    let g = &w.app.dragging
+    g.from = k
+    g.asked = true
+    parts.act(w,kit.Action { kind:kit.ActionKind.Drag,key:k })
+    g.asked = false
+}
+fn drop_data(g: *Dragging) {
+    lists.free_texts(&g.files)
+    if g.text != null { heap_free(g.text) }
+    g.text = null
+}
+// Before the new data. The last drag is over with this, also when the other
+// program has not fetched everything.
+fn begin(w: *kit.Window) -> bool {
+    let a = w.app
+    let g = &a.dragging
+    if g.on { return false }
+    if g.let_go { ended(a,0) }
+    if a.native.open {
+        if g.source.window != w.native.id {
+            drag_source_close(&g.source)
+            if !drag_source_open(&g.source,&a.native.display,w.native.id) { return false }
+        }
+        drag_source_leave(&g.source)
+    }
+    drop_data(g)
+    g.window = w
+    if !g.asked { g.from = w.state.focus }
+    return true
+}
+fn lift(w: *kit.Window, can: i64, entries: []const dnd.Entry) -> bool {
+    let a = w.app
+    let g = &a.dragging
+    g.can = can
+    if can == 0 { g.can = DRAG_COPY }
+    g.on = true
+    g.stirred = true
+    g.let_go = false
+    g.x = w.drag.rx
+    g.y = w.drag.ry
+    cancel_input(&w.state)
+    w.repaint = true
+    if !a.native.open { return true }
+    drag_source_give(&g.source,entries,a.native.time)
+    // Without them the drag works but for Escape.
+    let _ = acquire_grabs(&a.native.display,&g.grabs,w.native.id,0)
+    return true
+}
+fn give_files(w: *kit.Window, paths: []const *const u8, can: i64) -> bool {
+    let g = &w.app.dragging
+    if paths.len == 0 || !begin(w) || !lists.write_texts(paths,false,&g.files) { return false }
+    let p = &g.source.protocol
+    g.look = looks.file(paths[0])
+    let n = str_len(g.files.uris)
+    let plain = str_len(g.files.text)
+    let give = [dnd.Entry { target:p.uri,data:g.files.uris,len:n },dnd.Entry { target:p.utf8,data:g.files.text,len:plain }]
+    // A name can have any bytes, a text cannot.
+    var count = 2
+    if !surface.is_text(g.files.text[..plain]) { count = 1 }
+    return lift(w,can,give[..count])
+}
+fn give_text(w: *kit.Window, text: []const u8, can: i64) -> bool {
+    let g = &w.app.dragging
+    let n = text.len
+    if n <= 0 || n > TEXT_MAX { return false }
+    if !surface.is_text(text) || !begin(w) { return false }
+    g.text = heap_alloc(n)
+    if g.text == null { return false }
+    mem_copy_bytes(g.text,text.ptr,text.len)
+    g.look = looks.Look { thing:pictures.Thing.Document }
+    let p = &g.source.protocol
+    let give = [dnd.Entry { target:p.utf8,data:g.text,len:text.len },dnd.Entry { target:p.plain_utf8,data:g.text,len:text.len }]
+    return lift(w,can,give[..])
+}
+
+fn paint(data: *void, c: *const Canvas, b: Box) {
+    let g = data as *Dragging
+    var ink = 0u32
+    if g.window != null { ink = g.window.theme.ink }
+    looks.paint(c,&g.look,b,ink)
+}
+// Ctrl copies and Shift moves, when the application lets both happen.
+fn wish(can: i64, mods: u32) -> i64 {
+    if (mods & 4) != 0 && (can & DRAG_COPY) != 0 { return DRAG_COPY }
+    if (mods & 1) != 0 && (can & DRAG_MOVE) != 0 { return DRAG_MOVE }
+    return can
+}
+fn look(a: *kit.App) {
+    let g = &a.dragging
+    g.stirred = false
+    var mods: u32
+    if !drag_pointer(&a.native.display,&g.x,&g.y,&mods) { return }
+    let s = &g.source
+    let found = drag_source_find(s,g.x,g.y,0)
+    let _ = drag_source_over(s,&found,g.x,g.y,wish(g.can,mods))
+    var shows = DragLook.Refused
+    if drag_source_taken(s) { shows = DragLook.Takes; if drag_source_copies(s) { shows = DragLook.Copies } }
+    let w = g.window
+    drag_picture_show(&g.picture,&a.native.display,&w.theme,w.view.percent,g.x,g.y,shows,paint,g as *void)
+}
+fn let_loose(a: *kit.App) {
+    let g = &a.dragging
+    g.on = false
+    drag_picture_hide(&g.picture)
+    if a.native.open { let _ = release_grabs(&a.native.display,&g.grabs) }
+    if g.window != null { g.window.repaint = true; g.window.state.hover = ControlKey {} }
+}
+fn cancel(a: *kit.App) {
+    if !a.dragging.on { return }
+    let_loose(a)
+    drag_source_leave(&a.dragging.source)
+    ended(a,0)
+}
+// What became of it, DRAG_COPY, DRAG_MOVE or zero.
+fn ended(a: *kit.App, how: i64) {
+    let g = &a.dragging
+    let w = g.window
+    g.let_go = false
+    if w == null || w.done { return }
+    parts.act(w,kit.Action { kind:kit.ActionKind.Dragged,key:g.from,value:how })
+}
+fn drop(a: *kit.App) {
+    let g = &a.dragging
+    look(a)
+    let_loose(a)
+    g.let_go = true
+    if !drag_source_drop(&g.source) { ended(a,0) }
+}
+
+// Keys and pointer belong to the drag. True when they did.
+fn take_input(a: *kit.App, e: *const ev.Event) -> bool {
+    let g = &a.dragging
+    if e.kind < 2 || e.kind > 6 || e.synthetic { return false }
+    if e.kind != 6 { a.native.time = e.time; g.source.stamp = e.time }
+    match e.kind {
+        2,3 => {
+            var key: kb.Key
+            kb.observe(&a.native.keymap,e)
+            if e.kind == 2 && kb.resolve(&a.native.keymap,e,&key) && key.sym == 0xff1b { cancel(a) } else { g.stirred = true }
+        }
+        4 => { if e.detail < 4 { cancel(a) } }
+        5 => { if e.detail == 1 { drop(a) } }
+        _ => {
+            // Somebody else had the release.
+            if (e.state & 256) == 0 { cancel(a) } else { g.stirred = true }
+        }
+    }
+    return true
+}
+// One event of trial.
+fn feed(w: *kit.Window, e: *const input.Event) -> bool {
+    let a = w.app
+    if a.native.open || !a.dragging.on { return false }
+    if e.kind == InputKind.Up && e.button == 1 { let_loose(a); ended(a,0) }
+    if e.kind == InputKind.KeyDown && e.sym == 0xff1b { cancel(a) }
+    return true
+}
+
+// ---- In ----
+
+// The control or list of this place in the newest picture, null for the window
+// and for one that is gone.
+fn part_of(w: *kit.Window, s: *const Spot) -> *parts.Part {
+    let k = kit.picture(w)
+    let p = parts.of(w,s.key)
+    if p != null || !valid_key(s.key) { return p }
+    for &q in k.parts[..k.count] { if same_key(q.key,s.key) && !marks(q) { return q } }
+    return null
+}
+// Says something about a control and is none.
+fn marks(p: *const parts.Part) -> bool { return p.kind == parts.Kind.Drags || p.kind == parts.Kind.Takes || p.kind == parts.Kind.Opens }
+fn box_of(w: *kit.Window, s: *const Spot) -> Box {
+    let p = part_of(w,s)
+    if p == null { return Box { w:w.native.client.w,h:w.native.client.h } }
+    if p.kind == parts.Kind.List && input_index(parts.list_of(p).nodes,s.key) < 0 { return p.box.device }
+    return input.part_box(w,p,s.key)
+}
+// The place that takes a drop at this point of the window: a row or control with
+// its name, else the control around it, else the whole window.
+fn find(w: *kit.Window, x: i64, y: i64, files: bool, text: bool, out: *Spot, takes: **const parts.Part) -> bool {
+    let k = kit.picture(w)
+    let hit = parts.hit(w,x,y)
+    for round in 0..3 {
+        for i in 0..k.count rev {
+            let p = &k.parts[i]
+            if p.kind != parts.Kind.Takes || p.scope != w.state.scope || !((files && p.drops.files) || (text && p.drops.text)) { continue }
+            *out = Spot { at:kit.DropAt { id:p.key.name } }
+            *takes = p
+            if round == 0 {
+                if !valid_key(hit) || hit.name != p.key.name || p.key.name == 0 { continue }
+                let q = parts.of(w,hit)
+                if q == null { continue }
+                out.key = hit
+                if !same_key(hit,q.key) { out.at.row = hit.object }
+                return true
+            }
+            if round == 1 {
+                if p.key.name == 0 { continue }
+                for j in 0..k.count {
+                    let q = &k.parts[j]
+                    if marks(q) || !same_key(q.key,p.key) || !contains(q.box.device,x,y) || !parts.inside_scroll(w,q,x,y) { continue }
+                    out.key = q.key
+                    return true
+                }
+                continue
+            }
+            if p.key.name == 0 { return true }
+        }
+    }
+    return false
+}
+// What the application says to a drop here. Wish is what the other program asks for.
+fn weigh(w: *kit.Window, x: i64, y: i64, files: bool, text: bool, wish_kind: kit.DropKind, may_move: bool) -> Spot {
+    var s: Spot
+    var p: *const parts.Part
+    if w.done || w.popup.kind != input.PopupKind.None || !find(w,x,y,files,text,&s,&p) { return Spot {} }
+    s.at.files = files && p.drops.files
+    s.at.wish = wish_kind
+    s.at.may_move = may_move
+    // Within a row, the place in the whole list says more.
+    var from: Box
+    let q = part_of(w,&s)
+    if q != null { from = q.box.device }
+    s.at.x = (x-from.x)*100/w.view.percent
+    s.at.y = (y-from.y)*100/w.view.percent
+    s.kind = wish_kind
+    let over = p.drops.over
+    if over != null { s.kind = over(w.data,w,&s.at) }
+    if s.kind == kit.DropKind.Move && !may_move { s.kind = kit.DropKind.Copy }
+    return s
+}
+fn point(w: *kit.Window, s: Spot) {
+    let g = &w.guest
+    let on = s.kind != kit.DropKind.None
+    if on != g.on || !same_key(s.key,g.spot.key) { w.repaint = true }
+    g.on = on
+    g.spot = s
+}
+fn unpoint(w: *kit.Window) { if w.guest.on { w.repaint = true }; w.guest.on = false; w.guest.spot = Spot {} }
+
+// The frame around the place that would take it.
+fn paint_spot(w: *kit.Window, c: *const Canvas) {
+    let g = &w.guest
+    if !g.on || (valid_key(g.spot.key) && part_of(w,&g.spot) == null) { return }
+    let b = box_of(w,&g.spot)
+    let n = max_i64(2,2*w.view.percent/100)
+    let ink = w.theme.action
+    let p = w.view.percent
+    device_fill(c,Box { x:b.x,y:b.y,w:b.w,h:n },p,ink)
+    device_fill(c,Box { x:b.x,y:b.y+b.h-n,w:b.w,h:n },p,ink)
+    device_fill(c,Box { x:b.x,y:b.y,w:n,h:b.h },p,ink)
+    device_fill(c,Box { x:b.x+b.w-n,y:b.y,w:n,h:b.h },p,ink)
+}
+
+// True when the application has it.
+fn give(w: *kit.Window, s: *const Spot, files: []const *const u8, text: []const u8) -> bool {
+    w.guest.refused = false
+    parts.act(w,kit.Action { kind:kit.ActionKind.Drop,id:s.at.id,row:s.at.row,key:s.key,x:s.at.x,y:s.at.y,value:s.kind as i64,
+        files:files,text:text })
+    return !w.guest.refused
+}
+// Data has one more byte than size.
+fn deliver(w: *kit.Window, s: *const Spot, files: bool, data: *u8, size: i64) -> bool {
+    if !files { return give(w,s,(null as **const u8)[..0],data[..size]) }
+    let list = heap_alloc_zeroed(sizeof(lists.List)) as *lists.List
+    if list == null { return false }
+    defer heap_free(list as *u8)
+    if !lists.parse(data,size,false,list) || list.count == 0 {
+        lists.free_list(list)
+        let _ = aside.notice(w,0,"Only files of this computer can be put here",null)
+        return false
+    }
+    let ok = give(w,s,list.paths[..list.count],""[..])
+    lists.free_list(list)
+    return ok
+}
+
+// Once a picture has a place for drops, other programs hear that the window takes some.
+fn announce(w: *kit.Window) {
+    let t = &w.guest.target
+    if t.display != null || !w.app.native.open || w.native.id == 0 { return }
+    let k = kit.picture(w)
+    for &p in k.parts[..k.count] {
+        if p.kind != parts.Kind.Takes { continue }
+        t.only = dnd.FILES | dnd.TEXT
+        t.late = true
+        let _ = dnd.target_init(t,&w.app.native.display,w.native.id)
+        return
+    }
+}
+fn kind_of(t: *const dnd.Target, action: u32) -> kit.DropKind {
+    if action == t.action_move { return kit.DropKind.Move }
+    return kit.DropKind.Copy
+}
+// It says in a list what may become of its files, else only with the wish.
+fn may_move(t: *const dnd.Target, action: u32) -> bool {
+    if action == t.action_move { return true }
+    var list: [16]u32
+    let n = prop.get32(t.display,t.source_win,prop.atom(t.display,"XdndActionList"[..]),4,list[..])
+    for i in 0..n { if list[i] == t.action_move { return true } }
+    return false
+}
+fn guest(w: *kit.Window, e: *const ev.Event) -> bool {
+    let t = &w.guest.target
+    if t.display == null { return false }
+    if e.kind == 33 {
+        var m: ev.Message
+        if e.window != t.win || !ev.message32(e,&m) { return false }
+        if m.atom == t.position && t.active && m.data[0] == t.source_win {
+            var files = false
+            var text = false
+            for kind in t.types[..t.type_count] {
+                if kind == t.uri { files = true }
+                if kind == t.utf8 || kind == t.plain_utf8 { text = true }
+            }
+            let c = w.native.client
+            let x = (m.data[2] >> 16) as i16 as i64-c.x
+            let y = (m.data[2] & 0xffff) as i16 as i64-c.y
+            let s = weigh(w,x,y,files,text,kind_of(t,m.data[4]),may_move(t,m.data[4]))
+            t.refused = s.kind == kit.DropKind.None
+            t.only = dnd.TEXT
+            if s.at.files { t.only = dnd.FILES }
+            t.answer = t.action_copy
+            if s.kind == kit.DropKind.Move { t.answer = t.action_move }
+            point(w,s)
+        }
+    }
+    let spot = w.guest.spot
+    let fetching = t.recv_active
+    if !dnd.target_handle_event(t,e) { return false }
+    if t.result_valid {
+        let files = t.result_target == t.uri
+        let ok = deliver(w,&spot,files,t.result_data,t.result_len)
+        dnd.target_finish(t,t.finish_win,t.finish_action,ok)
+        dnd.target_clear_result(t)
+    } else if fetching && !t.recv_active { let _ = aside.notice(w,0,"This could not be put here",null) }
+    if !t.active && !t.recv_active { unpoint(w) }
+    return true
+}
+
+// ---- The loop ----
+
+fn event(a: *kit.App, e: *const ev.Event) -> bool {
+    let g = &a.dragging
+    if g.on && take_input(a,e) { return true }
+    if e.kind == 18 && g.on && g.window != null && e.window == g.window.native.id { cancel(a) }
+    if drag_picture_event(&g.picture,e) { g.stirred = true; return true }
+    if e.kind == 28 || e.kind == 29 || e.kind == 30 || e.kind == 33 {
+        let news = drag_source_event(&g.source,e)
+        if news == DragNews.Answered && g.on { g.stirred = true }
+        if news == DragNews.Ended && g.let_go { ended(a,drag_source_outcome(&g.source)) }
+        if news != DragNews.None { return true }
+    }
+    if e.kind != 28 && e.kind != 31 && e.kind != 33 { return false }
+    for w in a.windows[..a.count] {
+        if w.done || !guest(w,e) { continue }
+        input.follow(w)
+        return true
+    }
+    return false
+}
+fn tick(a: *kit.App) -> bool {
+    let g = &a.dragging
+    let now = kit.now()
+    var busy = false
+    if !a.native.open { return false }
+    if g.on && g.stirred { look(a); busy = true }
+    if drag_source_tick(&g.source,now) && g.let_go { ended(a,0); busy = true }
+    for w in a.windows[..a.count] {
+        if dnd.tick_target(&w.guest.target,now) { unpoint(w); busy = true }
+        if !w.done { announce(w) }
+    }
+    return busy
+}
+fn deadline(a: *const kit.App) -> i64 {
+    var due = 0
+    if drag_source_busy(&a.dragging.source) { due = kit.now()+TICK_MS }
+    for w in a.windows[..a.count] {
+        let t = dnd.target_deadline(&w.guest.target)
+        if t != 0 && (due == 0 || t < due) { due = t }
+    }
+    return due
+}
+// The window is about to go.
+fn forget(w: *kit.Window) {
+    let g = &w.app.dragging
+    dnd.close_target(&w.guest.target)
+    if g.window != w { return }
+    if g.on { let_loose(w.app) }
+    drag_source_close(&g.source)
+    drop_data(g)
+    g.window = null
+    g.let_go = false
+}
+fn stop(a: *kit.App) {
+    drag_picture_hide(&a.dragging.picture)
+    drag_source_close(&a.dragging.source)
+    drop_data(&a.dragging)
+}

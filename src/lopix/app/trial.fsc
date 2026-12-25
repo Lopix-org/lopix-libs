@@ -2,8 +2,11 @@
 // paints into memory and takes keys and clicks as a real one does. Text fields
 // take text from type_text. No clipboard, no screen reader, no other program.
 import std.mem
+import lopix.app.aside as aside
+import lopix.app.dragging as dragging
 import lopix.app.input as input
 import lopix.app.kit as kit
+import lopix.app.menu as menu
 import lopix.app.parts as parts
 import lopix.app.rounds as rounds
 import lopix.app.surface as surface
@@ -45,6 +48,9 @@ fn close(w: *kit.Window) {
     let last = kit.Action { kind:kit.ActionKind.Stop }
     w.program.act(w.data,w,&last)
     for &k in w.pictures { input.release(k); input.close_memory(&k.memory) }
+    menu.forget(w)
+    if a.aside.window == w { a.aside.window = null; a.aside.shown = false }
+    dragging.forget(w)
     input.close_popups(w)
     rounds.forget(w)
     finish(&w.native.backing.canvas)
@@ -55,6 +61,7 @@ fn close(w: *kit.Window) {
     a.count = to
     a.windows[to] = null
     heap_free(w as *u8)
+    if a.count == 0 { menu.stop(a) }
 }
 // What the event loop does after each event. False when the window closed.
 fn settle(w: *kit.Window) -> bool {
@@ -112,6 +119,89 @@ fn click(w: *kit.Window, id: i64, row: i64) -> bool {
         if !settle(w) { return false }
     }
     return true
+}
+// The right button on a control or row, or beside everything with id 0.
+fn right_click(w: *kit.Window, id: i64, row: i64) -> bool {
+    var e = input.Event { kind:InputKind.Down,time:1000,button:3,x:w.native.client.w-1,y:w.native.client.h-1 }
+    let p = parts.of(w,kit.key(id,row))
+    if id != 0 {
+        if p == null { return false }
+        let b = input.part_box(w,p,kit.key(id,row))
+        e.x = b.x+b.w/2
+        e.y = b.y+b.h/2
+    }
+    e.rx = e.x+w.native.client.x
+    e.ry = e.y+w.native.client.y
+    input.event(w,&e)
+    if !settle(w) { return false }
+    e.kind = InputKind.Up
+    input.event(w,&e)
+    return settle(w)
+}
+// Chooses this row of the open menu. False when it is not there or cannot be
+// chosen. A row that opens a submenu does that.
+fn choose(w: *kit.Window, id: i64, row: i64) -> bool {
+    let m = &w.app.menu.popup
+    if !menu.shown(w) { return false }
+    let v = &m.views[m.level_count-1]
+    for i in 0..v.count {
+        if !same_key(v.rows[i].item.target,kit.key(id,row)) { continue }
+        if !menu.press(w,v.nodes[i].key) { return false }
+        settle(w)
+        return true
+    }
+    return false
+}
+// The button of the message that kit.notice shows.
+fn undo(w: *kit.Window) -> bool {
+    let q = &w.app.aside
+    if !q.shown || q.window != w || q.label[0] == 0 { return false }
+    aside.undone(q as *void,1)
+    return settle(w)
+}
+// Drags this control or row away. True when the application let it go. Then call
+// end_drag.
+fn drag(w: *kit.Window, id: i64, row: i64) -> bool {
+    let p = parts.of(w,kit.key(id,row))
+    if p == null { return false }
+    let b = input.part_box(w,p,kit.key(id,row))
+    for i in 0..3 {
+        var e = input.Event { kind:InputKind.Move,time:1000,x:b.x+4+20*(i/2),y:b.y+4 }
+        e.rx = e.x+w.native.client.x
+        e.ry = e.y+w.native.client.y
+        if i == 1 { e.kind = InputKind.Down; e.button = 1 }
+        input.event(w,&e)
+        if !settle(w) { return false }
+    }
+    return dragging.active(w.app)
+}
+// The other program did this with it.
+fn end_drag(w: *kit.Window, how: kit.DropKind) -> bool {
+    if !dragging.active(w.app) { return false }
+    dragging.let_loose(w.app)
+    dragging.ended(w.app,how as i64)
+    return settle(w)
+}
+// Files, or a text without files, fall on the middle of a control or row, or
+// into a corner of the window for id 0. False when the application refused.
+fn drop(w: *kit.Window, id: i64, row: i64, files: []const *const u8, text: []const u8, wish: kit.DropKind) -> bool {
+    var b = Box { x:2*w.native.client.w-2,y:2*w.native.client.h-2 }
+    if id != 0 {
+        let p = parts.of(w,kit.key(id,row))
+        if p == null { return false }
+        b = input.part_box(w,p,kit.key(id,row))
+    }
+    let s = dragging.weigh(w,b.x+b.w/2,b.y+b.h/2,files.len > 0,files.len == 0,wish,wish == kit.DropKind.Move)
+    if s.kind == kit.DropKind.None { return false }
+    let ok = dragging.give(w,&s,files,text)
+    return settle(w) && ok
+}
+// The answer to kit.open_file or kit.save_file.
+fn answer_file(w: *kit.Window, end: kit.FileEnd, paths: []const *const u8) -> bool {
+    let q = &w.app.aside
+    if !q.asking || q.asker != w { return false }
+    aside.answer(q,end,paths)
+    return settle(w)
 }
 // Into the field or text area with the focus.
 fn type_text(w: *kit.Window, s: []const u8) -> bool {

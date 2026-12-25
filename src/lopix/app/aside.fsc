@@ -1,0 +1,178 @@
+// What stands beside the windows of an application and is the same everywhere on
+// the desktop: the message with Undo, and the window that asks for a file. One of
+// each in the program.
+import std.math
+import std.mem
+import lopix.app.kit as kit
+import lopix.app.memory as memory
+import lopix.app.parts as parts
+import lopix.app.surface as surface
+import lopix.platform.popup_message
+import lopix.service.client as svc
+import lopix.service.file_window
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+
+struct Aside {
+    // The message, and who hears of its Undo. Text is what it says, for trial.
+    message: PopupMessage, window: *kit.Window, id: i64, shown: bool, text: [512]u8, label: [64]u8,
+    // The question for a file.
+    files: FileWindow, asker: *kit.Window, ask_id: i64, asking: bool, refused: bool,
+}
+
+fn copy(out: []u8, s: *const u8) {
+    out[0] = 0
+    if s == null { return }
+    var n = min_i64(out.len-1,str_len(s))
+    while n > 0 && s[n] != 0 && (s[n] & 192) == 128 { n -= 1 }
+    mem_copy_bytes(out.ptr,s,n)
+    out[n] = 0
+}
+
+// ---- Message ----
+
+fn undone(data: *void, token: i64) {
+    let q = data as *Aside
+    let w = q.window
+    q.shown = false
+    if w != null && !w.done { parts.act(w,kit.Action { kind:kit.ActionKind.Undo,id:q.id }) }
+}
+fn reader(data: *void, out: []u8) -> i64 { return surface.reader_address(data as *kit.App,out) }
+fn notice(w: *kit.Window, id: i64, text: *const u8, label: *const u8) -> bool {
+    let a = w.app
+    let q = &a.aside
+    let c = &a.native
+    copy(q.text[..],text)
+    copy(q.label[..],label)
+    q.window = w
+    q.id = id
+    q.shown = true
+    if !c.open { return true }
+    q.message.reader = reader
+    q.message.reader_data = a as *void
+    var button: *const u8
+    if q.label[0] != 0 { button = &q.label }
+    // At the size the person chose, also when the window is small.
+    var t = w.theme
+    t.scale = a.style.theme.scale
+    q.shown = popup_message_show(&q.message,&c.display,&q.text,button,surface.workarea(w),&t,w.view.rtl,undone,q as *void) != 0
+    return q.shown
+}
+fn close_notice(w: *kit.Window) {
+    let q = &w.app.aside
+    if q.window != w || !q.shown { return }
+    q.shown = false
+    popup_message_close(&q.message,0)
+}
+fn focus_notice(w: *kit.Window) -> bool { return popup_message_focus(&w.app.aside.message) }
+
+// True when the event was only for the message.
+fn event(a: *kit.App, e: *const ev.Event) -> bool {
+    let q = &a.aside
+    if !q.shown { return false }
+    if e.kind == 2 || e.kind == 3 { kb.observe(&a.native.keymap,e) }
+    if !popup_message_event(&q.message,&a.native.keymap,e) { return false }
+    if q.message.token == 0 { q.shown = false }
+    return true
+}
+
+// ---- File window ----
+
+// False while another one is open. Everything else is an action.
+fn ask(w: *kit.Window, id: i64, f: *const kit.FileAsk, save: bool) -> bool {
+    let q = &w.app.aside
+    if q.asking { return false }
+    q.asking = true
+    q.asker = w
+    q.ask_id = id
+    q.refused = false
+    if !w.app.native.open { return true }
+    var title = f.title
+    if title == null { title = "Open"; if save { title = "Save as" } }
+    var name: *const u8
+    if save { name = f.name; if name == null || name[0] == 0 { name = "Untitled" } }
+    let wish = FileWish { window:w.native.id,title:title,name:name,folder:f.folder,many:f.many && !save }
+    q.refused = !file_window_ask(&q.files,&wish)
+    return true
+}
+// Paths are only read during the call.
+fn answer(q: *Aside, end: kit.FileEnd, paths: []const *const u8) {
+    let w = q.asker
+    q.asking = false
+    q.asker = null
+    if w == null || w.done { return }
+    var text = ""
+    match end {
+        kit.FileEnd.Picked => { if paths.len > 0 { text = paths[0] } }
+        kit.FileEnd.Missing => { text = "The window for files could not be opened" }
+        kit.FileEnd.TooMany => { text = "These are too many files at once" }
+        kit.FileEnd.Cancelled => {}
+    }
+    parts.act(w,kit.Action { kind:kit.ActionKind.File,id:q.ask_id,value:end as i64,text:text[..str_len(text)],files:paths })
+}
+fn picked(q: *Aside) {
+    var m: memory.Memory
+    defer memory.memory_close(&m)
+    let n = file_window_count(&q.files)
+    let paths = memory.memory_take(&m,max_i64(1,n)*sizeof(*u8)) as **const u8
+    var count = 0
+    var path: [FILE_PATH]u8
+    for i in 0..n {
+        if !file_window_path(&q.files,i,path[..]) { continue }
+        paths[count] = memory.memory_copy(&m,&path)
+        count += 1
+    }
+    if count == 0 { answer(q,kit.FileEnd.Missing,paths[..0]) } else { answer(q,kit.FileEnd.Picked,paths[..count]) }
+}
+fn files(a: *kit.App) -> bool {
+    let q = &a.aside
+    let none = (null as **const u8)[..0]
+    if !q.asking { return false }
+    if q.refused { answer(q,kit.FileEnd.Missing,none); return true }
+    match file_window_service(&q.files) {
+        FileAnswer.None => { return false }
+        FileAnswer.Picked => { picked(q) }
+        FileAnswer.Cancelled => { answer(q,kit.FileEnd.Cancelled,none) }
+        FileAnswer.Missing => { answer(q,kit.FileEnd.Missing,none) }
+        FileAnswer.TooMany => { answer(q,kit.FileEnd.TooMany,none) }
+    }
+    return true
+}
+
+// ---- The loop ----
+
+// Once per turn, after the events. Due is set when the next one must come.
+fn turn(a: *kit.App) -> bool {
+    let q = &a.aside
+    if !a.native.open { return false }
+    let busy = files(a)
+    if q.shown && q.message.token == 0 { q.shown = false }
+    return busy
+}
+fn deadline(a: *kit.App) -> i64 {
+    let q = &a.aside
+    var due = 0
+    if !a.native.open { return 0 }
+    let ms = popup_message_turn(&q.message) as i64
+    if ms >= 0 { due = kit.now()+ms }
+    if !q.asking { return due }
+    var next = kit.now()+max_i64(0,file_window_wait(&q.files))
+    if q.refused { next = 1 }
+    if due == 0 || next < due { return next }
+    return due
+}
+fn interest(a: *kit.App, out: *svc.Interest) -> bool { return a.native.open && a.aside.asking && file_window_interest(&a.aside.files,out) }
+
+fn forget(w: *kit.Window) {
+    let q = &w.app.aside
+    close_notice(w)
+    if q.window == w { q.window = null }
+    if q.asker != w { return }
+    file_window_stop(&q.files)
+    q.asking = false
+    q.asker = null
+}
+fn stop(a: *kit.App) {
+    file_window_stop(&a.aside.files)
+    popup_message_dispose(&a.aside.message)
+}
