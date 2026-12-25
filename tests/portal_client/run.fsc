@@ -2,6 +2,7 @@
 import lopix.service.portal_client as pc
 import lopix.service.client as svc
 import lopix.service.bus as sd
+import lopix.service.file_window
 import std.env
 import std.io
 import std.os
@@ -155,11 +156,58 @@ fn wait_cancel_done(a: *pc.Adapter, ms: i64) -> bool {
     }
 }
 
+// ---- The file window ----
+
+const SERVICES = "/tmp/home/.local/share/dbus-1/services"
+const SERVICE = "/tmp/home/.local/share/dbus-1/services/org.freedesktop.portal.Desktop.service"
+const LATE = "[D-BUS Service]\nName=org.freedesktop.portal.Desktop\nExec=/suite/tests/portal_client/fixture late\n"
+fn reload_bus(bus: *void) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ReloadConfig") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 { return false }
+    sd_bus_message_unref(reply)
+    return true
+}
+fn ask_file(took: *i64) -> FileAnswer {
+    var f: FileWindow
+    let wish = FileWish { title: "Open" }
+    if !file_window_ask(&f, &wish) { return FileAnswer.None }
+    defer file_window_stop(&f)
+    let start = file_window_now()
+    while file_window_now()-start < 20000 {
+        let a = file_window_service(&f)
+        *took = file_window_now()-start
+        if a != FileAnswer.None { return a }
+        os_sleep_ms(10)
+    }
+    return FileAnswer.None
+}
+// Without a file chooser the answer comes at once. One that the bus has to start,
+// and that takes its time, is waited for.
+fn file_window_cases(bus: *void) -> bool {
+    var took: i64
+    if !check(ask_file(&took) == FileAnswer.Missing && took < 2000, "no file chooser is said within 2 seconds") { return false }
+    if fs_mkdir_p(SERVICES, 448) != 0 { return fail("folder of services") }
+    let fd = os_open(SERVICE, OS_O_WRONLY_CREAT_TRUNC, 384)
+    if fd < 0 { return fail("service file") }
+    let n = str_len(LATE)
+    let whole = os_write(fd, LATE, n) == n
+    os_close(fd)
+    if !whole { return fail("service file") }
+    if !reload_bus(bus) { return fail("bus with a service") }
+    if !check(ask_file(&took) == FileAnswer.Picked && took > 2500, "a slow file chooser is not missing") { return false }
+    fs_unlink(SERVICE)
+    return reload_bus(bus) && ctrl(bus, "Stop")
+}
+
 fn main() -> i64 {
     if !env_has("DBUS_SESSION_BUS_ADDRESS") || !fs_exists(FIXTURE) { return 1 }
     var bus: *void
     if sd_bus_open_user(&bus) < 0 { return 2 }
     defer sd_bus_close_unref(bus)
+    if !file_window_cases(bus) { return 56 }
 
     var a: pc.Adapter
     if !pc.open(&a) { return 3 }
