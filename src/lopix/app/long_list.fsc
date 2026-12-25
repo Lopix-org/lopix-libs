@@ -1,0 +1,621 @@
+// The list for very many rows as a control of the kit: keys, pointer, renaming,
+// drops and the screen reader. Rows, places and pixels are in lopix.ui.long_rows.
+import std.io
+import std.math
+import std.mem
+import lopix.access.bridge as at
+import lopix.app.dragging as dragging
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.rounds as rounds
+import lopix.app.rules as rules
+import lopix.app.voice as voice
+import lopix.draw.canvas
+import lopix.ui.commands as strip
+import lopix.ui.control
+import lopix.ui.fields as fields
+import lopix.ui.layout
+import lopix.ui.long_rows
+import lopix.ui.long_pick
+import lopix.ui.scroll as scrolls
+import lopix.ui.state
+
+// Not ids of an application.
+const BAND_TIMER = 4611686018427387907
+const SAY_TIMER = 4611686018427387908
+const BAND_MS = 40
+// So often at most the screen reader hears of other rows while they scroll.
+const SAY_MS = 150
+const RENAME = 4611686018427387905
+const APART = 4
+enum Piece { Row = 94, Head }
+// Lives as long as the picture. State is the model's.
+struct LongList { state: *LongState, spec: LongSpec, id: i64 }
+
+fn place(w: *kit.Window, id: i64, box: Box, spec: *const LongSpec, s: *LongState) {
+    let h = kit.take[LongList](w)
+    if h == null { return }
+    *h = LongList { state:s,spec:*spec,id:id }
+    // The application's array may be gone after view.
+    let n = min_i64(LONG_COLUMNS,spec.columns.len)
+    let own = kit.many[LongColumn](w,n)
+    for i in 0..n { own[i] = spec.columns[i]; own[i].name = kit.text(w,own[i].name[..str_len(own[i].name)]) }
+    h.spec.columns = own
+    if spec.count > PICK_LIMIT { io_eprintln("lopix.app: too many rows in a long list") }
+    if !long_arrange(s,w.canvas,&w.theme,w.view,box,w.compact,&h.spec) { return }
+    let a = kit.Area { name:spec.name,draw:draw,input:use,keys:kit.Keys.Some,role:at.NativeRole.List,data:h as *void }
+    add(w,kit.key(id,1),box,&a,h)
+    if long_header(&h.spec) {
+        let top = kit.Area { name:spec.name,draw:draw_head,input:use_head,keys:kit.Keys.Some,data:h as *void }
+        add(w,piece(id,1,Piece.Head),s.view.head,&top,h)
+    }
+    if s.view.renaming {
+        kit.field_as(w,long_name_box(s,s.view.rename_row),fields.FieldSpec { key:kit.key(id,RENAME),name:"New name",compact:w.compact },&s.view.rename)
+    }
+}
+fn add(w: *kit.Window, k: ControlKey, box: Box, a: *const kit.Area, h: *LongList) {
+    let p = parts.add(w,parts.Kind.Area,k)
+    if p == null { return }
+    p.area = *a
+    p.box = place_box(w.view,box)
+    p.long = h
+    parts.ready(w,p)
+}
+fn piece(id: i64, row: i64, part: Piece) -> ControlKey {
+    var k = kit.key(id,row)
+    k.part = part as i64
+    return k
+}
+// The list with this id, or null.
+fn find(w: *kit.Window, id: i64) -> *LongList {
+    let p = parts.of(w,kit.key(id,1))
+    if p == null { return null }
+    return p.long
+}
+fn draw(d: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) {
+    let h = a.data as *LongList
+    // A window that loses the pointer or the keyboard does not send Leave.
+    if !same_key(w.state.hover,kit.key(h.id,1)) { h.state.view.hover = 0 }
+    // Whole pixels around the part.
+    var dirty = Box { x:0,y:0,w:w.native.client.w,h:w.native.client.h }
+    if w.touched.w > 0 { dirty = intersect_device(dirty,w.touched) }
+    paint_long(h.state,c,a.theme,&h.spec,a.focused,dirty)
+}
+fn draw_head(d: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) {
+    let h = a.data as *LongList
+    if !same_key(w.state.hover,piece(h.id,1,Piece.Head)) { h.state.view.head_hover = 0 }
+    paint_long_head(h.state,c,a.theme,&h.spec,same_key(w.state.focus,piece(h.id,1,Piece.Head)))
+}
+
+// ---- After an input ----
+
+fn act(w: *kit.Window, h: *const LongList, kind: kit.ActionKind, row: i64, value: i64) {
+    parts.act(w,kit.Action { kind:kind,id:h.id,row:row,key:kit.key(h.id,row),value:value })
+}
+fn changed(w: *kit.Window, h: *const LongList) { act(w,h,kit.ActionKind.Change,h.state.pick.now+1,h.state.pick.count) }
+// Only another part of the list is in sight. View is not called.
+fn scrolled(w: *kit.Window, h: *const LongList) {
+    parts.touch(w,h.id,Box {})
+    kit.still(w)
+    rounds.soon(w,SAY_TIMER,SAY_MS)
+}
+fn touch_row(w: *kit.Window, h: *const LongList, row: i64) {
+    let v = &h.state.view
+    if row < 0 || row >= h.state.pick.rows { return }
+    let b = long_box(h.state,row)
+    parts.touch(w,h.id,Box { x:b.x-v.outer.x,y:b.y-v.outer.y,w:b.w,h:b.h })
+}
+fn hover(w: *kit.Window, h: *const LongList, row: i64) {
+    let v = &h.state.view
+    if v.hover != row+1 {
+        touch_row(w,h,v.hover-1)
+        v.hover = row+1
+        touch_row(w,h,row)
+    }
+    kit.still(w)
+}
+
+// ---- Keys ----
+
+fn use(d: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    // The next picture frees the original.
+    let h = *(e.data as *const LongList)
+    let s = h.state
+    let v = &s.view
+    match e.kind {
+        kit.AreaKind.Text => {
+            let now = kit.now()
+            if e.text.len == 1 && e.text[0] == ' ' && (v.typed_size == 0 || now-v.typed_at > LONG_FIND_MS) {
+                if s.pick.rows > 0 && !pick_has(&s.pick,s.pick.now) { select(&s.pick,h.spec.single); changed(w,&h) }
+                return true
+            }
+            let row = long_type(s,&h.spec,e.text,now)
+            if row >= 0 { go(w,&h,row,false,false) }
+        }
+        kit.AreaKind.Key => { return key(w,&h,e) }
+        kit.AreaKind.Down => { down(w,&h,e) }
+        kit.AreaKind.Move => { drag(w,&h,e) }
+        kit.AreaKind.Up => { if e.button == 1 { up(w,&h) } }
+        kit.AreaKind.Wheel => {
+            if e.button > 5 { return false }
+            if long_scroll(s,e.wheel*max_i64(v.pitch,3*kit.line(w))) { scrolled(w,&h) } else { kit.still(w) }
+        }
+        kit.AreaKind.Leave => { hover(w,&h,-1) }
+        kit.AreaKind.Blur => { v.typed_size = 0; if v.drag != LongDrag.Edge { stop_drag(w,&h) } }
+        _ => { return false }
+    }
+    return true
+}
+fn select(p: *Pick, single: bool) {
+    if single { pick_only(p,p.now) } else { pick_set(p,p.now,true); p.from = p.now }
+}
+fn go(w: *kit.Window, h: *const LongList, row: i64, extend: bool, add_to: bool) {
+    let s = h.state
+    pick_go(&s.pick,row,extend && !h.spec.single,add_to)
+    long_reveal(s,row)
+    changed(w,h)
+}
+fn key(w: *kit.Window, h: *const LongList, e: *const kit.AreaEvent) -> bool {
+    let s = h.state
+    let v = &s.view
+    let shift = (e.mods & strip.COMMAND_SHIFT) != 0
+    let ctrl = (e.mods & strip.COMMAND_CTRL) != 0
+    if (e.mods & strip.COMMAND_ALT) != 0 { return false }
+    var sym = e.sym
+    // The number block without Num Lock.
+    let pad = [0xff50u32,0xff51,0xff52,0xff53,0xff54,0xff55,0xff56,0xff57]
+    if sym >= 0xff95 && sym <= 0xff9c { sym = pad[sym as i64-0xff95] }
+    let to = long_step(s,sym)
+    if to >= 0 {
+        v.typed_size = 0
+        if ctrl && !shift && !h.spec.single {
+            // Only the cursor. Ctrl+Space selects there.
+            s.pick.now = to
+            long_reveal(s,to)
+            w.rebuild = true
+        } else if to != s.pick.now || !pick_has(&s.pick,to) || (!shift && s.pick.count > 1) { go(w,h,to,shift,ctrl) }
+        return true
+    }
+    match sym {
+        0xff0d,0xff8d => {
+            if e.mods != 0 { return false }
+            if s.pick.rows > 0 && !e.repeat { act(w,h,kit.ActionKind.Press,s.pick.now+1,0) }
+            return true
+        }
+        0xff67,0xffc7 => {
+            if sym == 0xffc7 && !shift { return false }
+            if e.repeat { return true }
+            var b = Box { x:v.body.x,y:v.body.y,w:1,h:1 }
+            var row = 0
+            if s.pick.rows > 0 && pick_has(&s.pick,s.pick.now) { long_reveal(s,s.pick.now); b = long_name_box(s,s.pick.now); row = s.pick.now+1 }
+            w.drag.spot = input.screen(w,snapped(b,w.view.percent))
+            act(w,h,kit.ActionKind.Context,row,0)
+            return true
+        }
+        ' ' => {
+            if !ctrl || s.pick.rows == 0 || h.spec.single { return false }
+            pick_toggle(&s.pick,s.pick.now)
+            changed(w,h)
+            return true
+        }
+        'a','A' => {
+            if !ctrl || shift || h.spec.single { return false }
+            pick_all(&s.pick)
+            changed(w,h)
+            return true
+        }
+        _ => { return false }
+    }
+}
+
+// ---- Pointer ----
+
+fn px_of(w: *kit.Window, n: i64) -> i64 { return n*w.view.percent/100 }
+fn down(w: *kit.Window, h: *const LongList, e: *const kit.AreaEvent) {
+    let s = h.state
+    let v = &s.view
+    // From the corner of the window.
+    let x = e.x+v.outer.x
+    let y = e.y+v.outer.y
+    stop_drag(w,h)
+    v.typed_size = 0
+    v.px = x
+    v.py = y
+    v.moved = false
+    if e.button == 8 || e.button == 9 { input.side_button(w,e.button as u8); return }
+    if e.button == 1 && v.bar.enabled && contains(v.bar.track.device,px_of(w,x),px_of(w,y)) {
+        if contains(v.bar.thumb,px_of(w,x),px_of(w,y)) { v.held = v.bar; v.drag = LongDrag.Bar; kit.still(w); return }
+        var by = v.bar.page
+        if px_of(w,y) < v.bar.thumb.y { by = -by }
+        long_scroll(s,by)
+        scrolled(w,h)
+        return
+    }
+    if e.button != 1 && e.button != 3 { return }
+    let row = long_hit(s,x,y)
+    let many = !h.spec.single
+    let ctrl = many && (e.mods & strip.COMMAND_CTRL) != 0
+    let shift = many && (e.mods & strip.COMMAND_SHIFT) != 0
+    let count = s.pick.count
+    if e.button == 3 {
+        if row < 0 { pick_clear(&s.pick) } else if !pick_has(&s.pick,row) { pick_only(&s.pick,row) }
+        let other = s.pick.count != count || row >= 0 && s.pick.now != row
+        if row >= 0 { s.pick.now = row }
+        if other { changed(w,h) }
+        act(w,h,kit.ActionKind.Context,row+1,0)
+        return
+    }
+    if row < 0 {
+        if !long_inside(v.body,x,y) { return }
+        v.mods = e.mods
+        if !many { return }
+        // Until the pointer moves this is a click beside the rows.
+        v.drag = LongDrag.Band
+        v.bx = x-v.body.x
+        v.by = y-v.body.y+s.offset
+        pick_copy(&v.base,&s.pick)
+        if !ctrl && !shift && count > 0 { pick_clear(&s.pick); changed(w,h) }
+        return
+    }
+    if e.count == 2 && e.mods == 0 {
+        act(w,h,kit.ActionKind.Press,row+1,0)
+        return
+    }
+    v.drag = LongDrag.Row
+    v.pressed = row
+    v.mods = e.mods
+    // Several selected ones can be dragged, so they stay until the button is up.
+    v.late = pick_has(&s.pick,row) && !shift && (ctrl || count > 1)
+    if v.late { s.pick.now = row; w.rebuild = true; return }
+    if shift { pick_go(&s.pick,row,true,ctrl) } else if ctrl { pick_toggle(&s.pick,row) } else { pick_only(&s.pick,row) }
+    changed(w,h)
+}
+fn up(w: *kit.Window, h: *const LongList) {
+    let s = h.state
+    let v = &s.view
+    let late = v.drag == LongDrag.Row && v.late
+    stop_drag(w,h)
+    if !late || v.pressed >= s.pick.rows { return }
+    if (v.mods & strip.COMMAND_CTRL) != 0 { pick_toggle(&s.pick,v.pressed) } else { pick_only(&s.pick,v.pressed) }
+    changed(w,h)
+}
+fn stop_drag(w: *kit.Window, h: *const LongList) {
+    let v = &h.state.view
+    if v.drag != LongDrag.None { w.repaint = true }
+    v.drag = LongDrag.None
+}
+// Escape while the button is down.
+fn cancel(w: *kit.Window, from: *const LongList) {
+    let h = *from
+    let s = h.state
+    let v = &s.view
+    let was = v.drag
+    stop_drag(w,&h)
+    if was == LongDrag.Bar { long_scroll_to(s,v.held.offset); scrolled(w,&h) }
+    if was == LongDrag.Edge { s.widths[v.column] = v.was; w.rebuild = true }
+    // Back to what was selected before the band.
+    if was == LongDrag.Band { pick_copy(&s.pick,&v.base); changed(w,&h) }
+}
+fn drag(w: *kit.Window, h: *const LongList, e: *const kit.AreaEvent) {
+    let s = h.state
+    let v = &s.view
+    let x = e.x+v.outer.x
+    let y = e.y+v.outer.y
+    if v.drag != LongDrag.None && !same_key(w.state.capture,kit.key(h.id,1)) { stop_drag(w,h) }
+    let far = max_i64(abs_i64(x-v.px),abs_i64(y-v.py)) >= APART
+    match v.drag {
+        LongDrag.Bar => {
+            let to = scrolls.scroll_drag(v.held,px_of(w,v.px),px_of(w,v.py),px_of(w,y),false)
+            if long_scroll_to(s,to) { scrolled(w,h) } else { kit.still(w) }
+        }
+        LongDrag.Row => {
+            let k = kit.key(h.id,v.pressed+1)
+            if !far || !dragging.may_leave(w,k) { kit.still(w); return }
+            stop_drag(w,h)
+            cancel_input(&w.state)
+            w.drag.clicked = 0
+            dragging.ask(w,k)
+        }
+        LongDrag.Band => {
+            if !far && !v.moved { kit.still(w); return }
+            v.moved = true
+            v.px = x
+            v.py = y
+            band(w,h)
+        }
+        _ => {
+            var row = long_hit(s,x,y)
+            hover(w,h,row)
+        }
+    }
+}
+fn band(w: *kit.Window, h: *const LongList) {
+    let s = h.state
+    let v = &s.view
+    if long_band(s,v.px-v.body.x,v.py-v.body.y+s.offset) { changed(w,h) } else { w.repaint = true }
+    if v.py < v.body.y || v.py >= v.body.y+v.body.h { rounds.after(w,BAND_TIMER,BAND_MS) }
+}
+// True when the timer was one of these.
+fn timer(w: *kit.Window, id: i64) -> bool {
+    if id == SAY_TIMER { w.repaint = true; return true }
+    if id != BAND_TIMER { return false }
+    let k = kit.picture(w)
+    for &p in k.parts[..k.count] {
+        if p.long == null || p.long.state.view.drag != LongDrag.Band || !same_key(w.state.capture,p.key) { continue }
+        let h = *p.long
+        let v = &h.state.view
+        var by = 0
+        if v.py < v.body.y { by = v.py-v.body.y }
+        if v.py >= v.body.y+v.body.h { by = v.py-v.body.y-v.body.h+1 }
+        if by != 0 && long_scroll(h.state,max_i64(-200,min_i64(200,by))) { band(w,&h) }
+        break
+    }
+    return true
+}
+
+// ---- The header ----
+
+fn use_head(d: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    let h = *(e.data as *const LongList)
+    let s = h.state
+    let v = &s.view
+    let x = e.x+v.head.x
+    let y = e.y+v.head.y
+    var edge: i64
+    match e.kind {
+        kit.AreaKind.Down => {
+            if e.button != 1 { return false }
+            let i = long_head_hit(s,x,y,&edge)
+            if edge > 0 && e.count == 2 { s.widths[edge] = 0; w.rebuild = true; return true }
+            v.pressed = i
+            if edge > 0 { v.drag = LongDrag.Edge; v.column = edge; v.px = x; v.was = v.wide[edge] }
+        }
+        kit.AreaKind.Move => {
+            if v.drag == LongDrag.Edge {
+                if !same_key(w.state.capture,piece(h.id,1,Piece.Head)) { v.drag = LongDrag.None; return true }
+                var by = v.px-x
+                if w.view.rtl { by = -by }
+                widen(w,&h,v.column,v.was+by)
+                return true
+            }
+            let i = long_head_hit(s,x,y,&edge)
+            if v.head_hover == i+1 { kit.still(w) }
+            v.head_hover = i+1
+        }
+        kit.AreaKind.Up => {
+            let sized = v.drag == LongDrag.Edge
+            v.drag = LongDrag.None
+            // The rows keep the keyboard. Not before: a new focus ends the drag.
+            w.refocus = kit.key(h.id,1)
+            let i = long_head_hit(s,x,y,&edge)
+            if e.button == 1 && !sized && i >= 0 && i == v.pressed { sort(w,&h,i) }
+        }
+        kit.AreaKind.Leave => { v.head_hover = 0 }
+        kit.AreaKind.Key,kit.AreaKind.Text => { return head_key(w,&h,e) }
+        kit.AreaKind.Blur => { v.drag = LongDrag.None }
+        _ => { return false }
+    }
+    return true
+}
+fn head_key(w: *kit.Window, h: *const LongList, e: *const kit.AreaEvent) -> bool {
+    let v = &h.state.view
+    v.head_now = min_i64(v.head_now,v.shown-1)
+    var by = 0
+    match e.sym {
+        0xff51 => { by = -1 }
+        0xff53 => { by = 1 }
+        0xff0d,0xff8d,' ' => { if e.mods != 0 { return false }; if !e.repeat { sort(w,h,v.head_now) }; return true }
+        _ => { return false }
+    }
+    if w.view.rtl { by = -by }
+    if e.mods == strip.COMMAND_SHIFT { if v.head_now > 0 { widen(w,h,v.head_now,v.wide[v.head_now]+by*16) }; return true }
+    if e.mods != 0 { return false }
+    v.head_now = max_i64(0,min_i64(v.shown-1,v.head_now+by))
+    w.repaint = true
+    return true
+}
+// Never so wide that a column would go.
+fn widen(w: *kit.Window, h: *const LongList, i: i64, to: i64) {
+    let v = &h.state.view
+    let most = v.wide[i]+v.wide[0]-LONG_NAME
+    h.state.widths[i] = max_i64(max_i64(48,h.spec.columns[i].least),min_i64(to,most))
+    w.rebuild = true
+}
+// Row is the column from 1, value 1 for the greatest first.
+fn sort(w: *kit.Window, h: *const LongList, i: i64) {
+    let col = h.spec.columns[i]
+    if !col.plain { act(w,h,kit.ActionKind.Sort,i+1,(col.sort == LongSort.Up) as i64) }
+}
+
+// ---- Renaming in the row ----
+
+// The row with the cursor. Stem is how much of the name is selected.
+fn rename(w: *kit.Window, id: i64, name: *const u8, stem: i64) -> bool {
+    let h = find(w,id)
+    if h == null || name == null { return false }
+    let s = h.state
+    let v = &s.view
+    let n = str_len(name)
+    if s.pick.rows == 0 || n > EDIT_MOST { return false }
+    stop_drag(w,h)
+    v.renaming = true
+    v.rename_row = s.pick.now
+    v.rename = fields.FieldState {}
+    let line = &v.rename.edit.line
+    mem_copy_bytes(&line.text.bytes,name,n)
+    line.text.len = n
+    line.caret = max_i64(0,min_i64(stem,n))
+    long_reveal(s,v.rename_row)
+    w.refocus = kit.key(id,RENAME)
+    w.rebuild = true
+    return true
+}
+const EDIT_MOST = 1023
+// Whether an action was about the field and the application must not see it.
+fn answers(w: *kit.Window, a: *const kit.Action) -> bool {
+    let k = kit.picture(w)
+    if a.key.object == RENAME && (a.kind == kit.ActionKind.Submit || a.kind == kit.ActionKind.Change) {
+        let h = find(w,a.key.name)
+        if h != null && a.kind == kit.ActionKind.Submit { finish(w,h,true) } else { w.rebuild = true }
+        return true
+    }
+    if a.kind != kit.ActionKind.Escape || w.state.focus.object != RENAME { return false }
+    let h = find(w,w.state.focus.name)
+    if h == null || !h.state.view.renaming { return false }
+    finish(w,h,false)
+    return true
+}
+fn finish(w: *kit.Window, from: *const LongList, take: bool) {
+    let h = *from
+    let v = &h.state.view
+    let row = v.rename_row
+    let text = v.rename.edit.line.text
+    let name = kit.key(h.id,RENAME)
+    v.renaming = false
+    w.rebuild = true
+    if same_key(w.state.focus,name) || !valid_key(w.state.focus) { w.refocus = kit.key(h.id,1) }
+    if !take || text.len == 0 || row >= h.state.pick.rows { return }
+    let old = long_name(&h.spec,row)
+    if old != null && str_len(old) == text.len && mem_cmp_bytes(old,&text.bytes,text.len) == 0 { return }
+    parts.act(w,kit.Action { kind:kit.ActionKind.Rename,id:h.id,row:row+1,key:kit.key(h.id,row+1),text:text.bytes[..text.len] })
+}
+// Whoever takes the keyboard away, or scrolls the row away, finishes it as Enter does.
+fn follow(w: *kit.Window) {
+    let k = kit.picture(w)
+    if valid_key(w.refocus) || !w.native.active || w.stack.count > 0 { return }
+    for &p in k.parts[..k.count] {
+        if p.long == null || p.key.part != 0 || !p.long.state.view.renaming { continue }
+        let s = p.long.state
+        let b = long_name_box(s,s.view.rename_row)
+        let body = s.view.body
+        let away = b.y+b.h/2 < body.y || b.y+b.h/2 > body.y+body.h
+        if same_key(w.state.focus,kit.key(p.key.name,RENAME)) && !away { continue }
+        finish(w,p.long,true)
+        return
+    }
+}
+
+// ---- Drops ----
+
+// Something is held at the edge.
+fn push(w: *kit.Window, h: *const LongList, by: i64) -> bool {
+    if !long_scroll(h.state,by) { return false }
+    parts.touch(w,h.id,Box {})
+    rounds.soon(w,SAY_TIMER,SAY_MS)
+    return true
+}
+// The row below this pixel, or -1.
+fn row_at(w: *kit.Window, h: *const LongList, x: i64, y: i64) -> i64 {
+    let p = w.view.percent
+    return long_hit(h.state,input.floor_div(x*100,p),input.floor_div(y*100,p))
+}
+
+// ---- Screen reader ----
+
+// Only the rows in sight and the one with the cursor. Each says its place and how
+// many there are.
+fn describe(w: *kit.Window, q: *const parts.Part) {
+    let h = q.long
+    let s = h.state
+    let v = &s.view
+    if q.key.part == Piece.Head as i64 { headers(w,h); return }
+    let focused = voice.state_of(w,q.key).focused
+    var root = voice.seen(q.key,at.NativeRole.List,h.spec.name,q.box.device)
+    root.state.actionable = true
+    root.state.focused = focused && s.pick.rows == 0
+    root.many = !h.spec.single
+    if s.pick.rows == 0 { root.value = h.spec.empty }
+    let up = voice.push(w,-1,root)
+    if up < 0 { return }
+    let seen = long_range(s)
+    let now = s.pick.now
+    if now < seen.first && s.pick.rows > 0 { say_row(w,h,up,now,focused) }
+    for i in seen.first..seen.end { say_row(w,h,up,i,focused) }
+    if now >= seen.end && s.pick.rows > 0 { say_row(w,h,up,now,focused) }
+    var name: [80]u8
+    if !v.bar.enabled { return }
+    var track = voice.seen(parts.track_key(q),at.NativeRole.Slider,voice.scroll_name(h.spec.name,name[..]),v.bar.track.device)
+    voice.push(w,-1,voice.quantity(w,track,0,v.bar.limit,v.bar.offset,1,"px"))
+}
+fn say_row(w: *kit.Window, h: *const LongList, up: i64, row: i64, focused: bool) {
+    let s = h.state
+    let v = &s.view
+    var r: LongRow
+    h.spec.ask(h.spec.data,row,&r)
+    // "12 KB, Text, Today" behind the name.
+    var more: [512]u8
+    var n: i64
+    if long_header(&h.spec) {
+        for i in 1..h.spec.columns.len {
+            let cell = r.cells[i-1]
+            if cell == null || cell[0] == 0 { continue }
+            let size = str_len(cell)
+            if n+size+3 > 512 { break }
+            if n > 0 { more[n] = ','; more[n+1] = ' '; n += 2 }
+            mem_copy_bytes(&more[n],cell,size)
+            n += size
+        }
+    }
+    var b = long_place(s,row)
+    if b.w <= 0 || b.h <= 0 { b = Box { x:long_body(s).x,y:long_body(s).y } }
+    var p = at.Publication { key:piece(h.id,row+1,Piece.Row),role:at.NativeRole.Item,name:r.name,device:b,
+        position:row+1,set_size:s.pick.rows,
+        state:InputSemantics { visible:true,enabled:true,actionable:true,selected:pick_has(&s.pick,row),
+            focused:focused && row == s.pick.now } }
+    if n > 0 { p.value = &more }
+    voice.push(w,up,p)
+}
+fn headers(w: *kit.Window, h: *const LongList) {
+    let v = &h.state.view
+    let focused = voice.state_of(w,piece(h.id,1,Piece.Head)).focused
+    for i in 0..v.shown {
+        let col = h.spec.columns[i]
+        var p = at.Publication { key:piece(h.id,i+1,Piece.Head),role:at.NativeRole.ColumnHeader,name:col.name,
+            device:snapped(long_head_box(h.state,i),v.view.percent),
+            state:InputSemantics { visible:true,enabled:true,actionable:!col.plain,focused:focused && i == v.head_now } }
+        if col.sort == LongSort.Up { p.value = "Sorted, smallest first" }
+        if col.sort == LongSort.Down { p.value = "Sorted, greatest first" }
+        voice.push(w,-1,p)
+    }
+}
+// The scrollbar. False when it is another control.
+fn adjust(w: *kit.Window, k: ControlKey, revision: i64, n: i64) -> bool {
+    let h = find(w,k.name)
+    if h == null || !same_key(k,parts.track_key(parts.of(w,kit.key(h.id,1)))) { return false }
+    let b = &h.state.view.bar
+    if revision != w.voice.revision || valid_key(w.state.capture) || !b.enabled || n < 0 || n > b.limit { return false }
+    long_scroll_to(h.state,n)
+    return true
+}
+// What a reader asks of a row or header. False when it is none of these.
+fn request(w: *kit.Window, k: ControlKey, r: at.Request) -> bool {
+    if k.part != Piece.Row as i64 && k.part != Piece.Head as i64 { return false }
+    let from = find(w,k.name)
+    if from == null || valid_key(w.state.capture) { return false }
+    let h = *from
+    let s = h.state
+    let head = k.part == Piece.Head as i64
+    let own = kit.key(h.id,1)
+    if input_target(&w.state,kit.nodes(w),own) < 0 { return false }
+    if head {
+        if k.object > s.view.shown { return false }
+        if r == at.Request.Activate { sort(w,&h,k.object-1); return true }
+        if r != at.Request.Focus { return r == at.Request.Reveal }
+        s.view.head_now = k.object-1
+        w.repaint = true
+        return focus_input(&w.state,kit.nodes(w),piece(h.id,1,Piece.Head))
+    }
+    let row = k.object-1
+    if row >= s.pick.rows { return false }
+    match r {
+        // Its name is "select". Enter opens the row.
+        at.Request.Activate,at.Request.Focus => {
+            if !focus_input(&w.state,kit.nodes(w),own) { return false }
+            go(w,&h,row,false,false)
+        }
+        at.Request.Reveal => { long_reveal(s,row); w.repaint = true }
+        _ => { return false }
+    }
+    return true
+}

@@ -5,8 +5,10 @@ import std.math
 import std.mem
 import lopix.app.aside as aside
 import lopix.app.input as input
+import lopix.app.long_list as long_lists
 import lopix.app.kit as kit
 import lopix.app.parts as parts
+import lopix.app.rules as rules
 import lopix.app.surface as surface
 import lopix.draw.canvas
 import lopix.files.lists as lists
@@ -16,6 +18,8 @@ import lopix.platform.drag_picture
 import lopix.platform.drag_source
 import lopix.ui.control
 import lopix.ui.layout
+import lopix.ui.long_rows
+import lopix.ui.scroll as scrolls
 import lopix.ui.state
 import lopix.x11.events as ev
 import lopix.x11.grabs
@@ -24,6 +28,9 @@ import lopix.x11.properties as prop
 import lopix.x11.xdnd as dnd
 
 const TICK_MS = 500
+const EDGE_MS = 40
+// Passing over the edge on the way into the list does not scroll it.
+const EDGE_WAIT_MS = 300
 const TEXT_MAX = 1048576
 // What leaves. On: it is at the pointer. After the drop the source goes on until
 // the other program has it.
@@ -33,7 +40,10 @@ struct Dragging {
     files: lists.Texts, text: *u8, grabs: ActiveGrabs, picture: DragPicture, look: looks.Look,
 }
 // What comes. Spot is where it would go now.
-struct Guest { target: dnd.Target, on: bool, spot: Spot, refused: bool }
+struct Guest { target: dnd.Target, on: bool, spot: Spot, refused: bool, held: Held }
+// The last place of the pointer. The other program says nothing while it rests,
+// so the clock scrolls what is below it.
+struct Held { on: bool, x: i64, y: i64, files: bool, text: bool, wish: kit.DropKind, may_move: bool, due: i64 }
 struct Spot { key: ControlKey, at: kit.DropAt, kind: kit.DropKind }
 
 fn active(a: *const kit.App) -> bool { return a.dragging.on }
@@ -98,7 +108,7 @@ fn lift(w: *kit.Window, can: i64, entries: []const dnd.Entry) -> bool {
 }
 fn give_files(w: *kit.Window, paths: []const *const u8, can: i64) -> bool {
     let g = &w.app.dragging
-    if paths.len == 0 || !begin(w) || !lists.write_texts(paths,false,&g.files) { return false }
+    if paths.len == 0 || !begin(w) || !lists.write_many(paths,false,dnd.MAX_PAYLOAD,&g.files) { return false }
     let p = &g.source.protocol
     g.look = looks.file(paths[0])
     let n = str_len(g.files.uris)
@@ -222,6 +232,10 @@ fn marks(p: *const parts.Part) -> bool { return p.kind == parts.Kind.Drags || p.
 fn box_of(w: *kit.Window, s: *const Spot) -> Box {
     let p = part_of(w,s)
     if p == null { return Box { w:w.native.client.w,h:w.native.client.h } }
+    if p.long != null {
+        if s.at.row > 0 { return long_place(p.long.state,s.at.row-1) }
+        return long_body(p.long.state)
+    }
     if p.kind == parts.Kind.List && input_index(parts.list_of(p).nodes,s.key) < 0 { return p.box.device }
     return input.part_box(w,p,s.key)
 }
@@ -242,6 +256,7 @@ fn find(w: *kit.Window, x: i64, y: i64, files: bool, text: bool, out: *Spot, tak
                 if q == null { continue }
                 out.key = hit
                 if !same_key(hit,q.key) { out.at.row = hit.object }
+                if q.long != null { out.key = kit.key(hit.name,1); out.at.row = long_lists.row_at(w,q.long,x,y)+1 }
                 return true
             }
             if round == 1 {
@@ -276,17 +291,88 @@ fn weigh(w: *kit.Window, x: i64, y: i64, files: bool, text: bool, wish_kind: kit
     s.kind = wish_kind
     let over = p.drops.over
     if over != null { s.kind = over(w.data,w,&s.at) }
+    // A row that takes nothing, such as a file, leaves it to the list.
+    if s.kind == kit.DropKind.None && s.at.row > 0 && q != null && q.long != null { s.at.row = 0; s.kind = over(w.data,w,&s.at) }
     if s.kind == kit.DropKind.Move && !may_move { s.kind = kit.DropKind.Copy }
     return s
 }
 fn point(w: *kit.Window, s: Spot) {
     let g = &w.guest
     let on = s.kind != kit.DropKind.None
-    if on != g.on || !same_key(s.key,g.spot.key) { w.repaint = true }
+    if on != g.on || !same_key(s.key,g.spot.key) || s.at.row != g.spot.at.row { w.repaint = true }
     g.on = on
     g.spot = s
 }
-fn unpoint(w: *kit.Window) { if w.guest.on { w.repaint = true }; w.guest.on = false; w.guest.spot = Spot {} }
+fn unpoint(w: *kit.Window) { if w.guest.on { w.repaint = true }; w.guest.on = false; w.guest.spot = Spot {}; w.guest.held.on = false }
+
+// ---- Along the edge ----
+
+// One step of the list or page below the pointer, the inner one first. True when
+// something moved. False also when nothing below can move this way.
+fn edge(w: *kit.Window) -> bool {
+    let k = kit.picture(w)
+    let at_y = w.guest.held.y
+    let at_x = w.guest.held.x
+    if w.popup.kind != input.PopupKind.None { return false }
+    for i in 0..k.count rev {
+        let p = &k.parts[i]
+        if marks(p) || p.scope != w.state.scope || !contains(p.box.device,at_x,at_y) || !parts.inside_scroll(w,p,at_x,at_y) { continue }
+        var b = p.box.device
+        if p.long != null { b = long_body(p.long.state) }
+        let step = rules.edge_step((at_y-b.y)*100/w.view.percent,b.h*100/w.view.percent)
+        if step == 0 { continue }
+        if p.long != null { if long_lists.push(w,p.long,step) { return true }; continue }
+        if p.kind != parts.Kind.List && p.kind != parts.Kind.Scroll { continue }
+        let bar = parts.bar_of(p)
+        let to = scrolls.scroll_by(bar,step).preferred
+        if !bar.enabled || to == bar.offset { continue }
+        parts.scroll_to(w,p,to)
+        return true
+    }
+    return false
+}
+fn on_edge(w: *kit.Window) -> bool {
+    let k = kit.picture(w)
+    let h = &w.guest.held
+    for &p in k.parts[..k.count] {
+        if (p.kind != parts.Kind.List && p.kind != parts.Kind.Scroll && p.long == null) || !contains(p.box.device,h.x,h.y) { continue }
+        var b = p.box.device
+        if p.long != null { b = long_body(p.long.state) }
+        if rules.edge_step((h.y-b.y)*100/w.view.percent,b.h*100/w.view.percent) != 0 { return true }
+    }
+    return false
+}
+fn hold(w: *kit.Window, x: i64, y: i64, files: bool, text: bool, wish_kind: kit.DropKind, may: bool) {
+    let h = &w.guest.held
+    let on = h.on
+    var due = h.due
+    *h = Held { on:true,x:x,y:y,files:files,text:text,wish:wish_kind,may_move:may }
+    if !on_edge(w) { return }
+    if !on || due == 0 { due = kit.now()+EDGE_WAIT_MS }
+    h.due = due
+}
+fn edge_tick(w: *kit.Window, now: i64) -> bool {
+    let h = &w.guest.held
+    let t = &w.guest.target
+    if !h.on || h.due == 0 || now < h.due { return false }
+    h.due = 0
+    if !t.active || !on_edge(w) || !edge(w) { return false }
+    h.due = now+EDGE_MS
+    input.follow(w)
+    let s = weigh(w,h.x,h.y,h.files,h.text,h.wish,h.may_move)
+    let other = s.kind != w.guest.spot.kind || s.at.files != w.guest.spot.at.files
+    reply(t,&s)
+    point(w,s)
+    if other && !dnd.target_again(t) { unpoint(w) }
+    return true
+}
+fn reply(t: *dnd.Target, s: *const Spot) {
+    t.refused = s.kind == kit.DropKind.None
+    t.only = dnd.TEXT
+    if s.at.files { t.only = dnd.FILES }
+    t.answer = t.action_copy
+    if s.kind == kit.DropKind.Move { t.answer = t.action_move }
+}
 
 // The frame around the place that would take it.
 fn paint_spot(w: *kit.Window, c: *const Canvas) {
@@ -312,16 +398,14 @@ fn give(w: *kit.Window, s: *const Spot, files: []const *const u8, text: []const 
 // Data has one more byte than size.
 fn deliver(w: *kit.Window, s: *const Spot, files: bool, data: *u8, size: i64) -> bool {
     if !files { return give(w,s,(null as **const u8)[..0],data[..size]) }
-    let list = heap_alloc_zeroed(sizeof(lists.List)) as *lists.List
-    if list == null { return false }
-    defer heap_free(list as *u8)
-    if !lists.parse(data,size,false,list) || list.count == 0 {
-        lists.free_list(list)
+    var list: lists.Many
+    if !lists.parse_many(data,size,false,&list) || list.count == 0 {
+        lists.free_many(&list)
         let _ = aside.notice(w,0,"Only files of this computer can be put here",null)
         return false
     }
-    let ok = give(w,s,list.paths[..list.count],""[..])
-    lists.free_list(list)
+    let ok = give(w,s,lists.many_of(&list),""[..])
+    lists.free_many(&list)
     return ok
 }
 
@@ -366,13 +450,11 @@ fn guest(w: *kit.Window, e: *const ev.Event) -> bool {
             let c = w.native.client
             let x = (m.data[2] >> 16) as i16 as i64-c.x
             let y = (m.data[2] & 0xffff) as i16 as i64-c.y
-            let s = weigh(w,x,y,files,text,kind_of(t,m.data[4]),may_move(t,m.data[4]))
-            t.refused = s.kind == kit.DropKind.None
-            t.only = dnd.TEXT
-            if s.at.files { t.only = dnd.FILES }
-            t.answer = t.action_copy
-            if s.kind == kit.DropKind.Move { t.answer = t.action_move }
+            let may = may_move(t,m.data[4])
+            let s = weigh(w,x,y,files,text,kind_of(t,m.data[4]),may)
+            reply(t,&s)
             point(w,s)
+            hold(w,x,y,files,text,kind_of(t,m.data[4]),may)
         }
     }
     let spot = w.guest.spot
@@ -419,6 +501,7 @@ fn tick(a: *kit.App) -> bool {
     for w in a.windows[..a.count] {
         if dnd.tick_target(&w.guest.target,now) { unpoint(w); busy = true }
         if !w.done { announce(w) }
+        if !w.done && edge_tick(w,now) { busy = true }
     }
     return busy
 }
@@ -428,6 +511,8 @@ fn deadline(a: *const kit.App) -> i64 {
     for w in a.windows[..a.count] {
         let t = dnd.target_deadline(&w.guest.target)
         if t != 0 && (due == 0 || t < due) { due = t }
+        let h = &w.guest.held
+        if h.on && h.due != 0 && (due == 0 || h.due < due) { due = h.due }
     }
     return due
 }

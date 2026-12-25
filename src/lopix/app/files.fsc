@@ -1,0 +1,67 @@
+// Copying, cutting and pasting files with other programs. The formats are in
+// lopix.platform.file_clipboard. It begins when an application first asks for it.
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.files.lists as lists
+import lopix.platform.file_clipboard
+import lopix.x11.events as ev
+
+struct Files { board: FileClipboard, tried: bool, asker: *kit.Window, id: i64 }
+
+// Without a display, in trial, it is a clipboard of the application's own.
+fn board(a: *kit.App) -> *FileClipboard {
+    let f = &a.files
+    if !f.tried && a.native.open { file_clipboard_open(&f.board,&a.native.display,kit.now()) }
+    f.tried = true
+    return &f.board
+}
+fn stop(a: *kit.App) {
+    file_clipboard_close(&a.files.board)
+    a.files = Files {}
+}
+fn forget(w: *kit.Window) { if w.app.files.asker == w { w.app.files.asker = null } }
+
+fn copy(w: *kit.Window, paths: []const *const u8, cut: bool) -> bool {
+    let c = board(w.app)
+    if !w.app.native.open { return file_clipboard_keep(c,paths,cut) }
+    return file_clipboard_give(c,paths,cut,w.app.native.time)
+}
+// The last question counts.
+fn paste(w: *kit.Window, id: i64) {
+    let f = &w.app.files
+    f.asker = w
+    f.id = id
+    file_clipboard_ask(board(w.app),w.app.native.time,kit.now())
+}
+fn there(w: *kit.Window) -> bool { return board(w.app).there }
+fn is_cut(w: *kit.Window, path: *const u8) -> bool { return file_clipboard_is_cut(&w.app.files.board,path) }
+fn moved(w: *kit.Window) { file_clipboard_moved(&w.app.files.board) }
+
+fn event(a: *kit.App, e: *const ev.Event) -> bool { return file_clipboard_event(&a.files.board,e,kit.now()) }
+fn deadline(a: *const kit.App) -> i64 { return file_clipboard_deadline(&a.files.board) }
+// True when there was something to tell.
+fn turn(a: *kit.App) -> bool {
+    let f = &a.files
+    let c = &f.board
+    if !f.tried { return false }
+    file_clipboard_tick(c,kit.now())
+    let busy = c.changed || c.arrived
+    if c.changed {
+        c.changed = false
+        for w in a.windows[..a.count] { w.rebuild = true }
+    }
+    if !c.arrived { return busy }
+    let w = f.asker
+    f.asker = null
+    // The application may copy or paste again within act.
+    var got = c.files
+    c.files = lists.Many {}
+    c.arrived = false
+    if w != null && !w.done {
+        var kind = kit.DropKind.None
+        if got.count > 0 { kind = kit.DropKind.Copy; if got.cut { kind = kit.DropKind.Move } }
+        parts.act(w,kit.Action { kind:kit.ActionKind.Paste,id:f.id,value:kind as i64,files:lists.many_of(&got) })
+    }
+    lists.free_many(&got)
+    return true
+}

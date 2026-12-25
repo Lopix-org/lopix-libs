@@ -1,0 +1,410 @@
+// The long list in a window without a display: keys, pointer, dragging, drops,
+// renaming, the header. With a directory it also writes pictures.
+import std.io
+import std.mem
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.rounds as rounds
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.theme.index
+import lopix.ui.commands
+import lopix.ui.collection
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.long_pick
+import lopix.ui.long_rows
+import lopix.ui.push_button
+import lopix.ui.state
+
+const SHIFT = COMMAND_SHIFT
+const CTRL = COMMAND_CTRL
+const ROWS = 100000
+struct Model {
+    list: LongState, spec: LongSpec, short: i64, last: kit.Action, text: [256]u8, asked: i64,
+    changes: i64, presses: i64, contexts: i64, drags: i64, drops: i64, renames: i64, sorts: i64, escapes: i64, fields: i64, pastes: i64, pasted: i64,
+    // Beside the long list, for a drag along their edges.
+    plain: bool, offset: i64, page: i64,
+    folders: bool, find: FieldState,
+}
+var model: Model
+var app: kit.App
+var failures: i64
+var words: [2][64]u8
+
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+fn number(i: i64, head: *const u8, tail: *const u8, out: *u8) -> *const u8 {
+    let n = str_len(head)
+    mem_copy_bytes(out,head,n)
+    var rest = i
+    for j in 0..6 rev { out[n+j] = (48+rest%10) as u8; rest /= 10 }
+    mem_copy_bytes(out+n+6,tail,str_len(tail)+1)
+    return out
+}
+fn name_of(d: *void, i: i64) -> *const u8 {
+    if i == 7 { return "zebra crossing with a very long name that does not fit into two lines.jpeg" }
+    return number(i,"File ",".txt",&words[0])
+}
+fn ask(d: *void, i: i64, r: *LongRow) {
+    model.asked += 1
+    r.name = name_of(d,i)
+    r.icon = icons.Icon.File as i64
+    r.cells[0] = number(i,""," kB",&words[1])
+    r.cells[1] = "Text"
+    r.cells[2] = "Yesterday 17:03"
+    r.faint = i == 3
+}
+fn over(data: *void, w: *kit.Window, at: *const kit.DropAt) -> kit.DropKind {
+    if model.folders && at.row > 0 && at.row != 2 { return kit.DropKind.None }
+    return at.wish
+}
+// A usual list and a scrolled page with a long list in it.
+fn others(m: *Model, w: *kit.Window, box: Box) {
+    var room = box
+    let left = kit.cut_start(w,&room,room.w/2)
+    let items = kit.many[CollectionItem](w,40)
+    for i in 0..40 { items[i] = CollectionItem { key:kit.key(5,i+1),name:"Row" } }
+    kit.list(w,4,left,"Rows",items,ControlKey {},&m.offset)
+    let d = kit.Drops { files:true }
+    kit.takes(w,0,&d)
+    var inner = kit.begin_scroll(w,6,room,"Page",900,&m.page)
+    kit.button(w,7,kit.cut_top(w,&inner,kit.line(w)),PushButton { name:"Button" },null)
+    kit.end_scroll(w)
+}
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    var room = kit.page(w,w.area)
+    if m.plain { others(m,w,room); return }
+    kit.field(w,3,kit.cut_top(w,&room,kit.line(w)),"Find",&m.find)
+    kit.cut_top(w,&room,kit.gap(w))
+    kit.long_list(w,1,room,&m.spec,&m.list)
+    kit.drags(w,1)
+    let d = kit.Drops { files:true,over:over }
+    kit.takes(w,1,&d)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Model
+    match a.kind {
+        kit.ActionKind.Change => { if a.id == 1 { m.changes += 1 } else { m.fields += 1 } }
+        kit.ActionKind.Press => { m.presses += 1 }
+        kit.ActionKind.Context => { m.contexts += 1 }
+        kit.ActionKind.Sort => { m.sorts += 1 }
+        kit.ActionKind.Escape => { m.escapes += 1 }
+        kit.ActionKind.Rename => { m.renames += 1; mem_copy_bytes(&m.text,a.text.ptr,a.text.len); m.text[a.text.len] = 0 }
+        kit.ActionKind.Drag => { m.drags += 1; let one = ["/tmp/a"]; kit.drag_files(w,one[..],true) }
+        kit.ActionKind.Drop => { m.drops += 1 }
+        kit.ActionKind.Paste => {
+            m.pastes += 1
+            m.text[0] = 0
+            m.pasted = a.files.len
+            if a.files.len > 0 { mem_copy_bytes(&m.text,a.files[0],str_len(a.files[0])+1) }
+        }
+        _ => { return }
+    }
+    m.last = *a
+}
+// The middle of a row in pixels, or of its place when it is out of sight.
+fn at_row(row: i64) -> Box { return snapped(long_box(&model.list,row),model.list.view.view.percent) }
+fn mouse(w: *kit.Window, kind: i64, button: u8, x: i64, y: i64, mods: u32, time: u32) {
+    let e = input.Event { kind:kind,button:button,x:x,y:y,rx:x,ry:y,mods:mods,time:time }
+    input.event(w,&e)
+    trial.settle(w)
+}
+var columns: [4]LongColumn
+var clock: u32
+fn click(w: *kit.Window, row: i64, mods: u32, button: u8) {
+    let b = at_row(row)
+    clock += 1000
+    mouse(w,InputKind.Down,button,b.x+60,b.y+b.h/2,mods,clock)
+    mouse(w,InputKind.Up,button,b.x+60,b.y+b.h/2,mods,clock+20)
+}
+fn picked(count: i64, now: i64) -> bool { return model.list.pick.count == count && model.list.pick.now == now }
+fn keyboard(w: *kit.Window) {
+    let s = &model.list
+    check(kit.focused(w) == 1,"the list starts with the keyboard")
+    model.asked = 0
+    kit.refresh(w)
+    trial.settle(w)
+    check(model.asked > 5 && model.asked < 60,"only rows in sight are asked for")
+    trial.key(w,0xff54,0)
+    check(picked(1,1) && model.last.row == 2 && model.last.value == 1,"Down selects")
+    trial.key(w,0xff54,SHIFT)
+    trial.key(w,0xff54,SHIFT)
+    check(picked(3,3),"Shift+Down")
+    trial.key(w,0xff54,CTRL)
+    trial.key(w,0xff54,CTRL)
+    check(picked(3,5) && !long_selected(s,5),"Ctrl moves only the cursor")
+    trial.key(w,' ',CTRL)
+    check(picked(4,5),"Ctrl+Space")
+    trial.key(w,0xff57,0)
+    check(picked(1,ROWS-1) && long_range(s).end == ROWS,"End")
+    trial.key(w,0xff50,SHIFT)
+    check(picked(ROWS,0) && s.offset == 0,"Shift+Home")
+    trial.key(w,0xff50,0)
+    check(picked(1,0),"Home with several")
+    trial.key(w,'a',CTRL)
+    check(s.pick.count == ROWS && model.last.value == ROWS,"Ctrl+A")
+    trial.key(w,'z',0)
+    check(picked(1,7),"typing finds a name")
+    s.view.typed_size = 0
+    trial.type_text(w,"file 099"[..])
+    check(picked(1,99000),"typing a whole beginning, with a space")
+    s.view.typed_at = 0
+    trial.key(w,0xff0d,0)
+    check(model.presses == 1 && model.last.row == 99001,"Enter opens")
+    trial.key(w,0xff67,0)
+    check(model.contexts == 1 && model.last.row == 99001 && w.drag.spot.y > 0,"Menu key")
+    trial.key(w,0xff1b,0)
+    check(model.escapes == 1,"Escape is the application's")
+    model.spec.single = true
+    trial.key(w,'a',CTRL)
+    trial.key(w,0xff52,SHIFT)
+    check(picked(1,98999),"only one")
+    model.spec.single = false
+    trial.key(w,0xff50,0)
+}
+fn pointer(w: *kit.Window) {
+    let s = &model.list
+    click(w,4,0,1)
+    check(picked(1,4) && model.last.row == 5,"click")
+    click(w,2,CTRL,1)
+    click(w,6,SHIFT,1)
+    check(picked(5,6),"Shift+click from the last one")
+    click(w,4,CTRL,1)
+    check(picked(4,4) && !long_selected(s,4),"Ctrl+click takes one away")
+    click(w,3,0,3)
+    check(model.contexts == 2 && s.pick.count == 4 && model.last.row == 4,"right click keeps the selection")
+    click(w,8,0,3)
+    check(model.contexts == 3 && picked(1,8),"right click elsewhere")
+    let old = model.presses
+    var b = at_row(5)
+    for i in 0..2 {
+        mouse(w,InputKind.Down,1,b.x+60,b.y+4,0,900000+i as u32*50)
+        mouse(w,InputKind.Up,1,b.x+60,b.y+4,0,900010+i as u32*50)
+    }
+    check(model.presses == old+1 && model.last.row == 6,"double click opens")
+    mouse(w,InputKind.Down,5,b.x+60,b.y,0,910000)
+    check(s.offset > 0 && long_range(s).first > 0,"wheel")
+    long_scroll_to(s,0)
+    // Several selected ones leave together.
+    click(w,1,0,1)
+    click(w,3,SHIFT,1)
+    b = at_row(2)
+    mouse(w,InputKind.Down,1,b.x+60,b.y+4,0,920000)
+    check(s.pick.count == 3,"a press keeps several")
+    mouse(w,InputKind.Move,0,b.x+90,b.y+4,0,920010)
+    check(model.drags == 1 && model.last.row == 3 && s.pick.count == 3,"they are dragged")
+    trial.end_drag(w,kit.DropKind.Copy)
+    click(w,2,0,1)
+    check(picked(1,2),"a click ends the selection of several")
+    // The thumb.
+    let v = &s.view
+    let t = v.bar.thumb
+    mouse(w,InputKind.Down,1,t.x+t.w/2,t.y+t.h/2,0,930000)
+    mouse(w,InputKind.Move,0,t.x+t.w/2,t.y+2000,0,930010)
+    check(long_range(s).end == ROWS && s.pick.count == 1,"the thumb to the end")
+    mouse(w,InputKind.Up,1,t.x+t.w/2,t.y+2000,0,930020)
+    long_scroll_to(s,0)
+}
+fn header(w: *kit.Window) {
+    let s = &model.list
+    let h = long_head_box(s,1)
+    let count = s.pick.count
+    mouse(w,InputKind.Down,1,h.x+h.w/2,h.y+h.h/2,0,940000)
+    mouse(w,InputKind.Up,1,h.x+h.w/2,h.y+h.h/2,0,940010)
+    check(model.sorts == 1 && model.last.row == 2 && model.last.value == 0 && s.pick.count == count,"header sorts")
+    check(kit.focused(w) == 1 && w.state.focus.part == 0,"rows keep the keyboard")
+    let wide = s.view.wide[1]
+    mouse(w,InputKind.Down,1,h.x,h.y+h.h/2,0,950000)
+    mouse(w,InputKind.Move,0,h.x-30,h.y+h.h/2,0,950010)
+    mouse(w,InputKind.Up,1,h.x-30,h.y+h.h/2,0,950020)
+    check(s.view.wide[1] == wide+30 && model.sorts == 1,"width")
+    trial.key(w,0xff09,0)
+    check(w.state.focus.part == 95,"Tab reaches the header")
+    trial.key(w,0xff53,0)
+    trial.key(w,0xff53,SHIFT)
+    check(s.view.wide[1] == wide+46,"width with keys")
+    trial.key(w,0xff51,0)
+    trial.key(w,0xff0d,0)
+    check(model.sorts == 2 && model.last.row == 1 && model.last.value == 1,"sort with keys, greatest first")
+    kit.focus(w,1)
+    trial.settle(w)
+}
+fn renaming(w: *kit.Window) {
+    let s = &model.list
+    click(w,4,0,1)
+    check(kit.rename(w,1,"File 000004.txt",11),"rename")
+    trial.settle(w)
+    check(parts.typing_in(parts.of(w,w.state.focus)),"the field has the keyboard")
+    check(trial.type_text(w,"new"[..]) && model.fields == 0,"its changes stay here")
+    let k = w.state.focus
+    parts.act(w,kit.Action { kind:kit.ActionKind.Submit,key:k })
+    trial.settle(w)
+    check(model.renames == 1 && str_equal(&model.text,"new.txt") && model.last.row == 5 && w.state.focus.object == 1,"Enter")
+    kit.rename(w,1,"File 000004.txt",11)
+    trial.settle(w)
+    trial.type_text(w,"other"[..])
+    let escapes = model.escapes
+    trial.key(w,0xff1b,0)
+    check(model.renames == 1 && !s.view.renaming && model.escapes == escapes && kit.focused(w) == 1,"Escape keeps the name")
+    kit.rename(w,1,"File 000004.txt",11)
+    trial.settle(w)
+    trial.type_text(w,"clicked"[..])
+    click(w,6,0,1)
+    check(model.renames == 2 && str_equal(&model.text,"clicked.txt") && !s.view.renaming,"a click elsewhere keeps the new name")
+    kit.rename(w,1,"File 000006.txt",11)
+    trial.settle(w)
+    kit.focus(w,1)
+    trial.settle(w)
+    check(model.renames == 2,"the same name is no change")
+}
+fn dropping(w: *kit.Window) {
+    let s = &model.list
+    let files = ["/tmp/b"]
+    model.folders = true
+    var b = at_row(1)
+    check(trial.hold(w,b.x+60,b.y+4,true,0) == kit.DropKind.Copy,"a folder takes a file")
+    var at = kit.DropKind.None
+    check(trial.drop(w,1,1,files[..],""[..],kit.DropKind.Copy) && model.drops == 1 && model.last.row == 0,"a file leaves it to the list")
+    model.folders = false
+    let e = snapped(s.view.body,100)
+    trial.hold(w,e.x+40,e.y+e.h-3,true,20)
+    check(s.offset > 200,"held at the lower edge it scrolls")
+    trial.hold(w,e.x+40,e.y+3,true,40)
+    check(s.offset == 0,"and back at the upper edge")
+    trial.hold(w,e.x+40,e.y+e.h/2,true,20)
+    check(s.offset == 0,"not in the middle")
+}
+fn tiles(w: *kit.Window) {
+    let s = &model.list
+    model.spec.shape = LongShape.Tiles
+    kit.refresh(w)
+    trial.settle(w)
+    trial.key(w,0xff50,0)
+    trial.key(w,0xff53,0)
+    trial.key(w,0xff54,0)
+    check(s.view.across > 2 && picked(1,1+s.view.across),"arrows in tiles")
+    model.spec.count = 5
+    kit.refresh(w)
+    trial.settle(w)
+    let e = snapped(s.view.body,100)
+    let b = at_row(4)
+    click(w,2,0,1)
+    let changes = model.changes
+    mouse(w,InputKind.Down,1,e.x+e.w-4,e.y+e.h-4,0,960000)
+    check(s.pick.count == 0 && model.changes == changes+1,"a press beside clears")
+    mouse(w,InputKind.Move,0,b.x+5,b.y+5,0,960010)
+    check(s.view.drag == LongDrag.Band && s.pick.count >= 1 && long_selected(s,4),"band")
+    trial.key(w,0xff1b,0)
+    check(picked(1,2) && s.view.drag == LongDrag.None,"Escape ends the band")
+    mouse(w,InputKind.Up,1,b.x+5,b.y+5,0,960020)
+    model.spec.count = 0
+    model.spec.empty = "This folder is empty"
+    kit.refresh(w)
+    trial.settle(w)
+    trial.key(w,0xff54,0)
+    trial.key(w,0xff0d,0)
+    trial.key(w,' ',0)
+    check(long_current(s) == -1 && s.pick.count == 0,"an empty list")
+    click(w,0,0,3)
+    check(model.last.kind == kit.ActionKind.Context && model.last.row == 0,"a menu for the folder itself")
+    model.spec.count = ROWS
+    model.spec.shape = LongShape.Rows
+}
+fn edges(w: *kit.Window) {
+    model.plain = true
+    kit.refresh(w)
+    trial.settle(w)
+    trial.hold(w,60,404,true,10)
+    check(model.offset > 100 && model.page == 0,"a usual list scrolls at its lower edge")
+    trial.hold(w,60,15,true,40)
+    check(model.offset == 0,"and at its upper edge")
+    trial.hold(w,400,404,true,10)
+    check(model.page > 100 && model.offset == 0,"a page scrolls")
+    trial.hold(w,400,200,true,10)
+    let before = model.page
+    trial.hold(w,400,200,true,10)
+    check(model.page == before,"not in its middle")
+    model.plain = false
+    kit.refresh(w)
+    trial.settle(w)
+}
+fn clipboard(w: *kit.Window) {
+    let files = ["/tmp/one","/tmp/two"]
+    check(!kit.can_paste(w),"nothing to paste")
+    kit.paste_files(w,20)
+    trial.settle(w)
+    check(model.pastes == 1 && model.last.id == 20 && model.last.value == kit.DropKind.None as i64 && model.pasted == 0,"an answer also without files")
+    check(kit.copy_files(w,files[..],true) && kit.can_paste(w) && kit.is_cut(w,"/tmp/two") && !kit.is_cut(w,"/tmp/three"),"cut")
+    kit.paste_files(w,21)
+    trial.settle(w)
+    check(model.pasted == 2 && model.last.id == 21 && model.last.value == kit.DropKind.Move as i64 && str_equal(&model.text,"/tmp/one"),"pasted to move")
+    kit.cut_done(w)
+    trial.settle(w)
+    check(!kit.can_paste(w) && !kit.is_cut(w,"/tmp/two"),"moved files are gone from it")
+    kit.copy_files(w,files[..1],false)
+    kit.paste_files(w,22)
+    trial.settle(w)
+    check(model.pasted == 1 && model.last.value == kit.DropKind.Copy as i64 && kit.can_paste(w),"copied files stay")
+}
+fn pictures(w: *kit.Window, into: *const u8, dark: bool) {
+    var path: [512]u8
+    let n = str_len(into)
+    mem_copy_bytes(&path,into,n)
+    let names = ["/columns-graphite.png","/tiles-graphite.png","/columns-silver.png","/tiles-silver.png"]
+    let s = &model.list
+    for i in 0..2 {
+        model.spec.shape = LongShape.Rows
+        if i == 1 { model.spec.shape = LongShape.Tiles }
+        kit.refresh(w)
+        trial.settle(w)
+        long_go(s,1)
+        long_add(s,4)
+        long_add(s,5)
+        kit.refresh(w)
+        trial.settle(w)
+        let name = names[i+2*(!dark) as i64]
+        mem_copy_bytes(&path[n],name,str_len(name)+1)
+        check(trial.picture(w,&path),"picture")
+    }
+    model.spec.shape = LongShape.Rows
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    columns = [LongColumn { name:"Name",sort:LongSort.Up },LongColumn { name:"Size",width:100,trailing:true },
+        LongColumn { name:"Kind",width:90 },LongColumn { name:"Changed",width:150 }]
+    var style: kit.Style
+    if !resolve(Appearance { scale:100 },&style.theme) { return 2 }
+    let p = kit.Program { id:"org.lopix.LongTest",name:"Files",view:view,act:act,style:&style }
+    model.spec = LongSpec { name:"Files",count:ROWS,ask:ask,name_of:name_of,columns:columns[..] }
+    let w = trial.open(&app,&p,&model as *void,640,420)
+    if w == null { return 3 }
+    if argc > 1 {
+        pictures(w,argv[1],true)
+        trial.close(w)
+        if !resolve(Appearance { scale:100,light:true },&style.theme) { return 2 }
+        let q = trial.open(&app,&p,&model as *void,640,420)
+        pictures(q,argv[1],false)
+        trial.close(q)
+        long_close(&model.list)
+        return failures
+    }
+    keyboard(w)
+    pointer(w)
+    header(w)
+    renaming(w)
+    dropping(w)
+    tiles(w)
+    edges(w)
+    clipboard(w)
+    trial.close(w)
+    long_close(&model.list)
+    if failures > 0 { return 1 }
+    io_println("PASS long list in a window: keys, mouse, header, rename, drops, edges, tiles")
+    return 0
+}
