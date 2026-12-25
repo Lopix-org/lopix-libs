@@ -6,12 +6,17 @@ import std.mem
 import std.os
 import std.process
 import lopix.app.kit as kit
+import lopix.app.reel
 import lopix.app.stage as stages
 import lopix.draw.canvas
 import lopix.ui.commands
 import lopix.ui.menu
 import lopix.ui.push_button
 import lopix.ui.state
+import lopix.x11.core
+import lopix.x11.graphics as graphics
+import lopix.x11.pixmap as pixmap
+import lopix.x11.shm as shm
 
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
 extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
@@ -37,7 +42,8 @@ const WIDE = 640
 const HIGH = 480
 const STRIDE = 2688
 struct Model { stage: stages.Stage, second: stages.Stage, both: bool, released: [64]i64, count: i64, failed: i64,
-    x: i64, y: i64, clicks: i64, key: u32, letter: u8, keys: i64, leaves: i64, width: i64, height: i64 }
+    x: i64, y: i64, clicks: i64, key: u32, letter: u8, keys: i64, leaves: i64, width: i64, height: i64,
+    shown: i64, number: i64, ust: u64, msc: u64, without: i64, hidden: bool }
 var m: Model
 var app: kit.App
 var other: *void
@@ -49,6 +55,8 @@ fn hear(data: *void, w: *kit.Window, e: *const stages.StageEvent) -> bool {
         stages.StageKind.Down => { m.clicks += 1 }
         stages.StageKind.KeyDown => { m.key = e.sym; m.keys += 1; if e.text.len > 0 { m.letter = e.text[0] } }
         stages.StageKind.Leave => { m.leaves += 1 }
+        stages.StageKind.Shown => { m.shown += 1; m.number = e.number; m.ust = e.ust; m.msc = e.msc }
+        stages.StageKind.NoGraphics => { m.without += 1; io_print("surface: "); io_println(e.text.ptr) }
         stages.StageKind.Size => { if e.stage == &m.stage { m.width = e.width; m.height = e.height } }
         _ => {}
     }
@@ -58,7 +66,7 @@ fn view(data: *void, w: *kit.Window) {
     var room = w.area
     kit.button(w,Id.Other,kit.cut_top(w,&room,TOP),PushButton { name:"Other" },null)
     if m.both { kit.stage(w,Id.Other+10,kit.cut_end(w,&room,100),&m.second) }
-    kit.stage(w,Id.Page,room,&m.stage)
+    if !m.hidden { kit.stage(w,Id.Page,room,&m.stage) }
 }
 fn act(data: *void, w: *kit.Window, a: *const kit.Action) {}
 fn turns(n: i64) { for i in 0..n { kit.turn(&app,false); os_sleep_ms(1) } }
@@ -264,6 +272,118 @@ fn two(w: *kit.Window) -> bool {
     @syscall(3,page.file)
     return true
 }
+// The path of graphics memory without a card: ordinary pixmaps of the software server go
+// through the same Present. Only making a pixmap of a DMA-BUF is not seen here.
+fn color(id: u32, rgb: u32) {
+    let d = &app.native.display
+    shm.fill_box(d,id,app.stages.gc,rgb,0,0,WIDE,HIGH)
+}
+fn wait_shown(n: i64) -> bool {
+    for i in 0..1500 { if m.shown >= n { return true }; turns(1) }
+    return false
+}
+fn refreshed(w: *kit.Window) -> bool {
+    io_println("surface: pixmaps at the refresh")
+    let all = (null as *const Box)[0..0]
+    let d = &app.native.display
+    if kit.stage_graphics(&m.second) != null { return fail("off by default") }
+    turns(20)
+    if m.without != 1 { return fail("it says so once") }
+    kit.close_stage(&m.second)
+    let spec = stages.StageSpec { name:"Page",background:GROUND,hear:hear,data:&m }
+    if !kit.open_stage(w,&m.second,&spec) { return fail("open again") }
+    kit.allow_graphics(&app,true)
+    if kit.stage_graphics(&m.second) != null { return fail("the software server has no DRI3") }
+    let none = graphics.GraphicsBuffer { number:1,width:10,height:10,format:graphics.XRGB8888,count:1 }
+    if kit.stage_graphics_buffer(&m.second,&none) { return fail("no buffer without an offer") }
+    turns(20)
+    if m.without != 2 { return fail("the reason, once") }
+
+    if app.stages.present == 0 { app.stages.present = graphics.present_open(d) }
+    if app.stages.present == 0 { return fail("Present") }
+    // As after an offer.
+    m.stage.graphics = true
+    let colors = [0xaa2020u32,0x20aa20,0x2020aa]
+    var ids: [3]u32
+    for i in 0..3 {
+        ids[i] = xcb_generate_id(d.conn)
+        stages.xcb_create_pixmap(d.conn,24,ids[i],w.native.id,WIDE,HIGH)
+        color(ids[i],colors[i])
+        if !stages.adopt(&m.stage,500+i,ids[i],WIDE,HIGH) { return fail("adopt") }
+    }
+    m.count = 0
+    if !kit.stage_present(&m.stage,500,500,320,all) || !shows(w,499,TOP+319,colors[0],"a pixmap") || !wait_shown(1) { return fail("the refresh") }
+    if m.number != 500 || m.ust == 0 { return fail("which one and when") }
+    let first = m.msc
+    turns(50)
+    if m.count != 1 || m.released[0] < 900 { return fail("only the one before is back") }
+    let boxes = [Box { x:20,y:30,w:10,h:10 }]
+    if !kit.stage_present(&m.stage,501,500,320,boxes[..]) || !shows(w,25,TOP+35,colors[1],"what changed") || !wait_shown(2) { return false }
+    if m.msc < first || !wait_for(2) || m.released[1] != 500 { return fail("a later refresh, and the first is back") }
+    // Smaller than the window.
+    if !kit.stage_present(&m.stage,502,300,200,all) || !shows(w,299,TOP+199,colors[2],"a small one") || !shows(w,300,TOP+10,GROUND,"beside it") ||
+        !shows(w,10,TOP+200,GROUND,"below it") || !wait_shown(3) || !wait_for(3) { return false }
+    // Hidden and back: copied, as nothing new is there.
+    m.hidden = true
+    kit.refresh(w)
+    for i in 0..300 { turns(1); if pixel(w,10,TOP+10) != colors[2] { break } }
+    if pixel(w,10,TOP+10) == colors[2] { return fail("hidden") }
+    m.hidden = false
+    kit.refresh(w)
+    if !shows(w,299,TOP+199,colors[2],"there again") || m.shown != 3 { return fail("no refresh for that") }
+    // Hidden at once after a new one: it must come back all the same.
+    if !kit.stage_present(&m.stage,500,500,320,all) { return fail("present before it hides") }
+    m.hidden = true
+    kit.refresh(w)
+    turns(100)
+    m.hidden = false
+    kit.refresh(w)
+    if !shows(w,499,TOP+319,colors[0],"the new one") { return false }
+    let before = m.count
+    if !kit.stage_present(&m.stage,501,500,320,all) || !wait_for(before+1) || m.released[before] != 500 { return fail("back from a window that is gone") }
+    if !shows(w,499,TOP+319,colors[1],"and the next") { return false }
+    // A question above: copied below it.
+    let names = ["Stay","Leave"]
+    let q = kit.Question { title:"Leave this page?",body:"What you wrote is lost.",buttons:names[..] }
+    kit.ask(w,Id.Sure,&q)
+    kit.refresh(w)
+    for i in 0..200 { turns(1); if pixel(w,2,TOP+2) != colors[1] { break } }
+    if pixel(w,2,TOP+2) == colors[1] || pixel(w,250,180) == colors[1] { return fail("a question above it") }
+    press(0xff1b)
+    if !shows(w,2,TOP+2,colors[1],"without the question") { return false }
+    // One picture after the other, never more than one for each refresh.
+    let from = m.shown
+    var next = 500
+    let began = os_clock_ns()
+    let msc = m.msc
+    while os_clock_ns()-began < 500000000 {
+        if kit.stage_present(&m.stage,next,500,320,all) { next = 500+(next-499)%3 }
+        turns(1)
+    }
+    io_print("surface: pictures in half a second: "); io_print_i64(m.shown-from); io_print(", refreshes: "); io_print_i64((m.msc-msc) as i64); io_println("")
+    if m.shown-from < 5 || m.shown-from > (m.msc-msc) as i64+1 { return fail("the pace of the screen") }
+
+    // The server refuses one. The application hears it once and goes on in shared memory.
+    turns(50)
+    let told = m.without
+    m.count = 0
+    let bad = xcb_generate_id(d.conn)
+    if !stages.adopt(&m.stage,599,bad,WIDE,HIGH) || !kit.stage_present(&m.stage,599,500,320,all) { return fail("a pixmap that is none") }
+    for i in 0..500 { turns(1); if m.without > told { break } }
+    turns(50)
+    if m.without != told+1 || app.failed { return fail("it says that the server refused") }
+    if kit.stage_graphics(&m.stage) != null { return fail("no more offers") }
+    if !kit.stage_present(&m.stage,901,500,320,all) || !shows(w,300,TOP+300,dot(300,300,90),"shared memory goes on") { return false }
+    turns(20)
+    if m.without != told+1 { return fail("once") }
+    var came = false
+    for n in m.released[..m.count] { if n == 599 { came = true } }
+    if !came { return fail("the refused one is back") }
+    for i in 0..3 { let _ = kit.stage_drop_buffer(&m.stage,500+i) }
+    let _ = kit.stage_drop_buffer(&m.stage,599)
+    turns(10)
+    return reel_find(&m.stage.reel,500) < 0 && reel_find(&m.stage.reel,599) < 0 || fail("taken away")
+}
 fn measure(w: *kit.Window) {
     let all = (null as *const Box)[0..0]
     var next = 900
@@ -306,7 +426,7 @@ fn kit_window() -> bool {
     app.stages.opcode = 0
     if !pages(w,20,"sent in strips") { return false }
     app.stages.opcode = shared
-    if !sizes(w) || !hands(w) || !above(w) || !two(w) { return false }
+    if !sizes(w) || !hands(w) || !above(w) || !two(w) || !refreshed(w) { return false }
     measure(w)
     return m.failed == 0 && !app.failed || fail("no complaint")
 }
