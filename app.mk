@@ -5,6 +5,9 @@
 include Makefile
 
 WM ?= ../lopix-desktop/build/lopix-wm
+# Any compositing manager for X11 that works without a graphics card. Without it the
+# checks of shadows say that they were skipped.
+COMPOSITOR ?= ../lopix-composite/build/lopix-composite
 STARTER := $(BUILD)/examples/starter/src/main
 $(STARTER): COMPILE += -I examples/starter/src
 $(STARTER): $(wildcard examples/starter/src/*.fsc)
@@ -23,7 +26,10 @@ $(DESKTOP): tests/keyed_access/reader.fsc tests/app/portal_mock.fsc tests/app/sh
 # session manager.
 #   make -f app.mk again-sonic
 .PHONY: app-lopix app-sonic folder-lopix folder-sonic pictures-lopix pictures-sonic again-lopix again-sonic
-app-lopix folder-lopix pictures-lopix again-lopix: EXTRA = --ro-bind "$(abspath $(WM))" /wm
+app-lopix folder-lopix pictures-lopix again-lopix: EXTRA += --ro-bind "$(abspath $(WM))" /wm
+ifneq ($(wildcard $(COMPOSITOR)),)
+EXTRA += --ro-bind "$(abspath $(COMPOSITOR))" /compositor
+endif
 SYSTEM = $(lastword $(subst -, ,$@))
 app-lopix app-sonic folder-lopix folder-sonic pictures-lopix pictures-sonic again-lopix again-sonic: $(NOTE) $(DESKTOP) $(HELD)
 	mkdir -p build/app/$(SYSTEM)

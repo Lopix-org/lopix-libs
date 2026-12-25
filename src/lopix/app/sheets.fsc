@@ -8,6 +8,7 @@ import lopix.app.kit as kit
 import lopix.app.menu as menu
 import lopix.app.panels as panels
 import lopix.app.parts as parts
+import lopix.app.tab_list as tab_lists
 import lopix.draw.backing
 import lopix.draw.canvas
 import lopix.draw.paths as path
@@ -37,7 +38,9 @@ struct Sheets {
     away: bool,
 }
 // Once in the program.
-struct Glass { asked: bool, visual: PopupVisual, shapes: bool }
+// On is whether a compositor runs now, watched whether the server
+// tells when that changes.
+struct Glass { asked: bool, visual: PopupVisual, shapes: bool, on: bool, watched: bool, news: u8 }
 
 // ---- Pixels ----
 
@@ -58,8 +61,20 @@ fn draw(w: *kit.Window, c: *const Canvas, s: panels.Sheet, composited: bool) {
         shift(c,m-b.device.x,m-b.device.y)
         paint_drop_ground(c,t,b.logical,composited)
         cairo_restore(c.cr)
+    } else if s == panels.Sheet.Carry {
+        cairo_save(c.cr)
+        style.cairo_set_operator(c.cr,0)
+        cairo_paint(c.cr)
+        style.cairo_set_operator(c.cr,2)
+        shift(c,m-b.device.x,m-b.device.y)
+        tab_lists.paint_sheet(w,c,composited)
+        cairo_restore(c.cr)
+        shift(c,0,0)
+        return
     } else {
-        style.popup_begin(c,t,b.device,composited,t.base)
+        var under = t.base
+        if s == panels.Sheet.Side { under = t.face }
+        style.popup_begin(c,t,b.device,composited,under)
         style.popup_end(c)
         shift(c,m-b.device.x,m-b.device.y)
     }
@@ -82,12 +97,13 @@ fn show(w: *kit.Window, whole: bool, ink: Box) -> Submission {
     var out = Submission.Idle
     var fresh = false
     // The later ones lie above.
-    for s in [panels.Sheet.Ask,panels.Sheet.Panel,panels.Sheet.Drop] {
+    for s in [panels.Sheet.Side,panels.Sheet.Ask,panels.Sheet.Panel,panels.Sheet.Drop,panels.Sheet.Carry] {
         let p = &w.panels.places[s as i64]
         let q = &w.sheets.items[s as i64]
         if !p.on || !w.native.mapped || (s == panels.Sheet.Ask && w.sheets.away) { drop(w,q); continue }
         let b = input.screen(w,p.box.device)
-        if fresh { drop(w,q) }
+        // A compositor came or went: another kind of window, with a margin or without.
+        if fresh || (q.id != 0 && glass(a) && q.composited != a.glass.on) { drop(w,q) }
         let new = q.id == 0
         if new && !open(w,q,b) { drop(w,q); return Submission.Failed }
         if new { fresh = true; panels.shown_again(w,s) }
@@ -100,12 +116,20 @@ fn show(w: *kit.Window, whole: bool, ink: Box) -> Submission {
     }
     return out
 }
+fn glass(a: *const kit.App) -> bool { return a.glass.asked && a.glass.watched }
 fn same_box(a: Box, b: Box) -> bool { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h }
 fn open(w: *kit.Window, q: *Shown, b: Box) -> bool {
     let g = &w.app.glass
     let d = &w.app.native.display
-    if !g.asked { g.asked = true; popup_visual(d,&g.visual); g.shapes = shape_supported(d) }
-    q.composited = g.shapes && popup_composited(d,&g.visual)
+    if !g.asked {
+        g.asked = true
+        popup_visual(d,&g.visual)
+        g.shapes = shape_supported(d)
+        g.watched = watch_compositor(d,&g.visual,&g.news)
+        g.on = g.shapes && popup_composited(d,&g.visual)
+    }
+    if !g.watched { g.on = g.shapes && popup_composited(d,&g.visual) }
+    q.composited = g.on
     q.bounds = b
     let r = popup_window(b,w.view.percent,q.composited)
     q.id = create_popup(d,&g.visual,q.composited,r.x,r.y,r.w,r.h,w.theme.base,ev.EXPOSURE|ev.POINTER)
@@ -181,15 +205,23 @@ fn focused(w: *kit.Window, e: *const ev.Event) {
     w.repaint = true
 }
 fn sheet_of(w: *const kit.Window, id: u32) -> panels.Sheet {
-    for s in [panels.Sheet.Panel,panels.Sheet.Ask,panels.Sheet.Drop] { if id != 0 && w.sheets.items[s as i64].id == id { return s } }
+    for s in [panels.Sheet.Panel,panels.Sheet.Ask,panels.Sheet.Drop,panels.Sheet.Side,panels.Sheet.Carry] { if id != 0 && w.sheets.items[s as i64].id == id { return s } }
     return panels.Sheet.None
 }
 // True when nobody else needs it. A press or move becomes one of the window itself.
 fn event(a: *kit.App, e: *ev.Event) -> bool {
+    let g = &a.glass
+    if g.watched && e.kind == g.news && e.raw.words[3] == g.visual.manager && e.raw.words[1] == a.native.display.screen.root {
+        let on = g.shapes && g.visual.colormap != 0 && e.raw.words[2] != 0
+        if on != g.on { g.on = on; for w in a.windows[..a.count] { w.repaint = true } }
+        return true
+    }
     for w in a.windows[..a.count] {
         let s = sheet_of(w,e.window)
         if s == panels.Sheet.None { continue }
         if e.kind == 12 { let _ = paint(w,s,&w.sheets.items[s as i64]); return true }
+        // Out of the one at the side, and not into a menu: as if it moved there.
+        if e.kind == 8 && s == panels.Sheet.Side && e.raw.bytes[30] == 0 { e.kind = 6 }
         if e.kind < 4 || e.kind > 6 { return true }
         e.window = w.native.id
         e.x = (e.root_x as i64-w.native.client.x) as i16

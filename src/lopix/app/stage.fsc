@@ -1,0 +1,957 @@
+// Embedded surface: a window inside the window that shows ready-made
+// pictures of another program. Its name here is stage, because surface.fsc is the whole
+// window. Which buffer shows and which goes back is in reel.fsc.
+//
+// The inner window only shows. It asks for no input, so all of it arrives at the
+// application's window as for every other control, and hear in here passes it on.
+//
+// Nothing waits for the server. After each picture comes one small question to it
+// (lopix.x11.pace). With the answer it has read everything before, so the buffer
+// that showed earlier goes back, and the next picture may come.
+import std.fs
+import std.math
+import std.mem
+import lopix.app.dragging as dragging
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.reel as reels
+import lopix.app.surface as surface
+import lopix.access.bridge as at
+import lopix.draw.backing
+import lopix.draw.canvas
+import lopix.draw.damage
+import lopix.draw.graphics_memory as memory
+import lopix.ui.commands as strip
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.paint as style
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.cursors as cursors
+import lopix.x11.events as ev
+import lopix.x11.graphics as graphics
+import lopix.x11.pace as pace
+import lopix.x11.pixmap as pixmap
+import lopix.x11.shm as shm
+
+extern "libcairo.so.2" fn cairo_surface_flush(surface: *void)
+extern "libcairo.so.2" fn cairo_surface_mark_dirty(surface: *void)
+extern "libxcb.so.1" fn xcb_create_window(c: *void, depth: u8, id: u32, parent: u32, x: i16, y: i16, w: u16, h: u16,
+    border: u16, kind: u16, visual: u32, mask: u32, values: *const u32) -> u32
+extern "libxcb.so.1" fn xcb_change_window_attributes(c: *void, id: u32, mask: u32, values: *const u32) -> u32
+extern "libxcb.so.1" fn xcb_configure_window(c: *void, id: u32, mask: u16, values: *const u32) -> u32
+extern "libxcb.so.1" fn xcb_map_window(c: *void, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_destroy_window(c: *void, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_create_pixmap(c: *void, depth: u8, id: u32, drawable: u32, w: u16, h: u16) -> u32
+extern "libxcb.so.1" fn xcb_free_pixmap(c: *void, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_create_cursor(c: *void, id: u32, source: u32, mask: u32, r: u16, g: u16, b: u16,
+    r2: u16, g2: u16, b2: u16, x: u16, y: u16) -> u32
+
+enum StageKind {
+    // Width and height are the room in pixels, percent the scale of the window. First of all.
+    Size,
+    Enter, Leave, Move, Down, Up, Wheel,
+    // Return false when the key is of no use: the kit goes on with it.
+    KeyDown, KeyUp,
+    // Unfinished letters, with the caret in bytes, or none any more. And finished ones
+    // that came without a key.
+    Compose, Commit,
+    FocusIn, FocusOut,
+    // Neither the kit nor the server reads the buffer with this number any more.
+    Released,
+    // Pictures cannot be shown here. Once, with the reason in text.
+    Failed,
+    // Graphics memory does not work, or not any more. Once, with the reason in text. The
+    // application goes on with shared memory.
+    NoGraphics,
+    // A picture in graphics memory is on the screen since ust, the refresh number msc.
+    Shown }
+// How the keyboard came: with the pointer, with Tab, back with Shift+Tab, or otherwise.
+enum StageWay { Other, Click, Forward, Back }
+struct StageEvent {
+    kind: StageKind,
+    // As given to open_stage.
+    data: *void, stage: *Stage,
+    // Pixels from the corner of the surface.
+    x: i64, y: i64, width: i64, height: i64, percent: i64,
+    // Button 1 to 3, 8 and 9. Count is 2 for a double click.
+    button: i64, count: i64,
+    // Steps of the wheel, down and right are more than zero.
+    wheel_x: i64, wheel_y: i64,
+    // Sym is an X keysym, code the key itself. Mods are COMMAND_*. State is the whole
+    // state of X11 before this event, with Super, Caps Lock and the buttons.
+    sym: u32, code: u32, mods: u32, state: u32, repeat: bool,
+    // Valid during the call.
+    text: []const u8, caret: i64,
+    way: StageWay, number: i64, time: u32,
+    // Microseconds on the clock of the server.
+    ust: u64, msc: u64,
+}
+type Hear = fn(*void, *kit.Window, *const StageEvent) -> bool
+struct StageSpec {
+    // For the screen reader. Role zero is a group.
+    name: *const u8, role: at.NativeRole,
+    // Where there is no picture.
+    background: u32,
+    // Everything that happens. Never null.
+    hear: Hear,
+    // Optional. Hears each pressed key before the surface. True: it was the application's.
+    first: Hear,
+    data: *void,
+}
+// Four bytes for each dot: blue, green, red and one that does not count.
+struct StageBuffer { number: i64, file: i64, offset: i64, width: i64, height: i64, stride: i64 }
+
+const SHAPE_BYTES = 32
+// One surface with its set of buffers. It belongs to the application, begins with
+// zeros and stays at its place in memory. The kit closes it with its window.
+struct Stage {
+    spec: StageSpec, window: *kit.Window, id: i64, next: *Stage, reel: reels.Reel,
+    width: i64, height: i64, percent: i64,
+    inside: bool, focused: bool, composing: bool, buttons: u32, last: u8, keys: [4]u64,
+    shape: [SHAPE_BYTES]u8, caret: Box, told: bool,
+    // Graphics memory was asked for, and why it does not work.
+    graphics: bool, lost: *const u8, lost_told: bool,
+}
+// The inner window of one control. Off is the corner of the surface that shows.
+struct Host {
+    id: u32, window: *kit.Window, control: i64, stage: *Stage, box: Box, off_x: i64, off_y: i64,
+    ink: Damage, keep: bool, cursor: u32, bare: bool,
+    // The server still reads for this one. Again: more was sent since it was asked.
+    busy: bool, again: bool, pace: pace.Pace, reads: *Stage,
+    // A copy with what lies above the surface, such as a question.
+    veil: Backing, veiled: bool,
+    // For graphics memory. Fresh: the front picture was not shown yet. Flying: the picture
+    // with this serial waits for the refresh, of the surface flier. Request is its number
+    // on the wire. Gone was this window, and the server may not know yet.
+    fresh: bool, listens: u32, valid: u32, update: u32, serial: u32, flying: bool, request: u32,
+    flier: *Stage, number: i64, gone: u32,
+}
+const HOST_LIMIT = 32
+const CURSOR_LIMIT = 40
+struct Shape { name: [SHAPE_BYTES]u8, id: u32 }
+struct Stages {
+    first: *Stage, hosts: [HOST_LIMIT]Host, gc: u32, asked: bool, opcode: u8, strip: *u8,
+    shapes: [CURSOR_LIMIT]Shape, shape_count: i64,
+    // The last key or button, for the way the keyboard came.
+    pressed: bool, sym: u32, mods: u32,
+    // Graphics memory: the application wants it, the opcode of Present, what the server
+    // offers, and that it refused a picture it had taken.
+    allowed: bool, present: u8, offer: memory.GraphicsOffer, broken: bool,
+}
+
+// ---- What an application calls ----
+
+fn open(w: *kit.Window, s: *Stage, spec: *const StageSpec) -> bool {
+    if spec.hear == null || s.window != null { return false }
+    *s = Stage { spec:*spec,window:w,next:w.app.stages.first }
+    w.app.stages.first = s
+    return true
+}
+// The application hears nothing more of it, and all buffers are its own again.
+fn close(s: *Stage) {
+    let w = s.window
+    if w == null { return }
+    let l = &w.app.stages
+    if l.first == s { l.first = s.next }
+    else {
+        var q = l.first
+        while q != null { if q.next == s { q.next = s.next }; q = q.next }
+    }
+    for &h in l.hosts {
+        if h.stage == s { h.stage = null }
+        if h.reads == s { h.reads = null }
+        if h.flier == s { h.flier = null }
+    }
+    for i in 0..reels.BUFFER_LIMIT { drop_slot(w.app,s,i) }
+    // It may still be named by the picture that is arranged.
+    for &k in w.pictures { for &p in k.parts[..k.count] { if p.stage == s { p.stage = null; p.area.draw = null } } }
+    *s = Stage {}
+    w.rebuild = true
+}
+fn forget(w: *kit.Window) {
+    let l = &w.app.stages
+    loop {
+        var s = l.first
+        while s != null && s.window != w { s = s.next }
+        if s == null { break }
+        close(s)
+    }
+    for &h in l.hosts { if h.window == w { retire(w.app,h) } }
+}
+fn stop(a: *kit.App) {
+    let l = &a.stages
+    if a.native.open {
+        let d = &a.native.display
+        for &h in l.hosts { if h.busy { pace.pace_forget(&h.pace,d) } }
+        for s in l.shapes[..l.shape_count] { if s.id != 0 { cursors.free_cursor(d,s.id) } }
+        if l.gc != 0 { shm.xcb_free_gc(d.conn,l.gc) }
+    }
+    if l.strip != null { heap_free(l.strip) }
+    *l = Stages {}
+}
+// The descriptor stays the application's, which may close it at once.
+fn add_buffer(s: *Stage, b: *const StageBuffer) -> bool {
+    let w = s.window
+    if w == null || b.file < 0 { return false }
+    var about: FsStat
+    if fs_fstat(b.file,&about) != 0 || about.kind != FS_KIND_FILE { return false }
+    if !reels.reel_fits(about.size,b.width,b.height,b.stride,b.offset) { return false }
+    let own = @syscall(72,b.file,1030,0)
+    if own < 0 { return false }
+    let i = reels.reel_add(&s.reel,b.number,b.width,b.height,b.stride,b.offset)
+    if i < 0 { @syscall(3,own); return false }
+    let slot = &s.reel.slots[i]
+    slot.file = own+1
+    let a = w.app
+    if a.native.open && prepare(a) && a.stages.opcode != 0 { slot.segment = shm.shm_attach(&a.native.display,own) }
+    return true
+}
+// What the other program needs to know before it makes buffers in graphics memory, or
+// null. Then NoGraphics follows. Waits for the server a few times.
+fn ask_graphics(s: *Stage) -> *const memory.GraphicsOffer {
+    let w = s.window
+    if w == null { return null }
+    let l = &w.app.stages
+    s.graphics = true
+    if !l.allowed { s.lost = "This program does not use graphics memory." }
+    else if l.broken { s.lost = "The X server refused a picture in graphics memory." }
+    else if !w.app.native.open || !prepare(w.app) { s.lost = "This needs a screen with 24 bits for each dot." }
+    else {
+        let d = &w.app.native.display
+        if l.present == 0 { l.present = graphics.present_open(d) }
+        if l.present == 0 { s.lost = "The X server has no Present." }
+        else if !graphics.dri3_open(d) { s.lost = "The X server has no DRI3 1.2, or is on another computer." }
+        else if !graphics.dri3_node(d,w.native.id,&l.offer) { s.lost = "The X server names no render node." }
+        else if !graphics.dri3_modifiers(d,w.native.id,&l.offer) { s.lost = "The X server names no layout for graphics memory." }
+        else { return &l.offer }
+    }
+    return null
+}
+// Waits once for the answer of the server. False: a wrong number, or NoGraphics follows.
+fn add_graphics(s: *Stage, b: *const memory.GraphicsBuffer) -> bool {
+    let w = s.window
+    if w == null || !s.graphics || s.lost != null { return false }
+    let l = &w.app.stages
+    if l.broken || !l.allowed || !memory.graphics_offers(&l.offer,b.modifier) || b.count < 1 || b.count > memory.PLANE_LIMIT { return false }
+    var bytes: [memory.PLANE_LIMIT]i64
+    for i in 0..b.count { bytes[i] = @syscall(8,b.planes[i].file,0,2) }
+    if !memory.graphics_fits(b,bytes[..]) || reels.reel_find(&s.reel,b.number) >= 0 { return false }
+    let id = graphics.dri3_pixmap(&w.app.native.display,w.native.id,b)
+    if id == 0 { s.lost = "The X server does not take this graphics memory."; return false }
+    return adopt(s,b.number,id,b.width,b.height)
+}
+// A pixmap with 24 bits becomes a buffer and belongs to the surface.
+fn adopt(s: *Stage, number: i64, id: u32, width: i64, height: i64) -> bool {
+    let i = reels.reel_add(&s.reel,number,width,height,0,0)
+    if i < 0 { xcb_free_pixmap(s.window.app.native.display.conn,id); return false }
+    s.reel.slots[i].pixmap = id
+    return true
+}
+fn drop_slot(a: *kit.App, s: *Stage, i: i64) {
+    let slot = &s.reel.slots[i]
+    if !slot.used { return }
+    // The server reads in order, so what was sent before still works.
+    if slot.segment != 0 && a.native.open { shm.xcb_shm_detach(a.native.display.conn,slot.segment) }
+    if slot.pixmap != 0 && a.native.open { xcb_free_pixmap(a.native.display.conn,slot.pixmap) }
+    if slot.file > 0 { @syscall(3,slot.file-1) }
+    *slot = reels.Slot {}
+}
+fn background(s: *Stage, rgb: u32) {
+    if s.window == null || s.spec.background == rgb { return }
+    s.spec.background = rgb
+    let h = host_of(s)
+    if h != null { cover(h) }
+    s.window.repaint = true
+}
+fn shape_name(s: *Stage, name: *const u8) {
+    var n = 0
+    if name != null { n = min_i64(SHAPE_BYTES-1,str_len(name)) }
+    mem_set_bytes(&s.shape,0,SHAPE_BYTES)
+    if n > 0 { mem_copy_bytes(&s.shape,name,n) }
+    if s.window != null { point(s) }
+}
+
+// ---- In the window ----
+
+fn place(w: *kit.Window, id: i64, box: Box, s: *Stage) {
+    let k = kit.picture(w)
+    if s.window != w { return }
+    // One surface shows in one place.
+    for &p in k.parts[..k.count] { if p.stage == s { return } }
+    let area = kit.Area { name:s.spec.name,role:s.spec.role,draw:ground,keys:kit.Keys.Some,data:s as *void }
+    let n = k.count
+    kit.area(w,id,box,&area)
+    if k.count == n { return }
+    k.parts[n].stage = s
+    s.id = id
+}
+// Below the inner window, so that nothing else flashes when it moves.
+fn ground(data: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) {
+    let s = a.data as *const Stage
+    if s.window == w { fill(c,a.box,0,s.spec.background) }
+}
+fn part_of(s: *const Stage) -> *parts.Part {
+    if s.window == null || s.id == 0 { return null }
+    let p = parts.of(s.window,kit.key(s.id,1))
+    if p == null || p.stage != s { return null }
+    return p
+}
+// The place with all of its pixels, and the part of it in sight.
+fn whole_box(w: *const kit.Window, p: *const parts.Part) -> Box { return snapped(p.box.logical,w.view.percent) }
+fn seen_box(w: *kit.Window, p: *const parts.Part) -> Box {
+    if p.scroll == 0 { return p.box.device }
+    return intersect_device(p.box.device,kit.picture(w).parts[p.scroll-1].box.device)
+}
+fn host_of(s: *const Stage) -> *Host {
+    if s.window == null { return null }
+    for &h in s.window.app.stages.hosts { if h.id != 0 && h.stage == s { return h } }
+    return null
+}
+fn cover(h: *Host) { damage_add(&h.ink,h.box.w,h.box.h,Box { w:h.box.w,h:h.box.h }) }
+
+// ---- What a person does ----
+
+fn tell(s: *Stage, e: StageEvent) -> bool {
+    var own = e
+    own.data = s.spec.data
+    own.stage = s
+    return s.spec.hear(s.window.data,s.window,&own)
+}
+fn event_at(w: *kit.Window, p: *const parts.Part, e: *const input.Event, kind: StageKind) -> StageEvent {
+    let b = whole_box(w,p)
+    return StageEvent { kind:kind,x:e.x-b.x,y:e.y-b.y,mods:e.mods,state:e.state,time:e.time }
+}
+// The surface that has a button down gets everything until it is up.
+fn holding(w: *kit.Window) -> *Stage {
+    var s = w.app.stages.first
+    while s != null { if s.window == w && s.buttons != 0 { return s }; s = s.next }
+    return null
+}
+// Every key and button, before anybody uses it.
+fn note(w: *kit.Window, e: *const input.Event) {
+    let l = &w.app.stages
+    if e.kind == InputKind.Down { l.pressed = true }
+    if e.kind == InputKind.KeyDown { l.sym = e.sym; l.mods = e.mods }
+}
+// A is the same event with the control below the pointer. True when a surface had it.
+fn pointer(w: *kit.Window, e: *const input.Event, a: InputEvent, over: *parts.Part) -> bool {
+    var p = parts.of(w,a.target)
+    let held = holding(w)
+    if held != null { p = part_of(held) }
+    if p == null || p.stage == null { return false }
+    if held == null && valid_key(w.state.capture) && !same_key(w.state.capture,p.key) { return false }
+    let s = p.stage
+    if over != null && over != p && over.kind == parts.Kind.Area { input.area_send(w,over,kit.AreaEvent { kind:kit.AreaKind.Leave }) }
+    let down = e.kind == InputKind.Down
+    let wheel = e.button >= 4 && e.button <= 7
+    if !s.inside { s.inside = true; tell(s,event_at(w,p,e,StageKind.Enter)); if s.window == null { return true } }
+    if wheel {
+        if down {
+            var out = event_at(w,p,e,StageKind.Wheel)
+            if e.button == 4 { out.wheel_y = -1 }
+            if e.button == 5 { out.wheel_y = 1 }
+            if e.button == 6 { out.wheel_x = -1 }
+            if e.button == 7 { out.wheel_x = 1 }
+            tell(s,out)
+        }
+        w.quiet = true
+        return true
+    }
+    if down {
+        // Another button begins to count anew.
+        if s.last != e.button { w.drag.clicked = 0 }
+        s.last = e.button
+        input.count_click(w,e,p.key)
+        w.drag.spot = Box { x:e.rx,y:e.ry,w:1,h:1 }
+        focus_input(&w.state,kit.nodes(w),p.key)
+        s.buttons |= 1u32 << (e.button & 31)
+    }
+    // Only for the first button do other controls stand still.
+    if e.kind == InputKind.Move || e.button == 1 { dispatch_input(&w.state,kit.nodes(w),a) }
+    if e.kind == InputKind.Up { s.buttons &= ~(1u32 << (e.button & 31)) }
+    var out = event_at(w,p,e,StageKind.Move)
+    if e.kind != InputKind.Move { out.button = e.button as i64; out.count = w.drag.clicks }
+    if down { out.kind = StageKind.Down }
+    if e.kind == InputKind.Up { out.kind = StageKind.Up }
+    // The press takes the keyboard, and the application hears that first.
+    if down { follow_focus(w) }
+    if s.window != null { tell(s,out) }
+    w.quiet = true
+    return true
+}
+// True when the key ends here. Else the kit goes on with it as in any other place.
+fn key(w: *kit.Window, e: *const input.Event) -> bool {
+    let p = parts.of(w,w.state.focus)
+    if p == null || p.stage == null { return false }
+    let s = p.stage
+    if valid_key(w.state.capture) && !same_key(w.state.capture,p.key) { return false }
+    let bit = 1u64 << (e.code & 63)
+    let row = (e.code >> 6) as i64 & 3
+    if e.kind == InputKind.KeyUp {
+        // A key that repeats is not up, and one that the surface never had is not its own.
+        if !e.repeat && (s.keys[row] & bit) != 0 {
+            s.keys[row] &= ~bit
+            var up = key_event(w,e)
+            up.kind = StageKind.KeyUp
+            tell(s,up)
+        }
+        w.quiet = true
+        return true
+    }
+    if e.compose { composition(s,e.text,e.text.len); w.quiet = true; return true }
+    let out = key_event(w,e)
+    if s.composing { composition(s,""[..],0); if s.window == null { return true } }
+    if s.spec.first != null {
+        var own = out
+        own.data = s.spec.data
+        own.stage = s
+        if s.spec.first(w.data,w,&own) { w.quiet = true; return true }
+        if s.window == null { return true }
+    }
+    // The one key that always leads out.
+    if e.sym == 0xffc3 && e.mods == strip.COMMAND_SHIFT { return false }
+    s.keys[row] |= bit
+    if tell(s,out) { w.quiet = true; return true }
+    if s.window != null { s.keys[row] &= ~bit }
+    return false
+}
+fn key_event(w: *kit.Window, e: *const input.Event) -> StageEvent {
+    var out = StageEvent { kind:StageKind.KeyDown,sym:e.sym,code:e.code,mods:e.mods,state:e.state,repeat:e.repeat,time:e.time }
+    if e.text.len > 0 && e.text[0] >= 32 && e.text[0] != 127 { out.text = e.text }
+    return out
+}
+// Letters on the way, from dead keys now. An input method uses these two and
+// caret_box: lopix.platform.ime_client is not connected to the kit yet.
+fn composition(s: *Stage, text: []const u8, caret: i64) {
+    s.composing = text.len > 0
+    tell(s,StageEvent { kind:StageKind.Compose,text:text,caret:caret })
+}
+fn commit(s: *Stage, text: []const u8) {
+    if s.composing { composition(s,""[..],0) }
+    if s.window != null { tell(s,StageEvent { kind:StageKind.Commit,text:text }) }
+}
+// The caret on the root, for the window of an input method. Empty without one.
+fn caret_box(s: *const Stage) -> Box {
+    let p = part_of(s)
+    if p == null || s.caret.h == 0 { return Box {} }
+    let b = whole_box(s.window,p)
+    return input.screen(s.window,Box { x:b.x+s.caret.x,y:b.y+s.caret.y,w:s.caret.w,h:s.caret.h })
+}
+// A key that nobody used, such as one that the surface gave back. True for a shortcut and
+// when the keyboard went elsewhere.
+fn unused_key(w: *kit.Window, sym: u32, mods: u32) -> bool {
+    let e = input.Event { kind:InputKind.KeyDown,sym:sym,mods:mods }
+    let old = w.state.focus
+    if w.popup.kind != input.PopupKind.None { return false }
+    note(w,&e)
+    let f = parts.find_shortcut(w,sym,mods,false)
+    if f.ok { parts.press(w,f.key); return true }
+    input.key_on(w,&e)
+    w.repaint = true
+    return !same_key(old,w.state.focus)
+}
+// On to the control after the surface, or the one before.
+fn leave(w: *kit.Window, back: bool) {
+    let l = &w.app.stages
+    l.sym = 0xff09
+    l.mods = back as u32
+    if traverse_input(&w.state,kit.nodes(w),back) { w.reveal = true }
+    w.repaint = true
+}
+
+// ---- After each change ----
+
+// First who loses the keyboard, then who gets it.
+fn follow_focus(w: *kit.Window) {
+    let l = &w.app.stages
+    var gets: *Stage
+    var s = l.first
+    while s != null {
+        if s.window == w {
+            let p = part_of(s)
+            let want = p != null && w.native.active && same_key(w.state.focus,p.key)
+            if want && !s.focused { gets = s }
+            if !want && s.focused {
+                if s.composing { composition(s,""[..],0) }
+                if s.window == null { return }
+                s.focused = false
+                s.keys = Stage {}.keys
+                surface.reset_keys(w)
+                tell(s,StageEvent { kind:StageKind.FocusOut })
+                // Whoever closes another one in there is heard next time.
+                if s.window == null { w.rebuild = true; return }
+            }
+        }
+        s = s.next
+    }
+    if gets == null { return }
+    var way = StageWay.Other
+    if l.pressed { way = StageWay.Click }
+    else if l.sym == 0xff09 || l.sym == 0xfe20 {
+        if l.mods == 0 { way = StageWay.Forward }
+        if l.mods == strip.COMMAND_SHIFT { way = StageWay.Back }
+    }
+    gets.focused = true
+    surface.reset_keys(w)
+    tell(gets,StageEvent { kind:StageKind.FocusIn,way:way })
+}
+// At the end of input.follow, when the picture is arranged.
+fn follow(w: *kit.Window) {
+    let l = &w.app.stages
+    if l.first == null { return }
+    // Hear may close a surface, so nobody is asked again for the next one.
+    var s = l.first
+    while s != null {
+        let after = s.next
+        let p = part_of(s)
+        if s.window == w && p != null { size(w,s,whole_box(w,p)) }
+        s = after
+    }
+    follow_focus(w)
+    l.pressed = false
+    l.sym = 0
+    s = l.first
+    while s != null {
+        let after = s.next
+        if s.window == w {
+            let p = part_of(s)
+            if p == null || !w.native.mapped { s.buttons = 0 }
+            if s.inside && s.buttons == 0 && (p == null || !same_key(w.state.hover,p.key)) {
+                s.inside = false
+                tell(s,StageEvent { kind:StageKind.Leave })
+            }
+            if p != null && s.window != null { point(s) }
+        }
+        s = after
+    }
+}
+fn size(w: *kit.Window, s: *Stage, b: Box) {
+    if b.w == s.width && b.h == s.height && w.view.percent == s.percent { return }
+    s.width = b.w
+    s.height = b.h
+    s.percent = w.view.percent
+    tell(s,StageEvent { kind:StageKind.Size,width:b.w,height:b.h,percent:s.percent })
+}
+
+// ---- The shape of the pointer ----
+
+// The name that old themes have for one of today.
+fn old_name(s: *const u8) -> *const u8 {
+    let names = ["default","left_ptr","pointer","hand2","text","xterm","wait","watch","crosshair","cross","move","fleur",
+        "help","question_arrow","ew-resize","sb_h_double_arrow","col-resize","sb_h_double_arrow",
+        "ns-resize","sb_v_double_arrow","row-resize","sb_v_double_arrow","not-allowed","crossed_circle","progress","left_ptr_watch"]
+    for i in 0..names[..].len/2 { if str_equal(s,names[2*i]) { return names[2*i+1] } }
+    return s
+}
+fn cursor(a: *kit.App, name: *const u8) -> u32 {
+    let l = &a.stages
+    let d = &a.native.display
+    for &s in l.shapes[..l.shape_count] { if str_equal(&s.name,name) { return s.id } }
+    // The names come from an untrusted program in the end.
+    if l.shape_count == CURSOR_LIMIT { return 0 }
+    var id: u32
+    if str_equal(name,"none") {
+        let bare = x.xcb_generate_id(d.conn)
+        id = x.xcb_generate_id(d.conn)
+        xcb_create_pixmap(d.conn,1,bare,d.screen.root,1,1)
+        let gc = x.xcb_generate_id(d.conn)
+        let zero = 0u32
+        shm.xcb_create_gc(d.conn,gc,bare,4,&zero)
+        shm.fill_box(d,bare,gc,0,0,0,1,1)
+        xcb_create_cursor(d.conn,id,bare,bare,0,0,0,0,0,0,0,0)
+        shm.xcb_free_gc(d.conn,gc)
+        xcb_free_pixmap(d.conn,bare)
+    } else {
+        let names = [name,old_name(name)]
+        var ids: [2]u32
+        if cursors.load_cursors(d,names[..],ids[..]) == 0 {
+            id = ids[0]
+            if id == 0 { id = ids[1] } else if ids[1] != 0 { cursors.free_cursor(d,ids[1]) }
+        }
+    }
+    let s = &l.shapes[l.shape_count]
+    mem_copy_bytes(&s.name,name,str_len(name)+1)
+    s.id = id
+    l.shape_count += 1
+    return id
+}
+fn point(s: *Stage) {
+    let h = host_of(s)
+    if h == null { return }
+    let a = s.window.app
+    // Beside the surface, as on a divider that reaches over it, the window decides.
+    var want: u32
+    if s.inside {
+        if s.shape[0] != 0 { want = cursor(a,&s.shape) }
+        // Zero would be that of the window around it, which is the same but for dividers.
+    }
+    if want == h.cursor { return }
+    h.cursor = want
+    let d = &a.native.display
+    xcb_change_window_attributes(d.conn,h.id,0x4000,&want)
+    x.xcb_flush(d.conn)
+}
+
+// ---- Inner windows ----
+
+fn prepare(a: *kit.App) -> bool {
+    let l = &a.stages
+    let d = &a.native.display
+    if d.screen.depth != 24 { return false }
+    if !l.asked {
+        l.asked = true
+        l.opcode = shm.shm_open(d)
+        l.gc = shm.shm_gc(d,d.screen.root)
+    }
+    return l.gc != 0
+}
+// Asks whether the server has read everything until here. One question at a time: what
+// is sent while one is on the way needs another one after it.
+fn mark(a: *kit.App, h: *Host) {
+    if h.busy { h.again = true }
+    else { h.busy = true; pace.pace_mark(&h.pace,&a.native.display) }
+}
+// The server reads for a closed window, too, so its place waits for the answer.
+fn retire(a: *kit.App, h: *Host) {
+    if h.id != 0 {
+        let c = a.native.display.conn
+        if h.veiled { backing_close(&h.veil) }
+        xcb_destroy_window(c,h.id)
+        // It says nothing more, so the answer after its end counts for its pictures.
+        if h.listens != 0 {
+            graphics.xcb_xfixes_destroy_region(c,h.valid)
+            graphics.xcb_xfixes_destroy_region(c,h.update)
+            h.gone = h.id
+            mark(a,h)
+        }
+    }
+    *h = Host { busy:h.busy,again:h.again,pace:h.pace,reads:h.reads,gone:h.gone }
+}
+// Whether something of the window lies above the surface, which its inner window would hide.
+fn above(p: *const parts.Part, q: *const parts.Part) -> bool {
+    // On a window of its own, which covers the inner one by itself.
+    if p.sheet != q.sheet { return false }
+    return (p.scope != 0 && p.scope != q.scope) || (p.top && p.scope == q.scope)
+}
+fn veiled(w: *kit.Window, q: *const parts.Part, b: Box) -> bool {
+    if w.popup.kind == input.PopupKind.Question || w.guest.on { return true }
+    let k = kit.picture(w)
+    for &p in k.parts[..k.count] {
+        if !above(p,q) { continue }
+        let r = intersect_device(p.box.device,b)
+        if p.raised || (r.w > 0 && r.h > 0) { return true }
+    }
+    return false
+}
+fn paint_above(w: *kit.Window, c: *const Canvas, q: *const parts.Part) {
+    let k = kit.picture(w)
+    let touched = w.touched
+    w.touched = Box {}
+    for round in 0..3 {
+        for &p in k.parts[..k.count] {
+            // Its own top, then the panel, then the top of that.
+            var turn = 1
+            if p.top { turn = 2 }
+            if p.scope == q.scope { turn = 0 }
+            if !above(p,q) || turn != round { continue }
+            if p.scroll > 0 { device_clip(c,k.parts[p.scroll-1].box.device,w.view.percent) }
+            parts.paint_part(w,c,p)
+            if p.scroll > 0 { restore(c) }
+        }
+    }
+    dragging.paint_spot(w,c)
+    if w.popup.kind == input.PopupKind.Question { surface.paint_question(w,c) }
+    w.touched = touched
+}
+// Before the window shows what was painted: inner windows go where the picture has them.
+fn sync(w: *kit.Window) {
+    let a = w.app
+    let l = &a.stages
+    if !a.native.open { return }
+    let d = &a.native.display
+    let k = kit.picture(w)
+    for &h in l.hosts { h.keep = false }
+    for &p in k.parts[..k.count] {
+        let s = p.stage
+        if s == null { continue }
+        if !prepare(a) {
+            if !s.told { s.told = true; tell(s,StageEvent { kind:StageKind.Failed,text:"This needs a screen with 24 bits for each dot."[..] }) }
+            continue
+        }
+        let b = seen_box(w,p)
+        if b.w <= 0 || b.h <= 0 { continue }
+        let all = whole_box(w,p)
+        let off_x = b.x-all.x
+        let off_y = b.y-all.y
+        var h: *Host
+        var free: *Host
+        for &q in l.hosts {
+            if q.id != 0 && q.window == w && q.control == p.key.name { h = q }
+            if q.id == 0 && !q.busy && free == null { free = q }
+        }
+        let values = [b.x as i32 as u32,b.y as i32 as u32,b.w as u32,b.h as u32]
+        if h == null {
+            if free == null { continue }
+            h = free
+            *h = Host { id:x.xcb_generate_id(d.conn),window:w,control:p.key.name,stage:s,box:b,off_x:off_x,off_y:off_y }
+            // What shows stays at the top left when the size changes. The ground is only for
+            // the moment before the first picture, see draw.
+            let look = [s.spec.background,1,ev.EXPOSURE]
+            xcb_create_window(d.conn,0,h.id,w.native.id,b.x as i16,b.y as i16,b.w as u16,b.h as u16,0,1,0,0x812,&look)
+            xcb_map_window(d.conn,h.id)
+            cover(h)
+        } else {
+            let old = h.box
+            if old.x != b.x || old.y != b.y || old.w != b.w || old.h != b.h {
+                xcb_configure_window(d.conn,h.id,15,&values)
+                h.box = b
+                if old.w > b.w || old.h > b.h { clip_ink(h) }
+                reels.reel_grown(&h.ink,old.w,old.h,b.w,b.h)
+            }
+            if h.stage != s || h.off_x != off_x || h.off_y != off_y { cover(h) }
+            h.stage = s
+            h.off_x = off_x
+            h.off_y = off_y
+        }
+        h.keep = true
+        let veil = veiled(w,p,b)
+        if veil || h.veiled { cover(h) }
+        if h.veiled && !veil { backing_close(&h.veil) }
+        h.veiled = veil && backing_configure(&h.veil,d,h.id,b.w,b.h,w.view.percent) == 0
+        // In the same breath as the new size, also while the server still reads.
+        draw(a,h)
+        point(s)
+    }
+    for &h in l.hosts { if h.id != 0 && h.window == w && !h.keep { retire(a,h) } }
+}
+fn clip_ink(h: *Host) {
+    let old = h.ink
+    h.ink = Damage {}
+    for b in old.boxes[..old.count] { damage_add(&h.ink,h.box.w,h.box.h,b) }
+}
+// All that is damaged, from the front picture and the background.
+fn draw(a: *kit.App, h: *Host) -> bool {
+    let s = h.stage
+    if h.id == 0 || s == null || h.ink.count == 0 || !h.window.native.mapped { return false }
+    let d = &a.native.display
+    let l = &a.stages
+    let r = &s.reel
+    var from: shm.ShmPicture
+    var card: u32
+    if r.front != 0 {
+        let q = &r.slots[r.front-1]
+        card = q.pixmap
+        from = shm.ShmPicture { file:q.file-1,id:q.segment,width:q.width,height:q.height,stride:q.stride,offset:q.offset }
+        if from.id == 0 && card == 0 && l.strip == null { l.strip = heap_alloc(shm.STRIP_BYTES) }
+    }
+    var to = h.id
+    if h.veiled {
+        for b in h.ink.boxes[..h.ink.count] { backing_damage(&h.veil,Box {},b) }
+        to = h.veil.storage.id
+        cairo_surface_flush(h.veil.canvas.surface)
+    }
+    // At the next refresh, once for each picture. What has to be shown again is copied.
+    let fly = card != 0 && h.fresh && !h.veiled && !h.flying && !l.broken && l.present != 0
+    h.fresh = false
+    var rects: [DAMAGE_LIMIT]pixmap.Rectangle
+    var count: i64
+    for b in h.ink.boxes[..h.ink.count] {
+        let p = reels.reel_pieces(b,r.width-h.off_x,r.height-h.off_y)
+        let i = p.picture
+        if card != 0 {
+            if i.w > 0 && fly {
+                rects[count] = pixmap.Rectangle { x:(i.x+h.off_x) as i16,y:(i.y+h.off_y) as i16,w:i.w as u16,h:i.h as u16 }
+                count += 1
+            } else if i.w > 0 {
+                pixmap.xcb_copy_area(d.conn,card,to,l.gc,(i.x+h.off_x) as i16,(i.y+h.off_y) as i16,i.x as i16,i.y as i16,i.w as u16,i.h as u16)
+            }
+        }
+        else if r.front != 0 { shm.shm_put(d,to,l.gc,&from,i.x+h.off_x,i.y+h.off_y,i.w,i.h,i.x,i.y,l.strip) }
+        shm.fill_box(d,to,l.gc,s.spec.background,p.right.x,p.right.y,p.right.w,p.right.h)
+        shm.fill_box(d,to,l.gc,s.spec.background,p.below.x,p.below.y,p.below.w,p.below.h)
+    }
+    if count > 0 { present(a,h,card,rects[..count]) }
+    if h.veiled {
+        let sheet = h.veil.canvas.surface
+        cairo_surface_mark_dirty(sheet)
+        let c = backing_begin(&h.veil)
+        let q = part_of(s)
+        if c != null && q != null {
+            style.cairo_surface_set_device_offset(sheet,(-h.box.x) as f64,(-h.box.y) as f64)
+            paint_above(h.window,c,q)
+            style.cairo_surface_set_device_offset(sheet,0.0,0.0)
+        }
+        if backing_submit(&h.veil) == Submission.Failed { h.veiled = false }
+    }
+    h.ink = Damage {}
+    if !h.bare {
+        // From now on the server fills nothing by itself, so nothing flickers.
+        h.bare = true
+        let none = 0u32
+        xcb_change_window_attributes(d.conn,h.id,1,&none)
+    }
+    mark(a,h)
+    h.reads = s
+    x.xcb_flush(d.conn)
+    return true
+}
+// The front picture goes to the server for the next refresh. Rects changed, in dots of
+// the pixmap. Nothing of them is needed when everything is new: then the server may show
+// the memory itself instead of a copy.
+fn present(a: *kit.App, h: *Host, card: u32, rects: []const pixmap.Rectangle) {
+    let c = a.native.display.conn
+    let s = h.stage
+    let r = &s.reel
+    if h.listens == 0 {
+        h.listens = x.xcb_generate_id(c)
+        h.valid = x.xcb_generate_id(c)
+        h.update = x.xcb_generate_id(c)
+        graphics.xcb_present_select_input(c,h.listens,h.id,6)
+        graphics.xcb_xfixes_create_region(c,h.valid,0,null)
+        graphics.xcb_xfixes_create_region(c,h.update,0,null)
+    }
+    var valid: u32
+    var update: u32
+    if h.off_x+h.box.w > r.width || h.off_y+h.box.h > r.height {
+        let all = pixmap.Rectangle { w:r.width as u16,h:r.height as u16 }
+        valid = h.valid
+        graphics.xcb_xfixes_set_region(c,valid,1,&all)
+    }
+    let one = rects[0]
+    if valid != 0 || rects.len > 1 || one.x as i64 != h.off_x || one.y as i64 != h.off_y || one.w as i64 != h.box.w || one.h as i64 != h.box.h {
+        update = h.update
+        graphics.xcb_xfixes_set_region(c,update,rects.len as u32,rects.ptr)
+    }
+    h.serial += 1
+    h.flying = true
+    h.flier = s
+    let slot = &r.slots[r.front-1]
+    h.number = slot.number
+    slot.reader = h.id
+    h.request = graphics.xcb_present_pixmap(c,h.id,card,h.serial,valid,update,(-h.off_x) as i16,(-h.off_y) as i16,0,0,0,0,0,0,0,0,null)
+}
+// The pictures that this window had are read no more. Card zero: all of them.
+fn idle(l: *Stages, id: u32, card: u32) {
+    var s = l.first
+    while s != null {
+        for i, &q in s.reel.slots { if q.used && q.reader == id && (card == 0 || q.pixmap == card) { reels.reel_idle(&s.reel,i) } }
+        s = s.next
+    }
+}
+fn graphics_event(a: *kit.App, e: *const ev.Event) -> bool {
+    let l = &a.stages
+    if l.present == 0 { return false }
+    if e.kind == 0 && e.raw.bytes[10] == l.present {
+        // It would not take the next one either. What it has already is copied from now on.
+        for &h in l.hosts {
+            if !h.flying || h.request as u16 != e.raw.shorts[1] { continue }
+            l.broken = true
+            h.flying = false
+            if h.flier != null { let i = reels.reel_find(&h.flier.reel,h.number); if i >= 0 { idle(l,h.id,h.flier.reel.slots[i].pixmap) } }
+            cover(h)
+        }
+        return true
+    }
+    let p = graphics.present_event(l.present,e)
+    if p.kind == graphics.PresentKind.Idle { idle(l,p.window,p.pixmap); return true }
+    if p.kind != graphics.PresentKind.Complete { return false }
+    for &h in l.hosts {
+        if h.id != p.window || !h.flying || h.serial != p.serial { continue }
+        h.flying = false
+        if h.flier != null { tell(h.flier,StageEvent { kind:StageKind.Shown,number:h.number,ust:p.ust,msc:p.msc }) }
+        return true
+    }
+    return true
+}
+// Events of the inner windows and errors of the extensions.
+fn event(a: *kit.App, e: *const ev.Event) -> bool {
+    let l = &a.stages
+    if l.first == null { return false }
+    if graphics_event(a,e) { return true }
+    if e.kind == 0 {
+        if l.opcode == 0 || e.raw.bytes[10] != l.opcode { return false }
+        // The file is shorter now, or the server does not want it. Read it ourselves from
+        // now on: there a short file only leaves rows out.
+        for &h in l.hosts {
+            if !h.busy || h.reads == null { continue }
+            let r = &h.reads.reel
+            if r.front != 0 && r.slots[r.front-1].segment != 0 {
+                shm.xcb_shm_detach(a.native.display.conn,r.slots[r.front-1].segment)
+                r.slots[r.front-1].segment = 0
+                if h.id != 0 { cover(h) }
+            }
+        }
+        return true
+    }
+    if e.kind != 12 { return false }
+    for &h in l.hosts {
+        if h.id == 0 || h.id != e.window { continue }
+        damage_add(&h.ink,h.box.w,h.box.h,Box { x:e.raw.shorts[4] as i64,y:e.raw.shorts[5] as i64,w:e.width as i64,h:e.height as i64 })
+        return true
+    }
+    return false
+}
+
+// ---- One round of the event loop ----
+
+fn reading(l: *const Stages, s: *const Stage) -> bool {
+    for &h in l.hosts { if h.busy && h.reads == s { return true } }
+    return false
+}
+// True when something was drawn or told.
+fn turn(a: *kit.App) -> bool {
+    let l = &a.stages
+    var did = false
+    if a.native.open {
+        let d = &a.native.display
+        for &h in l.hosts {
+            if !h.busy || !pace.pace_idle(&h.pace,d) { continue }
+            if h.again { h.again = false; pace.pace_mark(&h.pace,d); continue }
+            h.busy = false
+            h.reads = null
+            if h.gone != 0 { idle(l,h.gone,0); h.gone = 0 }
+        }
+    }
+    var s = l.first
+    while s != null {
+        let shows = host_of(s)
+        if s.reel.next != 0 && !reading(l,s) && (shows == null || !shows.flying) {
+            let size_w = s.reel.width
+            let size_h = s.reel.height
+            reels.reel_take(&s.reel)
+            let h = shows
+            if h != null {
+                h.fresh = true
+                if s.reel.whole || size_w != s.reel.width || size_h != s.reel.height { cover(h) }
+                else { for b in s.reel.damage.boxes[..s.reel.damage.count] { damage_add(&h.ink,h.box.w,h.box.h,Box { x:b.x-h.off_x,y:b.y-h.off_y,w:b.w,h:b.h }) } }
+            }
+            reels.reel_drawn(&s.reel)
+            did = true
+        }
+        s = s.next
+    }
+    if a.native.open { for &h in l.hosts { if draw(a,h) { did = true } } }
+    // Hear may close any surface, so begin again after each.
+    s = l.first
+    while s != null {
+        if l.broken && s.graphics && s.lost == null { s.lost = "The X server refused a picture in graphics memory." }
+        if s.lost == null || s.lost_told { s = s.next; continue }
+        s.lost_told = true
+        did = true
+        tell(s,StageEvent { kind:StageKind.NoGraphics,text:s.lost[..str_len(s.lost)] })
+        s = l.first
+    }
+    s = l.first
+    while s != null {
+        let i = reels.reel_told(&s.reel)
+        if i < 0 { s = s.next; continue }
+        let number = s.reel.slots[i].number
+        if s.reel.slots[i].gone { drop_slot(a,s,i) }
+        did = true
+        tell(s,StageEvent { kind:StageKind.Released,number:number })
+        s = l.first
+    }
+    return did
+}

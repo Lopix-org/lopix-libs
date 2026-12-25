@@ -1,0 +1,91 @@
+// Which buffer of a surface shows, which goes back and when, what changed, and which
+// numbers of an untrusted program are refused.
+import std.io
+import lopix.app.reel
+import lopix.draw.canvas
+import lopix.draw.damage
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+fn same(a: Box, x: i64, y: i64, w: i64, h: i64) -> bool { return a.x == x && a.y == y && a.w == w && a.h == h }
+fn told(r: *Reel) -> i64 {
+    let i = reel_told(r)
+    if i < 0 { return -1 }
+    return r.slots[i].number
+}
+var r: Reel
+fn main() -> i64 {
+    check(reel_fits(100*50*4,100,50,400,0),"exactly as large as the file")
+    check(!reel_fits(100*50*4-1,100,50,400,0),"one byte short")
+    check(!reel_fits(100*50*4,100,50,400,4),"the offset counts")
+    check(reel_fits(100*50*4+4,100,50,400,4),"and may be there")
+    check(!reel_fits(1 << 40,100,50,396,0),"rows that overlap")
+    check(!reel_fits(1 << 40,100,50,401,0) && !reel_fits(1 << 40,100,50,400,2),"uneven")
+    check(!reel_fits(1 << 40,0,50,400,0) && !reel_fits(1 << 40,100,-1,400,0) && !reel_fits(1 << 40,100,50,400,-4),"nothing and less")
+    check(!reel_fits(9223372036854775807,40000,1,160000,0) && !reel_fits(9223372036854775807,1,1,9223372036854775804,0),"too wide")
+    check(!reel_fits(9223372036854775807,1,1,4,9223372036854775804) && !reel_fits(0,1,1,4,0),"far away, and an empty file")
+
+    let all = (null as *const Box)[0..0]
+    for i in 1..4 { check(reel_add(&r,i*10,100,80,400,0) >= 0,"three buffers") }
+    check(reel_add(&r,20,100,80,400,0) < 0,"a number is used once")
+    check(!reel_present(&r,99,10,10,all),"an unknown one")
+    check(!reel_present(&r,10,101,80,all) && !reel_present(&r,10,100,81,all) && !reel_present(&r,10,0,1,all),"larger than the buffer")
+    check(!reel_take(&r),"nothing waits yet")
+
+    check(reel_present(&r,10,90,70,all),"the first picture")
+    check(!reel_present(&r,10,90,70,all),"the kit has it now")
+    check(reel_take(&r) && r.whole && r.width == 90 && r.height == 70,"it shows, all of it is new")
+    reel_drawn(&r)
+    check(told(&r) == -1,"what shows does not go back")
+    let one = [Box { x:5,y:6,w:7,h:8 },Box { x:-5,y:60,w:10,h:900 }]
+    check(reel_present(&r,20,90,70,one[..]),"the second")
+    check(!r.whole && r.damage.count == 2 && same(r.damage.boxes[1],0,60,5,10),"only what changed, inside the picture")
+    check(told(&r) == -1,"the first still shows")
+    let two = [Box { x:50,y:50,w:1,h:1 }]
+    check(reel_present(&r,30,90,70,two[..]),"the third before the second was seen")
+    check(told(&r) == 20 && told(&r) == -1,"the second goes back at once, one time")
+    check(r.damage.count == 3,"what changed in it still counts")
+    check(reel_take(&r) && told(&r) == 10 && told(&r) == -1,"then the first")
+    reel_drawn(&r)
+    check(r.damage.count == 0 && !r.whole,"drawn")
+    check(reel_present(&r,10,80,70,one[..]) && r.whole,"another size changes everything")
+    check(reel_take(&r) && told(&r) == 30,"and the third is back")
+    reel_drawn(&r)
+
+    // The program throws its buffers away before the next picture is there.
+    check(reel_drop(&r,10) && reel_drop(&r,20) && !reel_drop(&r,20) && !reel_drop(&r,77),"taken away")
+    check(told(&r) == 20 && told(&r) == -1,"the unused one is free, the other still shows")
+    check(r.front != 0 && !reel_present(&r,20,80,70,all),"and is not used again")
+    r.slots[reel_find(&r,20)] = Slot {}
+    check(reel_present(&r,30,80,70,all) && reel_take(&r),"a new picture")
+    let last = reel_told(&r)
+    check(last >= 0 && r.slots[last].number == 10 && r.slots[last].gone && !r.slots[last].held,"now the old one is free")
+    reel_drawn(&r)
+    r.slots[last] = Slot {}
+    check(reel_add(&r,10,100,80,400,0) >= 0 && reel_present(&r,10,80,70,two[..]) && reel_drop(&r,10),"a waiting one goes")
+    check(r.next == 0 && r.whole && told(&r) == 10 && !reel_take(&r),"it never shows")
+    var room: Reel
+    for i in 0..BUFFER_LIMIT { check(reel_add(&room,i,1,1,4,0) >= 0,"room") }
+    check(reel_add(&room,99,1,1,4,0) < 0,"no more than these")
+
+    let p = reel_pieces(Box { x:80,y:60,w:40,h:40 },100,90)
+    check(same(p.picture,80,60,20,30) && same(p.right,100,60,20,30) && same(p.below,80,90,40,10),"three pieces")
+    let q = reel_pieces(Box { x:120,y:10,w:5,h:5 },100,90)
+    check(q.picture.w == 0 && same(q.right,120,10,5,5) && q.below.h == 0,"beside the picture")
+    let n = reel_pieces(Box { w:9,h:9 },-3,0)
+    check(n.picture.w == 0 && n.right.w == 0 && same(n.below,0,0,9,9),"no picture")
+    var d: Damage
+    reel_grown(&d,100,50,120,60)
+    check(d.count >= 1 && d.bounds.w == 120 && d.bounds.h == 60,"larger in both ways")
+    d = Damage {}
+    reel_grown(&d,100,50,100,60)
+    check(d.count == 1 && same(d.boxes[0],0,50,100,10),"only the new part")
+    d = Damage {}
+    reel_grown(&d,100,50,90,40)
+    check(d.count == 0,"smaller shows nothing new")
+    return failures
+}

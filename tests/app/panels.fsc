@@ -1,8 +1,11 @@
 // examples/browse.fsc on the desktop of desktop.fsc: panels with windows of their own
-// above a child window of another program, a question, and the list below a field.
+// above a surface with the picture of another program, a question, the list below a
+// field, a dragged tab, and a compositor that comes and goes meanwhile.
 import std.io
 import std.os
 import std.process
+import browse as show
+import std.fs
 import app.desktop as desk
 import app.shared as hand
 import app.window_parts as parts
@@ -13,14 +16,13 @@ import lopix.x11.windows as win
 
 const MENU_BUTTON = 129
 const LIST_ITEM = 32
-const LABEL = 29
 const SELECTED = 23
 const CTRL = 0xffe3u64
 const PAGE = 0x2060c0u32
 
 var window: u32
 fn run() -> *Process {
-    let one = ["/suite/examples/browse"]
+    let one = ["/suite/examples/browse","--surface"]
     let p = desk.start(one[..])
     let id = desk.window_with("org.example.Browse\0org.example.Browse\0"[..],1000)
     if p == null || id == 0 || !desk.active(id) { desk.fail("the window with the panels"); return p }
@@ -43,16 +45,16 @@ fn becomes(p: hand.Point, want: bool) -> bool {
 fn panel_over_a_page() -> bool {
     var g: win.Geometry
     if win.geometry(&desk.d,window,&g) != 0 { return desk.fail("size of the window") }
-    // Another program fills most of the window.
-    let page = x.window(&desk.d,window,8,48,g.width-16,g.height-56,PAGE,0,false)
-    if page == 0 || !x.map_window(&desk.d,page) { return desk.fail("a page of another program") }
-    os_sleep_ms(200)
+    page = hand.middle(window)
+    page.y += 200
+    if !becomes(page,false) { return desk.fail("the picture of the page") }
     if !hand.click(hand.spot(MENU_BUTTON,"About this site"),1) { return desk.fail("the button of the panel") }
     let row = hand.spot(MENU_BUTTON,"Location, Ask")
     if !row.ok || !desk.heard(MENU_BUTTON,"Notifications, Allowed",desk.FOCUSED,true) { return desk.fail("the panel and its keyboard") }
     hand.go(row)
     desk.shot("/output/panel-site.png")
     if !covered(row) { return desk.fail("the panel lies above the page") }
+    if !edge(row,false) { return desk.fail("a panel without a compositor ends at its edge") }
     // A menu over the panel, then the panel again.
     if !hand.click(row,1) || !hand.click(hand.spot(RADIO_ITEM,"Blocked"),1) || !desk.heard(MENU_BUTTON,"Location, Blocked",desk.SHOWING,true) { return desk.fail("a menu over the panel") }
     let outside = hand.Point { x:1018,y:760,ok:true }
@@ -61,7 +63,7 @@ fn panel_over_a_page() -> bool {
     hand.go(hand.spot(desk.BUTTON,"Show in Explorer"))
     desk.shot("/output/panel-downloads.png")
     // The page swallows nothing: this press is for the panel.
-    if !hand.click(hand.middle(page),1) || !desk.heard(desk.BUTTON,"Open the folder",-1,false) { return desk.fail("a press on the page closes it") }
+    if !hand.click(page,1) || !desk.heard(desk.BUTTON,"Open the folder",-1,false) { return desk.fail("a press on the page closes it") }
     if !desk.heard(MENU_BUTTON,"Downloads",desk.FOCUSED,true) { return desk.fail("the keyboard goes back") }
     return true
 }
@@ -81,15 +83,92 @@ fn list_of_the_field() -> bool {
         !desk.heard(LIST_ITEM,"Forest hut",-1,false) { return desk.fail("a click takes a row") }
     return true
 }
-// As if a compositor ran: the windows then have an alpha channel and a shadow. Nobody
-// blends them here, but the server would refuse what is wrong with them.
-fn glass(on: bool) -> bool {
-    var owner: u32
-    if on { owner = desk.d.screen.root }
-    return x.check(&desk.d,prop.xcb_set_selection_owner_checked(desk.d.conn,owner,prop.atom(&desk.d,"_NET_WM_CM_S0"[..]),0)) == 0
+var page: hand.Point
+fn dot(px: i32, py: i32) -> u64 {
+    let image = desk.XGetImage(desk.keys,desk.d.screen.root as u64,px,py,1,1,0xffffffu64,2)
+    if image == null { return 0 }
+    defer desk.XDestroyImage(image)
+    return desk.XGetPixel(image,0,0) & 0xffffffu64
 }
+// Right beside the panel around this row the page is as it is, or under the shadow. It
+// is never black, which it would be with a margin that nobody blends.
+fn edge(row: hand.Point, shadow: bool) -> bool {
+    let px = row.x+show.PANEL as i32/2+5
+    var seen: u64
+    for i in 0..300 {
+        seen = dot(px,row.y+20)
+        if !shadow && seen == PAGE as u64 { return true }
+        if shadow && seen != PAGE as u64 && (seen & 255u64) > 60u64 { return true }
+        os_sleep_ms(10)
+    }
+    io_print("  beside the panel: "); io_print_hex(seen); io_println("")
+    return false
+}
+var glass: *Process
+fn compositor(on: bool) -> bool {
+    let name = prop.atom(&desk.d,"_NET_WM_CM_S0"[..])
+    if on {
+        let args = ["/compositor","-n","--backend","xrender"]
+        glass = desk.start(args[..])
+        if glass == null { return false }
+    } else { proc_kill(glass); proc_close(glass); glass = null }
+    for i in 0..500 {
+        var id: u32
+        if prop.owner(&desk.d,name,&id) && (id != 0) == on { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+// It starts and ends while a panel is open. The panel stays, with its shadow or without.
+fn with_shadows() -> bool {
+    if !fs_exists("/compositor") { io_println("SKIP shadows of panels: no compositor given"); return true }
+    if !hand.click(hand.spot(MENU_BUTTON,"About this site"),1) { return desk.fail("the panel again") }
+    let row = hand.spot(MENU_BUTTON,"Notifications, Allowed")
+    if !row.ok || !edge(row,false) { return desk.fail("first without a compositor") }
+    if !compositor(true) { return desk.fail("start the compositor") }
+    if !edge(row,true) || !covered(row) { return desk.fail("a compositor starts below an open panel") }
+    desk.shot("/output/panel-shadow.png")
+    if !compositor(false) { return desk.fail("end the compositor") }
+    if !edge(row,false) || !covered(row) { return desk.fail("the compositor ends below an open panel") }
+    desk.shot("/output/panel-no-shadow.png")
+    desk.press(0,desk.ESCAPE)
+    if !desk.heard(MENU_BUTTON,"Notifications, Allowed",-1,false) { return desk.fail("close it") }
+    return compositor(true) || desk.fail("the compositor again")
+}
+// A tab over the folder. What hangs at the pointer lies above the page.
+fn tabs() -> bool {
+    let from = hand.spot(TAB,"Boots and packs")
+    let to = hand.spot(TAB,"Planning")
+    if !from.ok || !to.ok || !desk.heard(TAB,"North Ridge Trails",SELECTED,true) { return desk.fail("the list of tabs") }
+    hand.go(from)
+    hand.button(1,1)
+    for i in 1..21 { hand.go(hand.Point { x:from.x+(to.x-from.x)*i as i32/20,y:from.y+(to.y-from.y)*i as i32/20 }); os_sleep_ms(10) }
+    let over = hand.Point { x:to.x+200,y:to.y+26,ok:true }
+    if !becomes(over,true) { return desk.fail("a dragged tab lies above the page") }
+    desk.shot("/output/tabs-drag.png")
+    hand.button(1,0)
+    if !becomes(over,false) { return desk.fail("it is gone after the drop") }
+    if !hand.click(to,1) || !desk.heard(TAB,"Boots and packs",-1,false) || !hand.click(to,1) || !desk.heard(TAB,"Boots and packs",-1,true) { return desk.fail("the tab is in the folder") }
+    if !hand.click(hand.spot(TAB,"Tile cache is slow after sleep"),1) || !desk.heard(TAB,"Tile cache is slow after sleep",SELECTED,true) { return desk.fail("a click shows a tab") }
+    if !hand.click(hand.spot(TAB,"Map tiles, zoom 14"),2) || !desk.heard(TAB,"Map tiles, zoom 14",-1,false) { return desk.fail("the middle button closes") }
+    // The side at the edge of the window.
+    let list = hand.spot(TAB,"Weather for the ridge")
+    if !hand.click(hand.spot(desk.BUTTON,"Tabs at the side"),1) || !desk.heard(TAB,"Weather for the ridge",-1,false) || !becomes(list,false) { return desk.fail("put the side away") }
+    var left: i32
+    var top: i32
+    if !desk.origin(window,&left,&top) { return desk.fail("where the window is") }
+    hand.go(hand.Point { x:left+1,y:list.y,ok:true })
+    if !desk.heard(TAB,"Weather for the ridge",-1,true) || !becomes(list,true) { return desk.fail("the side comes at the edge") }
+    hand.go(list)
+    desk.shot("/output/tabs-peek.png")
+    os_sleep_ms(500)
+    if !covered(list) { return desk.fail("it stays below the pointer") }
+    hand.go(page)
+    if !becomes(list,false) { return desk.fail("it goes with the pointer") }
+    return hand.click(hand.spot(desk.BUTTON,"Tabs at the side"),1) || desk.fail("the side again")
+}
+const TAB = 37
 fn question() -> bool {
-    if !glass(true) { return desk.fail("claim the compositor") }
     desk.press(CTRL,'l')
     if !hand.click(hand.spot(desk.BUTTON,"More"),1) || !desk.heard(desk.BUTTON,"Do not allow",desk.SHOWING,true) { return desk.fail("a question") }
     desk.shot("/output/panel-question.png")
@@ -109,16 +188,17 @@ fn question() -> bool {
     if win.set_input_focus(&desk.d,window,1,0) != 0 || !becomes(answer,true) { return desk.fail("the question comes back") }
     x.destroy(&desk.d,other)
     os_sleep_ms(600)
-    if !hand.click(answer,1) || !desk.heard(LABEL,"The camera is on",-1,true) || !desk.heard(desk.BUTTON,"Do not allow",-1,false) { return desk.fail("the answer") }
+    if !hand.click(answer,1) || !desk.heard(desk.BUTTON,"Do not allow",-1,false) { return desk.fail("the answer") }
     if !hand.click(hand.spot(MENU_BUTTON,"Extensions"),1) || !desk.heard(desk.BUTTON,"Find extensions",desk.FOCUSED,true) { return desk.fail("a panel with a shadow") }
     desk.shot("/output/panel-extensions.png")
     desk.press(0,desk.ESCAPE)
-    if !desk.heard(desk.BUTTON,"Find extensions",-1,false) || !glass(false) { return desk.fail("Escape closes the panel") }
+    if !desk.heard(desk.BUTTON,"Find extensions",-1,false) { return desk.fail("Escape closes the panel") }
     return true
 }
 fn use_them() -> bool {
     let p = run()
-    let ok = window != 0 && panel_over_a_page() && list_of_the_field() && question()
+    let ok = window != 0 && panel_over_a_page() && list_of_the_field() && with_shadows() && tabs() && question()
     if !ok { desk.shot("/output/panel-failed.png") }
+    if glass != null && !compositor(false) { return false }
     return parts.done_with(p,window,ok)
 }

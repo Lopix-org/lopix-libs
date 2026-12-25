@@ -1,0 +1,525 @@
+// A surface on the isolated X server: real pixels, seen through a second connection, and
+// real pointer and keys. Then examples/moving.fsc with its second process.
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.process
+import lopix.app.kit as kit
+import lopix.app.reel
+import lopix.app.stage as stages
+import lopix.draw.canvas
+import lopix.draw.graphics_memory
+import lopix.ui.commands
+import lopix.ui.menu
+import lopix.ui.push_button
+import lopix.ui.state
+import lopix.x11.core
+import lopix.x11.graphics as graphics
+import lopix.x11.pixmap as pixmap
+import lopix.x11.shm as shm
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XGrabServer(d: *void) -> i32
+extern "libX11.so.6" fn XUngrabServer(d: *void) -> i32
+extern "libX11.so.6" fn XResizeWindow(d: *void, id: u64, w: u32, h: u32) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d: *void, id: u64, revert: i32, time: u64) -> i32
+extern "libX11.so.6" fn XQueryTree(d: *void, id: u64, root: *u64, parent: *u64, children: **u64, count: *u32) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libX11.so.6" fn XGetImage(d: *void, id: u64, x: i32, y: i32, w: u32, h: u32, planes: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(i: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(i: *void) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libc.so.6" fn alarm(seconds: u32) -> u32
+
+enum Id { Page = 1, Other, Sure, Row }
+const GROUND = 0x103050u32
+const TOP = 40
+const WIDE = 640
+const HIGH = 480
+const STRIDE = 2688
+struct Model { stage: stages.Stage, second: stages.Stage, both: bool, released: [64]i64, count: i64, failed: i64,
+    x: i64, y: i64, clicks: i64, key: u32, letter: u8, keys: i64, leaves: i64, width: i64, height: i64,
+    shown: i64, number: i64, ust: u64, msc: u64, without: i64, hidden: bool }
+var m: Model
+var app: kit.App
+var other: *void
+fn hear(data: *void, w: *kit.Window, e: *const stages.StageEvent) -> bool {
+    match e.kind {
+        stages.StageKind.Released => { if m.count < 64 { m.released[m.count] = e.number; m.count += 1 } }
+        stages.StageKind.Failed => { m.failed += 1 }
+        stages.StageKind.Move => { m.x = e.x; m.y = e.y }
+        stages.StageKind.Down => { m.clicks += 1 }
+        stages.StageKind.KeyDown => { m.key = e.sym; m.keys += 1; if e.text.len > 0 { m.letter = e.text[0] } }
+        stages.StageKind.Leave => { m.leaves += 1 }
+        stages.StageKind.Shown => { m.shown += 1; m.number = e.number; m.ust = e.ust; m.msc = e.msc }
+        stages.StageKind.NoGraphics => { m.without += 1; io_print("surface: "); io_println(e.text.ptr) }
+        stages.StageKind.Size => { if e.stage == &m.stage { m.width = e.width; m.height = e.height } }
+        _ => {}
+    }
+    return true
+}
+fn view(data: *void, w: *kit.Window) {
+    var room = w.area
+    kit.button(w,Id.Other,kit.cut_top(w,&room,TOP),PushButton { name:"Other" },null)
+    if m.both { kit.stage(w,Id.Other+10,kit.cut_end(w,&room,100),&m.second) }
+    if !m.hidden { kit.stage(w,Id.Page,room,&m.stage) }
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+fn turns(n: i64) { for i in 0..n { kit.turn(&app,false); os_sleep_ms(1) } }
+fn fail(name: *const u8) -> bool { io_eprint("FAIL surface: "); io_eprintln(name); return false }
+// A pixel of the window on the screen, whatever lies above it.
+fn pixel(w: *kit.Window, px: i64, py: i64) -> u32 {
+    let c = w.native.client
+    let i = XGetImage(other,XDefaultRootWindow(other),(c.x+px) as i32,(c.y+py) as i32,1,1,0xffffff,2)
+    if i == null { return 0xff000000 }
+    let v = XGetPixel(i,0,0) as u32 & 0xffffff
+    XDestroyImage(i)
+    return v
+}
+fn shows(w: *kit.Window, px: i64, py: i64, want: u32, name: *const u8) -> bool {
+    for i in 0..400 { turns(1); if pixel(w,px,py) == want { return true } }
+    io_eprint("  "); io_print_hex(pixel(w,px,py) as u64); io_print(" not "); io_print_hex(want as u64); io_println("")
+    return fail(name)
+}
+struct Memory { file: i64, dots: *u32 }
+fn memory() -> Memory {
+    let fd = @syscall(319,"page",1)
+    let _ = @syscall(77,fd,STRIDE*HIGH)
+    return Memory { file:fd,dots:@syscall(9,0,STRIDE*HIGH,3,1,fd,0) as *u32 }
+}
+// Each dot says where it is, and in blue which picture it belongs to.
+fn dot(px: i64, py: i64, blue: i64) -> u32 { return ((px & 255) << 16 | (py & 255) << 8 | blue) as u32 }
+fn draw(to: *const Memory, blue: i64) { for y in 0..HIGH { for x in 0..STRIDE/4 { to.dots[y*STRIDE/4+x] = dot(x,y,blue) } } }
+fn wait_for(n: i64) -> bool {
+    for i in 0..400 { if m.count >= n { return true }; turns(1) }
+    return false
+}
+fn picture(name: *const u8) {
+    let args = ["/usr/bin/magick","import","-window","root",name]
+    let p = proc_spawn(args[..],null)
+    if p == null { return }
+    var ended = false
+    for i in 0..3000 { turns(1); if proc_try_wait(p,null) != 0 { ended = true; break } }
+    if !ended { proc_kill(p) }
+    let _ = proc_wait(p,null)
+}
+
+fn pages(w: *kit.Window, base: i64, name: *const u8) -> bool {
+    io_print("surface: "); io_println(name)
+    let all = (null as *const Box)[0..0]
+    var pair: [2]Memory
+    for i in 0..2 {
+        pair[i] = memory()
+        draw(&pair[i],base+i)
+        let b = stages.StageBuffer { number:base+i,file:pair[i].file,width:WIDE,height:HIGH,stride:STRIDE }
+        if !kit.stage_buffer(&m.stage,&b) { return fail("a buffer") }
+    }
+    m.count = 0
+    if !kit.stage_present(&m.stage,base,200,150,all) { return fail("present") }
+    if !shows(w,0,TOP,dot(0,0,base),"the corner") || !shows(w,199,TOP+149,dot(199,149,base),"the last dot") ||
+        !shows(w,200,TOP+149,GROUND,"beside it") || !shows(w,199,TOP+150,GROUND,"below it") || !shows(w,390,TOP+240,GROUND,"far away") { return false }
+    // Only the box that changed.
+    let boxes = [Box { x:10,y:20,w:30,h:5 }]
+    if !kit.stage_present(&m.stage,base+1,200,150,boxes[..]) { return fail("the second") }
+    if !shows(w,10,TOP+20,dot(10,20,base+1),"what changed") || !shows(w,39,TOP+24,dot(39,24,base+1),"to its last dot") ||
+        !shows(w,40,TOP+24,dot(40,24,base),"nothing beside it") || !shows(w,10,TOP+19,dot(10,19,base),"nor above") { return false }
+    turns(20)
+    let before = m.count
+    if before < 1 || m.released[before-1] != base { return fail("the first is back") }
+    // The server stands still: nothing here waits for it, and the picture is not given
+    // back while it may still read. The alarm of main ends a wait.
+    // Strips go through the socket, so there it has to be a picture that fits into it.
+    var wide = 400
+    var high = 240
+    if app.stages.opcode == 0 { wide = 180; high = 60 }
+    XGrabServer(other)
+    XSync(other,0)
+    if !kit.stage_present(&m.stage,base,wide,high,all) { return fail("present to a server that stands still") }
+    turns(20)
+    if !kit.stage_present(&m.stage,base+1,wide,high,all) {
+        // The second one went back as soon as the first was sent. That is right only when
+        // the server had read it, and it had: its answer came before.
+        XUngrabServer(other)
+        XSync(other,0)
+        return fail("a buffer that was read")
+    }
+    turns(20)
+    let held = m.count
+    if held != before+1 { XUngrabServer(other); XSync(other,0); return fail("nothing comes back while it stands still") }
+    XUngrabServer(other)
+    XSync(other,0)
+    if !wait_for(held+1) || m.released[held] != base { return fail("then it comes back") }
+    if !shows(w,wide-1,TOP+high-1,dot(wide-1,high-1,base+1),"what waited") { return false }
+    if !kit.stage_present(&m.stage,base,400,240,all) { return fail("present once more") }
+    if !shows(w,399,TOP+239,dot(399,239,base),"the last picture") { return false }
+    for q in pair { let _ = @syscall(11,q.dots,STRIDE*HIGH); @syscall(3,q.file) }
+    return true
+}
+fn sizes(w: *kit.Window) -> bool {
+    let blue = pixel(w,0,TOP) as i64 & 255
+    XResizeWindow(other,w.native.id as u64,500,360)
+    XSync(other,0)
+    for i in 0..200 { turns(1); if m.width == 500 { break } }
+    if m.width != 500 || m.height != 320 { return fail("the new size") }
+    if !shows(w,0,TOP,dot(0,0,blue),"the old picture stays") || !shows(w,399,TOP+239,dot(399,239,blue),"as large as it was") ||
+        !shows(w,400,TOP+10,GROUND,"the new part on the right") || !shows(w,10,TOP+240,GROUND,"and below") ||
+        !shows(w,499,359,GROUND,"to the corner") { return false }
+    XResizeWindow(other,w.native.id as u64,150,140)
+    XSync(other,0)
+    for i in 0..200 { turns(1); if m.width == 150 { break } }
+    XResizeWindow(other,w.native.id as u64,500,360)
+    XSync(other,0)
+    return shows(w,399,TOP+239,dot(399,239,blue),"what was cut off is back")
+}
+fn hands(w: *kit.Window) -> bool {
+    let c = w.native.client
+    XTestFakeMotionEvent(other,-1,(c.x+33) as i32,(c.y+TOP+44) as i32,0)
+    XSync(other,0)
+    for i in 0..200 { turns(1); if m.y == 44 { break } }
+    if m.x != 33 || m.y != 44 { return fail("the pointer") }
+    var there = false
+    for h in app.stages.hosts { if h.stage == &m.stage && h.cursor != 0 { there = true } }
+    if !there { return fail("its shape") }
+    XTestFakeButtonEvent(other,1,1,0)
+    XTestFakeButtonEvent(other,1,0,0)
+    XSync(other,0)
+    for i in 0..200 { turns(1); if m.clicks > 0 { break } }
+    if m.clicks != 1 || kit.focused(w) != Id.Page { return fail("a click brings the keyboard") }
+    let code = XKeysymToKeycode(other,'a') as u32
+    XTestFakeKeyEvent(other,code,1,0)
+    XTestFakeKeyEvent(other,code,0,0)
+    XSync(other,0)
+    for i in 0..200 { turns(1); if m.keys > 0 { break } }
+    if m.key != 'a' || m.letter != 'a' { return fail("a key") }
+    let gone = m.leaves
+    XTestFakeMotionEvent(other,-1,(c.x+33) as i32,(c.y+4) as i32,0)
+    XSync(other,0)
+    for i in 0..200 { turns(1); if m.leaves > gone { return true } }
+    return fail("the pointer leaves")
+}
+// What the kit draws lies above, while the pictures go on.
+fn above(w: *kit.Window) -> bool {
+    let all = (null as *const Box)[0..0]
+    let page = memory()
+    draw(&page,200)
+    let b = stages.StageBuffer { number:900,file:page.file,width:WIDE,height:HIGH,stride:STRIDE }
+    let spare = memory()
+    draw(&spare,90)
+    var c = b
+    c.number = 901
+    c.file = spare.file
+    if !kit.stage_buffer(&m.stage,&b) || !kit.stage_buffer(&m.stage,&c) { return fail("more buffers") }
+    if !kit.stage_present(&m.stage,900,500,320,all) || !shows(w,2,TOP+2,dot(2,2,200),"before the question") { return false }
+    let names = ["Stay","Leave"]
+    let q = kit.Question { title:"Leave this page?",body:"What you wrote is lost.",buttons:names[..] }
+    kit.ask(w,Id.Sure,&q)
+    kit.refresh(w)
+    for i in 0..200 { turns(1); if pixel(w,2,TOP+2) != dot(2,2,200) { break } }
+    let dark = pixel(w,2,TOP+2)
+    let sheet = pixel(w,250,180)
+    if dark == dot(2,2,200) || dark == 0 { return fail("darker behind a question") }
+    if sheet == dot(250,140,200) || sheet == dark { return fail("the question is there") }
+    picture("/output/question.png")
+    if !kit.stage_present(&m.stage,901,500,320,all) { return fail("a picture below the question") }
+    for i in 0..200 { turns(1); if pixel(w,2,TOP+2) != dark { break } }
+    if pixel(w,2,TOP+2) == dark || pixel(w,2,TOP+2) == dot(2,2,90) || pixel(w,250,180) != sheet { return fail("the pictures go on below it") }
+    let escape = XKeysymToKeycode(other,0xff1b) as u32
+    XTestFakeKeyEvent(other,escape,1,0)
+    XTestFakeKeyEvent(other,escape,0,0)
+    XSync(other,0)
+    if !shows(w,2,TOP+2,dot(2,2,90),"bright again") || !shows(w,250,180,dot(250,140,90),"without the question") { return false }
+    let rows = [MenuItem { target:kit.key(Id.Row,1),name:"One row" },MenuItem { target:kit.key(Id.Row,2),name:"And one more" }]
+    kit.menu(w,Id.Other,rows[..])
+    kit.refresh(w)
+    for i in 0..300 { turns(1); if pixel(w,250,TOP+20) != dot(250,20,90) { break } }
+    if pixel(w,250,TOP+20) == dot(250,20,90) && pixel(w,20,TOP+20) == dot(20,20,90) { return fail("a menu") }
+    picture("/output/menu.png")
+    XTestFakeKeyEvent(other,escape,1,0)
+    XTestFakeKeyEvent(other,escape,0,0)
+    XSync(other,0)
+    if !shows(w,250,TOP+20,dot(250,20,90),"after the menu") || !shows(w,20,TOP+20,dot(20,20,90),"all of it") { return false }
+    // The file becomes shorter while the server has it.
+    let _ = @syscall(77,page.file,4096)
+    if !kit.stage_present(&m.stage,900,500,320,all) { return fail("a file that became short") }
+    turns(100)
+    if app.failed { return fail("it ends the program") }
+    if !kit.stage_present(&m.stage,901,500,320,all) || !shows(w,300,TOP+300,dot(300,300,90),"the next picture is whole") { return false }
+    let _ = @syscall(11,page.dots,STRIDE*HIGH)
+    let _ = @syscall(11,spare.dots,STRIDE*HIGH)
+    @syscall(3,page.file)
+    @syscall(3,spare.file)
+    return true
+}
+fn two(w: *kit.Window) -> bool {
+    let page = memory()
+    draw(&page,77)
+    let b = stages.StageBuffer { number:1,file:page.file,width:WIDE,height:HIGH,stride:STRIDE,offset:STRIDE*2 }
+    var low = b
+    low.height = HIGH-2
+    if kit.stage_buffer(&m.second,&b) { return fail("an offset that leaves the file") }
+    if !kit.stage_buffer(&m.second,&low) || !kit.stage_present(&m.second,1,100,320,(null as *const Box)[0..0]) { return fail("a second surface") }
+    m.both = true
+    kit.refresh(w)
+    if !shows(w,400,TOP+5,dot(0,7,77),"both at once") || !shows(w,399,TOP+5,dot(399,5,90),"the first beside it") { return false }
+    m.both = false
+    kit.refresh(w)
+    if !shows(w,400,TOP+5,dot(400,5,90),"one again") { return false }
+    let _ = @syscall(11,page.dots,STRIDE*HIGH)
+    @syscall(3,page.file)
+    return true
+}
+// The path of graphics memory without a card: ordinary pixmaps of the software server go
+// through the same Present. Only making a pixmap of a DMA-BUF is not seen here.
+fn color(id: u32, rgb: u32) {
+    let d = &app.native.display
+    shm.fill_box(d,id,app.stages.gc,rgb,0,0,WIDE,HIGH)
+}
+fn wait_shown(n: i64) -> bool {
+    for i in 0..1500 { if m.shown >= n { return true }; turns(1) }
+    return false
+}
+fn refreshed(w: *kit.Window) -> bool {
+    io_println("surface: pixmaps at the refresh")
+    let all = (null as *const Box)[0..0]
+    let d = &app.native.display
+    if kit.stage_graphics(&m.second) != null { return fail("off by default") }
+    turns(20)
+    if m.without != 1 { return fail("it says so once") }
+    kit.close_stage(&m.second)
+    let spec = stages.StageSpec { name:"Page",background:GROUND,hear:hear,data:&m }
+    if !kit.open_stage(w,&m.second,&spec) { return fail("open again") }
+    kit.allow_graphics(&app,true)
+    if kit.stage_graphics(&m.second) != null { return fail("the software server has no DRI3") }
+    let none = GraphicsBuffer { number:1,width:10,height:10,format:XRGB8888,count:1 }
+    if kit.stage_graphics_buffer(&m.second,&none) { return fail("no buffer without an offer") }
+    turns(20)
+    if m.without != 2 { return fail("the reason, once") }
+
+    if app.stages.present == 0 { app.stages.present = graphics.present_open(d) }
+    if app.stages.present == 0 { return fail("Present") }
+    // As after an offer.
+    m.stage.graphics = true
+    let colors = [0xaa2020u32,0x20aa20,0x2020aa]
+    var ids: [3]u32
+    for i in 0..3 {
+        ids[i] = xcb_generate_id(d.conn)
+        stages.xcb_create_pixmap(d.conn,24,ids[i],w.native.id,WIDE,HIGH)
+        color(ids[i],colors[i])
+        if !stages.adopt(&m.stage,500+i,ids[i],WIDE,HIGH) { return fail("adopt") }
+    }
+    m.count = 0
+    if !kit.stage_present(&m.stage,500,500,320,all) || !shows(w,499,TOP+319,colors[0],"a pixmap") || !wait_shown(1) { return fail("the refresh") }
+    if m.number != 500 || m.ust == 0 { return fail("which one and when") }
+    let first = m.msc
+    turns(50)
+    if m.count != 1 || m.released[0] < 900 { return fail("only the one before is back") }
+    let boxes = [Box { x:20,y:30,w:10,h:10 }]
+    if !kit.stage_present(&m.stage,501,500,320,boxes[..]) || !shows(w,25,TOP+35,colors[1],"what changed") || !wait_shown(2) { return false }
+    if m.msc < first || !wait_for(2) || m.released[1] != 500 { return fail("a later refresh, and the first is back") }
+    // Smaller than the window.
+    if !kit.stage_present(&m.stage,502,300,200,all) || !shows(w,299,TOP+199,colors[2],"a small one") || !shows(w,300,TOP+10,GROUND,"beside it") ||
+        !shows(w,10,TOP+200,GROUND,"below it") || !wait_shown(3) || !wait_for(3) { return false }
+    // Hidden and back: copied, as nothing new is there.
+    m.hidden = true
+    kit.refresh(w)
+    for i in 0..300 { turns(1); if pixel(w,10,TOP+10) != colors[2] { break } }
+    if pixel(w,10,TOP+10) == colors[2] { return fail("hidden") }
+    m.hidden = false
+    kit.refresh(w)
+    if !shows(w,299,TOP+199,colors[2],"there again") || m.shown != 3 { return fail("no refresh for that") }
+    // Hidden at once after a new one: it must come back all the same.
+    if !kit.stage_present(&m.stage,500,500,320,all) { return fail("present before it hides") }
+    m.hidden = true
+    kit.refresh(w)
+    turns(100)
+    m.hidden = false
+    kit.refresh(w)
+    if !shows(w,499,TOP+319,colors[0],"the new one") { return false }
+    let before = m.count
+    if !kit.stage_present(&m.stage,501,500,320,all) || !wait_for(before+1) || m.released[before] != 500 { return fail("back from a window that is gone") }
+    if !shows(w,499,TOP+319,colors[1],"and the next") { return false }
+    // A question above: copied below it.
+    let names = ["Stay","Leave"]
+    let q = kit.Question { title:"Leave this page?",body:"What you wrote is lost.",buttons:names[..] }
+    kit.ask(w,Id.Sure,&q)
+    kit.refresh(w)
+    for i in 0..200 { turns(1); if pixel(w,2,TOP+2) != colors[1] { break } }
+    if pixel(w,2,TOP+2) == colors[1] || pixel(w,250,180) == colors[1] { return fail("a question above it") }
+    press(0xff1b)
+    if !shows(w,2,TOP+2,colors[1],"without the question") { return false }
+    // One picture after the other, never more than one for each refresh.
+    let from = m.shown
+    var next = 500
+    let began = os_clock_ns()
+    let msc = m.msc
+    while os_clock_ns()-began < 500000000 {
+        if kit.stage_present(&m.stage,next,500,320,all) { next = 500+(next-499)%3 }
+        turns(1)
+    }
+    io_print("surface: pictures in half a second: "); io_print_i64(m.shown-from); io_print(", refreshes: "); io_print_i64((m.msc-msc) as i64); io_println("")
+    if m.shown-from < 5 || m.shown-from > (m.msc-msc) as i64+1 { return fail("the pace of the screen") }
+
+    // The server refuses one. The application hears it once and goes on in shared memory.
+    turns(50)
+    let told = m.without
+    m.count = 0
+    let bad = xcb_generate_id(d.conn)
+    if !stages.adopt(&m.stage,599,bad,WIDE,HIGH) || !kit.stage_present(&m.stage,599,500,320,all) { return fail("a pixmap that is none") }
+    for i in 0..500 { turns(1); if m.without > told { break } }
+    turns(50)
+    if m.without != told+1 || app.failed { return fail("it says that the server refused") }
+    if kit.stage_graphics(&m.stage) != null { return fail("no more offers") }
+    if !kit.stage_present(&m.stage,901,500,320,all) || !shows(w,300,TOP+300,dot(300,300,90),"shared memory goes on") { return false }
+    turns(20)
+    if m.without != told+1 { return fail("once") }
+    var came = false
+    for n in m.released[..m.count] { if n == 599 { came = true } }
+    if !came { return fail("the refused one is back") }
+    for i in 0..3 { let _ = kit.stage_drop_buffer(&m.stage,500+i) }
+    let _ = kit.stage_drop_buffer(&m.stage,599)
+    turns(10)
+    return reel_find(&m.stage.reel,500) < 0 && reel_find(&m.stage.reel,599) < 0 || fail("taken away")
+}
+fn measure(w: *kit.Window) {
+    let all = (null as *const Box)[0..0]
+    var next = 900
+    let _ = kit.stage_drop_buffer(&m.stage,900)
+    let page = memory()
+    for i in 0..2 {
+        let b = stages.StageBuffer { number:910+i,file:page.file,width:WIDE,height:HIGH,stride:STRIDE }
+        let _ = kit.stage_buffer(&m.stage,&b)
+    }
+    let began = os_clock_ns()
+    var done = 0
+    next = 910
+    m.count = 0
+    while done < 300 && os_clock_ns()-began < 3000000000 {
+        if kit.stage_present(&m.stage,next,500,320,all) { next = 1821-next; done += 1 }
+        kit.turn(&app,false)
+    }
+    io_print("surface: 500 x 320, microseconds for each picture: "); io_print_i64((os_clock_ns()-began)/1000/max_i64(1,done)); io_println("")
+    let _ = @syscall(11,page.dots,STRIDE*HIGH)
+    @syscall(3,page.file)
+}
+fn kit_window() -> bool {
+    let p = kit.Program { id:"org.example.Surface",name:"Surface",width:400,height:290,view:view,act:act,forget:true,many:true }
+    let spec = stages.StageSpec { name:"Page",background:GROUND,hear:hear,data:&m }
+    if kit.start(&app,&p,&m,(null as **const u8)[0..0]) != 0 { return fail("start") }
+    defer kit.stop(&app)
+    let w = app.windows[0]
+    if !kit.open_stage(w,&m.stage,&spec) || !kit.open_stage(w,&m.second,&spec) { return fail("open") }
+    kit.stage_pointer(&m.stage,"text")
+    kit.refresh(w)
+    for i in 0..500 { turns(1); if w.native.mapped { break } }
+    XSetInputFocus(other,w.native.id as u64,2,0)
+    XSync(other,0)
+    turns(50)
+    if !w.native.active { return fail("keyboard") }
+    if !shows(w,200,TOP+100,GROUND,"without a picture") { return false }
+    if !pages(w,10,"the server reads the file") { return false }
+    if app.stages.opcode == 0 { return fail("MIT-SHM") }
+    let shared = app.stages.opcode
+    app.stages.opcode = 0
+    if !pages(w,20,"sent in strips") { return false }
+    app.stages.opcode = shared
+    if !sizes(w) || !hands(w) || !above(w) || !two(w) || !refreshed(w) { return false }
+    measure(w)
+    return m.failed == 0 && !app.failed || fail("no complaint")
+}
+
+// ---- The example ----
+
+fn child_of_root(size_w: u32) -> u64 {
+    var root: u64
+    var parent: u64
+    var children: *u64
+    var n: u32
+    if XQueryTree(other,XDefaultRootWindow(other),&root,&parent,&children,&n) == 0 || n == 0 { return 0 }
+    return children[n as i64-1]
+}
+fn root_pixel(px: i32, py: i32) -> u32 {
+    let i = XGetImage(other,XDefaultRootWindow(other),px,py,1,1,0xffffff,2)
+    if i == null { return 0 }
+    let v = XGetPixel(i,0,0) as u32 & 0xffffff
+    XDestroyImage(i)
+    return v
+}
+// All dots of the bar in one number.
+fn bar() -> u64 {
+    let i = XGetImage(other,XDefaultRootWindow(other),10,4,500,30,0xffffff,2)
+    if i == null { return 0 }
+    var sum: u64
+    for y in 0..30 { for x in 0..500 { sum = sum*31+XGetPixel(i,x as i32,y as i32) } }
+    XDestroyImage(i)
+    return sum
+}
+fn press(sym: u64) {
+    let code = XKeysymToKeycode(other,sym) as u32
+    XTestFakeKeyEvent(other,code,1,0)
+    XTestFakeKeyEvent(other,code,0,0)
+    XSync(other,0)
+}
+fn example() -> bool {
+    io_println("surface: examples/moving")
+    let args = ["/suite/examples/moving"]
+    let p = proc_spawn(args[..],null)
+    if p == null { return fail("the example") }
+    var changes = 0
+    var last: u32
+    var typed = true
+    // Two colors that a second process draws, one after the other in the same place.
+    for i in 0..3000 {
+        let now = root_pixel(300,300)
+        if (now == 0x2d5f8b || now == 0x3f7cb0) && now != last { changes += 1; last = now }
+        if changes > 5 { break }
+        os_sleep_ms(2)
+    }
+    if changes > 5 {
+        XSetInputFocus(other,child_of_root(0),2,0)
+        XTestFakeMotionEvent(other,-1,300,300,0)
+        XTestFakeButtonEvent(other,3,1,0)
+        XTestFakeButtonEvent(other,3,0,0)
+        XSync(other,0)
+        os_sleep_ms(400)
+        let shot = ["/usr/bin/magick","import","-window","root","/output/moving.png"]
+        let _ = proc_run(shot[..],null,null)
+        press(0xff1b)
+        os_sleep_ms(100)
+        // A letter belongs to the pictures, and after Ctrl+F to the field beside them.
+        let empty = bar()
+        press('a')
+        os_sleep_ms(150)
+        if bar() != empty { typed = false }
+        let ctrl = XKeysymToKeycode(other,0xffe3) as u32
+        XTestFakeKeyEvent(other,ctrl,1,0)
+        press('f')
+        XTestFakeKeyEvent(other,ctrl,0,0)
+        XSync(other,0)
+        os_sleep_ms(150)
+        let ready = bar()
+        press('a')
+        press('b')
+        os_sleep_ms(150)
+        if ready == empty || bar() == ready { typed = false }
+        let _ = proc_run(["/usr/bin/magick","import","-window","root","/output/field.png"][..],null,null)
+    }
+    let running = proc_try_wait(p,null) == 0
+    proc_kill(p)
+    let _ = proc_wait(p,null)
+    if changes <= 5 { return fail("pictures of a second process") }
+    if !typed { return fail("keys to the page and to the field") }
+    return running || fail("the example ended")
+}
+fn main() -> i64 {
+    alarm(30)
+    other = XOpenDisplay(null)
+    if other == null { return 1 }
+    if !kit_window() || !example() { return 2 }
+    io_println("PASS surface")
+    return 0
+}

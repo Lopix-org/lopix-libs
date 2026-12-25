@@ -5,11 +5,16 @@ import std.mem
 import lopix.app.image as images
 import lopix.app.kit as kit
 import lopix.app.layouts as layouts
+import lopix.app.stage
 import lopix.app.notes as notes
 import lopix.app.trial as trial
 import lopix.app.drops as drops
 import lopix.app.panel_rows as rows
 import lopix.app.panels as panels
+import lopix.app.links
+import lopix.app.tab_list
+import lopix.ui.tab_rows
+import lopix.ui.paint
 import lopix.draw.icons
 import lopix.ui.drop_rows
 import lopix.draw.canvas
@@ -25,6 +30,8 @@ import lopix.config.file
 import lopix.ui.text_edit
 
 enum Id { Plants = 1, Name, Add, Remove, Sure, Leave, Tick, Clock, Paste }
+const TAB = 0xff09u32
+struct Page { stage: Stage, width: i64, height: i64, free: [3]bool, error: *const u8 }
 struct Plant { name: [64]u8, water: *const u8, place: *const u8 }
 struct Model { plants: [8]Plant, count: i64, list: LongState, name: FieldState, busy: bool, seconds: i64 }
 
@@ -74,6 +81,29 @@ fn closing(data: *void, w: *kit.Window) -> bool {
     let q = kit.Question { title:"Close now?",body:"The water still runs.",buttons:names[..] }
     kit.ask(w,Id.Leave,&q)
     return false
+}
+fn hear(data: *void, w: *kit.Window, e: *const StageEvent) -> bool {
+    let p = e.data as *Page
+    match e.kind {
+        StageKind.Size => { p.width = e.width; p.height = e.height }        // ask for a picture of this size
+        StageKind.Released => { p.free[e.number] = true }                   // it may be drawn into again
+        StageKind.KeyDown => { return e.sym != TAB }                        // false: the kit goes on with it
+        StageKind.Failed => { p.error = "This page cannot be shown here" }
+        _ => {}
+    }
+    return true
+}
+fn open_page(w: *kit.Window, p: *Page) -> bool {
+    let spec = StageSpec { name:"Page",background:0xffffff,hear:hear,data:p as *void }
+    return kit.open_stage(w,&p.stage,&spec)
+}
+fn add_picture(p: *Page, number: i64, file: i64, width: i64, height: i64) -> bool {
+    let b = StageBuffer { number:number,file:file,width:width,height:height,stride:width*4 }
+    p.free[number] = kit.stage_buffer(&p.stage,&b)
+    return p.free[number]
+}
+fn show_picture(p: *Page, number: i64, changed: []const Box) {
+    p.free[number] = !kit.stage_present(&p.stage,number,p.width,p.height,changed)
 }
 fn view(data: *void, w: *kit.Window) {
     let m = data as *Model
@@ -232,6 +262,57 @@ fn pictures() {
     trial.close(w)
 }
 
+enum Shelve { List = 1, Links, Seed }
+struct Shelf { tabs: TabState, open: bool, shown: i64, leaf: Dots, last: i64, link: i64 }
+fn shelf_list(w: *kit.Window, room: Box, m: *Shelf) {
+    let rows_now = [SideRow { row:1,name:"Ferns",picture:m.leaf },
+        SideRow { row:2,kind:TabKind.Folder,name:"Winter",open:m.open },
+        SideRow { row:3,name:"Snowdrop",inside:true,asleep:true },
+        SideRow { row:4,kind:TabKind.Line,tail:"Clear" },
+        SideRow { row:5,kind:TabKind.New,name:"New tab" }]
+    let spec = TabSpec { name:"Plants",rows:rows_now[..],chosen:m.shown }
+    kit.tab_list(w,Shelve.List,room,&spec,&m.tabs)
+}
+fn in_folder(data: *void, w: *kit.Window, row: i64) -> []const MenuItem {
+    let out = kit.many[MenuItem](w,1)
+    out[0] = MenuItem { target:kit.key(Shelve.Seed,1),name:"Snowdrop" }
+    return out
+}
+fn seed_links(w: *kit.Window, box: Box, m: *Shelf) {
+    let all = [LinkRow { name:"Seeds",picture:m.leaf },LinkRow { name:"Winter",folder:true }]
+    let spec = LinkSpec { name:"More links",rows:all[..],inside:in_folder }
+    kit.link_row(w,Shelve.Links,box,&spec)
+}
+fn shelf_view(data: *void, w: *kit.Window) {
+    let m = data as *Shelf
+    var room = w.area
+    seed_links(w,kit.cut_top(w,&room,LINK_ROW),m)
+    shelf_list(w,room,m)
+}
+fn shelf_act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Shelf
+    if a.kind == kit.ActionKind.Press && a.id == Shelve.List { m.last = a.row }
+    if a.kind == kit.ActionKind.Toggle { m.open = a.value == 1 }
+    if a.kind == kit.ActionKind.Press && a.id == Shelve.Seed { m.link = a.row }
+}
+var shelf: Shelf
+fn tabs_of_the_page() {
+    shelf = Shelf { open:true,shown:1 }
+    let p = kit.Program { id:"org.example.Shelf",name:"Shelf",width:300,height:400,view:shelf_view,act:shelf_act }
+    let w = trial.open(&care_app,&p,&shelf,300,400)
+    if w == null { check(false,"a window with tabs"); return }
+    kit.focus(w,Shelve.List)
+    trial.settle(w)
+    trial.key(w,0xff54,0)
+    trial.key(w,0xff51,0)
+    check(!shelf.open,"a folder of the page closes")
+    trial.key(w,0xff57,0)
+    trial.key(w,0xff0d,0)
+    check(shelf.last == 5,"its row for a new tab")
+    trial.click(w,Shelve.Links,2)
+    check(trial.choose(w,Shelve.Seed,1) && shelf.link == 1,"its folder of links")
+    trial.close(w)
+}
 enum Tend { Open = 1, Panel, Water, Light, Name }
 struct Care { name: FieldState, typed: [32]u8, typed_len: i64, list: drops.DropState, last: i64, took: i64 }
 fn care_panel(w: *kit.Window, m: *Care) {
@@ -377,7 +458,7 @@ fn read(name: *const u8, room: []u8, out: *Lines) -> bool {
 fn pages() {
     if !read("/guide.fsc",blocks_of[0][..],&source) { return }
     var blocks: i64
-    for name in ["/guide/starter.md","/guide/app.md","/guide/app-layouts.md","/guide/shared-parts.md","/guide/long-lists.md","/guide/pictures.md","/guide/quick.md","/guide/open-again.md","/guide/panels.md"] {
+    for name in ["/guide/starter.md","/guide/app.md","/guide/app-layouts.md","/guide/shared-parts.md","/guide/long-lists.md","/guide/pictures.md","/guide/surfaces.md","/guide/quick.md","/guide/open-again.md","/guide/panels.md","/guide/tab-list.md"] {
         if !read(name,blocks_of[1][..],&page) { continue }
         var begin = -1
         for i in 0..page.count {
@@ -388,7 +469,29 @@ fn pages() {
             begin = -1
         }
     }
-    check(blocks >= 13,"the pages have their examples")
+    check(blocks >= 16,"the pages have their examples")
+}
+// Show one picture and return the previous buffer.
+var page_state: Page
+fn page_view(data: *void, w: *kit.Window) { kit.stage(w,1,w.area,&page_state.stage) }
+fn page_act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+fn surfaces() {
+    let p = kit.Program { id:"org.example.Page",name:"Page",width:80,height:60,view:page_view,act:page_act }
+    let w = trial.open(&app,&p,&page_state,80,60)
+    if w == null { check(false,"a window with a page"); return }
+    check(open_page(w,&page_state),"open a page")
+    kit.refresh(w)
+    trial.settle(w)
+    check(page_state.width == 80 && page_state.height == 60,"the page knows its size")
+    for i in 0..2 {
+        let fd = @syscall(319,"page",1)
+        check(@syscall(77,fd,80*60*4) == 0 && add_picture(&page_state,i,fd,80,60),"a buffer")
+        @syscall(3,fd)
+        show_picture(&page_state,i,(null as *const Box)[0..0])
+        trial.settle(w)
+    }
+    check(page_state.free[0] && !page_state.free[1] && page_state.error == null,"the first one is free again")
+    trial.close(w)
 }
 fn main() -> i64 {
     kit.picture_helper()
@@ -400,6 +503,8 @@ fn main() -> i64 {
     trial.close(w)
     pictures()
     panels_of_the_page()
+    tabs_of_the_page()
+    surfaces()
     opened_again()
     pages()
     if failures > 0 { return 1 }

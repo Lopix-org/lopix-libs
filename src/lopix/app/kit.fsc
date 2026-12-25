@@ -13,8 +13,10 @@ import lopix.app.image as images
 import lopix.app.input as input
 import lopix.app.layouts as layouts
 import lopix.app.leaving as leaving
+import lopix.app.links as link_rows
 import lopix.app.long_list as long_lists
 import lopix.app.look as look
+import lopix.app.reel as reels
 import lopix.app.rounds as rounds
 import lopix.app.memory as memory
 import lopix.app.menu as menu_part
@@ -23,8 +25,11 @@ import lopix.app.panels as panels
 import lopix.app.parts as parts
 import lopix.app.rules as rules
 import lopix.app.sheets as sheets
+import lopix.app.side as sides
 import lopix.app.single as single
+import lopix.app.stage as stages
 import lopix.app.surface as surface
+import lopix.app.tab_list as tab_lists
 import lopix.app.text_area as text_areas
 import lopix.app.tip as tips
 import lopix.app.voice as voice
@@ -32,11 +37,13 @@ import lopix.app.wrong as wrong
 import lopix.access.bridge as at
 import lopix.access.page as pages
 import lopix.draw.canvas
+import lopix.draw.graphics_memory as graphics
 import lopix.draw.text as text_draw
 import lopix.files.looks as looks
 import lopix.theme.index
 import lopix.theme.metrics
 import lopix.theme.roles
+import lopix.ui.tab_rows as tab_rows
 import lopix.ui.choice
 import lopix.ui.collection
 import lopix.ui.combo
@@ -104,6 +111,8 @@ struct Action {
     files: []const *const u8, x: i64, y: i64,
     // COMMAND_CTRL, COMMAND_ALT and COMMAND_SHIFT, of Pick and of Submit from such a field.
     mods: u32,
+    // Of Move from a list of tabs.
+    move: tab_rows.TabMove,
 }
 // What a program may do with something that is dragged, and what it did.
 enum DropKind { None, Copy, Move }
@@ -204,13 +213,16 @@ struct Window {
     refocus: ControlKey, neighbour: ControlKey, touched: Box, area_focus: ControlKey, paste_id: i64, quiet: bool,
     title: [512]u8, native: surface.Native, voice: voice.Voice, guest: dragging.Guest,
     rooms: wrong.Rooms, kept: again_part.Kept, panels: panels.Panels, sheets: sheets.Sheets,
+    // See side.fsc: what is placed now stands on the color of the title bar, and the
+    // colors of a private window.
+    on_face: bool, private: bool,
 }
 const WINDOW_LIMIT = 16
 struct App {
     windows: [WINDOW_LIMIT]*Window, count: i64, style: Style, failed: bool,
     native: surface.Connection, rounds: rounds.Rounds, single: single.Copy, look: look.Look,
     menu: menu_part.Shown, aside: aside.Aside, dragging: dragging.Dragging, files: file_board.Files,
-    tip: tips.Tip, images: images.Images, again: again_part.Again, leaving: leaving.Leaving, glass: sheets.Glass,
+    tip: tips.Tip, images: images.Images, stages: stages.Stages, again: again_part.Again, leaving: leaving.Leaving, glass: sheets.Glass,
 }
 
 fn now() -> i64 { return os_clock_ns()/1000000 }
@@ -676,6 +688,40 @@ fn image_play(s: *images.ImageState, on: bool) { images.play(s,on) }
 fn image_dot(s: *const images.ImageState, px: i64, py: i64) -> images.ImageSpot { return images.dot(s,px,py) }
 // Where a dot is, in logical units from the corner of the control.
 fn image_spot(w: *const Window, s: *const images.ImageState, x: f64, y: f64) -> images.ImageSpot { return images.spot(w,s,x,y) }
+// A surface: ready-made pictures of another program, in a window of their own inside this
+// one. The model owns the state.
+fn stage(w: *Window, id: i64, box: Box, s: *stages.Stage) { stages.place(w,id,box,s) }
+// Before anything else with this state, such as in Start. The spec is copied, its name is not.
+fn open_stage(w: *Window, s: *stages.Stage, spec: *const stages.StageSpec) -> bool { return stages.open(w,s,spec) }
+// Before the memory of the state goes while its window stays. Else the kit does it.
+fn close_stage(s: *stages.Stage) { stages.close(s) }
+// False when the numbers do not fit the file, or the number is in use. The descriptor
+// stays the application's, which may close it at once.
+fn stage_buffer(s: *stages.Stage, b: *const stages.StageBuffer) -> bool { return stages.add_buffer(s,b) }
+// Whether surfaces may use the memory of the graphics card. Off unless the application
+// says so before stage_graphics: it was never run on a real card.
+fn allow_graphics(a: *App, on: bool) { a.stages.allowed = on }
+// The render node and the layouts for buffers in graphics memory. It is valid until the
+// next call. Null: the event NoGraphics follows with the reason.
+fn stage_graphics(s: *stages.Stage) -> *const graphics.GraphicsOffer { return stages.ask_graphics(s) }
+// As stage_buffer, for memory of the graphics card in a layout of the offer.
+fn stage_graphics_buffer(s: *stages.Stage, b: *const graphics.GraphicsBuffer) -> bool { return stages.add_graphics(s,b) }
+// The answer is Released, at once or when another picture shows.
+fn stage_drop_buffer(s: *stages.Stage, number: i64) -> bool { return reels.reel_drop(&s.reel,number) }
+// The picture in this buffer is ready. Width and height are its size, damage what changed
+// since the last one, or nothing for all of it. The buffer is the kit's until Released.
+fn stage_present(s: *stages.Stage, number: i64, width: i64, height: i64, damage: []const Box) -> bool {
+    return reels.reel_present(&s.reel,number,width,height,damage)
+}
+fn stage_background(s: *stages.Stage, rgb: u32) { stages.background(s,rgb) }
+// A name of CSS, such as "text". "none" hides the pointer, null is the usual one.
+fn stage_pointer(s: *stages.Stage, name: *const u8) { stages.shape_name(s,name) }
+// Where letters appear, in pixels of the surface. No height: nowhere.
+fn stage_caret(s: *stages.Stage, caret: Box) { s.caret = caret }
+// A key that the surface got and did not use after all: shortcuts, F6, Tab and Menu.
+fn unused_key(w: *Window, sym: u32, mods: u32) -> bool { return stages.unused_key(w,sym,mods) }
+// The keyboard goes on to the next control, or back to the one before.
+fn leave_stage(w: *Window, back: bool) { stages.leave(w,back) }
 // A text with several lines. The model owns it.
 fn text_area(w: *Window, id: i64, box: Box, spec: *const TextSpec, s: *TextState) { text_areas.place(w,id,box,spec,s) }
 // Very many rows, asked for as they come into sight. In actions rows count from
@@ -684,6 +730,15 @@ fn long_list(w: *Window, id: i64, box: Box, spec: *const LongSpec, s: *LongState
 // A field over the name of the row with the cursor. The answer is Rename. Stem is
 // how many bytes are selected, for a file those before its ending. False without a row.
 fn rename(w: *Window, id: i64, name: *const u8, stem: i64) -> bool { return long_lists.rename(w,id,name,stem) }
+// Tabs, folders and lines below each other.
+fn tab_list(w: *Window, id: i64, box: Box, spec: *const tab_lists.TabSpec, s: *tab_lists.TabState) { tab_lists.place(w,id,box,spec,s) }
+// Links beside each other, with a menu at the end for what does not fit.
+fn link_row(w: *Window, id: i64, box: Box, spec: *const link_rows.LinkSpec) { link_rows.place(w,id,box,spec) }
+// What stands between these two is on the color of the title bar.
+fn begin_ground(w: *Window, box: Box) { sides.begin_ground(w,box) }
+fn end_ground(w: *Window) { sides.end_ground(w) }
+// The colors of a window that remembers nothing. In Start, not in view.
+fn private_window(w: *Window, on: bool) { sides.private_window(w,on) }
 // Undo to SelectAll of lopix.ui.edit_menu, for buttons of the application.
 fn text_command(w: *Window, id: i64, command: i64) {
     let h = text_areas.find(w,key(id,1))

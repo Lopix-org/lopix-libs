@@ -1,0 +1,301 @@
+// Pictures in graphics memory without a graphics card: which numbers are refused, when a
+// buffer goes back, and every message to and from a pretended X server, byte by byte.
+// The files are plain memory. No render node is opened, here or by anybody asked here.
+import std.io
+import std.mem
+import std.os
+import std.sync
+import lopix.app.reel
+import lopix.draw.canvas
+import lopix.draw.graphics_memory
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.graphics
+import lopix.x11.pixmap
+
+extern "libxcb.so.1" fn xcb_connect_to_fd(fd: i32, auth: *void) -> *void
+var failures: i64
+fn check_that(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+
+// ---- The pretended server ----
+
+const PRESENT = 130u8
+const FIXES = 131u8
+const DRI = 132u8
+struct Vector { base: *void, size: i64 }
+struct Message { name: *void, name_size: i64, vectors: *Vector, count: i64, control: *void, control_size: i64, flags: i64 }
+struct Control { size: i64, level: i32, kind: i32, files: [6]i32 }
+// Written by its thread and read after an answer that came later.
+struct Pretended {
+    socket: i64, sequence: u16, files: i64, refuse: bool, old: bool, bare: bool, spare: i64,
+    pixmap: [88]u8, pixmap_files: i64, present: [72]u8, region: [32]u8, select: [16]u8, open: [12]u8, modifiers: [12]u8,
+}
+var server: Pretended
+
+fn take(p: *Pretended, to: *u8, size: i64) -> bool {
+    var done: i64
+    while done < size {
+        var c: Control
+        var v = Vector { base:(to+done) as *void,size:size-done }
+        var m = Message { vectors:&v,count:1,control:&c as *void,control_size:sizeof(Control) }
+        let n = @syscall(47,p.socket,&m,0)
+        if n <= 0 { return false }
+        if m.control_size >= 20 {
+            let count = (c.size-16)/4
+            for i in 0..count { @syscall(3,c.files[i]) }
+            p.files += count
+        }
+        done += n
+    }
+    return true
+}
+fn put(p: *Pretended, from: *const u8, size: i64) { @syscall(1,p.socket,from,size) }
+fn words(at: *const u8, i: i64) -> u32 { return (at as *const u32)[i] }
+fn answer(p: *Pretended, more: i64) -> [80]u8 {
+    var r: [80]u8
+    r[0] = 1
+    r[2] = p.sequence as u8
+    r[3] = (p.sequence >> 8) as u8
+    r[4] = (more/4) as u8
+    return r
+}
+fn word(r: *u8, i: i64, v: u32) { (r as *u32)[i] = v }
+fn serve(data: *void) {
+    let p = data as *Pretended
+    var b: [4096]u8
+    if !take(p,&b,12) { return }
+    // The welcome, with no screens.
+    var hello: [40]u8
+    hello[0] = 1
+    hello[2] = 11
+    hello[6] = 8
+    hello[13] = 0x10
+    hello[16] = 0xff
+    hello[17] = 0xff
+    hello[26] = 0xff
+    hello[27] = 0xff
+    hello[34] = 8
+    hello[35] = 255
+    put(p,&hello,40)
+    loop {
+        if !take(p,&b,4) { return }
+        let size = (b[2] as i64 | (b[3] as i64) << 8)*4
+        if size < 4 || size > 4096 || !take(p,&b[4],size-4) { return }
+        p.sequence += 1
+        var r = answer(p,0)
+        let minor = b[1]
+        if b[0] == 98 {
+            if !p.bare {
+                r[8] = 1
+                if b[8] == 'P' { r[9] = PRESENT }
+                if b[8] == 'X' { r[9] = FIXES }
+                if b[8] == 'D' { r[9] = DRI }
+            }
+            put(p,&r,32)
+        } else if b[0] == 43 { put(p,&r,32) }
+        else if b[0] == FIXES {
+            if minor == 0 { word(&r,2,5); put(p,&r,32) }
+            if minor == 11 { mem_copy_bytes(&p.region,&b,32) }
+        } else if b[0] == PRESENT {
+            if minor == 0 { word(&r,2,1); word(&r,3,2); put(p,&r,32) }
+            if minor == 3 { mem_copy_bytes(&p.select,&b,16) }
+            if minor == 1 {
+                mem_copy_bytes(&p.present,&b,72)
+                // Shown at the refresh 0x100000007, and then read no more.
+                var e = answer(p,8)
+                e[0] = 35
+                e[1] = PRESENT
+                e[8] = 1
+                word(&e,4,words(&b,1))
+                word(&e,5,words(&b,3))
+                word(&e,6,1000)
+                word(&e,7,2)
+                word(&e,8,7)
+                word(&e,9,1)
+                put(p,&e,40)
+                e[4] = 0
+                e[8] = 2
+                word(&e,6,words(&b,2))
+                put(p,&e,32)
+            }
+        } else if b[0] == DRI {
+            if minor == 0 { word(&r,2,1); if !p.old { word(&r,3,2) }; put(p,&r,32) }
+            if minor == 1 {
+                mem_copy_bytes(&p.open,&b,12)
+                r[1] = 1
+                var c = Control { size:20,level:1,kind:1 }
+                c.files[0] = p.spare as i32
+                var v = Vector { base:&r as *void,size:32 }
+                var m = Message { vectors:&v,count:1,control:&c as *void,control_size:24 }
+                @syscall(46,p.socket,&m,0)
+            }
+            if minor == 6 {
+                mem_copy_bytes(&p.modifiers,&b,12)
+                var a = answer(p,24)
+                word(&a,2,1)
+                word(&a,3,2)
+                word(&a,8,3)
+                word(&a,9,0x02000000)
+                put(p,&a,56)
+            }
+            if minor == 7 {
+                mem_copy_bytes(&p.pixmap,&b,88)
+                p.pixmap_files = p.files
+                if p.refuse { r[0] = 0; r[1] = 8; r[8] = b[4]; r[10] = DRI; put(p,&r,32) }
+            }
+        }
+    }
+}
+fn open(d: *Display, p: *Pretended, thread: *Thread) -> bool {
+    var pair: [2]i32
+    if @syscall(53,1,0x80001,0,&pair) != 0 { return false }
+    p.socket = pair[1] as i64
+    *thread = thread_spawn[void](serve,p as *void)
+    d.conn = xcb_connect_to_fd(pair[0],null)
+    d.release = dlsym(null,"free") as extern fn(*void)
+    return xcb_connection_has_error(d.conn) == 0
+}
+fn close(d: *Display, p: *Pretended, thread: *Thread) {
+    xcb_disconnect(d.conn)
+    let _ = thread_join(thread)
+    @syscall(3,p.socket)
+}
+
+fn numbers() {
+    let good = GraphicsBuffer { number:1,width:100,height:50,format:XRGB8888,count:1,planes:[GraphicsPlane { file:3,stride:400 },GraphicsPlane {},GraphicsPlane {},GraphicsPlane {}] }
+    let size = [20000,20000,20000,20000]
+    check_that(graphics_fits(&good,size[..]),"exactly as large as the file")
+    var b = good
+    b.planes[0].offset = 4
+    check_that(!graphics_fits(&b,size[..]),"the offset counts")
+    b = good
+    b.planes[0].stride = 396
+    check_that(!graphics_fits(&b,size[..]),"rows that overlap")
+    b = good
+    b.format = 0x36314752
+    check_that(!graphics_fits(&b,size[..]),"another format")
+    b.format = ARGB8888
+    check_that(graphics_fits(&b,size[..]),"the one with alpha")
+    b = good
+    b.width = 32768
+    check_that(!graphics_fits(&b,size[..]),"too wide")
+    b = good
+    b.count = 5
+    check_that(!graphics_fits(&b,size[..]),"five planes")
+    b.count = 0
+    check_that(!graphics_fits(&b,size[..]),"no plane")
+    b.count = 2
+    b.planes[1] = b.planes[0]
+    check_that(!graphics_fits(&b,size[..]),"two planes in plain rows")
+    b.modifier = 0x0200000000000003
+    check_that(graphics_fits(&b,size[..]),"two in a layout of a card")
+    b.planes[1].offset = 20000
+    check_that(!graphics_fits(&b,size[..]),"a plane behind the end")
+    b.planes[1].offset = 0
+    b.planes[1].stride = 0x100000000
+    check_that(!graphics_fits(&b,size[..]),"a number that the message cannot hold")
+    b.planes[1].stride = 1
+    b.planes[1].file = -1
+    check_that(!graphics_fits(&b,size[..]) && !graphics_fits(&good,size[..0]),"no file")
+    let failed = [-29,-29,-29,-29]
+    check_that(!graphics_fits(&good,failed[..]),"a file without a length")
+    check_that(graphics_node("/dev/dri/renderD128"[..]),"a render node")
+    for name in ["/dev/dri/card0","/dev/dri/renderD","/dev/dri/renderD1/../card0","/memfd:x (deleted)",""] { check_that(!graphics_node(name[..str_len(name)]),"no render node") }
+}
+// The server reads a picture until it says so, also after another one shows.
+fn going_back() {
+    var r: Reel
+    let all = (null as *const Box)[0..0]
+    for i in 0..3 { check_that(reel_add(&r,i,10,10,0,0) == i,"add") }
+    check_that(reel_present(&r,0,10,10,all) && reel_take(&r),"the first")
+    r.slots[0].reader = 7
+    check_that(reel_present(&r,1,10,10,all) && reel_take(&r) && reel_told(&r) < 0,"it is still read")
+    check_that(!reel_present(&r,0,10,10,all),"and not free")
+    check_that(!reel_drop(&r,9) && reel_drop(&r,0) && reel_told(&r) < 0,"also when it is taken away")
+    reel_idle(&r,0)
+    check_that(reel_told(&r) == 0 && reel_told(&r) < 0,"now it is, once")
+    // Copied at once, but it still shows.
+    r.slots[1].reader = 7
+    reel_idle(&r,1)
+    check_that(reel_told(&r) < 0,"what shows stays")
+    check_that(reel_present(&r,2,10,10,all) && reel_take(&r) && reel_told(&r) == 1,"until the next")
+}
+fn wait_event(d: *const Display, e: *Event) -> bool {
+    for i in 0..2000 {
+        if next(d,false,e) == 1 { return true }
+        os_sleep_ms(1)
+    }
+    return false
+}
+fn messages() {
+    var d: Display
+    var t: Thread
+    let file = @syscall(319,"no card",1)
+    server.spare = file
+    if !open(&d,&server,&t) { check_that(false,"the pretended server"); return }
+    check_that(present_open(&d) == PRESENT,"Present")
+    check_that(dri3_open(&d),"DRI3")
+    var offer: GraphicsOffer
+    check_that(!dri3_node(&d,0x123456,&offer) && offer.node[0] == 0,"what is no render node is refused")
+    check_that(words(&server.open,1) == 0x123456 && words(&server.open,2) == 0,"of this window")
+    check_that(dri3_modifiers(&d,0x123456,&offer) && offer.count == 1 && offer.modifiers[0] == 0x0200000000000003,"the layouts of the window")
+    check_that(words(&server.modifiers,1) == 0x123456 && server.modifiers[8] == 24 && server.modifiers[9] == 32,"for 24 bits of color")
+    check_that(graphics_offers(&offer,0x0200000000000003) && !graphics_offers(&offer,0),"and no others")
+
+    let b = GraphicsBuffer { number:1,width:640,height:480,format:ARGB8888,modifier:0x0200000000000003,count:4,planes:[
+        GraphicsPlane { file:file,offset:16,stride:2560 },GraphicsPlane { file:file,offset:32,stride:640 },
+        GraphicsPlane { file:file,offset:48,stride:320 },GraphicsPlane { file:file,offset:64,stride:160 }] }
+    let id = dri3_pixmap(&d,0x123456,&b)
+    let q = &server.pixmap
+    check_that(id != 0 && words(q,1) == id && words(q,2) == 0x123456 && q[12] == 4,"a pixmap of four planes")
+    check_that(server.pixmap_files == 4,"with four descriptors")
+    check_that(words(q,4) == 0x1e00280,"its size")
+    let rest = [2560u32,16,640,32,320,48,160,64]
+    for i, v in rest { check_that(words(q,5+i) == v,"stride and offset") }
+    check_that(q[52] == 24 && q[53] == 32 && words(q,14) == 3 && words(q,15) == 0x02000000,"depth and layout")
+    server.refuse = true
+    check_that(dri3_pixmap(&d,0x123456,&b) == 0,"refused by the server")
+    check_that(@syscall(72,file,1,0) >= 0,"the descriptor is still ours")
+
+    // One picture: what goes out, and what comes back.
+    let rect = Rectangle { x:3,y:4,w:5,h:6 }
+    xcb_present_select_input(d.conn,77,0x123456,6)
+    xcb_xfixes_set_region(d.conn,78,1,&rect)
+    xcb_present_pixmap(d.conn,0x123456,id,9,0,78,-3,-4,0,0,0,0,0,0,0,0,null)
+    xcb_flush(d.conn)
+    var e: Event
+    check_that(wait_event(&d,&e),"an event")
+    let shown = present_event(PRESENT,&e)
+    check_that(shown.kind == PresentKind.Complete && shown.window == 0x123456 && shown.serial == 9,"it shows")
+    check_that(shown.ust == 0x2000003e8 && shown.msc == 0x100000007,"since then, all 64 bits")
+    check_that(present_event(0,&e).kind == PresentKind.None && present_event(DRI,&e).kind == PresentKind.None,"of Present only")
+    check_that(wait_event(&d,&e),"one more event")
+    let free = present_event(PRESENT,&e)
+    check_that(free.kind == PresentKind.Idle && free.window == 0x123456 && free.pixmap == id,"and is read no more")
+    let s = &server.present
+    check_that(words(s,1) == 0x123456 && words(s,2) == id && words(s,3) == 9 && words(s,4) == 0 && words(s,5) == 78,"window, pixmap, regions")
+    check_that(words(s,6) == 0xfffcfffd && words(s,7) == 0 && words(s,8) == 0 && words(s,9) == 0 && words(s,10) == 0,"place, no fences, no options")
+    check_that(words(&server.select,1) == 77 && words(&server.select,2) == 0x123456 && words(&server.select,3) == 6,"the two events")
+    check_that(words(&server.region,1) == 78 && words(&server.region,2) == 0x40003 && words(&server.region,3) == 0x60005,"what changed")
+    close(&d,&server,&t)
+
+    for i in 0..2 {
+        server = Pretended { old:i == 0,bare:i == 1,spare:file }
+        d = Display {}
+        if !open(&d,&server,&t) { check_that(false,"the pretended server again"); return }
+        check_that(!dri3_open(&d),"DRI3 is too old, or not there")
+        check_that((present_open(&d) == 0) == (i == 1),"Present as well")
+        close(&d,&server,&t)
+    }
+    @syscall(3,file)
+}
+fn main() -> i64 {
+    numbers()
+    going_back()
+    messages()
+    return failures
+}

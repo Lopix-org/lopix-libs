@@ -1,0 +1,480 @@
+// A list of tabs, a row of links, the sheet at the side and a private window, without a
+// display: examples/browse.fsc by keyboard and pointer, the rules on their own, and a
+// list of 2000 tabs. With a folder it writes pictures there, for a person to look at.
+import std.io
+import std.mem
+import browse as show
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.links as links
+import lopix.app.menu as menu
+import lopix.app.panels as panels
+import lopix.app.parts as parts
+import lopix.app.side as side
+import lopix.app.stage as stages
+import lopix.app.tab_list as tabs
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.commands
+import lopix.ui.layout
+import lopix.ui.state
+import lopix.ui.tab_rows
+
+var failures: i64
+var app: kit.App
+var model: show.Example
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+fn open(light: bool, wide: i64, high: i64, scale: i64, rtl: bool, private: bool) -> *kit.Window {
+    var style = kit.Style { rtl:rtl }
+    resolve(Appearance { light:light,scale:scale,reduced_motion:true },&style.theme)
+    var p = show.program()
+    p.style = &style
+    show.setup(&model)
+    model.kept_private = private
+    return trial.open(&app,&p,&model as *void,wide,high)
+}
+const UP = 0xff52u32
+const DOWN = 0xff54u32
+const LEFT = 0xff51u32
+const RIGHT = 0xff53u32
+const HOME = 0xff50u32
+const END = 0xff57u32
+const TAB = 0xff09u32
+const ENTER = 0xff0du32
+const DELETE = 0xffffu32
+const MENU = 0xff67u32
+const ESCAPE = 0xff1bu32
+fn list_id() -> i64 { return show.Id.Tabs as i64 }
+fn event(w: *kit.Window, kind: InputKind, x: i64, y: i64, button: u8) {
+    var e = input.Event { kind:kind,time:1000,x:x,y:y,button:button }
+    e.rx = x+w.native.client.x
+    e.ry = y+w.native.client.y
+    input.event(w,&e)
+    trial.settle(w)
+}
+fn press(w: *kit.Window, x: i64, y: i64, button: u8) {
+    event(w,InputKind.Move,x,y,0)
+    event(w,InputKind.Down,x,y,button)
+    event(w,InputKind.Up,x,y,button)
+}
+fn row(w: *kit.Window, n: i64) -> Box { return tabs.row_box(w,list_id(),n) }
+fn on_row(w: *kit.Window, n: i64, from_end: i64, button: u8) {
+    let b = row(w,n)
+    press(w,b.x+b.w-from_end,b.y+b.h/2,button)
+}
+// Whether the tabs stand in this order. Those within a folder count from 100.
+fn order(want: []const i64) -> bool {
+    if model.tab_count != want.len { return false }
+    for i in 0..want.len {
+        var n = model.tabs[i].row
+        if model.tabs[i].inside { n += 100 }
+        if n != want[i] { return false }
+    }
+    return true
+}
+
+// ---- Rules ----
+
+fn sample() -> [10]SideRow {
+    return [SideRow { row:1 },SideRow { row:2 },SideRow { row:3,kind:TabKind.Folder,open:true },SideRow { row:4,inside:true },SideRow { row:5,inside:true },
+        SideRow { row:7,kind:TabKind.Line },SideRow { row:8,kind:TabKind.New },SideRow { row:9 },SideRow { row:10 },SideRow { row:11 }]
+}
+fn is_move(m: TabMove, n: i64, folder: i64, before: i64, line: i64) -> bool {
+    return m.ok && m.row == n && m.folder == folder && m.before == before && m.line == line
+}
+fn rules() {
+    let s = sample()
+    let r = s[..]
+    check(!tab_move(r,0,0,false).ok && !tab_move(r,0,1,false).ok && !tab_move(r,3,3,true).ok,"where it is, is no move")
+    check(is_move(tab_move(r,0,2,false),1,0,3,0),"before a folder")
+    check(is_move(tab_move(r,9,0,false),11,0,1,0),"over the line to the first place")
+    check(is_move(tab_move(r,9,3,true),11,3,4,0) && is_move(tab_move(r,9,5,true),11,3,0,0),"into a folder, first and last")
+    check(is_move(tab_move(r,4,5,false),5,0,0,0),"out of a folder at its end")
+    check(is_move(tab_move(r,0,10,false),1,0,0,7) && is_move(tab_move(r,0,7,false),1,0,9,7),"over the line, last and first")
+    check(!tab_move(r,0,6,false).ok,"never before the row for a new one")
+    check(!tab_move(r,2,4,false).ok && !tab_move(r,2,4,true).ok,"no folder in itself")
+    var t = tab_target(r,9,2,500)
+    check(t.into == 2 && is_move(t.move,11,3,0,0),"the middle of a folder")
+    t = tab_target(r,9,2,100)
+    check(t.into < 0 && t.gap == 2 && is_move(t.move,11,0,3,0),"its upper edge")
+    t = tab_target(r,9,2,900)
+    check(t.gap == 3 && t.inside && is_move(t.move,11,3,4,0),"its lower edge, as it is open")
+    t = tab_target(r,0,5,300)
+    check(t.gap == 5 && !t.inside && !t.move.ok == false,"at the line")
+    t = tab_target(r,0,6,100)
+    check(t.gap == 7 && is_move(t.move,1,0,9,7),"the row for a new one stays first")
+    t = tab_target(r,0,10,0)
+    check(t.gap == 10 && is_move(t.move,1,0,0,7),"below all")
+    t = tab_target(r,3,2,500)
+    check(t.into < 0 && !t.move.ok,"it is in this folder")
+    t = tab_target(r,2,7,100)
+    check(t.gap == 7 && is_move(t.move,3,0,9,7),"a folder over the line")
+    // Down from the first place to the end, and back to the start.
+    let down: [8]TabMove = [TabMove { ok:true,row:1,before:3 },TabMove { ok:true,row:1,folder:3,before:4 },TabMove { ok:true,row:1,folder:3,before:5 },
+        TabMove { ok:true,row:1,folder:3 },TabMove { ok:true,row:1 },TabMove { ok:true,row:1,before:9,line:7 },TabMove { ok:true,row:1,before:10,line:7 },TabMove { ok:true,row:1,before:11,line:7 }]
+    show.setup(&model)
+    for i in 0..8 {
+        let m = tab_step(now(),show.tab_of(&model,1),true)
+        if !is_move(m,1,down[i].folder,down[i].before,down[i].line) { io_print("step "); io_print_i64(i); io_print(" "); io_print_i64(m.folder); io_print(" "); io_print_i64(m.before); io_print(" "); io_print_i64(m.line); io_println("") }
+        check(is_move(m,1,down[i].folder,down[i].before,down[i].line),"one place down")
+        show.move_tab(&model,m)
+    }
+    var count: i64
+    for i in 0..20 { let m = tab_step(now(),show.tab_of(&model,1),false); if !m.ok { break }; show.move_tab(&model,m); count += 1 }
+    check(count == 8 && order([1,2,3,104,105,7,8,9,10,11][..]),"up again through the same places")
+}
+var made: [64]SideRow
+fn now() -> []const SideRow {
+    for i in 0..model.tab_count { let t = model.tabs[i]; made[i] = SideRow { row:t.row,kind:t.kind,inside:t.inside,open:t.open } }
+    return made[..model.tab_count]
+}
+
+// ---- Pointer ----
+
+fn pointer() {
+    let w = open(false,1100,640,100,false,false)
+    on_row(w,1,200,1)
+    check(model.shown == 1,"a click shows a tab")
+    let nine = row(w,9)
+    event(w,InputKind.Move,nine.x+nine.w-18,nine.y+18,0)
+    let s = &model.list_at
+    check(s.hover == 9 && s.piece == TabPiece.Close,"the cross under the pointer")
+    on_row(w,9,18,1)
+    check(show.tab_of(&model,9) < 0 && model.shown == 1,"the cross closes")
+    on_row(w,10,100,2)
+    check(show.tab_of(&model,10) < 0,"the middle button closes")
+    event(w,InputKind.Move,row(w,11).x+row(w,11).w-18,row(w,11).y+18,0)
+    event(w,InputKind.Down,row(w,11).x+row(w,11).w-18,row(w,11).y+18,1)
+    event(w,InputKind.Up,row(w,11).x+40,row(w,11).y+18,1)
+    check(show.tab_of(&model,11) >= 0 && model.shown == 1,"let go beside the cross is nothing")
+    on_row(w,3,100,1)
+    check(row(w,4).w == 0 && row(w,7).w > 0,"a folder closes")
+    on_row(w,3,100,1)
+    check(row(w,4).w > 0,"and opens")
+    model.tabs[0].sound = TabSound.Playing
+    kit.refresh(w)
+    trial.settle(w)
+    on_row(w,1,44,1)
+    check(model.tabs[0].sound == TabSound.Muted && model.shown == 1,"the speaker mutes")
+    on_row(w,8,100,1)
+    check(model.shown == 21,"a new tab")
+    on_row(w,7,20,1)
+    check(show.tab_of(&model,11) < 0 && show.tab_of(&model,21) >= 0,"the button of the line")
+    on_row(w,1,100,3)
+    check(menu.shown(w) && model.about == 1,"the right button")
+    trial.key(w,ESCAPE,0)
+    trial.close(w)
+}
+fn hold(w: *kit.Window, n: i64) {
+    let b = row(w,n)
+    event(w,InputKind.Move,b.x+60,b.y+18,0)
+    event(w,InputKind.Down,b.x+60,b.y+18,1)
+}
+fn dragging() {
+    let w = open(false,1100,640,100,false,false)
+    let s = &model.list_at
+    hold(w,11)
+    let f = row(w,3)
+    event(w,InputKind.Move,f.x+120,f.y+18,0)
+    check(s.drag == tabs.TabDrag.Carry && s.spot.into == 2 && panels.on(w,panels.Sheet.Carry),"held above a folder")
+    let c = w.panels.places[panels.Sheet.Carry as i64].box.logical
+    check(c.x == f.x+130 && c.y == f.y+26 && c.w == TAB_CARRIED,"it hangs at the pointer")
+    event(w,InputKind.Up,f.x+120,f.y+18,1)
+    check(order([1,2,3,104,105,111,7,8,9,10][..]) && !panels.on(w,panels.Sheet.Carry) && model.shown == 9,"it falls into the folder")
+    hold(w,4)
+    let one = row(w,1)
+    event(w,InputKind.Move,one.x+60,one.y+4,0)
+    check(s.spot.gap == 0,"a line above the first")
+    event(w,InputKind.Up,one.x+60,one.y+4,1)
+    check(order([4,1,2,3,105,111,7,8,9,10][..]),"out of the folder")
+    hold(w,4)
+    event(w,InputKind.Move,row(w,9).x+60,row(w,9).y+30,0)
+    event(w,InputKind.Up,row(w,9).x+60,row(w,9).y+30,1)
+    check(order([1,2,3,105,111,7,8,9,4,10][..]),"over the line")
+    hold(w,1)
+    event(w,InputKind.Move,row(w,10).x+60,row(w,10).y+30,0)
+    trial.key(w,ESCAPE,0)
+    check(s.drag == tabs.TabDrag.None && !panels.on(w,panels.Sheet.Carry),"Escape puts it back")
+    event(w,InputKind.Up,300,500,1)
+    check(order([1,2,3,105,111,7,8,9,4,10][..]) && model.shown == 9,"and nothing moved")
+    hold(w,1)
+    event(w,InputKind.Move,900,300,0)
+    event(w,InputKind.Up,900,300,1)
+    check(model.tabs[0].row == 1,"far away it falls nowhere")
+    trial.close(w)
+}
+
+// ---- Keys ----
+
+fn keys() {
+    let w = open(false,1100,640,100,false,false)
+    let s = &model.list_at
+    kit.focus(w,list_id())
+    trial.settle(w)
+    check(s.now == 9,"the shown tab has the keyboard")
+    trial.key(w,UP,0)
+    check(s.now == 8 && model.shown == 9,"arrows only go")
+    trial.key(w,UP,0)
+    check(s.now == 7,"to the button of the line")
+    trial.key(w,HOME,0)
+    trial.key(w,DOWN,0)
+    trial.key(w,DOWN,0)
+    trial.key(w,DOWN,0)
+    check(s.now == 4,"into the folder")
+    trial.key(w,LEFT,0)
+    check(s.now == 3,"back to the folder")
+    trial.key(w,LEFT,0)
+    check(row(w,4).w == 0,"and closed")
+    trial.key(w,RIGHT,0)
+    check(row(w,4).w > 0,"open again")
+    trial.key(w,END,0)
+    trial.key(w,ENTER,0)
+    check(model.shown == 11,"Enter shows")
+    trial.key(w,UP,COMMAND_CTRL | COMMAND_SHIFT)
+    check(order([1,2,3,104,105,7,8,9,11,10][..]) && s.now == 11,"Ctrl+Shift+Up moves")
+    trial.key(w,UP,COMMAND_CTRL | COMMAND_SHIFT)
+    trial.key(w,UP,COMMAND_CTRL | COMMAND_SHIFT)
+    trial.key(w,UP,COMMAND_CTRL | COMMAND_SHIFT)
+    check(order([1,2,3,104,105,111,7,8,9,10][..]),"over the line and into the folder")
+    trial.key(w,DOWN,COMMAND_CTRL | COMMAND_SHIFT)
+    check(order([1,2,3,104,105,11,7,8,9,10][..]),"and out")
+    trial.key(w,DELETE,0)
+    check(show.tab_of(&model,11) < 0,"Delete closes")
+    trial.key(w,HOME,0)
+    trial.key(w,MENU,0)
+    check(menu.shown(w) && model.about == 1,"the menu key")
+    trial.key(w,ESCAPE,0)
+    trial.key(w,TAB,0)
+    check(w.state.focus.name != list_id(),"Tab leaves the list")
+    // So low that only a few rows have room.
+    trial.resize(w,1100,300)
+    kit.focus(w,list_id())
+    trial.settle(w)
+    trial.key(w,END,0)
+    for i in 0..8 { trial.key(w,UP,COMMAND_CTRL | COMMAND_SHIFT) }
+    check(row(w,s.now).h == TAB_HIGH && s.offset < 80,"a moved row stays in sight")
+    trial.close(w)
+}
+
+// ---- Links ----
+
+fn links_of(w: *kit.Window) -> i64 {
+    var n: i64
+    let k = kit.picture(w)
+    for &p in k.parts[..k.count] { if p.link != null { n += 1 } }
+    return n
+}
+fn row_of_links() {
+    let id = show.Id.Links as i64
+    let w = open(false,1100,640,100,false,false)
+    check(links_of(w) == 6 && !kit.has(w,links.MORE),"all have room")
+    trial.click(w,id,1)
+    check(model.news != null,"a link")
+    trial.key(w,RIGHT,0)
+    check(w.state.focus.name == id && w.state.focus.object == 2,"arrows go along")
+    trial.key(w,END,0)
+    check(w.state.focus.object == 6,"to the end")
+    trial.key(w,HOME,0)
+    trial.key(w,TAB,0)
+    check(w.state.focus.name != id,"one stop for Tab")
+    trial.click(w,id,5)
+    model.news = null
+    check(menu.shown(w) && trial.choose(w,show.Id.Trip as i64,2) && model.news != null,"a folder is a menu")
+    check(trial.resize(w,460,640),"narrow")
+    check(links_of(w) < 6 && links_of(w) > 1,"some went into the menu")
+    trial.click(w,id,links.MORE)
+    model.news = null
+    check(menu.shown(w) && trial.choose(w,id,4) && model.news != null,"a hidden link")
+    trial.click(w,id,links.MORE)
+    model.news = null
+    check(menu.shown(w) && trial.choose(w,id,5) && menu.shown(w) && trial.choose(w,show.Id.Trip as i64,1) && model.news != null,"a hidden folder")
+    trial.close(w)
+}
+
+// ---- The side above the page ----
+
+fn peeking() {
+    let w = open(false,1100,640,100,false,false)
+    trial.click(w,show.Id.Side as i64,1)
+    check(!model.beside && row(w,1).w == 0,"the list is away")
+    event(w,InputKind.Move,1,300,0)
+    check(model.peek && panels.on(w,panels.Sheet.Side) && row(w,1).w > 0,"it comes at the edge")
+    on_row(w,1,100,1)
+    check(model.shown == 1 && model.peek,"and works")
+    event(w,InputKind.Move,3,300,0)
+    side.timer(w,side.PEEK_TIMER)
+    check(model.peek,"it stays between it and the edge")
+    event(w,InputKind.Move,700,300,0)
+    check(model.peek,"not at once")
+    side.timer(w,side.PEEK_TIMER)
+    trial.settle(w)
+    check(!model.peek && !panels.on(w,panels.Sheet.Side),"it goes with the pointer")
+    trial.close(w)
+}
+fn dot(w: *kit.Window, x: i64, y: i64) -> u32 {
+    let c = &w.native.backing.canvas
+    let data = cairo_image_surface_get_data(c.surface)
+    if data == null { return 0 }
+    return *((data+y*(cairo_image_surface_get_stride(c.surface) as i64)+4*x) as *u32) & 0xffffff
+}
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u8
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+fn private() {
+    for i in 0..2 {
+        let light = i == 1
+        let w = open(light,1100,640,100,false,true)
+        var t: Theme
+        resolve(Appearance { light:light,scale:100,reduced_motion:true },&t)
+        check(w.theme.face == t.private && t.private != t.face && w.theme.base == t.base,"only the bars have another color")
+        check(dot(w,2,300) == t.private,"it is on the screen")
+        kit.private_window(w,false)
+        trial.settle(w)
+        check(dot(w,2,300) == t.face,"and back")
+        trial.close(w)
+    }
+}
+
+// ---- Above the pictures of another program ----
+
+// A sheet has a window of its own, so the surface below shows its pictures as they are.
+// A question is painted into them.
+fn above_a_surface() {
+    let w = open(false,1100,640,100,false,false)
+    model.surface = true
+    show.open_paper(&model,w)
+    kit.refresh(w)
+    trial.settle(w)
+    trial.click(w,show.Id.Site as i64,1)
+    check(panels.on(w,panels.Sheet.Panel) && !covered(w),"a panel costs no copy")
+    trial.key(w,ESCAPE,0)
+    trial.click(w,show.Id.Address as i64,1)
+    trial.type_text(w,"h"[..])
+    check(panels.on(w,panels.Sheet.Drop) && !covered(w),"nor the list of a field")
+    trial.key(w,ESCAPE,0)
+    hold(w,11)
+    event(w,InputKind.Move,row(w,3).x+200,row(w,3).y+18,0)
+    check(panels.on(w,panels.Sheet.Carry) && !covered(w),"nor a tab that is dragged")
+    trial.key(w,ESCAPE,0)
+    event(w,InputKind.Up,300,500,1)
+    trial.click(w,show.Id.Side as i64,1)
+    event(w,InputKind.Move,1,300,0)
+    check(panels.on(w,panels.Sheet.Side) && !covered(w),"nor the side")
+    trial.close(w)
+}
+fn covered(w: *kit.Window) -> bool {
+    let p = parts.of(w,kit.key(show.Id.Page as i64,1))
+    if p == null || p.stage == null { check(false,"a surface"); return true }
+    return stages.veiled(w,p,p.box.device)
+}
+
+// ---- Many ----
+
+struct Crowd { rows: [2001]SideRow, state: tabs.TabState, moves: i64, closed: i64, views: i64 }
+var crowd: Crowd
+fn crowd_view(data: *void, w: *kit.Window) {
+    let s = tabs.TabSpec { name:"Many",rows:crowd.rows[..2000],chosen:1 }
+    crowd.views += 1
+    kit.tab_list(w,1,w.area,&s,&crowd.state)
+}
+fn crowd_act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+fn many() {
+    for i, &r in crowd.rows { *r = SideRow { row:i+1,name:"A tab among many others",sound:(i%7 == 0) as TabSound } }
+    let p = kit.Program { id:"org.example.Many",name:"Many",width:300,height:900,view:crowd_view,act:crowd_act }
+    let w = trial.open(&app,&p,&crowd,300,900)
+    if w == null { check(false,"a window with many"); return }
+    kit.focus(w,1)
+    trial.settle(w)
+    trial.key(w,END,0)
+    check(crowd.state.now == 2000 && crowd.state.offset == 2000*TAB_HIGH-900,"to the last one")
+    trial.key(w,HOME,0)
+    let views = crowd.views
+    let start = kit.now()
+    for i in 0..100 {
+        var e = input.Event { kind:InputKind.Down,time:1000,x:100,y:300,rx:100+w.native.client.x,ry:300+w.native.client.y,button:5 }
+        input.event(w,&e)
+        trial.settle(w)
+    }
+    let each = (kit.now()-start)*10
+    check(crowd.state.offset > 5000 && crowd.views == views,"scrolling does not build the rows again")
+    // Usually one or two ms. Wide enough for a busy machine.
+    check(each < 20000,"a step of the wheel is quick")
+    io_print("tabs: 2000 rows, a step of the wheel in us: "); io_print_i64(each); io_println("")
+    // Held at the lower edge the list goes on below the tab.
+    event(w,InputKind.Move,100,850,0)
+    event(w,InputKind.Down,100,850,1)
+    event(w,InputKind.Move,100,890,0)
+    let before = crowd.state.offset
+    let gap = crowd.state.spot.gap
+    for i in 0..20 { parts.tick(w,1); trial.settle(w) }
+    check(crowd.state.offset >= before+20*4 && crowd.state.spot.gap > gap && crowd.views == views,"it scrolls below a held tab")
+    trial.key(w,ESCAPE,0)
+    event(w,InputKind.Up,100,890,1)
+    let again = kit.now()
+    for i in 0..100 { kit.refresh(w); trial.settle(w) }
+    io_print("tabs: 2000 rows, a new picture in us: "); io_print_i64((kit.now()-again)*10); io_println("")
+    trial.close(w)
+}
+
+// ---- Pictures ----
+
+fn picture_of(w: *kit.Window, folder: *const u8, a: *const u8, b: *const u8) {
+    var path: [512]u8
+    var n: i64
+    for s in [folder,"/",a,"-",b,".png"] { for i in 0..str_len(s) { path[n] = s[i]; n += 1 } }
+    check(trial.picture(w,&path),a)
+}
+fn pictures(folder: *const u8) {
+    let names = ["dark-100","light-100","dark-200","light-200"]
+    let kinds = ["side","drag","peek","private","states","narrow","line","rtl"]
+    for i in 0..4 {
+        let k = 1+i/2
+        for what in 0..8 {
+            var wide = 1100
+            if what == 5 { wide = 700 }
+            let w = open(i%2 == 1,wide*k,640*k,100*k,what == 7,what == 3)
+            if what == 0 || what == 7 { let b = row(w,2); event(w,InputKind.Move,b.x+b.w/2,b.y+b.h/2,0) }
+            if what == 1 || what == 6 {
+                let b = row(w,11)
+                event(w,InputKind.Move,b.x+60*k,b.y+18*k,0)
+                event(w,InputKind.Down,b.x+60*k,b.y+18*k,1)
+                var at = row(w,3)
+                if what == 6 { at = row(w,5) }
+                event(w,InputKind.Move,at.x+130*k,at.y+(18+12*((what == 6) as i64))*k,0)
+            }
+            if what == 2 { trial.click(w,show.Id.Side as i64,1); event(w,InputKind.Move,1,300*k,0); let b = row(w,9); event(w,InputKind.Move,b.x+160*k,b.y+30*k,0) }
+            if what == 4 {
+                model.tabs[0].sound = TabSound.Playing
+                model.tabs[1].calls = true
+                model.tabs[3].busy = true
+                model.tabs[4].sound = TabSound.Muted
+                kit.focus(w,list_id())
+                kit.refresh(w)
+                trial.settle(w)
+                trial.key(w,DOWN,0)
+                let b = row(w,1)
+                event(w,InputKind.Move,b.x+b.w-46*k,b.y+18*k,0)
+            }
+            if what == 5 { trial.click(w,show.Id.Links as i64,links.MORE) }
+            picture_of(w,folder,kinds[what],names[i])
+            trial.close(w)
+        }
+    }
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc > 1 { pictures(argv[1]); return failures }
+    rules()
+    pointer()
+    dragging()
+    keys()
+    row_of_links()
+    peeking()
+    private()
+    above_a_surface()
+    many()
+    return (failures > 0) as i64
+}

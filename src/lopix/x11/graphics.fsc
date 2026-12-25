@@ -1,0 +1,145 @@
+// Pictures in graphics memory (DMA-BUF): xcb/dri3.h 1.2 makes a pixmap of one,
+// xcb/present.h shows it at the next refresh and says when it is read no more. The
+// numbers are checked before, see lopix.draw.graphics_memory.
+import lopix.draw.graphics_memory
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.pixmap
+import lopix.x11.windows
+import std.mem
+
+struct VersionReply { kind: u8, pad: u8, sequence: u16, length: u32, major: u32, minor: u32 }
+struct OpenReply { kind: u8, count: u8, sequence: u16, length: u32, pad: [24]u8 }
+struct ModifierReply { kind: u8, pad: u8, sequence: u16, length: u32, window: u32, screen: u32, pad2: [16]u8 }
+extern "libxcb-dri3.so.0" fn xcb_dri3_query_version(c: *void, major: u32, minor: u32) -> u32
+extern "libxcb-dri3.so.0" fn xcb_dri3_query_version_reply(c: *void, seq: u32, error: **u8) -> *VersionReply
+extern "libxcb-dri3.so.0" fn xcb_dri3_open(c: *void, drawable: u32, provider: u32) -> u32
+extern "libxcb-dri3.so.0" fn xcb_dri3_open_reply(c: *void, seq: u32, error: **u8) -> *OpenReply
+extern "libxcb-dri3.so.0" fn xcb_dri3_open_reply_fds(c: *void, reply: *OpenReply) -> *i32
+extern "libxcb-dri3.so.0" fn xcb_dri3_get_supported_modifiers(c: *void, window: u32, depth: u8, bpp: u8) -> u32
+extern "libxcb-dri3.so.0" fn xcb_dri3_get_supported_modifiers_reply(c: *void, seq: u32, error: **u8) -> *ModifierReply
+extern "libxcb-dri3.so.0" fn xcb_dri3_pixmap_from_buffers_checked(c: *void, pixmap: u32, window: u32, count: u8, width: u16, height: u16,
+    stride0: u32, offset0: u32, stride1: u32, offset1: u32, stride2: u32, offset2: u32, stride3: u32, offset3: u32,
+    depth: u8, bpp: u8, modifier: u64, files: *const i32) -> u32
+extern "libxcb-present.so.0" fn xcb_present_query_version(c: *void, major: u32, minor: u32) -> u32
+extern "libxcb-present.so.0" fn xcb_present_query_version_reply(c: *void, seq: u32, error: **u8) -> *VersionReply
+extern "libxcb-present.so.0" fn xcb_present_select_input(c: *void, id: u32, window: u32, mask: u32) -> u32
+extern "libxcb-present.so.0" fn xcb_present_pixmap(c: *void, window: u32, pixmap: u32, serial: u32, valid: u32, update: u32,
+    x: i16, y: i16, crtc: u32, wait: u32, idle: u32, options: u32, msc: u64, divisor: u64, remainder: u64, count: u32, list: *void) -> u32
+extern "libxcb-xfixes.so.0" fn xcb_xfixes_query_version(c: *void, major: u32, minor: u32) -> u32
+extern "libxcb-xfixes.so.0" fn xcb_xfixes_query_version_reply(c: *void, seq: u32, error: **u8) -> *VersionReply
+extern "libxcb-xfixes.so.0" fn xcb_xfixes_create_region(c: *void, id: u32, count: u32, rects: *const Rectangle) -> u32
+extern "libxcb-xfixes.so.0" fn xcb_xfixes_set_region(c: *void, id: u32, count: u32, rects: *const Rectangle) -> u32
+extern "libxcb-xfixes.so.0" fn xcb_xfixes_destroy_region(c: *void, id: u32) -> u32
+
+fn extension(d: *const Display, name: *const u8, size: i64) -> u8 {
+    let q = xcb_query_extension_reply(d.conn,xcb_query_extension(d.conn,size as u16,name),null)
+    if q == null { return 0 }
+    var opcode: u8
+    if q.bytes[8] != 0 { opcode = q.bytes[9] }
+    d.release(q as *void)
+    return opcode
+}
+fn version(d: *const Display, r: *VersionReply, major: u32, minor: u32) -> bool {
+    if r == null { return false }
+    let new = r.major > major || (r.major == major && r.minor >= minor)
+    d.release(r as *void)
+    return new
+}
+// The opcode of Present with the regions it needs, or zero.
+fn present_open(d: *const Display) -> u8 {
+    let opcode = extension(d,"Present",7)
+    if opcode == 0 || extension(d,"XFIXES",6) == 0 { return 0 }
+    if !version(d,xcb_present_query_version_reply(d.conn,xcb_present_query_version(d.conn,1,0),null),1,0) { return 0 }
+    if !version(d,xcb_xfixes_query_version_reply(d.conn,xcb_xfixes_query_version(d.conn,2,0),null),2,0) { return 0 }
+    return opcode
+}
+// Whether the server takes layouts and several planes. It must be on this computer.
+fn dri3_open(d: *const Display) -> bool {
+    var address: [128]u8
+    var size = 128i32
+    if @syscall(51,xcb_get_file_descriptor(d.conn),&address,&size) != 0 || address[0] != 1 || address[1] != 0 { return false }
+    if extension(d,"DRI3",4) == 0 { return false }
+    return version(d,xcb_dri3_query_version_reply(d.conn,xcb_dri3_query_version(d.conn,1,2),null),1,2)
+}
+// The path behind a descriptor, with a zero after it.
+fn file_name(file: i64, out: []u8) -> i64 {
+    var link: [40]u8
+    mem_copy_bytes(&link,"/proc/self/fd/",14)
+    var digits = 1
+    var v = file
+    while v > 9 { v /= 10; digits += 1 }
+    v = file
+    for i in 0..digits { link[13+digits-i] = (48+v%10) as u8; v /= 10 }
+    let n = @syscall(89,&link,out.ptr,out.len-1)
+    if n < 1 { return 0 }
+    out[n] = 0
+    return n
+}
+// The server opens the card for us. Only its name is wanted.
+fn dri3_node(d: *const Display, window: u32, out: *GraphicsOffer) -> bool {
+    let r = xcb_dri3_open_reply(d.conn,xcb_dri3_open(d.conn,window,0),null)
+    if r == null { return false }
+    var ok = false
+    let files = xcb_dri3_open_reply_fds(d.conn,r)
+    for i in 0..r.count as i64 {
+        if i == 0 {
+            let n = file_name(files[i] as i64,out.node[..])
+            ok = n > 0 && graphics_node(out.node[..n])
+        }
+        @syscall(3,files[i])
+    }
+    d.release(r as *void)
+    if !ok { out.node[0] = 0 }
+    return ok
+}
+// Those of the window, else those of the screen.
+fn dri3_modifiers(d: *const Display, window: u32, out: *GraphicsOffer) -> bool {
+    out.count = 0
+    let r = xcb_dri3_get_supported_modifiers_reply(d.conn,xcb_dri3_get_supported_modifiers(d.conn,window,24,32),null)
+    if r == null { return false }
+    if (r.window as i64+r.screen as i64)*2 <= r.length as i64 {
+        let all = (r as *u8+32) as *const u64
+        var n = r.window as i64
+        if n == 0 { n = r.screen as i64 }
+        for i in 0..n { if out.count < MODIFIER_LIMIT { out.modifiers[out.count] = all[i]; out.count += 1 } }
+    }
+    d.release(r as *void)
+    return out.count > 0
+}
+// A pixmap of the server, or zero. The descriptors stay the caller's. Waits once.
+fn dri3_pixmap(d: *const Display, window: u32, b: *const GraphicsBuffer) -> u32 {
+    var own: [PLANE_LIMIT]i32
+    for i in 0..b.count {
+        let n = @syscall(72,b.planes[i].file,1030,0)
+        if n < 0 { for k in 0..i { @syscall(3,own[k]) }; return 0 }
+        own[i] = n as i32
+    }
+    let id = xcb_generate_id(d.conn)
+    let p = &b.planes
+    // XCB closes these descriptors once they are sent.
+    let sent = xcb_dri3_pixmap_from_buffers_checked(d.conn,id,window,b.count as u8,b.width as u16,b.height as u16,
+        p[0].stride as u32,p[0].offset as u32,p[1].stride as u32,p[1].offset as u32,p[2].stride as u32,p[2].offset as u32,
+        p[3].stride as u32,p[3].offset as u32,24,32,b.modifier,&own)
+    if check(d,sent) != 0 { return 0 }
+    return id
+}
+
+enum PresentKind { None, Complete, Idle }
+// Ust is the clock of the server in microseconds, msc counts the refreshes of the screen.
+struct PresentEvent { kind: PresentKind, window: u32, serial: u32, pixmap: u32, ust: u64, msc: u64 }
+fn present_event(opcode: u8, e: *const Event) -> PresentEvent {
+    var out: PresentEvent
+    if opcode == 0 || e.kind != 35 || e.detail != opcode { return out }
+    let r = &e.raw
+    out.window = r.words[4]
+    out.serial = r.words[5]
+    // Kind zero: of a pixmap, not of a wait.
+    if r.shorts[4] == 1 && r.bytes[10] == 0 && e.more_count >= 2 {
+        out.kind = PresentKind.Complete
+        out.ust = r.words[6] as u64 | (r.words[7] as u64) << 32
+        out.msc = e.more[0] as u64 | (e.more[1] as u64) << 32
+    }
+    if r.shorts[4] == 2 { out.kind = PresentKind.Idle; out.pixmap = r.words[6] }
+    return out
+}

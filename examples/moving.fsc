@@ -1,0 +1,193 @@
+// Moving pictures that a second process draws into
+// shared memory, with a menu above them and a field beside them.
+import std.env
+import std.mem
+import std.math
+import std.os
+import std.process
+import lopix.app.kit as kit
+import lopix.app.stage
+import lopix.draw.canvas
+import lopix.ui.commands
+import lopix.ui.fields
+import lopix.ui.menu
+import lopix.ui.push_button
+import lopix.ui.state
+
+enum Id { Picture = 1, Address, More, Ask, Slow, Leave, Find }
+const BUFFERS = 3
+// Larger than what shows, as with a web engine. Memory that nobody touches costs nothing.
+const WIDE = 3840
+const HIGH = 2160
+struct Order { number: i64, width: i64, height: i64, x: i64, y: i64, slow: i64 }
+struct Model {
+    stage: Stage, address: FieldState, painter: *Process, files: [BUFFERS]i64, orders: i64, answers: i64,
+    free: [BUFFERS]bool, width: i64, height: i64, x: i64, y: i64, slow: bool, count: i64, found: i64,
+}
+var model: Model
+
+// ---- The other process ----
+
+// Draws what it is asked for and says so. Its descriptors are 0 and 1, and the pictures.
+fn paint(files: []const *const u8) -> i64 {
+    var maps: [BUFFERS]*u32
+    for i in 0..BUFFERS {
+        let p = @syscall(9,0,WIDE*HIGH*4,3,1,number_of(files[i]),0)
+        if p < 0 { return 1 }
+        maps[i] = p as *u32
+    }
+    var step: i64
+    loop {
+        var o: Order
+        if @syscall(0,0,&o,sizeof(Order)) != sizeof(Order) { return 0 }
+        if o.number < 0 || o.number >= BUFFERS || o.width > WIDE || o.height > HIGH { return 1 }
+        os_sleep_ms(8+o.slow*200)
+        step += 3
+        let to = maps[o.number]
+        for y in 0..o.height {
+            for x in 0..o.width {
+                let band = ((x+y+step) >> 5) & 1
+                var c = 0x2d5f8bu32
+                if band != 0 { c = 0x3f7cb0 }
+                if (x-o.x)*(x-o.x)+(y-o.y)*(y-o.y) < 400 { c = 0xffd166 }
+                to[y*WIDE+x] = c
+            }
+        }
+        if @syscall(1,1,&o,sizeof(Order)) != sizeof(Order) { return 0 }
+    }
+    return 0
+}
+fn number_of(s: *const u8) -> i64 {
+    var n: i64
+    var i: i64
+    while s[i] >= '0' && s[i] <= '9' && i < 6 { n = n*10+(s[i]-'0') as i64; i += 1 }
+    return n
+}
+fn start(m: *Model, w: *kit.Window) -> bool {
+    var names: [BUFFERS][8]u8
+    for i in 0..BUFFERS {
+        // The painter gets it with the same number.
+        m.files[i] = @syscall(319,"moving",0)
+        if m.files[i] < 0 || @syscall(77,m.files[i],WIDE*HIGH*4) != 0 { return false }
+        if m.files[i] > 99 { return false }
+        names[i][0] = (48+m.files[i]/10) as u8
+        names[i][1] = (48+m.files[i]%10) as u8
+    }
+    var down: [2]i32
+    var up: [2]i32
+    if @syscall(293,&down,0x80000) != 0 || @syscall(293,&up,0x80000) != 0 { return false }
+    var self: [4096]u8
+    let n = @syscall(89,"/proc/self/exe",&self,4095)
+    if n < 1 { return false }
+    let args = [&self as *const u8,"--paint",&names[0],&names[1],&names[2]]
+    let how = ProcOpts { stdin_mode:PROC_STDIO_FD,stdin_fd:down[0] as i64,stdout_mode:PROC_STDIO_FD,stdout_fd:up[1] as i64 }
+    m.painter = proc_spawn(args[..],&how)
+    @syscall(3,down[0])
+    @syscall(3,up[1])
+    m.orders = down[1] as i64
+    m.answers = up[0] as i64
+    for i in 0..BUFFERS {
+        let b = StageBuffer { number:i,file:m.files[i],width:WIDE,height:HIGH,stride:WIDE*4 }
+        if !kit.stage_buffer(&m.stage,&b) { return false }
+        m.free[i] = true
+    }
+    return m.painter != null && kit.watch(w,Id.Picture,m.answers)
+}
+fn finish(m: *Model) {
+    if m.orders > 0 { @syscall(3,m.orders) }
+    if m.answers > 0 { @syscall(3,m.answers) }
+    if m.painter != null { let _ = proc_wait(m.painter,null) }
+    for f in m.files { if f > 0 { @syscall(3,f) } }
+}
+fn order(m: *Model) {
+    if m.width < 1 || m.painter == null { return }
+    for i in 0..BUFFERS {
+        if !m.free[i] { continue }
+        m.free[i] = false
+        let o = Order { number:i,width:min_i64(WIDE,m.width),height:min_i64(HIGH,m.height),x:m.x,y:m.y,slow:m.slow as i64 }
+        @syscall(1,m.orders,&o,sizeof(Order))
+    }
+}
+
+// ---- The window ----
+
+fn hear(data: *void, w: *kit.Window, e: *const StageEvent) -> bool {
+    let m = e.data as *Model
+    match e.kind {
+        StageKind.Size => { m.width = e.width; m.height = e.height; order(m) }
+        StageKind.Move,StageKind.Down => {
+            m.x = e.x
+            m.y = e.y
+            if e.kind == StageKind.Down && e.button == 3 { open_menu(w,0) }
+        }
+        StageKind.Released => { m.free[e.number] = true; order(m) }
+        // Tab goes on to the field, all other keys end here.
+        StageKind.KeyDown => { return e.sym != 0xff09 && e.sym != 0xfe20 }
+        _ => {}
+    }
+    return true
+}
+// Ctrl+F is ours, whatever the picture would do with it.
+fn first(data: *void, w: *kit.Window, e: *const StageEvent) -> bool {
+    return e.sym == 'f' && e.mods == COMMAND_CTRL && kit.unused_key(w,e.sym,e.mods)
+}
+fn open_menu(w: *kit.Window, id: i64) {
+    let rows = [MenuItem { target:kit.key(Id.Slow,1),name:"Slow pictures",role:MenuRole.Check,checked:model.slow },
+        MenuItem { target:kit.key(Id.Ask,1),name:"Ask something" }]
+    kit.menu(w,id,rows[..])
+}
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    var room = w.area
+    let gap = kit.gap(w)
+    kit.cut_top(w,&room,gap)
+    var bar = kit.cut_top(w,&room,kit.line(w))
+    kit.cut_top(w,&room,gap)
+    kit.cut_start(w,&bar,gap)
+    kit.cut_end(w,&bar,gap)
+    let more = PushButton { name:"Menu" }
+    kit.button(w,Id.More,kit.cut_end(w,&bar,kit.button_width(w,more)),more,null)
+    kit.opens(w,Id.More)
+    kit.cut_end(w,&bar,gap)
+    kit.field(w,Id.Address,bar,"Address",&m.address)
+    kit.stage(w,Id.Picture,room,&m.stage)
+    kit.shortcut(w,Id.Find,'f',COMMAND_CTRL)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Model
+    match a.kind {
+        kit.ActionKind.Start => {
+            let spec = StageSpec { name:"Moving pictures",background:0x24303c,hear:hear,first:first,data:data }
+            if !kit.open_stage(w,&m.stage,&spec) || !start(m,w) { kit.close_now(w) }
+            kit.stage_pointer(&m.stage,"crosshair")
+        }
+        kit.ActionKind.Stop => { finish(m) }
+        kit.ActionKind.Ready => {
+            var o: Order
+            if @syscall(0,m.answers,&o,sizeof(Order)) != sizeof(Order) { kit.unwatch(w,Id.Picture); return }
+            if o.number < 0 || o.number >= BUFFERS { return }
+            m.count += 1
+            // Nothing else changes, so the window is not arranged again for each picture.
+            if !kit.stage_present(&m.stage,o.number,o.width,o.height,(null as *const Box)[0..0]) { m.free[o.number] = true }
+            kit.still(w)
+        }
+        kit.ActionKind.Press => {
+            if a.id == Id.More { open_menu(w,Id.More) }
+            if a.id == Id.Slow { m.slow = !m.slow }
+            if a.id == Id.Find { m.found += 1; kit.focus(w,Id.Address) }
+            if a.id == Id.Ask {
+                let names = ["Stay","Leave"]
+                let q = kit.Question { title:"Leave the pictures?",body:"They go on below this question.",buttons:names[..] }
+                kit.ask(w,Id.Leave,&q)
+            }
+        }
+        kit.ActionKind.Answer => { if a.value == 1 { kit.close_now(w) } }
+        _ => {}
+    }
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    let names = kit.files(argc,argv)
+    if names.len == 1+BUFFERS && str_equal(names[0],"--paint") { return paint(names[1..]) }
+    let p = kit.Program { id:"org.example.Moving",name:"Moving pictures",width:720,height:480,view:view,act:act }
+    return kit.run(&p,&model,names)
+}
