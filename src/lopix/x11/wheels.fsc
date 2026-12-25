@@ -1,0 +1,223 @@
+// Fractions of a wheel step, from touchpads and fine wheels: the scroll classes of
+// XInput 2.1. A device counts its scrolling in an axis that never goes back to zero, so
+// two values make a distance, and the first one after a break makes none.
+//
+// Whoever asks for motion of XInput 2 gets no motion of the core protocol any more. So
+// wheel_next, in place of pace_next, makes both out of it: the usual motion (6), and
+// SCROLLED with scroll_x and scroll_y. Buttons stay with the core protocol. The server
+// also presses buttons 4 to 7 for each whole step of such an axis, at the same time and
+// after the motion. Those are left out when the distance was given. When it was not, the
+// button counts, so the first click of a wheel after a break is not lost.
+//
+// Without the extension, or with an older one, nothing here changes anything.
+import std.math
+import std.mem
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.pace
+import lopix.x11.pinch
+
+extern "libxcb-xinput.so.0" fn xcb_input_xi_query_device(c: *void, device: u16) -> u32
+extern "libxcb-xinput.so.0" fn xcb_input_xi_query_device_reply(c: *void, seq: u32, error: **void) -> *u8
+
+const SOURCE_LIMIT = 16
+const AXIS_LIMIT = 4
+// More at once is not a hand, but an axis that began anew.
+const JUMP = 100.0
+struct WheelAxis { number: i64, across: bool, increment: f64, at: f64, known: bool }
+struct WheelSource { id: i64, axes: [AXIS_LIMIT]WheelAxis, count: i64 }
+struct Wheels {
+    // The opcode of XInput 2.1 or later, else zero.
+    opcode: u8, sources: [SOURCE_LIMIT]WheelSource, next: i64,
+    // Whole steps are wanted now, as for an open menu.
+    steps: bool,
+    // The last motion with a distance: its time, and which buttons repeat it, as bits.
+    time: u32, spent: u32, held: u32,
+}
+
+fn wheel_open(w: *Wheels, p: *const PinchWatch) {
+    *w = Wheels {}
+    if p.minor >= 1 { w.opcode = p.extension }
+}
+// To ask for with pinch_select_with: motion, and when another device moves the pointer.
+fn wheel_events(w: *const Wheels) -> u32 {
+    if w.opcode == 0 { return 0 }
+    return 1u32 << 6 | 1u32 << 1
+}
+// Several in a row are one. True when next has both now.
+fn wheel_join(e: *const Event, next: *Event) -> bool {
+    if e.kind != SCROLLED || next.kind != SCROLLED || e.window != next.window || e.state != next.state || e.scroll_end { return false }
+    next.scroll_x += e.scroll_x
+    next.scroll_y += e.scroll_y
+    return true
+}
+
+// ---- Devices ----
+
+fn half(b: []const u8, at: i64) -> i64 { return b[at] as i64 | b[at+1] as i64 << 8 }
+fn whole(b: []const u8, at: i64) -> u32 { return half(b,at) as u32 | half(b,at+2) as u32 << 16 }
+// A signed number before the point, and what follows it.
+fn fixed(high: u32, low: u32) -> f64 { return high as i32 as f64+low as f64/4294967296.0 }
+
+// The scroll axes in the answer to XIQueryDevice for one device.
+fn wheel_read(b: []const u8, id: i64) -> WheelSource {
+    var out = WheelSource { id:id }
+    if b.len < 44 || half(b,8) < 1 { return out }
+    var at = 32+12+(half(b,40)+3)/4*4
+    for i in 0..half(b,38) {
+        if at+8 > b.len { break }
+        let size = half(b,at+2)*4
+        if size < 8 || at+size > b.len { break }
+        if half(b,at) == 3 && size >= 24 && out.count < AXIS_LIMIT {
+            let step = fixed(whole(b,at+16),whole(b,at+20))
+            let way = half(b,at+8)
+            if step != 0.0 && (way == 1 || way == 2) {
+                out.axes[out.count] = WheelAxis { number:half(b,at+6),across:way == 2,increment:step }
+                out.count += 1
+            }
+        }
+        at += size
+    }
+    return out
+}
+fn wheel_source(w: *Wheels, id: i64) -> *WheelSource {
+    for &s in w.sources { if s.id == id && id != 0 { return s } }
+    return null
+}
+// In place of one that was asked for long ago, when there are many.
+fn wheel_keep(w: *Wheels, s: *const WheelSource) -> *WheelSource {
+    var to = wheel_source(w,s.id)
+    if to == null { to = &w.sources[w.next]; w.next = (w.next+1)%SOURCE_LIMIT }
+    *to = *s
+    return to
+}
+// The next value of each axis says only where it is.
+fn wheel_break(w: *Wheels) { for &s in w.sources { for &a in s.axes { a.known = false } } }
+fn ask(w: *Wheels, d: *const Display, id: i64) -> *WheelSource {
+    let r = xcb_input_xi_query_device_reply(d.conn,xcb_input_xi_query_device(d.conn,id as u16),null)
+    var s = WheelSource { id:id }
+    if r != null {
+        s = wheel_read(r[..32+whole(r[..32],4) as i64*4],id)
+        d.release(r as *void)
+    }
+    return wheel_keep(w,&s)
+}
+
+// ---- Events ----
+
+fn is_motion(w: *const Wheels, e: *const Event) -> bool {
+    return w.opcode != 0 && e.kind == 35 && e.detail == w.opcode && e.raw.shorts[4] == 6 && e.more_count >= 12
+}
+fn source_of(e: *const Event) -> i64 { return (e.more[5] & 65535) as i64 }
+// Where the bits of the axes begin, and how many words they are.
+fn axes_at(e: *const Event) -> i64 { return 12+(e.more[4] & 65535) as i64 }
+fn axis_words(e: *const Event) -> i64 { return (e.more[4] >> 16) as i64 }
+// Whether it moves more than x and y, so the device must be known.
+fn has_more(e: *const Event) -> bool {
+    let at = axes_at(e)
+    for i in 0..axis_words(e) {
+        if at+i >= e.more_count { return false }
+        if e.more[at+i] > 3 || (i > 0 && e.more[at+i] != 0) { return true }
+    }
+    return false
+}
+fn axis_value(e: *const Event, number: i64, out: *f64) -> bool {
+    let at = axes_at(e)
+    let words = axis_words(e)
+    if number/32 >= words || at+words > e.more_count || (e.more[at+number/32] >> (number & 31) & 1) == 0 { return false }
+    var before = 0
+    for i in 0..number { if (e.more[at+i/32] >> (i & 31) & 1) != 0 { before += 1 } }
+    let v = at+words+2*before
+    if v+2 > e.more_count { return false }
+    *out = fixed(e.more[v],e.more[v+1])
+    return true
+}
+// The motion as the core protocol would tell it.
+fn core_motion(e: *const Event) -> Event {
+    var r: Record
+    let m = &e.more
+    r.bytes[0] = 6
+    r.words[1] = e.raw.words[3]
+    r.words[2] = e.raw.words[5]
+    r.words[3] = e.raw.words[6]
+    r.words[4] = e.raw.words[7]
+    for i in 0..4 { r.shorts[10+i] = (m[i] >> 16) as u16 }
+    var state = (m[10] & 255) | (m[11] >> 24 & 3) << 13
+    if (m[4] & 65535) != 0 { state |= (m[12] >> 1 & 31) << 8 }
+    r.shorts[14] = state as u16
+    r.bytes[30] = 1
+    return decode(&r)
+}
+// Source is null for a device that does not scroll. The result is a motion, or SCROLLED.
+fn wheel_turn(w: *Wheels, s: *WheelSource, e: *const Event) -> Event {
+    var out = core_motion(e)
+    if s == null { return out }
+    var some = false
+    var spent: u32
+    for &a in s.axes[..s.count] {
+        var now: f64
+        if !axis_value(e,a.number,&now) { continue }
+        let by = (now-a.at)/a.increment
+        let good = a.known && by < JUMP && by > -JUMP
+        a.at = now
+        a.known = true
+        if !good || w.steps { continue }
+        some = true
+        if a.across { out.scroll_x += by; spent |= 0xc0 } else { out.scroll_y += by; spent |= 0x30 }
+    }
+    if !some { return out }
+    w.time = out.time
+    w.spent = spent
+    out.kind = SCROLLED
+    // The axis is named and did not move: the fingers are up.
+    out.scroll_end = out.scroll_x == 0.0 && out.scroll_y == 0.0
+    return out
+}
+// True for a button that only repeats a distance.
+fn wheel_repeats(w: *Wheels, e: *const Event) -> bool {
+    if (e.kind != 4 && e.kind != 5) || e.synthetic || e.detail < 4 || e.detail > 7 { return false }
+    let bit = 1u32 << e.detail
+    if e.kind == 5 {
+        let ours = (w.held & bit) != 0
+        w.held &= ~bit
+        return ours
+    }
+    if (w.spent & bit) == 0 || e.time != w.time { return false }
+    w.held |= bit
+    return true
+}
+
+struct Reading { wheels: *Wheels, display: *const Display }
+fn wheel_from(data: *void, out: *Event) -> i64 {
+    let r = data as *Reading
+    let w = r.wheels
+    loop {
+        let rc = next(r.display,false,out)
+        if rc != 1 || w.opcode == 0 { return rc }
+        if is_motion(w,out) {
+            var s: *WheelSource
+            if has_more(out) {
+                s = wheel_source(w,source_of(out))
+                if s == null { s = ask(w,r.display,source_of(out)) }
+            }
+            *out = wheel_turn(w,s,out)
+            return 1
+        }
+        if out.kind == 35 && out.detail == w.opcode && out.raw.shorts[4] == 1 {
+            // Another device, or this one has other axes now. It is asked when it scrolls.
+            let s = wheel_source(w,(out.raw.words[4] >> 16) as i64)
+            if s != null { *s = WheelSource {} }
+            wheel_break(w)
+            continue
+        }
+        // The pointer was elsewhere, or a grab had its motion. Coming out of an inner
+        // window is neither.
+        if (out.kind == 7 && out.detail != 2) || out.kind == 6 { wheel_break(w) }
+        if !wheel_repeats(w,out) { return 1 }
+    }
+}
+// In place of pace_next.
+fn wheel_next(w: *Wheels, p: *Pace, d: *const Display, out: *Event) -> i64 {
+    var r = Reading { wheels:w,display:d }
+    return pace_next_from(p,d,wheel_from,&r,out)
+}
