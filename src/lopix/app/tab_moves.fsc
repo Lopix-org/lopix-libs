@@ -1,0 +1,350 @@
+// The movements of a list of tabs: rows glide to their new places, new ones appear,
+// closed ones are covered, and another set of tabs slides in. Only pixels: TabState.view
+// has the final places from the start, for the pointer, the keyboard and the screen
+// reader. Only rows in sight take part.
+import std.math
+import lopix.app.clock as clock
+import lopix.app.kit as kit
+import lopix.app.panels as panels
+import lopix.app.parts as parts
+import lopix.app.sheets as sheets
+import lopix.app.tab_list as tab_list
+import lopix.draw.canvas
+import lopix.draw.paths as path
+import lopix.platform.editor as ed
+import lopix.theme.index
+import lopix.ui.control
+import lopix.ui.image_view as images
+import lopix.ui.layout
+import lopix.ui.motion
+import lopix.ui.paint as style
+import lopix.ui.state
+import lopix.ui.tab_rows
+
+// Index is among the rows of this picture. From is how far below its place it began, and
+// alpha how much of it was there.
+struct TabActor { index: i64, from: f64, alpha: f64 }
+// The pixels of a row that has gone, which stood before the row Gap. Y counts within the
+// list, source from the top of the pixels that are kept.
+struct TabGhost { gap: i64, y: i64, high: i64, source: i64 }
+// Lives as long as the picture. Way is one when the set of tabs changed and the new one
+// comes from the end, and minus one from the start.
+struct TabMoves { start: i64, ms: i64, way: i64, actors: []TabActor, ghosts: []TabGhost }
+// The list as it was on the screen before the movement. Owned by the window.
+const SHOTS = 2
+struct TabShot { id: i64, surface: *void }
+
+fn runs(m: *const TabMoves, now: i64) -> bool { return m.ms > 0 && now < m.start+m.ms }
+
+// ---- Pixels that are kept ----
+
+fn drop_shot(q: *TabShot) {
+    if q.surface != null { cairo_surface_destroy(q.surface) }
+    *q = TabShot {}
+}
+fn done(w: *kit.Window, id: i64) { for &q in w.shots { if q.id == id { drop_shot(q) } } }
+fn close(w: *kit.Window) { for &q in w.shots { drop_shot(q) } }
+fn shot_of(w: *kit.Window, id: i64) -> *void {
+    for &q in w.shots { if q.id == id { return q.surface } }
+    return null
+}
+// False when they are not to be had, such as those of a sheet that was just opened.
+fn keep(w: *kit.Window, h: *const tab_list.TabList) -> bool {
+    let b = snapped(h.box,w.view.percent)
+    var from: sheets.Pixels
+    if !sheets.pixels(w,h.sheet,&from) || b.w <= 0 || b.h <= 0 { return false }
+    let s = ed.cairo_surface_create_similar(from.surface,0x1000,b.w as i32,b.h as i32)
+    let cr = cairo_create(s)
+    let ok = cairo_status(cr) == 0
+    if ok {
+        images.cairo_set_source_surface(cr,from.surface,(from.x-b.x) as f64,(from.y-b.y) as f64)
+        style.cairo_set_operator(cr,1)
+        cairo_paint(cr)
+    }
+    cairo_destroy(cr)
+    if !ok { cairo_surface_destroy(s); return false }
+    done(w,h.id)
+    for &q in w.shots { if q.id == 0 { *q = TabShot { id:h.id,surface:s }; return true } }
+    cairo_surface_destroy(s)
+    return false
+}
+
+// ---- What moves ----
+
+// The same row, which is mostly near the last one.
+fn same_row(rows: []const SideRow, row: i64, near: i64) -> i64 {
+    for i in max_i64(0,near)..min_i64(rows.len,near+3) { if rows[i].row == row && row != 0 { return i } }
+    return tab_index(rows,row)
+}
+fn actor(m: *const TabMoves, i: i64) -> *const TabActor {
+    for &a in m.actors { if a.index == i { return a } }
+    return null
+}
+fn shift(m: *const TabMoves, i: i64, part: f64) -> f64 {
+    let a = actor(m,i)
+    if a == null { return 0.0 }
+    return a.from*(1.0-part)
+}
+fn round(v: f64) -> i64 { if v < 0.0 { return -((-v+0.5) as i64) }; return (v+0.5) as i64 }
+fn is_new(m: *const TabMoves, i: i64) -> bool { let a = actor(m,i); return a != null && a.alpha < 1.0 && a.from == 0.0 }
+// The end of the last old row above, and the start of the next one below, within the list.
+fn above(v: *const TabView, m: *const TabMoves, gap: i64, part: f64) -> i64 {
+    var i = gap-1
+    while i >= 0 && is_new(m,i) { i -= 1 }
+    if i < 0 { return 0 }
+    return v.tops[i+1]+round(shift(m,i,part))
+}
+fn below(v: *const TabView, m: *const TabMoves, gap: i64, part: f64) -> i64 {
+    var i = gap
+    while i < v.rows.len && is_new(m,i) { i += 1 }
+    if i >= v.rows.len { return max_i64(v.high,v.offset+v.box.h) }
+    return v.tops[i]+round(shift(m,i,part))
+}
+fn before(w: *kit.Window, id: i64) -> *const tab_list.TabList {
+    if !w.arranged { return null }
+    let k = &w.pictures[1-w.bank]
+    for &p in k.parts[..k.count] { if p.tabs != null && same_key(p.key,kit.key(id,1)) { return p.tabs } }
+    return null
+}
+fn same_places(a: *const TabView, b: *const TabView) -> bool {
+    if a.rows.len != b.rows.len || a.high != b.high { return false }
+    for v in [a,b] {
+        let seen = tabs_seen(v)
+        for i in seen.first..seen.end { if a.rows[i].row != b.rows[i].row || a.tops[i] != b.tops[i] { return false } }
+    }
+    return true
+}
+// After the new places are known. Offset is where the list was scrolled to until now:
+// what a person scrolls never glides.
+fn follow(w: *kit.Window, h: *tab_list.TabList, offset: i64) {
+    let old = before(w,h.id)
+    let ms = clock.length(w,clock.ROWS_MS)
+    if old == null || ms == 0 || old.sheet != h.sheet { return }
+    if old.box.x != h.box.x || old.box.y != h.box.y || old.box.w != h.box.w || old.box.h != h.box.h { return }
+    if old.view.view.percent != w.view.percent || old.view.extra != h.view.extra || old.view.face != h.view.face || w.native.resized { return }
+    let now = clock.time(w.app)
+    if old.spec.set != h.spec.set {
+        if !keep(w,h) { return }
+        var way = 1
+        if h.spec.way < 0 { way = -1 }
+        if w.view.rtl { way = -way }
+        h.moves = TabMoves { start:now,ms:clock.length(w,clock.SLIDE_MS),way:way }
+        begin(w,h,clock.SLIDE_MS)
+        return
+    }
+    let was = &old.moves
+    if same_places(&old.view,&h.view) || (was.way != 0 && runs(was,now)) {
+        if !runs(was,now) { return }
+        h.moves = *was
+        h.moves.actors = kit.many[TabActor](w,was.actors.len)
+        h.moves.ghosts = kit.many[TabGhost](w,was.ghosts.len)
+        for i in 0..h.moves.actors.len { h.moves.actors[i] = was.actors[i] }
+        for i in 0..h.moves.ghosts.len { h.moves.ghosts[i] = was.ghosts[i] }
+        return
+    }
+    // The places on the screen in the last picture.
+    let done_part = motion_part(was.start,was.ms,w.clock.painted)
+    var from = old.view
+    from.offset = offset
+    let v = &h.view
+    let seen = tabs_seen(v)
+    let gone = tabs_seen(&from)
+    let room = seen.end-seen.first+gone.end-gone.first+was.actors.len
+    let actors = kit.many[TabActor](w,room)
+    let ghosts = kit.many[TabGhost](w,gone.end-gone.first+was.ghosts.len)
+    if actors.len < room { return }
+    let drift = (v.offset-offset) as f64
+    var n: i64
+    var near: i64
+    for i in seen.first..seen.end {
+        let j = same_row(from.rows,v.rows[i].row,near)
+        if j < 0 { actors[n] = TabActor { index:i }; n += 1; continue }
+        near = j+1
+        let a = actor(was,j)
+        var q = TabActor { index:i,from:(from.tops[j]-v.tops[i]) as f64+shift(was,j,done_part)+drift,alpha:1.0 }
+        if a != null { q.alpha = a.alpha+(1.0-a.alpha)*done_part }
+        // What was far out of sight comes from right behind the edge.
+        let far = (v.box.h+TAB_HIGH) as f64
+        if q.from > far { q.from = far } else if q.from < -far { q.from = -far }
+        if q.from != 0.0 || q.alpha < 1.0 { actors[n] = q; n += 1 }
+    }
+    let shot = keep(w,h)
+    var g: i64
+    near = 0
+    var gap = -1
+    for j in gone.first..gone.end {
+        let i = same_row(v.rows,from.rows[j].row,near)
+        if i >= 0 {
+            near = i+1
+            gap = i+1
+            if i >= seen.first && i < seen.end { continue }
+            // It leaves the sight.
+            actors[n] = TabActor { index:i,from:(from.tops[j]-v.tops[i]) as f64+shift(was,j,done_part)+drift,alpha:1.0 }
+            n += 1
+            continue
+        }
+        if gap < 0 { gap = gap_after(v,&from,j) }
+        let y = from.tops[j]+round(shift(was,j,done_part))
+        if shot { ghosts[g] = TabGhost { gap:gap,y:y-offset+v.offset,high:from.tops[j+1]-from.tops[j],source:y-offset }; g += 1 }
+    }
+    // Those that are half covered already.
+    if shot && runs(was,w.clock.painted) {
+        for q in was.ghosts {
+            let top = max_i64(q.y,above(&from,was,q.gap,done_part))
+            let end = min_i64(q.y+q.high,below(&from,was,q.gap,done_part))
+            if end <= top { continue }
+            ghosts[g] = TabGhost { gap:gap_after(v,&from,q.gap),y:top-offset+v.offset,high:end-top,source:top-offset }
+            g += 1
+        }
+    }
+    if n == 0 && g == 0 { return }
+    h.moves = TabMoves { start:now,ms:ms,actors:actors[..n],ghosts:ghosts[..g] }
+    begin(w,h,clock.ROWS_MS)
+}
+// Where the gap before this old row is now: after the last row above it that is left.
+fn gap_after(v: *const TabView, old: *const TabView, j: i64) -> i64 {
+    for k in 0..j rev { let i = tab_index(v.rows,old.rows[k].row); if i >= 0 { return i+1 } }
+    return 0
+}
+// Each time from the start: the places know where they were.
+fn begin(w: *kit.Window, h: *const tab_list.TabList, ms: i64) {
+    let k = kit.key(h.id,1)
+    let q = motion_find(&w.clock.motions,k,clock.Moves.Rows as i64)
+    if q != null { *q = Motion {} }
+    // Without a free place nothing moves.
+    if !clock.go(w,k,clock.Moves.Rows,0.0,1.0,ms) { done(w,h.id) }
+}
+
+// ---- Pixels ----
+
+fn faded(c: *const Canvas) { path.cairo_push_group(c.cr) }
+fn blend(c: *const Canvas, alpha: f64) {
+    parts.cairo_pop_group_to_source(c.cr)
+    style.cairo_paint_with_alpha(c.cr,alpha)
+}
+// Source is where the corner of the box is in the pixels that were kept.
+fn paint_shot(c: *const Canvas, shot: *void, to: Box, sx: i64, sy: i64, alpha: f64, percent: i64) {
+    if to.w <= 0 || to.h <= 0 { return }
+    device_clip(c,to,percent)
+    path.cairo_identity_matrix(c.cr)
+    images.cairo_set_source_surface(c.cr,shot,(to.x-sx) as f64,(to.y-sy) as f64)
+    style.cairo_paint_with_alpha(c.cr,alpha)
+    restore(c)
+}
+fn one(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const TabLook, i: i64, y: i64, area: Box, carried: TabRange) {
+    var m = *v
+    m.box.y += y
+    let b = snapped(tab_place(&m,i),v.view.percent)
+    if b.y >= area.y+area.h || b.y+b.h <= area.y { return }
+    paint_tab(c,t,&m,l,i,i >= carried.first && i < carried.end)
+}
+// True when something moves, and all of it is painted.
+fn paint(w: *kit.Window, c: *const Canvas, t: *const Theme, h: *const tab_list.TabList, l: *const TabLook, dirty: Box) -> bool {
+    let m = &h.moves
+    let now = w.clock.painted
+    if !runs(m,now) || !motion_known(w,h.id) { return false }
+    let part = motion_part(m.start,m.ms,now)
+    var v = h.state.view
+    let p = v.view.percent
+    let box = snapped(v.box,p)
+    let area = intersect_device(intersect_device(box,snapped(v.view.clip,p)),dirty)
+    if area.w <= 0 || area.h <= 0 { return true }
+    let shot = shot_of(w,h.id)
+    device_clip(c,area,p)
+    defer restore(c)
+    if m.way != 0 {
+        let by = m.way*round(box.w as f64*part)
+        let old = intersect_device(area,Box { x:box.x-by,y:box.y,w:box.w,h:box.h })
+        if shot != null { paint_shot(c,shot,old,old.x-(box.x-by),old.y-box.y,1.0,p) }
+        v.view.clip = v.box
+        v.box.x += m.way*round(v.box.w as f64*(1.0-part))
+        v.bar.enabled = false
+        paint_tabs(c,t,&v,l,dirty)
+        return true
+    }
+    let seen = tabs_seen(&v)
+    let top = v.box.y-v.offset
+    if shot != null {
+        for q in m.ghosts {
+            let y = max_i64(q.y,above(&v,m,q.gap,part))
+            let end = min_i64(q.y+q.high,below(&v,m,q.gap,part))
+            if end <= y { continue }
+            let b = intersect_device(area,snapped(Box { x:v.box.x,y:top+y,w:v.box.w,h:end-y },p))
+            let zero = snap_edge(top+q.y,p)-(snap_edge(v.box.y+q.source,p)-box.y)
+            paint_shot(c,shot,b,b.x-box.x,b.y-zero,1.0-part,p)
+        }
+    }
+    var carried = TabRange { first:-1,end:-1 }
+    if l.carried != 0 {
+        carried.first = tab_index(v.rows,l.carried)
+        if carried.first >= 0 { carried.end = carried.first+tab_block(v.rows,carried.first) }
+    }
+    // New ones between their neighbors, then what rests, then what moves, the farthest on top.
+    for i in seen.first..seen.end {
+        if !is_new(m,i) { continue }
+        let y = max_i64(v.tops[i],above(&v,m,i,part))
+        let end = min_i64(v.tops[i+1],below(&v,m,i,part))
+        let b = intersect_device(area,snapped(Box { x:v.box.x,y:top+y,w:v.box.w,h:end-y },p))
+        if end <= y || b.w <= 0 || b.h <= 0 { continue }
+        let a = actor(m,i)
+        device_clip(c,b,p)
+        faded(c)
+        one(c,t,&v,l,i,0,area,carried)
+        blend(c,a.alpha+(1.0-a.alpha)*part)
+        restore(c)
+    }
+    for i in seen.first..seen.end { if actor(m,i) == null { one(c,t,&v,l,i,0,area,carried) } }
+    let near = (TAB_HIGH*3/2) as f64
+    for far in 0..2 {
+        for q in m.actors {
+            if (q.alpha < 1.0 && q.from == 0.0) || (abs_f64(q.from) > near) != (far == 1) { continue }
+            let y = round(q.from*(1.0-part))
+            let b = intersect_device(area,snapped(Box { x:v.box.x,y:top+v.tops[q.index]+y,w:v.box.w,h:v.tops[q.index+1]-v.tops[q.index] },p))
+            if b.w <= 0 || b.h <= 0 { continue }
+            device_fill(c,b,p,v.face)
+            one(c,t,&v,l,q.index,y,area,carried)
+        }
+    }
+    if l.spot.gap >= 0 && l.carried != 0 { drop_line(c,t,&v,&l.spot) }
+    if v.bar.enabled { popup_thumb_of(c,t,&v) }
+    return true
+}
+fn popup_thumb_of(c: *const Canvas, t: *const Theme, v: *const TabView) { style.popup_thumb(c,t,v.bar.thumb,4,false,v.face) }
+fn motion_known(w: *kit.Window, id: i64) -> bool { return motion_find(&w.clock.motions,kit.key(id,1),clock.Moves.Rows as i64) != null }
+
+// ---- Below the pointer ----
+
+fn lit_key(id: i64, row: i64) -> ControlKey { return tab_list.piece_key(id,max_i64(1,row)) }
+fn touch_lit(w: *kit.Window, k: ControlKey) {
+    let h = tab_list.find(w,k.name)
+    if h != null { tab_list.touch_row(w,h,k.object) }
+}
+// A resting list, with the ground of the row below the pointer on its way.
+fn paint_rest(w: *kit.Window, c: *const Canvas, t: *const Theme, h: *const tab_list.TabList, l: *const TabLook, dirty: Box) {
+    let s = h.state
+    if s.lit != l.hover {
+        if s.lit != 0 { let _ = clock.go(w,lit_key(h.id,s.lit),clock.Moves.Lit,1.0,0.0,clock.HOVER_MS) }
+        if l.hover != 0 { let _ = clock.go(w,lit_key(h.id,l.hover),clock.Moves.Lit,0.0,1.0,clock.HOVER_MS) }
+        s.lit = l.hover
+    }
+    var under = *l
+    let seen = tabs_seen(&s.view)
+    if motion_find(&w.clock.motions,lit_key(h.id,l.hover),clock.Moves.Lit as i64) != null { under.hover = 0; under.piece = TabPiece.None }
+    paint_tabs(c,t,&s.view,&under,dirty)
+    if !clock.moving(w) || l.carried != 0 { return }
+    for i in seen.first..seen.end {
+        let q = motion_find(&w.clock.motions,lit_key(h.id,s.view.rows[i].row),clock.Moves.Lit as i64)
+        if q == null || s.view.rows[i].row == 0 { continue }
+        let b = intersect_device(intersect_device(snapped(h.box,w.view.percent),dirty),snapped(tab_place(&s.view,i),w.view.percent))
+        if b.w <= 0 || b.h <= 0 { continue }
+        var over = *l
+        over.hover = s.view.rows[i].row
+        if over.hover != l.hover { over.piece = TabPiece.Row }
+        device_clip(c,b,w.view.percent)
+        faded(c)
+        device_fill(c,b,w.view.percent,s.view.face)
+        paint_tabs(c,t,&s.view,&over,b)
+        blend(c,motion_value(q,w.clock.painted))
+        restore(c)
+    }
+}

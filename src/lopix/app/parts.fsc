@@ -7,6 +7,7 @@ import lopix.app.leaving as leaving
 import lopix.app.dragging as dragging
 import lopix.app.drops as drops
 import lopix.app.cells as cells
+import lopix.app.clock as clock
 import lopix.app.image as images
 import lopix.app.input as input
 import lopix.app.layouts as layouts
@@ -36,6 +37,7 @@ import lopix.ui.control
 import lopix.ui.cue
 import lopix.ui.fields as fields
 import lopix.ui.layout
+import lopix.ui.motion
 import lopix.ui.numeric
 import lopix.ui.paint as style
 import lopix.ui.push_button as push
@@ -481,20 +483,73 @@ fn paint_part(w: *kit.Window, c: *const Canvas, p: *const Part) {
         _ => {}
     }
 }
+// The same, with what the pointer changed on its way: the control without the pointer, and
+// over it, more and more of it, the same one with it. Then the same for a press.
+fn paint_lit(w: *kit.Window, c: *const Canvas, p: *const Part) {
+    if p.nodes == 0 || !clock.moving(w) { paint_part(w,c,p); return }
+    var keys: [8]ControlKey
+    var n: i64
+    let nodes = kit.nodes(w)
+    for &q in w.clock.motions.items {
+        if !q.used || n == 8 || (q.what != clock.Moves.Hover as i64 && q.what != clock.Moves.Press as i64) || !owns(p,nodes,q.key) { continue }
+        var known = false
+        for k in keys[..n] { if same_key(k,q.key) { known = true } }
+        if !known { keys[n] = q.key; n += 1 }
+    }
+    if n == 0 { paint_part(w,c,p); return }
+    let s = &w.state
+    let hover = s.hover
+    let capture = s.capture
+    let held = s.held
+    for k in keys[..n] {
+        if same_key(k,hover) { s.hover = ControlKey {} }
+        if same_key(k,capture) { s.capture = ControlKey {}; s.held = 0 }
+    }
+    paint_part(w,c,p)
+    for k in keys[..n] {
+        var on = 0.0
+        var down = 0.0
+        if same_key(k,hover) { on = 1.0 }
+        if same_key(k,capture) && (held != 0 || same_key(k,hover)) { down = 1.0 }
+        var box = input.part_box(w,p,k)
+        if w.touched.w > 0 { box = intersect_device(box,w.touched) }
+        if box.w <= 0 || box.h <= 0 { continue }
+        device_clip(c,box,w.view.percent)
+        s.hover = k
+        over(w,c,p,clock.at(w,k,clock.Moves.Hover,on))
+        s.capture = k
+        s.held = 0
+        over(w,c,p,clock.at(w,k,clock.Moves.Press,down))
+        s.capture = ControlKey {}
+        restore(c)
+    }
+    s.hover = hover
+    s.capture = capture
+    s.held = held
+}
+fn over(w: *kit.Window, c: *const Canvas, p: *const Part, alpha: f64) {
+    if alpha <= 0.0 { return }
+    if alpha >= 1.0 { paint_part(w,c,p); return }
+    cairo_push_group(c.cr)
+    paint_part(w,c,p)
+    cairo_pop_group_to_source(c.cr)
+    style.cairo_paint_with_alpha(c.cr,alpha)
+}
 // The whole window, clipped to what changed. A panel lies above the rest.
 fn paint(w: *kit.Window, c: *const Canvas) {
     let k = kit.picture(w)
+    clock.watch(w)
     clear(c,w.theme.base)
     for above in 0..2 {
         for pass in 0..2 {
             for &p in k.parts[..k.count] {
                 if p.sheet != panels.Sheet.None || (p.kind == Kind.Split) != (pass == 1) || (p.scope != 0) != (above == 1) || p.top { continue }
                 if p.scroll > 0 { device_clip(c,k.parts[p.scroll-1].box.device,w.view.percent) }
-                paint_part(w,c,p)
+                paint_lit(w,c,p)
                 if p.scroll > 0 { restore(c) }
             }
         }
-        for &p in k.parts[..k.count] { if p.sheet == panels.Sheet.None && p.top && (p.scope != 0) == (above == 1) { paint_part(w,c,p) } }
+        for &p in k.parts[..k.count] { if p.sheet == panels.Sheet.None && p.top && (p.scope != 0) == (above == 1) { paint_lit(w,c,p) } }
     }
     dragging.paint_spot(w,c)
 }
@@ -505,7 +560,7 @@ fn paint_sheet(w: *kit.Window, c: *const Canvas, s: panels.Sheet) {
         for &p in k.parts[..k.count] {
             if p.sheet != s || (p.kind == Kind.Split || p.top) != (pass == 1) { continue }
             if p.scroll > 0 { device_clip(c,k.parts[p.scroll-1].box.device,w.view.percent) }
-            paint_part(w,c,p)
+            paint_lit(w,c,p)
             if p.scroll > 0 { restore(c) }
         }
     }
@@ -521,13 +576,24 @@ fn touch(w: *kit.Window, id: i64, box: Box) {
         // One more pixel on each side for letters that reach over their cell.
         var d = intersect_device(inset(snapped(b,w.view.percent),-1),p.box.device)
         if p.scroll > 0 { d = intersect_device(d,k.parts[p.scroll-1].box.device) }
-        if d.w <= 0 || d.h <= 0 { return }
-        if w.touched.w == 0 { w.touched = d; return }
-        let x = min_i64(w.touched.x,d.x)
-        let y = min_i64(w.touched.y,d.y)
-        w.touched = Box { x:x,y:y,w:max_i64(w.touched.x+w.touched.w,d.x+d.w)-x,h:max_i64(w.touched.y+w.touched.h,d.y+d.h)-y }
+        touch_pixels(w,d)
         return
     }
+}
+fn touch_pixels(w: *kit.Window, d: Box) {
+    if d.w <= 0 || d.h <= 0 { return }
+    if w.touched.w == 0 { w.touched = d; return }
+    let x = min_i64(w.touched.x,d.x)
+    let y = min_i64(w.touched.y,d.y)
+    w.touched = Box { x:x,y:y,w:max_i64(w.touched.x+w.touched.w,d.x+d.w)-x,h:max_i64(w.touched.y+w.touched.h,d.y+d.h)-y }
+}
+// Any control, by its key.
+fn touch_key(w: *kit.Window, key: ControlKey) {
+    let p = of(w,key)
+    if p == null { return }
+    var d = input.part_box(w,p,key)
+    if p.scroll > 0 { d = intersect_device(d,kit.picture(w).parts[p.scroll-1].box.device) }
+    touch_pixels(w,d)
 }
 
 // ---- What an input means ----

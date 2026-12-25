@@ -1,0 +1,110 @@
+// Small windows of our own come and go softly: menus, panels, lists and messages. The
+// compositor blends them, by _NET_WM_WINDOW_OPACITY, so nothing is painted again. One
+// thread. Who opens a window calls fade_in before mapping it, and fade_out in place of
+// destroying it. From then on the window belongs to this module and takes no clicks.
+// Only while a compositor runs.
+import lopix.ui.motion
+import lopix.x11.core as x
+import lopix.x11.pixmap
+import lopix.x11.properties as prop
+import lopix.x11.shape
+import lopix.x11.windows as win
+
+const FADES = 16
+const CARDINAL = 6u32
+struct Fade { id: u32, x: i64, y: i64, rise: i64, start: i64, ms: i64, from: f64, at: f64, blend: bool, going: bool }
+struct Fades { display: *const x.Display, opacity: u32, able: u32, items: [FADES]Fade }
+
+fn fades_open(f: *Fades, d: *const x.Display) {
+    if f.display != null { return }
+    f.display = d
+    f.opacity = prop.atom(d,"_NET_WM_WINDOW_OPACITY"[..])
+    f.able = prop.atom(d,"_LOPIX_COMPOSITE_CAPABILITIES"[..])
+}
+// Whether the compositor fades in new windows by itself. Ours says so on the window
+// that owns its selection. Of others nobody can know it.
+fn fades_itself(f: *const Fades, manager: u32) -> bool {
+    var owner: u32
+    var words: [8]u32
+    if !prop.owner(f.display,manager,&owner) || owner == 0 { return false }
+    return prop.get32(f.display,owner,f.able,CARDINAL,words[..]) == 8 && words[0] == 2 && words[6] > 0
+}
+fn blend(f: *Fades, q: *Fade, value: f64) {
+    q.at = value
+    if !q.blend { return }
+    if value >= 1.0 { let _ = x.check(f.display,prop.xcb_delete_property_checked(f.display.conn,q.id,f.opacity)); return }
+    let word = [(value*4294967295.0) as i64 as u32]
+    let _ = prop.put32(f.display,q.id,f.opacity,CARDINAL,word[..])
+}
+fn put(f: *Fades, q: *const Fade, down: i64) {
+    let _ = win.configure(f.display,q.id,win.POSITION,win.Changes { x:q.x as i16,y:(q.y+down) as i16 })
+}
+fn free_fade(f: *Fades) -> *Fade {
+    for &q in f.items { if q.id == 0 { return q } }
+    return null
+}
+fn fade_of(f: *Fades, id: u32) -> *Fade {
+    for &q in f.items { if id != 0 && q.id == id { return q } }
+    return null
+}
+// The window is made at x and y and not mapped yet. Rise is how many pixels below that
+// it begins. Itself: see fades_itself, then it only rises.
+fn fade_in(f: *Fades, id: u32, x: i64, y: i64, rise: i64, ms: i64, itself: bool, now: i64) {
+    if f.display == null || ms <= 0 || id == 0 { return }
+    let q = free_fade(f)
+    if q == null { return }
+    *q = Fade { id:id,x:x,y:y,rise:rise,start:now,ms:ms,blend:!itself }
+    put(f,q,rise)
+    blend(f,q,0.0)
+}
+// The owner puts it somewhere else meanwhile.
+fn fade_moved(f: *Fades, id: u32, x: i64, y: i64) {
+    let q = fade_of(f,id)
+    if q != null { q.x = x; q.y = y }
+}
+// The window goes by itself, at once without a length.
+fn fade_out(f: *Fades, d: *const x.Display, id: u32, ms: i64, now: i64) {
+    if id == 0 { return }
+    var q: *Fade
+    if f != null { q = fade_of(f,id); if q == null { q = free_fade(f) } }
+    let none = (null as *const Rectangle)[0..0]
+    if q == null || ms <= 0 || f.display == null || input_region(d,id,none) != 0 {
+        if q != null && q.id == id { *q = Fade {} }
+        x.destroy(d,id)
+        return
+    }
+    var from = 1.0
+    if q.id == id && q.blend { from = q.at }
+    // It stays where it is.
+    *q = Fade { id:id,start:now,ms:ms,from:from,at:from,blend:true,going:true }
+}
+// The owner destroys the window at once.
+fn fade_forget(f: *Fades, id: u32) {
+    let q = fade_of(f,id)
+    if q != null { *q = Fade {} }
+}
+fn fades_active(f: *const Fades) -> bool {
+    for &q in f.items { if q.id != 0 { return true } }
+    return false
+}
+// One picture. Call it at the pace of the display while fades_active.
+fn fades_step(f: *Fades, now: i64) {
+    for &q in f.items {
+        if q.id == 0 { continue }
+        let part = motion_part(q.start,q.ms,now)
+        if q.going {
+            if part < 1.0 { blend(f,q,q.from*(1.0-part)); continue }
+            x.destroy(f.display,q.id)
+            *q = Fade {}
+            continue
+        }
+        put(f,q,(q.rise as f64*(1.0-part)+0.5) as i64)
+        blend(f,q,part)
+        if part >= 1.0 { *q = Fade {} }
+    }
+}
+// Before disconnecting. Those on their way out go now.
+fn fades_close(f: *Fades) {
+    for &q in f.items { if q.id != 0 && q.going { x.destroy(f.display,q.id) } }
+    *f = Fades {}
+}

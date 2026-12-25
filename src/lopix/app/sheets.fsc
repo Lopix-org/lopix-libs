@@ -2,25 +2,30 @@
 // They lie above everything in the window, also above a child window that another
 // program fills. Not one of them takes the keyboard.
 import std.math
+import lopix.app.clock as clock
 import lopix.app.dragging as dragging
 import lopix.app.input as input
 import lopix.app.kit as kit
 import lopix.app.menu as menu
 import lopix.app.panels as panels
 import lopix.app.parts as parts
+import lopix.app.surface as surface
 import lopix.app.tab_list as tab_lists
 import lopix.draw.backing
 import lopix.draw.canvas
 import lopix.draw.paths as path
 import lopix.draw.xcb as render
 import lopix.platform.editor as ed
+import lopix.platform.fades
 import lopix.theme.index
 import lopix.ui.control
 import lopix.ui.drop_rows
 import lopix.ui.image_view as images
 import lopix.ui.layout
+import lopix.ui.motion
 import lopix.ui.paint as style
 import lopix.ui.popup
+import lopix.ui.state
 import lopix.x11.core as x
 import lopix.x11.events as ev
 import lopix.x11.grabs
@@ -32,8 +37,9 @@ import lopix.x11.shape
 import lopix.x11.windows as win
 import lopix.x11.wheels
 
-// Bounds are on the root, without the shadow.
-struct Shown { id: u32, bounds: Box, composited: bool }
+// Bounds are on the root, without the shadow. The one at the side keeps its pixels, to
+// slide, and is there without its place while it slides away.
+struct Shown { id: u32, bounds: Box, composited: bool, kept: Canvas, wide: i64, high: i64, leaving: bool }
 struct Sheets {
     items: [panels.SHEETS]Shown, lease: ActiveGrabs,
     // Another program has the keyboard. A question then waits out of sight.
@@ -50,7 +56,9 @@ struct Glass { asked: bool, visual: PopupVisual, shapes: bool, on: bool, watched
 
 // The surface is the window of the panel, with room for its shadow when composited.
 // Also for a picture without a display.
-fn draw(w: *kit.Window, c: *const Canvas, s: panels.Sheet, composited: bool) {
+fn draw(w: *kit.Window, c: *const Canvas, s: panels.Sheet, composited: bool) { draw_part(w,c,s,composited,Box {}) }
+// Part is in pixels of the window, empty for all.
+fn draw_part(w: *kit.Window, c: *const Canvas, s: panels.Sheet, composited: bool, part: Box) {
     let b = w.panels.places[s as i64].box
     let t = &w.theme
     var m: i64
@@ -82,9 +90,9 @@ fn draw(w: *kit.Window, c: *const Canvas, s: panels.Sheet, composited: bool) {
         style.popup_end(c)
         shift(c,m-b.device.x,m-b.device.y)
     }
-    // Everything on it is new, whatever changed in the window.
+    // Without a part everything on it is new, whatever changed in the window.
     let ink = w.touched
-    w.touched = Box {}
+    w.touched = part
     parts.paint_sheet(w,c,s)
     w.touched = ink
     shift(c,0,0)
@@ -104,29 +112,50 @@ fn show(w: *kit.Window, whole: bool, ink: Box) -> Submission {
     for s in [panels.Sheet.Side,panels.Sheet.Ask,panels.Sheet.Panel,panels.Sheet.Drop,panels.Sheet.Carry] {
         let p = &w.panels.places[s as i64]
         let q = &w.sheets.items[s as i64]
-        if !p.on || !w.native.mapped || (s == panels.Sheet.Ask && w.sheets.away) { drop(w,q); continue }
+        if !p.on || !w.native.mapped || (s == panels.Sheet.Ask && w.sheets.away) {
+            if s == panels.Sheet.Side && slides_away(w,q) { if q.id != 0 && w.clock.slid { let _ = put(w,q,Box {}); out = Submission.Copied }; continue }
+            if w.native.mapped && q.id != 0 && s != panels.Sheet.Carry { surface.leave(w,q.id); q.id = 0 }
+            drop(w,q)
+            continue
+        }
+        if q.leaving { q.leaving = false; let _ = region(w,q); let _ = clock.go(w,slide_key(),clock.Moves.Sheet,1.0,1.0,0); let _ = slide(w,q,1.0) }
         let b = input.screen(w,p.box.device)
         // A compositor came or went: another kind of window, with a margin or without.
         if fresh || (q.id != 0 && glass(a) && q.composited != a.glass.on) { drop(w,q) }
         let new = q.id == 0
+        let again = fresh
         // Before a new one is there, so that no raise is missed.
         if w.sheets.frame == 0 { listen(w); lift(w) }
         if new && !open(w,q,b) { drop(w,q); return Submission.Failed }
-        if new { fresh = true; panels.shown_again(w,s) }
+        if new {
+            fresh = true
+            panels.shown_again(w,s)
+            let r = popup_window(b,w.view.percent,q.composited)
+            if s == panels.Sheet.Side { let _ = slide(w,q,1.0) }
+            // One that only came above another one is not new to a person.
+            else if !again && s != panels.Sheet.Carry { let _ = surface.come(w,q.id,r.x,r.y) }
+        }
         let same = same_box(q.bounds,b)
         if !same && !place(w,q,b) { drop(w,q); return Submission.Failed }
-        if !new && same && !whole && intersect_device(p.box.device,ink).w == 0 { continue }
-        if !paint(w,s,q) || (new && !x.map_window(&a.native.display,q.id)) { drop(w,q); return Submission.Failed }
+        if !new && same && !whole && intersect_device(p.box.device,ink).w == 0 {
+            if s == panels.Sheet.Side && w.clock.slid { let _ = put(w,q,Box {}); out = Submission.Copied }
+            continue
+        }
+        var part: Box
+        if !new && same && !whole { part = ink }
+        if !paint_part(w,s,q,part) || (new && !x.map_window(&a.native.display,q.id)) { drop(w,q); return Submission.Failed }
         if new && !paint(w,s,q) { return Submission.Failed }
         out = Submission.Copied
     }
+    w.clock.slid = false
     return out
 }
 fn glass(a: *const kit.App) -> bool { return a.glass.asked && a.glass.watched }
 fn same_box(a: Box, b: Box) -> bool { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h }
-fn open(w: *kit.Window, q: *Shown, b: Box) -> bool {
-    let g = &w.app.glass
-    let d = &w.app.native.display
+// Whether a compositor runs.
+fn look(a: *kit.App) {
+    let g = &a.glass
+    let d = &a.native.display
     if !g.asked {
         g.asked = true
         popup_visual(d,&g.visual)
@@ -135,6 +164,11 @@ fn open(w: *kit.Window, q: *Shown, b: Box) -> bool {
         g.on = g.shapes && popup_composited(d,&g.visual)
     }
     if !g.watched { g.on = g.shapes && popup_composited(d,&g.visual) }
+}
+fn open(w: *kit.Window, q: *Shown, b: Box) -> bool {
+    let g = &w.app.glass
+    let d = &w.app.native.display
+    look(w.app)
     q.composited = g.on
     q.bounds = b
     let r = popup_window(b,w.view.percent,q.composited)
@@ -153,11 +187,15 @@ fn region(w: *kit.Window, q: *const Shown) -> bool {
 fn place(w: *kit.Window, q: *Shown, b: Box) -> bool {
     q.bounds = b
     let r = popup_window(b,w.view.percent,q.composited)
+    fade_moved(&w.app.pulse.fades,q.id,r.x,r.y)
     return win.configure(&w.app.native.display,q.id,win.POSITION|win.SIZE,
         win.Changes { x:r.x as i16,y:r.y as i16,width:r.w as u16,height:r.h as u16 }) == 0 && region(w,q)
 }
 // In one step, so that nothing flickers.
-fn paint(w: *kit.Window, s: panels.Sheet, q: *const Shown) -> bool {
+fn paint(w: *kit.Window, s: panels.Sheet, q: *Shown) -> bool { return paint_part(w,s,q,Box {}) }
+// Part is in pixels of the window, empty for all.
+fn paint_part(w: *kit.Window, s: panels.Sheet, q: *Shown, part: Box) -> bool {
+    if s == panels.Sheet.Side && q.composited { return paint_kept(w,q,part) }
     let d = &w.app.native.display
     let r = popup_window(q.bounds,w.view.percent,q.composited)
     var visual = d.screen.visual
@@ -168,15 +206,101 @@ fn paint(w: *kit.Window, s: panels.Sheet, q: *const Shown) -> bool {
     var under: Canvas
     if !canvas.begin(ed.cairo_surface_create_similar(c.surface,0x3000,r.w as i32,r.h as i32),w.theme.scale,&under) { return false }
     defer finish(&under)
-    draw(w,&under,s,q.composited)
+    if part.w > 0 { let on = moved(w,q,part); device_clip(&under,on,w.view.percent); device_clip(&c,on,100) }
+    draw_part(w,&under,s,q.composited,part)
     let _ = flush(&under)
     images.cairo_set_source_surface(c.cr,under.surface,0.0,0.0)
     style.cairo_set_operator(c.cr,1)
     cairo_paint(c.cr)
     return render.present(d,&c)
 }
+// These pixels of the window, on the sheet.
+fn moved(w: *kit.Window, q: *const Shown, b: Box) -> Box {
+    var m: i64
+    if q.composited { m = snap_edge(style.POPUP_MARGIN,w.view.percent) }
+    return Box { x:b.x+w.native.client.x-q.bounds.x+m,y:b.y+w.native.client.y-q.bounds.y+m,w:b.w,h:b.h }
+}
+
+// ---- The one at the side ----
+
+fn slide_key() -> ControlKey { return ControlKey { surface:1,page:1,object:1,generation:1,name:1,part:119 } }
+fn slide(w: *kit.Window, q: *const Shown, to: f64) -> bool {
+    return q.composited && clock.go(w,slide_key(),clock.Moves.Sheet,1.0-to,to,clock.SLIDE_MS)
+}
+// True while it is on its way out. It takes no clicks any more.
+fn slides_away(w: *kit.Window, q: *Shown) -> bool {
+    if q.id == 0 || !w.native.mapped { return false }
+    if q.leaving { return motion_find(&w.clock.motions,slide_key(),clock.Moves.Sheet as i64) != null }
+    if !slide(w,q,0.0) { return false }
+    q.leaving = true
+    let none = (null as *const Rectangle)[0..0]
+    let _ = input_region(&w.app.native.display,q.id,none)
+    return true
+}
+fn paint_kept(w: *kit.Window, q: *Shown, part: Box) -> bool {
+    let d = &w.app.native.display
+    let r = popup_window(q.bounds,w.view.percent,true)
+    var all = part.w <= 0
+    if q.kept.cr == null || q.wide != r.w || q.high != r.h {
+        finish(&q.kept)
+        var c: Canvas
+        if !render.visual_target(d,q.id,w.app.glass.visual.visual,r.w as i32,r.h as i32,1.0,&c) { return false }
+        defer finish(&c)
+        if !canvas.begin(ed.cairo_surface_create_similar(c.surface,0x3000,r.w as i32,r.h as i32),w.theme.scale,&q.kept) { return false }
+        q.wide = r.w
+        q.high = r.h
+        all = true
+    }
+    var on: Box
+    if !all { on = moved(w,q,part); device_clip(&q.kept,on,w.view.percent) }
+    if all { draw(w,&q.kept,panels.Sheet.Side,true) } else { draw_part(w,&q.kept,panels.Sheet.Side,true,part) }
+    if !all { restore(&q.kept) }
+    let _ = flush(&q.kept)
+    return put(w,q,on)
+}
+// Shows the kept pixels where the sheet is now. While it slides, nothing of it is seen
+// beside the window.
+fn put(w: *kit.Window, q: *const Shown, part: Box) -> bool {
+    if q.kept.cr == null { return true }
+    var c: Canvas
+    if !render.visual_target(&w.app.native.display,q.id,w.app.glass.visual.visual,q.wide as i32,q.high as i32,1.0,&c) { return false }
+    defer finish(&c)
+    let there = clock.at(w,slide_key(),clock.Moves.Sheet,1.0)
+    if there >= 1.0 {
+        if part.w > 0 { device_clip(&c,part,100) }
+        images.cairo_set_source_surface(c.cr,q.kept.surface,0.0,0.0)
+        style.cairo_set_operator(c.cr,1)
+        cairo_paint(c.cr)
+        return render.present(&w.app.native.display,&c)
+    }
+    let edge = w.native.client.x-(q.bounds.x-snap_edge(style.POPUP_MARGIN,w.view.percent))
+    var by = -((q.wide as f64*(1.0-there)+0.5) as i64)
+    var seen = Box { x:edge,w:q.wide-edge,h:q.high }
+    if w.view.rtl { by = -by; seen = Box { w:edge+w.native.client.w,h:q.high } }
+    path.cairo_push_group(c.cr)
+    device_clip(&c,intersect_device(seen,Box { w:q.wide,h:q.high }),100)
+    images.cairo_set_source_surface(c.cr,q.kept.surface,by as f64,0.0)
+    cairo_paint(c.cr)
+    restore(&c)
+    parts.cairo_pop_group_to_source(c.cr)
+    style.cairo_set_operator(c.cr,1)
+    cairo_paint(c.cr)
+    return render.present(&w.app.native.display,&c)
+}
+// Where the pixels of the last picture are, for what lies on this sheet. X and y are the
+// place of their corner in the window.
+struct Pixels { surface: *void, x: i64, y: i64 }
+fn pixels(w: *kit.Window, s: panels.Sheet, out: *Pixels) -> bool {
+    if s == panels.Sheet.None { *out = Pixels { surface:w.native.backing.canvas.surface }; return out.surface != null }
+    let q = &w.sheets.items[s as i64]
+    if s != panels.Sheet.Side || q.id == 0 || q.leaving || q.kept.surface == null { return false }
+    let zero = moved(w,q,Box {})
+    *out = Pixels { surface:q.kept.surface,x:-zero.x,y:-zero.y }
+    return true
+}
 fn drop(w: *kit.Window, q: *Shown) {
-    if q.id != 0 { x.destroy(&w.app.native.display,q.id) }
+    finish(&q.kept)
+    if q.id != 0 { fade_forget(&w.app.pulse.fades,q.id); x.destroy(&w.app.native.display,q.id) }
     *q = Shown {}
 }
 // The window manager raises the frame around the window, such as for a click in it, and says
@@ -213,6 +337,7 @@ fn lift(w: *kit.Window) {
 fn close(w: *kit.Window) {
     if !w.app.native.open { return }
     for &q in w.sheets.items { drop(w,q) }
+    w.clock.slid = false
     let _ = release_grabs(&w.app.native.display,&w.sheets.lease)
 }
 fn stop(a: *kit.App) {

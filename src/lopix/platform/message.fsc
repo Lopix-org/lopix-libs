@@ -2,6 +2,7 @@
 // Display, polls its events and passes the clock in milliseconds.
 import lopix.access.bridge as at
 import lopix.draw.canvas
+import lopix.platform.fades
 import lopix.draw.xcb as render
 import lopix.theme.index
 import lopix.theme.metrics
@@ -17,6 +18,7 @@ import lopix.x11.pixmap
 import lopix.x11.properties as prop
 import lopix.x11.shape
 import lopix.x11.windows as win
+import std.os
 
 extern "libcairo.so.2" fn cairo_push_group(cr: *void)
 extern "libcairo.so.2" fn cairo_pop_group_to_source(cr: *void)
@@ -37,6 +39,8 @@ struct MessageHost {
     published: ControlKey, announced: i64,
     // Server time when the window was made. The key that is down, and the last
     // one released with its time, tell a repeated key from a new press.
+    // Optional, of the last request.
+    fades: *Fades, go: i64,
     born: u32, timed: bool, down: u8, up: u8, up_time: u32,
 }
 
@@ -45,6 +49,8 @@ struct MessageHost {
 // shadow and round corners. Leave it empty otherwise. All text is copied.
 struct MessageRequest {
     text: *const u8, undo: *const u8, work: Box, theme: *const Theme, rtl: bool, visual: win.Attributes,
+    // Optional: it comes and goes in so many milliseconds, see popup_menu.fsc.
+    fades: *Fades, come: i64, go: i64, itself: bool,
 }
 // Undone is the token to undo, zero for none. Each token appears at most once.
 struct MessageResult { handled: bool, undone: i64, closed: bool }
@@ -136,7 +142,11 @@ fn show_message(m: *MessageHost, r: MessageRequest, now: i64) -> i64 {
         let kind = [m.notification]
         prop.put32(d,id,m.kind,4,kind[..])
         m.window = id
-        if !x.map_window(d,id) || !message_paint(m) { x.destroy(d,id); id = 0; m.window = old }
+        if m.composited && r.fades != null {
+            let part = m.frame.outer.device
+            fade_in(r.fades,id,m.bounds.x-part.x,m.bounds.y-part.y,snap_edge(6,theme_percent(r.theme)),r.come,r.itself,now)
+        }
+        if !x.map_window(d,id) || !message_paint(m) { if r.fades != null { fade_forget(r.fades,id) }; x.destroy(d,id); id = 0; m.window = old }
     }
     if id == 0 {
         message_hide(m)
@@ -144,8 +154,15 @@ fn show_message(m: *MessageHost, r: MessageRequest, now: i64) -> i64 {
         return 0
     }
     if keep && (!message_take(m,now) || !message_paint(m)) { message_return(m,old) }
-    if old != 0 { x.destroy(d,old) }
+    if old != 0 { message_gone(m,old) }
+    m.fades = null
+    if m.composited { m.fades = r.fades }
+    m.go = r.go
     return token
+}
+// In place of destroying the window.
+fn message_gone(m: *MessageHost, id: u32) {
+    if m.fades == null { x.destroy(m.display,id) } else { fade_out(m.fades,m.display,id,m.go,os_clock_ns()/1000000) }
 }
 
 fn message_paint(m: *MessageHost) -> bool {
@@ -189,7 +206,7 @@ fn message_hide(m: *MessageHost) {
     m.input = InputState { scope: 1 }
     if id == 0 { return }
     message_return(m,id)
-    x.destroy(m.display,id)
+    message_gone(m,id)
 }
 
 // Also for a screen lock or a change of monitors.

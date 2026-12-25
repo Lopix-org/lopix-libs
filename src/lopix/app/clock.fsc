@@ -1,0 +1,151 @@
+// The clock of the movements in a window. It ticks once for each picture of the display
+// while something moves, and is off otherwise. What moves is a number in lopix.ui.motion.
+// Here is what has to be painted for it.
+import std.math
+import lopix.app.kit as kit
+import lopix.app.input as input
+import lopix.app.parts as parts
+import lopix.app.surface as surface
+import lopix.app.tab_moves as tab_moves
+import lopix.draw.canvas
+import lopix.platform.fades
+import lopix.ui.layout
+import lopix.ui.motion
+import lopix.ui.state
+import lopix.x11.popups
+import lopix.x11.refresh
+
+// Animation durations used by Lopix Web.
+const ROWS_MS = 160
+const SLIDE_MS = 180
+const COME_MS = 120
+const GO_MS = 80
+const HOVER_MS = 80
+const RISE = 6
+
+// Glide is a number of the application, Rows the rows of a list of tabs, Sheet the side
+// above the page, Lit a row of such a list below the pointer.
+enum Moves { Glide, Hover, Press, Rows, Sheet, Lit }
+struct Clock {
+    motions: Motions,
+    // The time of the last picture, and when the next one is due.
+    painted: i64, next: i64,
+    // What the last picture showed below the pointer, and pressed.
+    hover: ControlKey, press: ControlKey,
+    // The sheet at the side has to be shown at another place.
+    slid: bool,
+}
+// Once in the program. Less is what the program takes off all lengths, in percent. Set is
+// the time that a test gives, zero for the real one. Steps counts pictures of movements.
+struct Pulse { less: i64, set: i64, frame: i64, fades: Fades, next: i64, steps: i64 }
+
+fn time(a: *const kit.App) -> i64 { if a.pulse.set > 0 { return a.pulse.set }; return kit.now() }
+fn slow_down(a: *kit.App, percent: i64) { a.pulse.less = 100-layout_clamp(percent,0,100) }
+fn length(w: *const kit.Window, ms: i64) -> i64 { return motion_length(ms,w.theme.motion_ms,100-w.app.pulse.less) }
+
+fn glide(w: *kit.Window, k: ControlKey, to: f64, ms: i64) -> f64 {
+    return motion_glide(&w.clock.motions,k,Moves.Glide as i64,to,length(w,ms),time(w.app))
+}
+fn go(w: *kit.Window, k: ControlKey, what: Moves, rest: f64, to: f64, ms: i64) -> bool {
+    return motion_go(&w.clock.motions,k,what as i64,rest,to,length(w,ms),time(w.app))
+}
+fn at(w: *kit.Window, k: ControlKey, what: Moves, rest: f64) -> f64 {
+    return motion_at(&w.clock.motions,k,what as i64,w.clock.painted,rest)
+}
+fn moving(w: *const kit.Window) -> bool { return motion_any(&w.clock.motions) }
+// Around view.
+fn begin(w: *kit.Window) { motion_unask(&w.clock.motions) }
+fn end(w: *kit.Window) { motion_forget_unasked(&w.clock.motions,Moves.Glide as i64) }
+
+// ---- Below the pointer ----
+
+fn lights(w: *kit.Window, k: ControlKey) -> bool {
+    let p = parts.of(w,k)
+    if p == null { return false }
+    match p.kind {
+        parts.Kind.Button,parts.Kind.Commands,parts.Kind.Bar,parts.Kind.Combo => { return true }
+        _ => { return false }
+    }
+}
+fn change(w: *kit.Window, old: *ControlKey, now: ControlKey, what: Moves) {
+    if same_key(*old,now) { return }
+    if lights(w,*old) { let _ = go(w,*old,what,1.0,0.0,HOVER_MS) }
+    if lights(w,now) { let _ = go(w,now,what,0.0,1.0,HOVER_MS) }
+    *old = now
+}
+// Before each picture: what is below the pointer now, and what is pressed.
+fn watch(w: *kit.Window) {
+    let c = &w.clock
+    c.painted = time(w.app)
+    let s = &w.state
+    var press: ControlKey
+    if valid_key(s.capture) && (s.held != 0 || same_key(s.capture,s.hover)) { press = s.capture }
+    change(w,&c.hover,s.hover,Moves.Hover)
+    change(w,&c.press,press,Moves.Press)
+}
+
+// ---- The loop ----
+
+fn frame(a: *kit.App) -> i64 {
+    if a.pulse.frame == 0 {
+        a.pulse.frame = REFRESH_MS
+        if a.native.open { a.pulse.frame = refresh_ms(&a.native.display) }
+    }
+    return a.pulse.frame
+}
+// When the server has painted the last picture. Marks what must be painted again.
+fn step(w: *kit.Window) {
+    let c = &w.clock
+    if !motion_any(&c.motions) { return }
+    let now = time(w.app)
+    if now < c.next { return }
+    c.next = now+frame(w.app)
+    w.app.pulse.steps += 1
+    for i in 0..MOTIONS {
+        let q = c.motions.items[i]
+        if !q.used || q.ms == 0 { continue }
+        match q.what {
+            Moves.Glide => { w.rebuild = true }
+            Moves.Hover,Moves.Press => { parts.touch_key(w,q.key) }
+            Moves.Rows => { parts.touch(w,q.key.name,Box {}) }
+            Moves.Lit => { tab_moves.touch_lit(w,q.key) }
+            _ => { c.slid = true }
+        }
+        if q.what == Moves.Rows && !motion_runs(&q,now) { tab_moves.done(w,q.key.name) }
+    }
+    motion_settle(&c.motions,Moves.Glide as i64,now)
+}
+// The windows beside this one. True when something was sent.
+fn step_fades(a: *kit.App) -> bool {
+    let p = &a.pulse
+    if !fades_active(&p.fades) { return false }
+    let now = time(a)
+    if now < p.next { return false }
+    p.next = now+frame(a)
+    p.steps += 1
+    fades_step(&p.fades,now)
+    return true
+}
+// When the next picture is due, zero for never. While the server still paints, its answer
+// wakes the loop.
+fn deadline(a: *kit.App) -> i64 {
+    if a.native.pace.busy { return 0 }
+    var due: i64
+    if fades_active(&a.pulse.fades) { due = max_i64(1,a.pulse.next) }
+    for w in a.windows[..a.count] {
+        if !w.done && moving(w) && (due == 0 || w.clock.next < due) { due = max_i64(1,w.clock.next) }
+    }
+    return due
+}
+
+// ---- Small windows ----
+
+// Ready for a small window that comes: the lengths, or zero without a compositor.
+struct Coming { fades: *Fades, come: i64, go: i64, itself: bool }
+fn coming(w: *kit.Window) -> Coming {
+    let a = w.app
+    if !a.native.open || length(w,COME_MS) == 0 { return Coming {} }
+    if !surface.composited(a) { return Coming {} }
+    fades_open(&a.pulse.fades,&a.native.display)
+    return Coming { fades:&a.pulse.fades,come:length(w,COME_MS),go:length(w,GO_MS),itself:fades_itself(&a.pulse.fades,a.glass.visual.manager) }
+}
