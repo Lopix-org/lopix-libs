@@ -1,20 +1,55 @@
 // A window with a grid of characters. It shows
-// what is typed, pasted, and the files of its command line.
+// what is typed, pasted, and the files of its command line. Ctrl+Shift+F finds.
 import std.mem
 import lopix.app.grid as grid
 import lopix.app.kit as kit
+import lopix.app.rules as rules
 import lopix.config.file as file
+import lopix.draw.canvas
 import lopix.ui.cells as cl
+import lopix.ui.commands as strip
+import lopix.ui.fields as fields
+import lopix.ui.push_button as push
 
-const SCREEN = 1
+enum Id { Screen = 1, Find, Previous, Next, Exact, Place, Open }
 const FILE_LIMIT = 16777216
-struct Pad { grid: grid.Grid }
+struct Pad { grid: grid.Grid, finding: bool, find: fields.FieldState, exact: bool }
 var pad: Pad
 
 fn view(data: *void, w: *kit.Window) {
     let p = data as *Pad
+    var room = w.area
+    if p.finding { find_bar(p,w,&room) }
     // A terminal tells its shell the new size here.
-    if grid.place(w,SCREEN,w.area,&p.grid,"Pad",input) {}
+    if grid.place(w,Id.Screen,room,&p.grid,"Pad",input) {}
+    kit.shortcut(w,Id.Open,'f',strip.COMMAND_CTRL | strip.COMMAND_SHIFT)
+}
+fn find_bar(p: *Pad, w: *kit.Window, room: *Box) {
+    let gap = kit.gap(w)
+    var bar = kit.cut_top(w,room,kit.line(w)+2*gap)
+    bar = Box { x:bar.x+gap,y:bar.y+gap,w:bar.w-2*gap,h:bar.h-2*gap }
+    kit.check(w,Id.Exact,kit.cut_end(w,&bar,130),"Match case",p.exact)
+    for i in 0..2 {
+        let b = push.PushButton { name:["Next","Previous"][i] }
+        kit.button(w,[Id.Next,Id.Previous][i],kit.cut_end(w,&bar,kit.button_width(w,b)),b,null)
+        kit.cut_end(w,&bar,gap)
+    }
+    var line: [64]u8
+    var n: i64
+    if grid.find_place(&p.grid) > 0 {
+        rules.add_number(line[..],&n,grid.find_place(&p.grid))
+        mem_copy_bytes(&line[n],"of ",3)
+        n += 3
+    }
+    rules.add_number(line[..],&n,grid.find_count(&p.grid))
+    kit.label(w,Id.Place,kit.cut_end(w,&bar,100),kit.text(w,line[..n]))
+    kit.cut_end(w,&bar,gap)
+    kit.field(w,Id.Find,bar,"Find",&p.find)
+}
+fn find(p: *Pad, w: *kit.Window) {
+    let what = &p.find.edit.line.text
+    if p.finding { grid.search(w,&p.grid,what.bytes[..what.len],p.exact); grid.find_here(w,&p.grid) }
+    else { grid.search(w,&p.grid,""[..],false) }
 }
 fn input(data: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
     let p = data as *Pad
@@ -39,6 +74,17 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
             cl.print(&p.grid.cells,"grid\n"[..],cl.Style { fore:cl.palette(2),look:cl.BOLD })
         }
         kit.ActionKind.Paste => { write(w,a.text) }
+        kit.ActionKind.Press => {
+            if a.id == Id.Open { p.finding = true; find(p,w); kit.focus(w,Id.Find) }
+            if a.id == Id.Next || a.id == Id.Previous { grid.find_next(w,&p.grid,a.id == Id.Previous) }
+        }
+        kit.ActionKind.Change => {
+            if a.id == Id.Exact { p.exact = a.value != 0 }
+            find(p,w)
+        }
+        // Up, as the newest lines are at the bottom.
+        kit.ActionKind.Submit => { grid.find_next(w,&p.grid,true) }
+        kit.ActionKind.Escape => { p.finding = false; find(p,w); kit.focus(w,Id.Screen) }
         kit.ActionKind.Open => {
             let s = heap_alloc(FILE_LIMIT)
             if s == null { return }

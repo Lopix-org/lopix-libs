@@ -1,6 +1,7 @@
 // The grid as a control in a window without a display: keys, mouse, what it
 // draws, another size, other colors, and the lines for a screen reader.
 import std.io
+import std.math
 import std.mem
 import grid.show as show
 import lopix.access.page as pages
@@ -11,7 +12,9 @@ import lopix.app.parts as parts
 import lopix.app.trial as trial
 import lopix.draw.canvas
 import lopix.theme.index
+import lopix.theme.roles
 import lopix.theme.terminal
+import lopix.ui.cell_paint as ink
 import lopix.ui.cells
 import lopix.ui.cells as cl
 import lopix.ui.commands as strip
@@ -222,6 +225,104 @@ fn other(w: *kit.Window) {
     whole(w,"Silver at 200 percent")
 }
 
+// ---- Finding ----
+
+fn says(want: *const u8) -> bool {
+    for &p in kit.picture(w0).parts[..kit.picture(w0).count] {
+        if p.area.value != null && str_equal(p.area.value,want) { return true }
+        if p.area.value != null { io_eprint("  says "); io_eprintln(p.area.value) }
+    }
+    return false
+}
+var w0: *kit.Window
+// Lets the timer of the grid ring.
+fn ring(w: *kit.Window) {
+    g.say_at = min_i64(g.say_at,1)
+    g.count_at = min_i64(g.count_at,1)
+    grid.tick(&g as *void,w)
+    trial.settle(w)
+}
+fn shade(w: *kit.Window, row: i64, col: i64) -> u32 {
+    let p = &g.pen
+    let at = (g.box.device.y+p.edge+row*p.h)*cairo_image_surface_get_stride(w.native.backing.canvas.surface) as i64+4*(g.box.device.x+p.side+col*p.w)
+    let b = pixels(w)
+    return b[at] as u32 | (b[at+1] as u32) << 8 | (b[at+2] as u32) << 16
+}
+fn finding(w: *kit.Window) {
+    let c = &g.cells
+    w0 = w
+    forget_past(c)
+    erase_rows(c,0,c.rows,cl.Style {})
+    place_cursor(c,0,0)
+    print(c,"elevation\ntests/ELEV\n"[..],cl.Style {})
+    grid.show(w,&g)
+    trial.settle(w)
+    let plain = shade(w,3,0)
+    check(grid.search(w,&g,"elev"[..],false) && grid.find_here(w,&g),"finds")
+    trial.settle(w)
+    check(says("Match 2 of 2, row 2"),"the reader hears count and row")
+    let weak = shade(w,0,0)
+    let strong = shade(w,1,6)
+    check(weak != plain && strong != plain && strong != weak && shade(w,0,4) == plain && shade(w,1,5) == plain,"three backgrounds")
+    whole(w,"marked matches")
+    grid.find_next(w,&g,false)
+    trial.settle(w)
+    check(shade(w,0,0) == strong && shade(w,1,6) == weak,"the next one")
+    whole(w,"the next one is drawn")
+    // Output while the search is open: the window follows a little later.
+    let before = views
+    parts.act(w,kit.Action { kind:kit.ActionKind.Message,id:1 })
+    print(c,"\nelev"[..],cl.Style {})
+    grid.show(w,&g)
+    kit.still(w)
+    trial.settle(w)
+    check(views == before && g.count_at > 0 && says("Match 1 of 2, row 1"),"not at once")
+    whole(w,"new output is marked")
+    ring(w)
+    check(views > before && says("Match 1 of 3, row 1"),"the new count")
+    let still = views
+    ring(w)
+    check(views == still,"and then it rests")
+    // It leaves the view, another width, and the end.
+    for i in 0..c.rows { print(c,"\nx"[..],cl.Style {}) }
+    grid.show(w,&g)
+    ring(w)
+    check(says("Match 1 of 3, not in view"),"not in view")
+    grid.find_next(w,&g,false)
+    trial.settle(w)
+    check(c.offset > 0 && g.told.row > 0,"it comes into view")
+    trial.resize(w,300,300)
+    ring(w)
+    check(grid.find_place(&g) == 2 && grid.find_count(&g) == 3,"another width keeps it")
+    whole(w,"marks at another width")
+    trial.resize(w,760,440)
+    grid.search(w,&g,""[..],false)
+    trial.settle(w)
+    whole(w,"the marks go")
+    check(says("") || !g.told.on,"nothing to say")
+    look_back(c,0)
+    grid.show(w,&g)
+}
+// What stands on a match can be read, whatever color it has.
+fn readable(w: *kit.Window) {
+    for light in 0..2 {
+        for contrast_on in 0..2 {
+            for accent in 0..7 {
+                var t: Theme
+                check(resolve(Appearance { light:light == 1,scale:100,accent:accent,high_contrast:contrast_on == 1 },&t),"theme")
+                let back = grid_colors(&t).back
+                g.pen.colors = grid_colors(&t)
+                for &q in g.pen.guards { q.known = false }
+                let f = grid.found_colors(&t)
+                check(contrast(f.current,f.on_current) >= 4.5 && contrast(f.current,back) >= 3.0,"the current match")
+                check(contrast(f.current,f.found) >= 1.5 && contrast(f.found,back) >= 1.15,"three that differ")
+                for color in g.pen.colors.sixteen { check(contrast(ink.guard(&g.pen,&t,color,f.found),f.found) >= 4.5,"a letter on a match") }
+            }
+        }
+    }
+    g.pen.colors = GridColors {}
+}
+
 // ---- Screen reader ----
 
 fn page(w: *kit.Window) -> *pages.Page {
@@ -268,6 +369,8 @@ fn main() -> i64 {
     changes(w)
     selection(w)
     past(w)
+    finding(w)
+    readable(w)
     other(w)
     reader(w)
     trial.close(w)
