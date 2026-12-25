@@ -1,0 +1,101 @@
+// Scrolling with fractions of a wheel step, from lopix.x11.wheels. One step is as far as
+// before. What moves in whole units, such as the rows of a text, keeps the rest until the
+// next event. What knows only whole steps gets them as soon as each one is full: menus,
+// numbers, sliders, and areas of an application that does not take fractions.
+import std.math
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.menu as menu
+import lopix.app.parts as parts
+import lopix.app.stage as stages
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.scroll as scrolls
+import lopix.ui.state
+
+// At most this many whole steps come of one event.
+const STEPS_AT_ONCE = 20
+// Less than one unit that is still to be moved, and where.
+struct Rolling { key: ControlKey, x: f64, y: f64 }
+
+// Adds this part of a movement and returns the whole units of it. Another control begins
+// anew.
+fn take(w: *kit.Window, k: ControlKey, by: f64, across: bool) -> i64 {
+    let r = &w.rolling
+    if !same_key(r.key,k) { *r = Rolling { key:k } }
+    var at = &r.y
+    if across { at = &r.x }
+    // A sum of thirds shall reach one.
+    let sum = *at+by
+    var n = (sum+0.000001) as i64
+    if sum < 0.0 { n = (sum-0.000001) as i64 }
+    *at = sum-n as f64
+    return n
+}
+// The fingers are up, and what was left counts no more.
+fn settle(w: *kit.Window) { w.rolling = Rolling {} }
+
+fn button_of(dx: f64, dy: f64) -> u8 {
+    if dx*dx > dy*dy { if dx < 0.0 { return 6 }; return 7 }
+    if dy < 0.0 { return 4 }
+    return 5
+}
+// The pointer is where e says, and dx, dy and last are what the server told.
+fn turned(w: *kit.Window, e: *const input.Event) {
+    var a = *e
+    a.kind = InputKind.Down
+    a.fine = true
+    a.button = button_of(a.dx,a.dy)
+    if w.popup.kind != input.PopupKind.None || menu.shown(w) || valid_key(w.state.capture) { steps(w,&a,click) }
+    else { input.event(w,&a) }
+    // Nothing is held down.
+    w.drag.button = 0
+    if a.last { settle(w) }
+}
+fn click(w: *kit.Window, e: *const input.Event) {
+    var a = *e
+    input.event(w,&a)
+    a.kind = InputKind.Up
+    input.event(w,&a)
+}
+fn steps(w: *kit.Window, e: *const input.Event, one: fn(*kit.Window, *const input.Event)) {
+    let k = parts.hit(w,e.x,e.y)
+    let down = take(w,k,e.dy,false)
+    let side = take(w,k,e.dx,true)
+    if down == 0 && side == 0 { w.quiet = true }
+    var a = *e
+    a.fine = false
+    a.button = button_of(0.0,down as f64)
+    for i in 0..min_i64(STEPS_AT_ONCE,abs_i64(down)) { one(w,&a) }
+    a.button = button_of(side as f64,0.0)
+    for i in 0..min_i64(STEPS_AT_ONCE,abs_i64(side)) { one(w,&a) }
+}
+
+// Below the pointer, no surface: that one gets every fraction in stage.fsc.
+fn wheel(w: *kit.Window, e: *const input.Event) {
+    let at = parts.of(w,w.state.focus)
+    if at != null && (at.kind == parts.Kind.Spin || at.kind == parts.Kind.Slider) && contains(at.box.device,e.x,e.y) { steps(w,e,input.wheel); return }
+    let p = parts.under(w,e.x,e.y)
+    if p == null { w.quiet = true; return }
+    if p.kind == parts.Kind.Area {
+        if p.area.smooth {
+            var a = input.area_event(w,p,e,kit.AreaKind.Scroll)
+            a.scroll_x = e.dx
+            a.scroll_y = e.dy
+            a.last = e.last
+            if input.area_send(w,p,a) { return }
+        }
+        steps(w,e,input.wheel)
+        return
+    }
+    let n = take(w,p.key,e.dy*(3*kit.line(w)) as f64,false)
+    if n == 0 { w.quiet = true; return }
+    parts.scroll_to(w,p,scrolls.scroll_by(parts.bar_of(p),n).preferred)
+}
+fn surface(w: *kit.Window, p: *const parts.Part, e: *const input.Event, out: *stages.StageEvent) {
+    out.scroll_x = e.dx
+    out.scroll_y = e.dy
+    out.last = e.last
+    out.wheel_x = take(w,p.key,e.dx,true)
+    out.wheel_y = take(w,p.key,e.dy,false)
+}
