@@ -1,0 +1,197 @@
+// How long 100000 rows take, until the server has painted the frame. A real window
+// on a private server, keys and wheel through XTEST.
+//   make -j3 -f app.mk long-measure
+// Argument: 1 columns, 2 tiles, 3 the clipboard.
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import lopix.app.kit as kit
+import lopix.draw.icons as icons
+import lopix.theme.index
+import lopix.ui.long_rows
+import lopix.x11.pace as pace
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d: *void, id: u64, back: i32, time: u64) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libc.so.6" fn exit(code: i32)
+extern "libc.so.6" fn alarm(seconds: u32) -> u32
+
+const ROWS = 100000
+const ROUNDS = 100
+struct Model { list: LongState, tiles: bool, open: bool, asked: i64, most: i64 }
+var model: Model
+var app: kit.App
+var keys: *void
+var times: [ROUNDS]i64
+var name: [32]u8
+var size: [16]u8
+
+fn digits(out: *u8, value: i64, n: i64) {
+    var rest = value
+    for i in 0..n rev { out[i] = (48+rest%10) as u8; rest /= 10 }
+}
+fn name_of(d: *void, i: i64) -> *const u8 {
+    mem_copy_bytes(&name,"Holiday picture 000000.jpg",27)
+    digits(&name[16],i,6)
+    return &name
+}
+fn ask(d: *void, i: i64, r: *LongRow) {
+    model.asked += 1
+    r.name = name_of(d,i)
+    r.icon = icons.Icon.File as i64
+    mem_copy_bytes(&size,"000000 kB",10)
+    digits(&size,i*7919%1000000,6)
+    r.cells[0] = &size
+    r.cells[1] = "Picture"
+    r.cells[2] = "24 December 2026"
+}
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    let columns = [LongColumn { name:"Name" },LongColumn { name:"Size",trailing:true },LongColumn { name:"Kind" },LongColumn { name:"Changed",width:160 }]
+    var spec = LongSpec { name:"Files",ask:ask,name_of:name_of,columns:columns[..] }
+    if m.open { spec.count = ROWS }
+    if m.tiles { spec.shape = LongShape.Tiles }
+    kit.long_list(w,1,w.area,&spec,&m.list)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+fn turn() { kit.turn(&app,false) }
+fn finished(w: *kit.Window) -> bool {
+    return !w.repaint && !w.rebuild && w.touched.w == 0 && !app.native.sent && pace.pace_idle(&app.native.pace,&app.native.display)
+}
+fn say(what: *const u8, n: i64) {
+    for i in 1..n {
+        let t = times[i]
+        var j = i
+        while j > 0 && times[j-1] > t { times[j] = times[j-1]; j -= 1 }
+        times[j] = t
+    }
+    io_print("  "); io_print(what); io_print(": ")
+    io_print_f64(times[n/2] as f64/1000000.0,2); io_print(" ms, the slowest ")
+    io_print_f64(times[n-1] as f64/1000000.0,2); io_println(" ms")
+}
+fn hold(sym: u64, down: i32) { XTestFakeKeyEvent(keys,XKeysymToKeycode(keys,sym) as u32,down,0) }
+fn once(w: *kit.Window, mod: u64, sym: u64) -> i64 {
+    let s = &model.list
+    let now = s.pick.now
+    let offset = s.offset
+    let count = s.pick.count
+    if mod != 0 { hold(mod,1); XSync(keys,0); for i in 0..5 { turn(); os_sleep_ms(1) } }
+    model.asked = 0
+    let from = os_clock_ns()
+    if sym < 32 { XTestFakeButtonEvent(keys,sym as u32,1,0) } else { hold(sym,1) }
+    XSync(keys,0)
+    var to: i64
+    while os_clock_ns()-from < 5000000000 {
+        turn()
+        if (s.pick.now != now || s.offset != offset || s.pick.count != count) && finished(w) { to = os_clock_ns(); break }
+    }
+    if model.asked > model.most { model.most = model.asked }
+    if sym < 32 { XTestFakeButtonEvent(keys,sym as u32,0,0) } else { hold(sym,0) }
+    if mod != 0 { hold(mod,0) }
+    XSync(keys,0)
+    for i in 0..5 { turn() }
+    if to == 0 { io_println("no frame"); exit(6) }
+    return to-from
+}
+fn many(w: *kit.Window, what: *const u8, sym: u64, n: i64) {
+    for i in 0..n { times[i] = once(w,0,sym) }
+    say(what,n)
+}
+fn settle(w: *kit.Window) { for i in 0..2000 { turn(); if finished(w) { return }; os_sleep_ms(1) } }
+fn rows(w: *kit.Window) {
+    let s = &model.list
+    settle(w)
+    let from = os_clock_ns()
+    model.open = true
+    kit.refresh(w)
+    settle(w)
+    times[0] = os_clock_ns()-from
+    say("open",1)
+    many(w,"wheel",5,ROUNDS)
+    many(w,"Page Down",0xff56,ROUNDS)
+    many(w,"Down",0xff54,ROUNDS)
+    for i in 0..20 { times[i*2] = once(w,0,0xff57); times[i*2+1] = once(w,0,0xff50) }
+    say("to the end and to the start",40)
+    for i in 0..20 { times[i] = once(w,0xffe3,'a'); once(w,0,0xff50); if s.pick.count != 1 { exit(7) } }
+    say("select all",20)
+    for i in 0..10 { times[i*2] = once(w,0xffe1,0xff57); times[i*2+1] = once(w,0xffe1,0xff50) }
+    say("select to the end and back",20)
+    // Nothing begins with it, so every name is looked at.
+    let spec = LongSpec { count:ROWS,ask:ask,name_of:name_of }
+    times[0] = os_clock_ns()
+    long_find(s,&spec,"Holiday picture 0999999",0)
+    times[0] = os_clock_ns()-times[0]
+    say("look through all names",1)
+    io_print("  rows asked for in one frame, at most: "); io_print_i64(model.most); io_println("")
+}
+fn board(w: *kit.Window) {
+    let paths = heap_alloc(ROWS*64)
+    let list = heap_alloc_zeroed(ROWS*8) as **const u8
+    if paths == null || list == null { exit(3) }
+    for i in 0..ROWS {
+        let p = paths+i*64
+        mem_copy_bytes(p,"/tmp/home/Holiday picture 000000.jpg",37)
+        digits(p+26,i,6)
+        list[i] = p
+    }
+    // The clipboard needs the time of a key.
+    model.open = true
+    kit.refresh(w)
+    settle(w)
+    once(w,0,0xff54)
+    for i in 0..5 {
+        let from = os_clock_ns()
+        if !kit.copy_files(w,list[..ROWS],true) { io_println("not copied"); exit(8) }
+        times[i] = os_clock_ns()-from
+    }
+    say("cut 100000 files",5)
+    let from = os_clock_ns()
+    for i in 0..ROWS { if !kit.is_cut(w,list[i]) { exit(9) } }
+    times[0] = os_clock_ns()-from
+    say("ask of all 100000 whether they are cut",1)
+    heap_free(paths)
+    heap_free(list as *u8)
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if !env_has("LOPIX_ISOLATED") || env_has("DISPLAY") || argc != 2 { return 1 }
+    alarm(60)
+    let server_args = ["/server",":78","--headless","--software","--width","1024","--height","768","--no-reset","--auth-out","/tmp/home/auth"]
+    let server = proc_spawn(server_args[..],null)
+    if server == null { return 2 }
+    defer { proc_kill(server); proc_close(server) }
+    let _ = env_set("DISPLAY",":78")
+    let _ = env_set("XAUTHORITY","/tmp/home/auth")
+    for i in 0..300 {
+        if fs_exists("/tmp/home/auth") { keys = XOpenDisplay(null); if keys != null { break } }
+        os_sleep_ms(10)
+    }
+    if keys == null { return 2 }
+    var style: kit.Style
+    resolve(Appearance { scale:100 },&style.theme)
+    let p = kit.Program { id:"org.example.Measure",name:"Measure",width:1000,height:740,view:view,act:act,forget:true,many:true,style:&style }
+    if kit.start(&app,&p,&model,kit.files(1,argv)) != 0 { return 4 }
+    let w = app.windows[0]
+    settle(w)
+    XSetInputFocus(keys,w.native.id as u64,1,0)
+    XTestFakeMotionEvent(keys,-1,200,200,0)
+    XSync(keys,0)
+    for i in 0..500 { turn(); if w.native.active { break }; os_sleep_ms(2) }
+    if !w.native.active { io_println("no keyboard"); return 5 }
+    let names = ["100000 rows in columns","100000 tiles","100000 files on the clipboard"]
+    let kind = argv[1][0] as i64-'1'
+    if kind < 0 || kind > 2 { return 1 }
+    io_println(names[kind])
+    model.tiles = kind == 1
+    if kind == 2 { board(w) } else { rows(w) }
+    kit.stop(&app)
+    long_close(&model.list)
+    return 0
+}

@@ -1,5 +1,7 @@
 // A program of another toolkit for tests/app/shared.fsc: GTK 3, with its own XDND.
-// Its window gives the file in argv[1] and writes what it gets to argv[2].
+// Its window gives the file in argv[1] and writes what it gets to argv[2]. Keys:
+// c cuts the file as Nautilus does, k as Dolphin does, m copies 100000 files, p
+// writes what is on the clipboard in all formats, n how many files are there.
 import std.mem
 
 extern "libgtk-3.so.0" fn gtk_init(argc: *i32, argv: *void)
@@ -17,6 +19,15 @@ extern "libgtk-3.so.0" fn gtk_selection_data_get_uris(s: *void) -> **u8
 extern "libgobject-2.0.so.0" fn g_signal_connect_data(o: *void, name: *const u8, f: *const void, data: *void, gone: *void, how: i32) -> u64
 extern "libglib-2.0.so.0" fn g_file_set_contents(path: *const u8, text: *const u8, size: i64, error: **void) -> i32
 extern "libglib-2.0.so.0" fn g_filename_to_uri(path: *const u8, host: *const u8, error: **void) -> *u8
+extern "libgtk-3.so.0" fn gtk_clipboard_get(name: *void) -> *void
+extern "libgtk-3.so.0" fn gtk_clipboard_set_with_data(c: *void, list: *const Kind, n: u32, get: *const void, clear: *const void, data: *void) -> i32
+extern "libgtk-3.so.0" fn gtk_clipboard_wait_for_contents(c: *void, kind: *void) -> *void
+extern "libgtk-3.so.0" fn gtk_selection_data_get_data(s: *void) -> *const u8
+extern "libgtk-3.so.0" fn gtk_selection_data_get_length(s: *void) -> i32
+extern "libgtk-3.so.0" fn gtk_selection_data_get_target(s: *void) -> *void
+extern "libgtk-3.so.0" fn gtk_selection_data_set(s: *void, kind: *void, format: i32, data: *const u8, n: i32)
+extern "libgdk-3.so.0" fn gdk_atom_intern(name: *const u8, existing: i32) -> *void
+extern "libgdk-3.so.0" fn gdk_event_get_keyval(e: *void, out: *u32) -> i32
 struct Kind { name: *const u8, flags: u32, info: u32 }
 
 var gives: *const u8
@@ -28,6 +39,77 @@ fn give(w: *void, context: *void, s: *void, info: u32, time: u32, data: *void) {
 fn got(w: *void, context: *void, x: i32, y: i32, s: *void, info: u32, time: u32, data: *void) {
     let list = gtk_selection_data_get_uris(s)
     if list != null && list[0] != null { g_file_set_contents(writes,list[0],-1,null) }
+}
+
+const GNOME = "x-special/gnome-copied-files"
+const URIS = "text/uri-list"
+const CUT = "application/x-kde-cutselection"
+const MANY = 100000
+var text: [8388608]u8
+var kind: u32                   // The letter of the key.
+fn add(at: i64, words: *const u8) -> i64 {
+    let n = str_len(words)
+    if at+n >= text[..].len { return at }
+    mem_copy_bytes(&text[at],words,n+1)
+    return at+n
+}
+// What the clipboard gives.
+fn answer(c: *void, s: *void, info: u32, data: *void) {
+    var n: i64
+    if info == 2 { n = add(0,"1") }
+    else {
+        if info == 0 { if kind == 'm' { n = add(0,"copy\n") } else { n = add(0,"cut\n") } }
+        var end = "\r\n"
+        if info == 0 { end = "\n" }
+        if kind == 'm' {
+            for i in 0..MANY {
+                n = add(n,"file:///tmp/home/far/A%20file%20")
+                var rest = i
+                for j in 0..6 rev { text[n+j] = (48+rest%10) as u8; rest /= 10 }
+                n = add(n+6,end)
+            }
+        } else { n = add(add(0+n,g_filename_to_uri(gives,null,null)),end) }
+    }
+    gtk_selection_data_set(s,gtk_selection_data_get_target(s),8,&text,n as i32)
+}
+fn get(c: *void, name: *const u8, at: i64) -> i64 {
+    let s = gtk_clipboard_wait_for_contents(c,gdk_atom_intern(name,0))
+    if s == null { return add(at,"nothing") }
+    let n = gtk_selection_data_get_length(s) as i64
+    let p = gtk_selection_data_get_data(s)
+    if n < 0 || p == null || at+n >= text[..].len { return add(at,"nothing") }
+    mem_copy_bytes(&text[at],p,n)
+    text[at+n] = 0
+    return at+n
+}
+fn pressed(w: *void, e: *void, data: *void) -> i32 {
+    let c = gtk_clipboard_get(gdk_atom_intern("CLIPBOARD",0))
+    var key: u32
+    gdk_event_get_keyval(e,&key)
+    let kinds = [Kind { name:URIS,info:1 },Kind { name:GNOME,info:0 }]
+    let kde = [Kind { name:URIS,info:1 },Kind { name:CUT,info:2 }]
+    if key == 'c' || key == 'k' || key == 'm' { kind = key }
+    match key {
+        'c','m' => { gtk_clipboard_set_with_data(c,&kinds[0],2,answer as *const void,null,null) }
+        'k' => { gtk_clipboard_set_with_data(c,&kde[0],2,answer as *const void,null,null) }
+        'p' => {
+            var n = add(get(c,GNOME,0),"|")
+            n = add(get(c,URIS,n),"|")
+            n = add(get(c,CUT,n),"|")
+            n = get(c,"UTF8_STRING",n)
+            g_file_set_contents(writes,&text,n,null)
+        }
+        'n' => {
+            let n = get(c,URIS,0)
+            var lines: i64
+            for i in 0..n { if text[i] == '\n' { lines += 1 } }
+            var out = "another number"
+            if lines == MANY { out = "100000 files" }
+            g_file_set_contents(writes,out,-1,null)
+        }
+        _ => {}
+    }
+    return 0
 }
 fn main(argc: i64, argv: **u8) -> i64 {
     if argc != 3 { return 1 }
@@ -45,6 +127,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     gtk_drag_dest_set(box,7,&kinds[0],1,2)
     g_signal_connect_data(box,"drag-data-get",give as *const void,null,null,0)
     g_signal_connect_data(box,"drag-data-received",got as *const void,null,null,0)
+    g_signal_connect_data(w,"key-press-event",pressed as *const void,null,null,0)
     gtk_widget_show_all(w)
     gtk_main()
     return 0

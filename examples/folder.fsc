@@ -1,0 +1,249 @@
+// A folder with very many files, as a list
+// with columns or as tiles. It shows what a file manager needs from the kit and
+// changes nothing on the disk: pasted files only join the list, a new name stays
+// in it. Argument: a folder, or a number for so many files that are made up.
+import std.env
+import std.fs
+import std.math
+import std.mem
+import lopix.app.kit as kit
+import lopix.draw.icons as icons
+import lopix.ui.commands
+import lopix.ui.long_rows
+import lopix.ui.menu
+import lopix.ui.push_button
+
+extern "libc.so.6" fn qsort(base: *void, n: u64, size: u64, compare: *const void)
+extern "libc.so.6" fn strcoll(a: *const u8, b: *const u8) -> i32
+extern "libc.so.6" fn setlocale(what: i32, name: *const u8) -> *const u8
+
+enum Id { Files = 1, Shape, Copy, Cut, Paste, Rename, All, Status }
+const CTRL = COMMAND_CTRL
+const F2 = 0xffbfu32
+const MOST = 200000
+// Every name begins behind the last slash of its path.
+struct Folder {
+    window: *kit.Window, paths: **u8, count: i64, room: i64, list: LongState, tiles: bool, down: bool, shown: [16]u8, status: [80]u8,
+}
+var folder: Folder
+
+fn name_of(path: *const u8) -> *const u8 {
+    var at = 0
+    for i in 0..str_len(path) { if path[i] == '/' { at = i+1 } }
+    return path+at
+}
+// Row is the place in the folder. Sorted downward, the last file comes first.
+fn path_at(s: *const Folder, row: i64) -> *const u8 {
+    if s.down { return s.paths[s.count-1-row] }
+    return s.paths[row]
+}
+fn add(s: *Folder, path: *const u8) -> bool {
+    if s.count == s.room {
+        let room = max_i64(1024,2*s.room)
+        if room < 1 || room > 2*MOST { return false }
+        let more = heap_alloc_zeroed(room*8) as **u8
+        if more == null { return false }
+        for i in 0..s.count { more[i] = s.paths[i] }
+        if s.paths != null { heap_free(s.paths as *u8) }
+        s.paths = more
+        s.room = room
+    }
+    let n = str_len(path)
+    if n < 0 || n > 4096 { return false }
+    let own = heap_alloc(n+1)
+    if own == null { return false }
+    mem_copy_bytes(own,path,n+1)
+    s.paths[s.count] = own
+    s.count += 1
+    return true
+}
+fn free_all(s: *Folder) {
+    for i in 0..s.count { heap_free(s.paths[i]) }
+    if s.paths != null { heap_free(s.paths as *u8) }
+    s.paths = null
+    s.count = 0
+    long_close(&s.list)
+}
+
+// ---- What the list asks for ----
+
+fn ask(data: *void, row: i64, r: *LongRow) {
+    let s = data as *Folder
+    let path = path_at(s,row)
+    r.name = name_of(path)
+    r.icon = icons.Icon.File as i64
+    r.faint = kit.is_cut(s.window,path)
+    // The ending of the name, instead of a type from the disk.
+    var dot = str_len(r.name)
+    for i in 1..str_len(r.name) { if r.name[i] == '.' { dot = i } }
+    r.cells[0] = r.name+dot
+}
+fn quick_name(data: *void, row: i64) -> *const u8 { return name_of(path_at(data as *Folder,row)) }
+
+fn number(out: []u8, n: i64, tail: *const u8) {
+    var buf: [24]u8
+    var at = 24
+    var rest = n
+    loop { at -= 1; buf[at] = (48+rest%10) as u8; rest /= 10; if rest == 0 { break } }
+    mem_copy_bytes(out.ptr,&buf[at],24-at)
+    mem_copy_bytes(&out[24-at],tail,str_len(tail)+1)
+}
+fn view(data: *void, w: *kit.Window) {
+    let s = data as *Folder
+    s.window = w
+    var nothing: *const u8
+    if long_selected_count(&s.list) == 0 { nothing = "Select a file first" }
+    var empty: *const u8
+    if !kit.can_paste(w) { empty = "There are no files to paste" }
+    var other = "Tiles"
+    if s.tiles { other = "Columns" }
+    let bar = [Command { key:kit.key(Id.Copy,1),name:"Copy",reason:nothing,sym:'c',modifiers:CTRL,shortcut:"Ctrl+C" },
+        Command { key:kit.key(Id.Cut,1),name:"Cut",reason:nothing,sym:'x',modifiers:CTRL,shortcut:"Ctrl+X" },
+        Command { key:kit.key(Id.Paste,1),name:"Paste",reason:empty,sym:'v',modifiers:CTRL,shortcut:"Ctrl+V" },
+        Command { key:kit.key(Id.Shape,1),part:CommandPart.Trailing,name:other }]
+    var room = kit.page(w,kit.commands(w,bar[..]))
+    let low = kit.cut_bottom(w,&room,kit.line(w))
+    number(s.status[..],long_selected_count(&s.list)," selected")
+    kit.label(w,Id.Status,low,&s.status)
+    var columns = [LongColumn { name:"Name",sort:LongSort.Up },LongColumn { name:"Ending",width:110,plain:true }]
+    if s.down { columns[0].sort = LongSort.Down }
+    var spec = LongSpec { name:"Files",count:s.count,ask:ask,data:s as *void,name_of:quick_name,columns:columns[..],empty:"This folder is empty" }
+    if s.tiles { spec.shape = LongShape.Tiles }
+    kit.long_list(w,Id.Files,room,&spec,&s.list)
+    kit.drags(w,Id.Files)
+    let drops = kit.Drops { files:true,over:over }
+    kit.takes(w,Id.Files,&drops)
+    kit.shortcut(w,Id.Rename,F2,0)
+}
+
+// Only the folder itself takes files here, not a file in it.
+fn over(data: *void, w: *kit.Window, at: *const kit.DropAt) -> kit.DropKind {
+    if at.row > 0 { return kit.DropKind.None }
+    return kit.DropKind.Copy
+}
+
+// ---- What happens ----
+
+// The selected paths, valid until the next picture.
+fn chosen(s: *Folder, w: *kit.Window) -> []const *const u8 {
+    let out = kit.many[*const u8](w,long_selected_count(&s.list))
+    var row = long_next_selected(&s.list,0)
+    for i in 0..out.len { out[i] = path_at(s,row); row = long_next_selected(&s.list,row+1) }
+    return out
+}
+fn take_in(s: *Folder, files: []const *const u8) {
+    if files.len == 0 { return }
+    var put = 0
+    for path in files { if add(s,path) { put += 1 } }
+    // They stand at the end, or before all others.
+    var at = s.count-put
+    if s.down { at = 0 }
+    if !long_inserted(&s.list,at,put) { return }
+    long_go(&s.list,at)
+    for i in 1..put { long_add(&s.list,at+i) }
+}
+fn turn_around(s: *Folder, w: *kit.Window) {
+    let to = kit.many[i64](w,s.count)
+    for i in 0..s.count { to[i] = s.count-1-i }
+    if long_reordered(&s.list,to,s.count) { s.down = !s.down }
+}
+fn rename(s: *Folder, w: *kit.Window) {
+    let row = long_current(&s.list)
+    if row < 0 { return }
+    let name = name_of(path_at(s,row))
+    var stem = str_len(name)
+    for i in 1..str_len(name) { if name[i] == '.' { stem = i } }
+    kit.rename(w,Id.Files,name,stem)
+}
+fn renamed(s: *Folder, row: i64, name: []const u8) {
+    let old = path_at(s,row)
+    let head = str_len(old)-str_len(name_of(old))
+    if name.len < 1 || name.len > 255 || head < 0 || head > 4096 { return }
+    let own = heap_alloc(head+name.len+1)
+    if own == null { return }
+    mem_copy_bytes(own,old,head)
+    mem_copy_bytes(own+head,name.ptr,name.len)
+    own[head+name.len] = 0
+    var at = row
+    if s.down { at = s.count-1-row }
+    heap_free(s.paths[at])
+    s.paths[at] = own
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let s = data as *Folder
+    match a.kind {
+        kit.ActionKind.Press => {
+            match a.id {
+                Id.Files => { kit.notice(w,0,name_of(path_at(s,a.row-1)),null) }
+                Id.Shape => { s.tiles = !s.tiles }
+                Id.Copy => { if !kit.copy_files(w,chosen(s,w),false) { kit.notice(w,0,"These files could not be copied",null) } }
+                Id.Cut => { if !kit.copy_files(w,chosen(s,w),true) { kit.notice(w,0,"These files could not be cut",null) } }
+                Id.Paste => { kit.paste_files(w,Id.Paste) }
+                Id.Rename => { rename(s,w) }
+                Id.All => { long_select_all(&s.list) }
+                _ => {}
+            }
+        }
+        kit.ActionKind.Paste => {
+            take_in(s,a.files)
+            // Here a file manager would move them first.
+            if a.value == kit.DropKind.Move as i64 { kit.cut_done(w) }
+        }
+        kit.ActionKind.Drop => { take_in(s,a.files) }
+        kit.ActionKind.Drag => { kit.drag_files(w,chosen(s,w),false) }
+        kit.ActionKind.Sort => { turn_around(s,w) }
+        kit.ActionKind.Rename => { renamed(s,a.row-1,a.text) }
+        kit.ActionKind.Context => {
+            let rows = [MenuItem { target:kit.key(Id.Copy,1),name:"Copy" },MenuItem { target:kit.key(Id.Cut,1),name:"Cut" },
+                MenuItem { target:kit.key(Id.Rename,1),name:"Rename" }]
+            let beside = [MenuItem { target:kit.key(Id.Paste,1),name:"Paste" },MenuItem { target:kit.key(Id.All,1),name:"Select all" }]
+            if a.row > 0 { kit.menu(w,0,rows[..]) } else { kit.menu(w,0,beside[..]) }
+        }
+        _ => {}
+    }
+}
+
+fn made_up(s: *Folder, n: i64) {
+    for i in 0..n {
+        var path: [64]u8
+        let head = "/tmp/home/many/File "
+        mem_copy_bytes(&path,head,str_len(head)+1)
+        var rest = i+1
+        for j in 0..6 rev { path[str_len(head)+j] = (48+rest%10) as u8; rest /= 10 }
+        mem_copy_bytes(&path[str_len(head)+6],".txt",5)
+        if !add(s,&path) { return }
+    }
+}
+fn order(a: **const u8, b: **const u8) -> i32 { return strcoll(*a,*b) }
+fn read_folder(s: *Folder, path: *const u8) {
+    let d = fs_dir_open(path)
+    if d == null { return }
+    defer fs_dir_close(d)
+    var e: FsDirEntry
+    while s.count < MOST && fs_dir_next(d,&e) {
+        var whole: [4096]u8
+        let n = str_len(path)
+        let m = str_len(&e.name)
+        if n+m+2 > 4096 { continue }
+        mem_copy_bytes(&whole,path,n)
+        whole[n] = '/'
+        mem_copy_bytes(&whole[n+1],&e.name,m+1)
+        add(s,&whole)
+    }
+    setlocale(3,"")
+    if s.count > 1 { qsort(s.paths as *void,s.count as u64,8,order as *const void) }
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    var n = 0
+    if argc > 1 {
+        for i in 0..min_i64(6,str_len(argv[1])) {
+            if argv[1][i] < '0' || argv[1][i] > '9' { n = 0; break }
+            n = n*10+argv[1][i] as i64-48
+        }
+        if n > 0 { made_up(&folder,min_i64(n,MOST)) } else { read_folder(&folder,argv[1]) }
+    }
+    let p = kit.Program { id:"org.example.Folder",name:"Folder",width:640,height:460,view:view,act:act,many:true }
+    let rc = kit.run(&p,&folder,kit.files(1,argv))
+    free_all(&folder)
+    return rc
+}

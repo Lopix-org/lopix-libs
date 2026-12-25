@@ -1,0 +1,268 @@
+// examples/folder.fsc with 100000 files on the desktop of desktop.fsc: keys, mouse,
+// what a screen reader hears of the rows, scrolling at the edge during a drag, and
+// files to and from a program of GTK 3 and, where it is installed, Dolphin.
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import app.desktop as desk
+import app.shared as hand
+import keyed_access.reader as at
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+import lopix.x11.windows as win
+
+extern "libatspi.so.0" fn atspi_accessible_get_attributes(o: *void, e: *void) -> *void
+extern "libglib-2.0.so.0" fn g_hash_table_lookup(t: *void, key: *const u8) -> *const u8
+extern "libglib-2.0.so.0" fn g_hash_table_unref(t: *void)
+
+const ROW = 32
+const LIST = 98
+const HEADER = 10
+const LABEL = 29
+const SELECTED = 23
+const SHIFT = 0xffe1u64
+const CTRL = 0xffe3u64
+const HOME = 0xff50u64
+const PAGE_DOWN = 0xff56u64
+const F2 = 0xffbfu64
+const GOT = "/tmp/home/got"
+
+fn find(role: i32, name: *const u8) -> *void { return desk.search(at.atspi_get_desktop(0),role,name,-1,true,8) }
+// This row has the keyboard, and the reader knows its place among all.
+fn stands(name: *const u8, position: *const u8, size: *const u8) -> bool { return placed(name,position,size,desk.FOCUSED) }
+fn placed(name: *const u8, position: *const u8, size: *const u8, flag: i32) -> bool {
+    if !desk.heard(ROW,name,flag,true) { return false }
+    let o = desk.search(at.atspi_get_desktop(0),ROW,name,flag,true,8)
+    if o == null { return false }
+    let t = atspi_accessible_get_attributes(o,null)
+    if t == null { return false }
+    defer g_hash_table_unref(t)
+    let a = g_hash_table_lookup(t,"posinset")
+    let b = g_hash_table_lookup(t,"setsize")
+    return a != null && b != null && str_equal(a,position) && str_equal(b,size)
+}
+fn count(words: *const u8) -> bool { return desk.heard(LABEL,words,-1,true) }
+fn few() -> bool {
+    let o = find(LIST,"Files")
+    if o == null { return false }
+    let n = at.atspi_accessible_get_child_count(o,null)
+    return n > 5 && n < 60
+}
+fn write(words: *const u8) {
+    for i in 0..str_len(words) { desk.press(0,words[i] as u64) }
+}
+fn with(mod: u64, name: *const u8) -> bool {
+    let p = hand.spot(ROW,name)
+    desk.key(mod,1)
+    let ok = hand.click(p,1)
+    desk.key(mod,0)
+    desk.XSync(desk.keys,0)
+    return ok
+}
+fn list_itself() -> bool {
+    if !stands("File 000001.txt","1","100000") || !few() { return desk.fail("first row, its place and few published rows") }
+    desk.shot("/output/folder-graphite.png")
+    desk.press(0,desk.END)
+    if !stands("File 100000.txt","100000","100000") || !few() || !count("1 selected") { return desk.fail("End") }
+    desk.press(CTRL,'a')
+    if !count("100000 selected") { return desk.fail("Ctrl+A") }
+    desk.press(0,HOME)
+    write("file 0500")
+    if !stands("File 050000.txt","50000","100000") || !count("1 selected") { return desk.fail("typing a name") }
+    desk.press(SHIFT,desk.DOWN)
+    desk.press(SHIFT,desk.DOWN)
+    if !stands("File 050002.txt","50002","100000") || !count("3 selected") { return desk.fail("Shift+Down") }
+    desk.press(0,HOME)
+    if !desk.heard(ROW,"File 000003.txt",desk.SHOWING,true) || !hand.click(hand.spot(ROW,"File 000003.txt"),1) ||
+        !stands("File 000003.txt","3","100000") { return desk.fail("click") }
+    if !with(SHIFT,"File 000006.txt") || !count("4 selected") { return desk.fail("Shift+click") }
+    if !with(CTRL,"File 000004.txt") || !count("3 selected") || !desk.heard(ROW,"File 000004.txt",SELECTED,false) { return desk.fail("Ctrl+click") }
+    desk.shot("/output/folder-selected-graphite.png")
+    hand.button(5,1); hand.button(5,0)
+    if !desk.heard(ROW,"File 000001.txt",-1,false) || !count("3 selected") { return desk.fail("wheel") }
+    // The reader itself takes a row, and the header.
+    let row = find(ROW,"File 000010.txt")
+    if row == null || at.atspi_component_grab_focus(at.atspi_accessible_get_component_iface(row),null) == 0 ||
+        !stands("File 000010.txt","10","100000") || !count("1 selected") { return desk.fail("the reader goes to a row") }
+    if !hand.click(hand.spot(HEADER,"Name"),1) { return desk.fail("header") }
+    desk.press(0,HOME)
+    if !stands("File 100000.txt","1","100000") { return desk.fail("the other order") }
+    let head = find(HEADER,"Name")
+    if head == null || at.atspi_action_do_action(at.atspi_accessible_get_action_iface(head),0,null) == 0 { return desk.fail("the reader sorts") }
+    desk.press(0,HOME)
+    if !stands("File 000001.txt","1","100000") { return desk.fail("the first order again") }
+    desk.press(0,F2)
+    if !desk.heard(desk.ENTRY,"New name",desk.FOCUSED,true) { return desk.fail("F2") }
+    write("new")
+    desk.shot("/output/folder-rename.png")
+    desk.press(0,desk.ENTER)
+    if !stands("new.txt","1","100000") { return desk.fail("a new name") }
+    desk.press(0,F2)
+    if !desk.heard(desk.ENTRY,"New name",desk.FOCUSED,true) { return desk.fail("F2 again") }
+    write("wrong")
+    desk.press(0,desk.ESCAPE)
+    if !stands("new.txt","1","100000") { return desk.fail("Escape keeps the name") }
+    return true
+}
+fn now_active() -> u32 {
+    var now: [1]u32
+    desk.read(desk.d.screen.root,"_NET_ACTIVE_WINDOW"[..],33,now[..])
+    return now[0]
+}
+// A click there. Some window managers of the private desktop pass it on without
+// bringing the window to the front. Then a pager asks for it.
+fn front(id: u32, p: hand.Point) -> bool {
+    if !hand.click(p,1) { return false }
+    for i in 0..40 { if now_active() == id { os_sleep_ms(100); return true }; os_sleep_ms(10) }
+    io_println("NOTE a click did not bring this window to the front")
+    let m = ev.Message { window:id,atom:prop.atom(&desk.d,"_NET_ACTIVE_WINDOW"[..]),data:[2,0,0,0,0] }
+    ev.send_message(&desk.d,desk.d.screen.root,0x180000,&m)
+    return desk.active(id)
+}
+fn with_gtk(id: u32, there: u32) -> bool {
+    // Lopix-wm does not bring a window to the front with Ctrl held.
+    if !front(id,hand.spot(ROW,"new.txt")) || !with(CTRL,"File 000003.txt") || !count("2 selected") { return desk.fail("two files") }
+    desk.press(CTRL,'c')
+    if !desk.heard(desk.BUTTON,"Paste",24,true) { return desk.fail("files can be pasted") }
+    if !front(there,hand.middle(there)) { return desk.fail("over to GTK") }
+    desk.press(0,'p')
+    if !hand.holds(GOT,"copy\nfile:///tmp/home/many/new.txt\nfile:///tmp/home/many/File%20000003.txt|file:///tmp/home/many/new.txt\r\nfile:///tmp/home/many/File%20000003.txt\r\n|0|/tmp/home/many/new.txt\n/tmp/home/many/File 000003.txt") {
+        return desk.fail("copied to GTK")
+    }
+    desk.press(0,'c')
+    if !front(id,hand.spot(ROW,"File 000005.txt")) { return desk.fail("back") }
+    desk.press(CTRL,'v')
+    if !stands("give.txt","100001","100001") || !count("1 selected") { return desk.fail("cut as Nautilus does") }
+    desk.press(CTRL,'x')
+    os_sleep_ms(200)
+    desk.shot("/output/folder-cut.png")
+    if !front(there,hand.middle(there)) { return desk.fail("over again") }
+    desk.press(0,'p')
+    if !hand.holds(GOT,"cut\nfile:///tmp/home/give.txt|file:///tmp/home/give.txt\r\n|1|/tmp/home/give.txt") { return desk.fail("cut for GTK") }
+    desk.press(0,'k')
+    if !front(id,hand.spot(ROW,"give.txt")) { return desk.fail("back again") }
+    desk.press(CTRL,'v')
+    if !stands("give.txt","100002","100002") { return desk.fail("cut as Dolphin does") }
+    // Everything at once goes in parts.
+    desk.press(CTRL,'a')
+    if !count("100002 selected") { return desk.fail("everything") }
+    desk.press(0,HOME)
+    desk.press(SHIFT,desk.END)
+    desk.press(SHIFT,0xff52)
+    desk.press(SHIFT,0xff52)
+    if !count("100000 selected") { return desk.fail("100000 files") }
+    desk.press(CTRL,'c')
+    if !front(there,hand.middle(there)) { return desk.fail("over with many") }
+    desk.press(0,'n')
+    if !hand.holds(GOT,"100000 files") { return desk.fail("100000 files to GTK") }
+    desk.press(0,'m')
+    if !front(id,hand.spot(ROW,"give.txt")) { return desk.fail("back with many") }
+    desk.press(CTRL,'v')
+    // The list takes them, up to its own limit in one window.
+    if !count("100000 selected") || !stands("A file 000000","100003","200002") { return desk.fail("100000 files from GTK") }
+    return true
+}
+// Held at the lower edge of the list, then dropped there.
+fn along_the_edge(there: u32) -> bool {
+    desk.press(0,HOME)
+    if !stands("new.txt","1","200002") { return desk.fail("at the top") }
+    let list = find(LIST,"Files")
+    if list == null { return desk.fail("list") }
+    let r = at.atspi_component_get_extents(at.atspi_accessible_get_component_iface(list),0,null)
+    if r == null { return desk.fail("place of the list") }
+    let to = hand.Point { x:r.x+r.width/2,y:r.y+r.height-6,ok:true }
+    let from = hand.middle(there)
+    hand.go(from)
+    hand.button(1,1)
+    for i in 1..21 {
+        hand.go(hand.Point { x:from.x+(to.x-from.x)*i as i32/20,y:from.y+(to.y-from.y)*i as i32/20 })
+        os_sleep_ms(10)
+    }
+    // Nobody moves now. The first rows go out of sight.
+    if !desk.heard(ROW,"File 000005.txt",-1,false) { hand.button(1,0); return desk.fail("held at the edge it scrolls") }
+    desk.shot("/output/folder-edge.png")
+    hand.button(1,0)
+    // The other window still has the keyboard.
+    if !placed("give.txt","200003","200003",SELECTED) { return desk.fail("dropped after scrolling") }
+    return true
+}
+fn on_disk(path: *const u8, want: bool) -> bool {
+    for i in 0..1000 { if fs_exists(path) == want { return true }; os_sleep_ms(10) }
+    return false
+}
+fn with_dolphin() -> bool {
+    if !fs_exists("/usr/bin/dolphin") { io_println("SKIP Dolphin is not installed"); return true }
+    @syscall(83,"/tmp/home/theirs",0x1c0)
+    @syscall(83,"/tmp/home/ours",0x1c0)
+    if !desk.file("/tmp/home/theirs/theirs.txt","words\n"[..]) || !desk.file("/tmp/home/ours/ours.txt","words\n"[..]) { return desk.fail("samples") }
+    let args = ["/suite/examples/folder","/tmp/home/ours"]
+    let p = proc_spawn(args[..],null)
+    if p == null { return desk.fail("start for Dolphin") }
+    defer { proc_kill(p); proc_close(p) }
+    let id = desk.window_with("org.example.Folder\0org.example.Folder\0"[..],500)
+    if id == 0 || !desk.active(id) || !desk.heard(ROW,"ours.txt",-1,true) { return desk.fail("the other folder") }
+    win.configure(&desk.d,id,15,win.Changes { x:20,y:60,width:460,height:300 })
+    if !desk.size(id,460,300) { return desk.fail("size beside Dolphin") }
+    let dolphin_args = ["/usr/bin/dolphin","--new-window","/tmp/home/theirs"]
+    let q = proc_spawn(dolphin_args[..],null)
+    if q == null { return desk.fail("start Dolphin") }
+    defer { proc_kill(q); proc_close(q) }
+    let there = desk.window_with("dolphin\0dolphin\0"[..],2000)
+    if there == 0 || !desk.active(there) { return desk.fail("window of Dolphin") }
+    win.configure(&desk.d,there,15,win.Changes { x:500,y:60,width:500,height:600 })
+    if !desk.size(there,500,600) { return desk.fail("size of Dolphin") }
+    os_sleep_ms(1000)
+    // Its files have the keyboard at the start.
+    desk.press(CTRL,'a')
+    os_sleep_ms(200)
+    desk.press(CTRL,'c')
+    os_sleep_ms(300)
+    if !front(id,hand.spot(ROW,"ours.txt")) { return desk.fail("over from Dolphin") }
+    desk.press(CTRL,'v')
+    if !desk.heard(ROW,"theirs.txt",-1,true) { return desk.fail("a file from Dolphin") }
+    if !hand.click(hand.spot(ROW,"ours.txt"),1) { return desk.fail("our file") }
+    desk.press(CTRL,'x')
+    if !desk.heard(desk.BUTTON,"Paste",24,true) { return desk.fail("cut for Dolphin") }
+    win.configure(&desk.d,there,64,win.Changes {})
+    let m = hand.middle(there)
+    if !front(there,hand.Point { x:m.x+60,y:m.y+150,ok:m.ok }) { return desk.fail("over to Dolphin") }
+    desk.press(CTRL,'v')
+    // Dolphin itself moves it, because it was cut.
+    if !on_disk("/tmp/home/theirs/ours.txt",true) || !on_disk("/tmp/home/ours/ours.txt",false) { return desk.fail("a file moved by Dolphin") }
+    desk.shot("/output/folder-dolphin.png")
+    io_println("Dolphin took a cut file and gave a copied one")
+    return true
+}
+fn use_it() -> bool {
+    if !desk.file("/tmp/home/give.txt","words\n"[..]) { return desk.fail("sample") }
+    if !desk.publish("lopix-theme 1 1\nlight=0\n"[..]) { return desk.fail("publish") }
+    let args = ["/suite/examples/folder","100000"]
+    let p = proc_spawn(args[..],null)
+    if p == null { return desk.fail("start the folder") }
+    defer proc_close(p)
+    let id = desk.window_with("org.example.Folder\0org.example.Folder\0"[..],500)
+    if id == 0 || !desk.active(id) { return desk.fail("folder with the keyboard") }
+    win.configure(&desk.d,id,3,win.Changes { x:20,y:80 })
+    os_sleep_ms(200)
+    if !list_itself() { return false }
+    let other_args = ["/suite/tests/app/gtk","/tmp/home/give.txt",GOT]
+    let other = proc_spawn(other_args[..],null)
+    if other == null { return desk.fail("start GTK") }
+    let there = desk.window_titled("Other"[..],500)
+    var ok = there != 0 && desk.active(there)
+    if !ok { desk.fail("window of GTK") }
+    if ok { win.configure(&desk.d,there,15,win.Changes { x:700,y:120,width:300,height:240 }) }
+    ok = ok && desk.size(there,300,240) && with_gtk(id,there) && along_the_edge(there)
+    proc_kill(other)
+    proc_close(other)
+    if !ok { return false }
+    if !desk.publish("lopix-theme 1 1\nlight=1\nbase=#f4f5f7\n"[..]) || !desk.shows(id,0xf4f5f7) { return desk.fail("light") }
+    desk.shot("/output/folder-silver.png")
+    if !hand.click(hand.spot(desk.BUTTON,"Tiles"),1) || !desk.heard(HEADER,"Name",-1,false) { return desk.fail("tiles") }
+    desk.shot("/output/folder-tiles-silver.png")
+    desk.ask_to_close(id)
+    if !desk.ended(p) { return desk.fail("the folder closes") }
+    return with_dolphin()
+}
