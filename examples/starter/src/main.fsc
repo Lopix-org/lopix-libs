@@ -1,0 +1,117 @@
+// The window. View says what is in it, act says what happens. No color, font or
+// size stands here: the kit has them from the desktop and follows a change.
+import about
+import entries
+import store
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.draw.icons as icons
+import lopix.ui.collection
+import lopix.ui.commands
+import lopix.ui.fields
+import lopix.ui.menu
+
+enum Id { List = 1, Entry, Text, New, Remove, More, Order, Status, Empty }
+struct Model { entries: entries.Entries, settings: store.Settings, text: FieldState, chosen: i64, offset: i64 }
+var model: Model
+
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    var room = w.area
+
+    var tools = [
+        Command { key:kit.key(Id.New,1),part:CommandPart.Navigation,name:"New entry",icon:icons.Icon.Plus as i64,
+            sym:'n',modifiers:COMMAND_CTRL,shortcut:"Ctrl+N" },
+        Command { key:kit.key(Id.Remove,1),part:CommandPart.Context,name:"Remove",icon:icons.Icon.Trash as i64,
+            sym:0xffff,shortcut:"Delete" },
+        Command { key:kit.key(Id.More,1),part:CommandPart.More,name:"Menu",icon:icons.Icon.Dots as i64 }]
+    if m.chosen == 0 { tools[1].reason = "Choose an entry first" }
+    let middle = layouts.toolbar(w,&room,tools[..],160)
+    let field = FieldSpec { key:kit.key(Id.Text,1),name:"New entry",placeholder:"Type something and press Enter" }
+    kit.field_as(w,middle,field,&m.text)
+
+    var ends: [1]*const u8
+    ends[0] = "Oldest first"
+    if m.settings.newest_first { ends[0] = "Newest first" }
+    layouts.status(w,Id.Status,&room,count_text(w,m.entries.count),ends[..])
+
+    if m.entries.count == 0 {
+        let q = layouts.Screen { id:Id.Empty,icon:icons.Icon.List as i64,title:"Nothing here yet",text:"Type something above and press Enter." }
+        layouts.screen(w,room,&q)
+        return
+    }
+    let rows = kit.many[CollectionItem](w,m.entries.count)
+    for i in 0..m.entries.count {
+        var at = i
+        if m.settings.newest_first { at = m.entries.count-1-i }
+        rows[i] = CollectionItem { key:kit.key(Id.Entry,at+1),name:&m.entries.all[at].bytes,icon:icons.Icon.File as i64 }
+    }
+    kit.list(w,Id.List,kit.page(w,room),"Entries",rows,kit.key(Id.Entry,m.chosen),&m.offset)
+}
+fn count_text(w: *kit.Window, n: i64) -> *const u8 {
+    if n == 1 { return "1 entry" }
+    return layouts.join(w,layouts.count_text(w,n)," entries")
+}
+
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Model
+    match a.kind {
+        kit.ActionKind.Start => {
+            store.load_settings(&m.settings)
+            store.load_entries(&m.entries)
+            kit.focus(w,Id.Text)
+        }
+        kit.ActionKind.Submit => {
+            let line = &m.text.edit.line.text
+            if entries.add(&m.entries,line.bytes[..line.len]) {
+                m.text = FieldState {}
+                m.chosen = m.entries.count
+                keep(m,w)
+            } else if m.entries.count == entries.MOST { kit.notice(w,0,"The list is full",null) }
+        }
+        kit.ActionKind.Press => {
+            match a.id {
+                Id.New => { kit.focus(w,Id.Text) }
+                Id.Entry => { m.chosen = a.row }
+                Id.Remove => {
+                    if entries.remove(&m.entries,m.chosen-1) {
+                        m.chosen = 0
+                        keep(m,w)
+                        kit.notice(w,Id.Remove,"Removed","Undo")
+                    }
+                }
+                Id.More => {
+                    let items = [MenuItem { target:kit.key(Id.Order,1),name:"Newest first",role:MenuRole.Check,checked:m.settings.newest_first }]
+                    layouts.open_menu(w,Id.More,items[..])
+                }
+                Id.Order => {
+                    m.settings.newest_first = !m.settings.newest_first
+                    if !store.save_settings(&m.settings) { kit.notice(w,0,"The setting could not be saved",null) }
+                }
+                _ => {}
+            }
+        }
+        kit.ActionKind.Undo => {
+            if entries.put_back(&m.entries) { m.chosen = m.entries.taken_from+1; keep(m,w) }
+        }
+        kit.ActionKind.Context => {
+            if a.id == Id.Entry {
+                m.chosen = a.row
+                let items = [MenuItem { target:kit.key(Id.Remove,1),name:"Remove",icon:icons.Icon.Trash as i64 }]
+                kit.menu(w,0,items[..])
+            }
+        }
+        _ => {}
+    }
+}
+fn keep(m: *Model, w: *kit.Window) {
+    if !store.save_entries(&m.entries) { kit.notice(w,0,"The list could not be saved",null) }
+}
+
+fn program() -> kit.Program {
+    return kit.Program { id:ID,name:NAME,width:560,height:420,least_width:320,least_height:240,view:view,act:act }
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    let p = program()
+    return kit.run(&p,&model,kit.files(argc,argv)[..0])
+}
