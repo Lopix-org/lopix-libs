@@ -1,0 +1,766 @@
+// The one way to open a menu, for the desktop itself and through the kit for
+// applications. The caller gives rows, a point or a control, and callbacks. This
+// module owns the windows, both grabs, submenus, dismissal and the screen-reader
+// tree. One thread, one menu at a time in the process.
+import lopix.access.bridge as at
+import lopix.access.menu_rows
+import lopix.draw.canvas
+import lopix.draw.xcb as render
+import lopix.theme.index
+import lopix.ui.commands
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.menu
+import lopix.ui.paint
+import lopix.ui.popup
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.grabs
+import lopix.x11.keyboard as kb
+import lopix.x11.pace
+import lopix.x11.popups
+import lopix.x11.windows as win
+import lopix.platform.glass
+import std.math
+
+const PM_LEVELS = 4
+// Milliseconds between two looks for the reply of the server.
+const PM_LOOK = 4i32
+const PM_NODES = 1 + PM_LEVELS * (COMMAND_LIMIT + 1)
+const PM_EVENTS = ev.EXPOSURE | ev.STRUCTURE
+const PM_ROOT = ev.SUBSTRUCTURE | ev.STRUCTURE
+const PM_MODS = 13u32
+
+extern "libxcb.so.1" fn xcb_translate_coordinates(c: *void, src: u32, dst: u32, x: i16, y: i16) -> u32
+extern "libxcb.so.1" fn xcb_translate_coordinates_reply(c: *void, seq: u32, err: **u8) -> *win.Reply
+extern "libxcb.so.1" fn xcb_query_pointer(c: *void, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_query_pointer_reply(c: *void, seq: u32, err: **u8) -> *win.Reply
+
+extern "libcairo.so.2" fn cairo_surface_create_similar(surface: *void, content: i32, w: i32, h: i32) -> *void
+extern "libcairo.so.2" fn cairo_set_source_surface(cr: *void, surface: *void, x: f64, y: f64)
+extern "libcairo.so.2" fn cairo_identity_matrix(cr: *void)
+extern "libcairo.so.2" fn cairo_set_operator(cr: *void, op: i32)
+
+// Callbacks get data first. All but rows may be null. None may open or cancel a
+// menu, except chosen, which runs last with the menu gone and the grabs free.
+struct PopupModel {
+    data: *void,
+    // Fill out with one level and return the count. Parent is the target of the
+    // submenu row, empty for the root. Zero refuses. Strings must stay alive
+    // while the level is open. Give every row its own target in a level.
+    rows: fn(*void, i64, ControlKey, []MenuItem) -> i64,
+    chosen: fn(*void, ControlKey, u32),
+    // The windows are gone, whatever the reason.
+    closed: fn(*void),
+    // A submenu is about to open. False keeps it closed.
+    expand: fn(*void, ControlKey) -> bool,
+    // A press holds this row, or an empty key when it was given up.
+    pressed: fn(*void, ControlKey),
+    // Still open. False refuses the choice and leaves the menu.
+    accept: fn(*void, ControlKey, u32) -> bool,
+}
+
+// All boxes are root pixels.
+struct PopupMenuRequest {
+    // A viewable window of the caller, which gets the grabbed input.
+    owner: u32,
+    // The control, or 1 x 1 at the pointer. Work is the usable part of its
+    // monitor, monitor all of it.
+    anchor: Box, work: Box, monitor: Box, edge: i64, rtl: bool,
+    theme: *const Theme, compact: bool, keyboard: bool,
+    // The button of the opening press, zero for none. It may be up again.
+    button: u8, time: u32,
+    // The caller has both grabs already and keeps them. The lock screen, which
+    // may never let go of them. It passes the grabbed events as the owner's.
+    held: bool,
+    // Another parent than the root, with the same origin, or zero. The lock screen
+    // lies above the root. No compositor blends there, so the shadow is drawn
+    // onto backdrop, a pixmap with what the monitor shows.
+    layer: u32, backdrop: u32,
+    // No window, no grab and no display. For tests, which send popup_menu_input.
+    dry: bool,
+}
+
+// Again is the right press that closed the menu, when it hit another window of
+// this connection, rewritten for that window. Open its menu from it.
+struct PopupMenuResult { handled: bool, again: bool, event: ev.Event }
+
+struct PopupMenuLevel { window: u32, composited: bool, parent: ControlKey, target: ControlKey }
+
+struct PopupMenuStamp {
+    focus: ControlKey, hover: ControlKey, capture: ControlKey, held: u32, repeated: bool, levels: i64,
+    offsets: [PM_LEVELS]i64, scrolls: [PM_LEVELS]bool, drags: [PM_LEVELS]bool,
+    // The first arrow only shows which row has the keyboard already.
+    keyboards: [PM_LEVELS]bool,
+}
+
+// Do not copy or move while live.
+struct PopupMenu {
+    display: *const x.Display, model: PopupModel, request: PopupMenuRequest, theme: Theme, percent: i64,
+    live: bool, told: bool, pressing: bool, root_events: u32,
+    visual: PopupVisual, keys: kb.Keyboard, keys_ready: bool, held: [256]bool,
+    stack: PopupStack, input: InputState, grabs: ActiveGrabs,
+    nodes: [PM_NODES]InputNode, node_count: i64,
+    views: [PM_LEVELS]MenuView, levels: [PM_LEVELS]PopupMenuLevel, level_count: i64,
+    items: [COMMAND_LIMIT]MenuItem,
+    published: [PM_LEVELS]ControlKey, published_count: i64,
+    paints: u64,
+    // Moves wait here while the server still paints the menu.
+    moves: Pace, moved: i64,
+}
+
+var menu_current: *PopupMenu
+// Fresh for every level in the process, clear of the callers' own surfaces.
+var menu_token: i64 = 4294967296
+
+fn pm_anchor() -> ControlKey { return ControlKey { surface:1,page:1,object:1,generation:1,name:1 } }
+
+fn pm_nodes(p: *PopupMenu) -> []const InputNode { return p.nodes[..p.node_count] }
+
+fn pm_rebuild(p: *PopupMenu) {
+    p.nodes[0] = InputNode { key:pm_anchor(),scope:1,enter:true,space:true }
+    p.node_count = 1
+    for i in 0..p.level_count {
+        let v = &p.views[i]
+        for j in 0..v.node_count { p.nodes[p.node_count] = v.nodes[j]; p.node_count += 1 }
+    }
+}
+
+fn pm_stamp(p: *const PopupMenu) -> PopupMenuStamp {
+    var s = PopupMenuStamp { focus:p.input.focus,hover:p.input.hover,capture:p.input.capture,
+        held:p.input.held as u32,repeated:p.input.repeated,levels:p.level_count }
+    for i in 0..p.level_count {
+        s.offsets[i] = p.views[i].scroll.offset
+        s.scrolls[i] = p.views[i].scroll.enabled
+        s.drags[i] = p.views[i].drag.enabled
+        s.keyboards[i] = p.views[i].keyboard
+    }
+    return s
+}
+
+fn pm_same(a: *const PopupMenuStamp, b: *const PopupMenuStamp) -> bool {
+    if !same_key(a.focus,b.focus) || !same_key(a.hover,b.hover) || !same_key(a.capture,b.capture) ||
+        a.held != b.held || a.repeated != b.repeated || a.levels != b.levels { return false }
+    for i in 0..PM_LEVELS {
+        if a.offsets[i] != b.offsets[i] || a.scrolls[i] != b.scrolls[i] || a.drags[i] != b.drags[i] ||
+            a.keyboards[i] != b.keyboards[i] { return false }
+    }
+    return true
+}
+
+fn pm_child(p: *const PopupMenu, level: i64) -> ControlKey {
+    if level+1 < p.level_count { return p.levels[level+1].parent }
+    return ControlKey {}
+}
+
+// Below what is painted already.
+fn pm_backdrop(p: *PopupMenu, whole: *const Canvas, b: Box) -> bool {
+    let m = p.request.monitor
+    var under: Canvas
+    if !render.target(p.display,p.request.backdrop,m.w as i32,m.h as i32,1.0,&under) { return false }
+    defer finish(&under)
+    cairo_identity_matrix(whole.cr)
+    cairo_set_source_surface(whole.cr,under.surface,(m.x-b.x) as f64,(m.y-b.y) as f64)
+    cairo_set_operator(whole.cr,7) // DEST_OVER
+    cairo_paint(whole.cr)
+    return true
+}
+
+fn pm_paint(p: *PopupMenu, level: i64) -> bool {
+    let a = &p.levels[level]
+    if p.request.dry { p.paints += 1; return true }
+    if a.window == 0 { return false }
+    let v = &p.views[level]
+    let b = popup_window(v.bounds,p.percent,a.composited)
+    var visual = p.display.screen.visual
+    if a.composited && p.request.layer == 0 { visual = p.visual.visual }
+    var c: Canvas
+    if !render.visual_target(p.display,a.window,visual,b.w as i32,b.h as i32,p.theme.scale,&c) { return false }
+    defer finish(&c)
+    // Replace every pixel at once. A compositor would show a half drawn menu.
+    // Not a cairo group: popup_begin moves the origin of the canvas surface.
+    var whole: Canvas
+    if !begin(cairo_surface_create_similar(c.surface,0x3000,b.w as i32,b.h as i32),p.theme.scale,&whole) { return false }
+    defer finish(&whole)
+    paint_menu_window(&whole,&p.theme,v,&p.input,pm_child(p,level),a.composited)
+    if a.composited && p.request.layer != 0 && !pm_backdrop(p,&whole,b) { return false }
+    cairo_identity_matrix(c.cr)
+    cairo_set_source_surface(c.cr,whole.surface,0.0,0.0)
+    cairo_set_operator(c.cr,1)
+    cairo_paint(c.cr)
+    if !render.present(p.display,&c) { return false }
+    p.paints += 1
+    return true
+}
+
+fn pm_paint_all(p: *PopupMenu) -> bool {
+    var ok = true
+    for i in 0..p.level_count { if !pm_paint(p,i) { ok = false } }
+    return ok
+}
+
+fn pm_arrange(p: *PopupMenu, level: i64, token: i64, anchor: ControlKey, box: Box, edge: i64, keyboard: bool) -> bool {
+    let n = p.model.rows(p.model.data,level,p.levels[level].target,p.items[..])
+    if n <= 0 || n > COMMAND_LIMIT { return false }
+    var c: Canvas
+    if !image(1,1,p.theme.scale,&c) { return false }
+    defer finish(&c)
+    let r = PopupRequest { token:token,policy:PopupPolicy.Cascade,anchor:anchor,
+        measure:PopupMeasure { monitor:1,topology:1,work:p.request.work,anchor:box,edge:edge,rtl:p.request.rtl } }
+    return arrange_menu(&c,&p.theme,p.percent,p.request.compact,r,p.items[..n],keyboard,&p.views[level])
+}
+
+fn pm_window(p: *PopupMenu, level: i64) -> bool {
+    let a = &p.levels[level]
+    if p.request.dry { return true }
+    a.composited = popup_composited(p.display,&p.visual)
+    let b = popup_window(p.views[level].bounds,p.percent,a.composited)
+    if p.request.layer != 0 {
+        a.window = x.window(p.display,p.request.layer,b.x as i16,b.y as i16,b.w as u16,b.h as u16,p.theme.base,PM_EVENTS,true)
+    } else { a.window = create_popup(p.display,&p.visual,a.composited,b.x,b.y,b.w,b.h,p.theme.base,PM_EVENTS) }
+    if a.window == 0 { return false }
+    if a.composited && p.request.layer == 0 && glassy(&p.theme) {
+        let v = p.views[level].bounds
+        glaze_round(p.display,a.window,(v.x-b.x) as u32,(v.y-b.y) as u32,v.w as u32,v.h as u32,snap_edge(p.theme.popup_radius,p.percent) as u32)
+    }
+    return x.map_window(p.display,a.window) && pm_paint(p,level)
+}
+
+// The next three are for every panel of ours that grabs on a window of its
+// owner, not only for menus.
+
+// Watch what is mapped on the root while a popup is open. Added keeps what was
+// selected for it: the caller may select other root events meanwhile.
+fn popup_watch(d: *const x.Display, added: *u32, on: bool) -> bool {
+    let root = d.screen.root
+    if !on && *added == 0 { return true }
+    var a: win.Attributes
+    if win.attributes(d,root,&a) != 0 { return false }
+    if !on {
+        x.select_events(d,root,a.your_events & ~*added)
+        *added = 0
+        return true
+    }
+    let extra = PM_ROOT & ~a.your_events
+    if extra != 0 && x.select_events(d,root,a.your_events | extra) != 0 { return false }
+    *added = extra
+    return true
+}
+
+fn popup_viewable(d: *const x.Display, owner: u32) -> bool {
+    var a: win.Attributes
+    return win.attributes(d,owner,&a) == 0 && a.map_state == 2
+}
+
+// A screen lock covers the monitor and then wants both grabs. It gives up if
+// the popup keeps them.
+fn popup_covered(d: *const x.Display, monitor: Box, id: u32) -> bool {
+    var g: win.Geometry
+    if win.geometry(d,id,&g) != 0 { return false }
+    return g.x as i64 <= monitor.x && g.y as i64 <= monitor.y && g.x as i64+g.width as i64 >= monitor.x+monitor.w &&
+        g.y as i64+g.height as i64 >= monitor.y+monitor.h
+}
+
+fn pm_watch(p: *PopupMenu, on: bool) -> bool { return p.request.dry || popup_watch(p.display,&p.root_events,on) }
+
+fn pm_tell(p: *PopupMenu) {
+    if p.told { return }
+    p.told = true
+    if p.model.closed != null { p.model.closed(p.model.data) }
+}
+
+fn pm_viewable(p: *const PopupMenu) -> bool { return p.request.dry || popup_viewable(p.display,p.request.owner) }
+
+// Everything goes, a pending release too.
+fn pm_end(p: *PopupMenu) {
+    if !p.live { return }
+    p.live = false
+    if !p.request.dry { pace_forget(&p.moves,p.display) }
+    for i in 0..PM_LEVELS {
+        if p.levels[i].window != 0 { x.destroy(p.display,p.levels[i].window) }
+        p.levels[i] = PopupMenuLevel {}
+    }
+    p.level_count = 0
+    p.stack = PopupStack {}
+    p.input = InputState { scope:1,focus:pm_anchor() }
+    pm_rebuild(p)
+    release_grabs(p.display,&p.grabs)
+    pm_watch(p,false)
+    if p.keys_ready { kb.close(&p.keys); p.keys_ready = false }
+    if p.visual.owned { close_popup_visual(p.display,&p.visual) }
+    if menu_current == p { menu_current = null }
+    pm_tell(p)
+}
+
+fn pm_apply(p: *PopupMenu, change: PopupChange) -> bool {
+    var ok = true
+    for i in 0..change.count {
+        for j in 0..p.level_count {
+            let a = &p.levels[j]
+            if a.window == 0 || p.views[j].request.token != change.closed[i] { continue }
+            if !x.destroy(p.display,a.window) { ok = false }
+            a.window = 0
+        }
+    }
+    p.level_count = p.stack.count
+    pm_rebuild(p)
+    if change.release_keyboard && !release_keyboard(p.display,&p.grabs) { ok = false }
+    if change.release && !release_grabs(p.display,&p.grabs) { ok = false }
+    if p.stack.count == 0 && (!p.stack.draining || !ok) { pm_end(p); return ok }
+    if p.stack.count == 0 { pm_tell(p) }
+    if !ok { pm_end(p) }
+    return ok
+}
+
+// True while a menu is open or the release of the closing press is still due.
+fn popup_menu_live(p: *const PopupMenu) -> bool { return p.live }
+fn popup_menu_shown(p: *const PopupMenu) -> bool { return p.live && p.stack.count > 0 }
+
+fn popup_menu_cancel(p: *PopupMenu) { pm_end(p) }
+
+// For the WM, which puts other windows on top while a menu is open.
+fn popup_menu_raise(p: *const PopupMenu) {
+    if !p.live { return }
+    for i in 0..p.level_count { if p.levels[i].window != 0 { win.stack(p.display,p.levels[i].window,0,0) } }
+}
+
+// For a change of monitors and for shutdown. Closes whichever menu is open.
+fn popup_menu_cancel_any() { if menu_current != null { pm_end(menu_current) } }
+
+// Fill the opening part of a request from an event. False means the event does
+// not ask for a menu. Focused is the box of the focused item, empty for none.
+// Sym is the resolved key of a key event.
+fn popup_menu_asked(e: *const ev.Event, sym: u32, focused: Box, out: *PopupMenuRequest) -> bool {
+    var event = InputEvent { kind:InputKind.Down }
+    if e.kind == 2 { event = InputEvent { kind:InputKind.KeyDown,sym:sym } }
+    else if e.kind != 4 { return false }
+    let box = menu_context(event,e.state as u32 & PM_MODS,e.detail,e.root_x as i64,e.root_y as i64,focused)
+    if box.w <= 0 || box.h <= 0 { return false }
+    out.anchor = box
+    out.keyboard = e.kind == 2
+    out.button = 0
+    if e.kind == 4 { out.button = e.detail }
+    out.time = e.time
+    return true
+}
+
+fn popup_menu_open(p: *PopupMenu, d: *const x.Display, model: PopupModel, r: PopupMenuRequest) -> bool {
+    if r.theme == null || model.rows == null || (!r.dry && (d == null || d.conn == null || r.owner == 0)) { return false }
+    // The pointer stays grabbed from the old menu to the new one, so nobody
+    // else sees the release in between.
+    var held = ActiveGrabs {}
+    if menu_current != null {
+        let old = menu_current
+        if !r.dry && !old.request.dry && old.display.conn == d.conn && old.grabs.pointer {
+            release_keyboard(old.display,&old.grabs)
+            held = ActiveGrabs { connection:d.conn,pointer:true }
+            old.grabs = ActiveGrabs {}
+        }
+        pm_end(old)
+    }
+    p.display = d
+    p.model = model
+    p.request = r
+    p.theme = *r.theme
+    p.request.theme = &p.theme
+    if r.monitor.w <= 0 || r.monitor.h <= 0 { p.request.monitor = r.work }
+    p.percent = theme_percent(&p.theme)
+    p.live = true
+    p.told = true
+    p.pressing = false
+    p.paints = 0
+    p.root_events = 0
+    p.level_count = 0
+    p.grabs = held
+    for i in 0..256 { p.held[i] = false }
+    for i in 0..PM_LEVELS { p.levels[i] = PopupMenuLevel {} }
+    p.stack = PopupStack { owner:1,generation:1 }
+    p.input = InputState { scope:1,focus:pm_anchor() }
+    menu_current = p
+    if !pm_start(p) { pm_end(p); return false }
+    p.told = false
+    return true
+}
+
+// Asked with the pointer grabbed, so a release after this comes here. A button
+// that is up already would leave the menu waiting for a release for ever.
+fn pm_down(d: *const x.Display, button: u8) -> bool {
+    if button < 1 || button > 5 { return false }
+    let r = xcb_query_pointer_reply(d.conn,xcb_query_pointer(d.conn,d.screen.root),null)
+    if r == null { return false }
+    defer d.release(r as *void)
+    return (r.shorts[12] as u32 >> (7+button) & 1) != 0
+}
+
+fn pm_start(p: *PopupMenu) -> bool {
+    let r = &p.request
+    if !pm_viewable(p) { return false }
+    if !r.dry {
+        popup_visual(p.display,&p.visual)
+        p.keys_ready = kb.open(p.display,null,&p.keys)
+    }
+    menu_token += 1
+    if !pm_arrange(p,0,menu_token,pm_anchor(),r.anchor,r.edge,r.keyboard) { return false }
+    p.level_count = 1
+    pm_rebuild(p)
+    let change = open_popup(&p.stack,&p.input,pm_nodes(p),1,p.views[0].request)
+    if !change.opened || !pm_watch(p,true) { return false }
+    // Grab before the window shows. A refused menu never flashes, not even
+    // above a locked screen.
+    let kept = p.grabs
+    p.grabs = ActiveGrabs {}
+    if !r.held && !r.dry && !acquire_grabs(p.display,&p.grabs,r.owner,0) {
+        if kept.pointer { p.grabs = kept }
+        return false
+    }
+    popup_acquired(&p.stack,&p.input,pm_nodes(p),p.views[0].request.token,true)
+    if !r.dry && pm_down(p.display,r.button) { popup_press(&p.stack,r.button) }
+    return pm_window(p,0)
+}
+
+fn pm_row(p: *const PopupMenu, level: i64, key: ControlKey) -> i64 {
+    let v = &p.views[level]
+    for i in 0..v.count { if same_key(v.nodes[i].key,key) { return i } }
+    return -1
+}
+
+fn pm_expand(p: *PopupMenu, r: MenuResult) -> bool {
+    let top = p.level_count-1
+    let i = pm_row(p,top,r.intent.target)
+    if i < 0 || p.level_count >= PM_LEVELS { return false }
+    let target = p.views[top].rows[i].item.target
+    if p.model.expand != null && !p.model.expand(p.model.data,target) { return false }
+    if !current_menu(&p.views[top],&p.input,pm_nodes(p),r) { return false }
+    let level = p.level_count
+    menu_token += 1
+    p.levels[level] = PopupMenuLevel { parent:r.intent.target,target:target }
+    if !pm_arrange(p,level,menu_token,r.intent.target,r.anchor,PopupEdge.Trailing,p.views[top].keyboard) { return false }
+    p.level_count = level+1
+    pm_rebuild(p)
+    let change = open_popup(&p.stack,&p.input,pm_nodes(p),1,p.views[level].request)
+    if !change.opened { p.level_count = level; pm_rebuild(p); return false }
+    if !pm_window(p,level) {
+        pm_apply(p,close_popup(&p.stack,&p.input,pm_nodes(p),p.views[level].request.token))
+        return false
+    }
+    return true
+}
+
+// Reduce one result. True when something else than the highlight changed.
+fn pm_act(p: *PopupMenu, r: MenuResult, time: u32) -> bool {
+    if !pm_apply(p,r.change) { return true }
+    if r.action == MenuAction.Expand { pm_release(p); pm_expand(p,r); return true }
+    if r.action != MenuAction.Invoke { return false }
+    let accept = p.model.accept
+    if accept != null && !accept(p.model.data,r.target,time) { return false }
+    let chosen = p.model.chosen
+    let data = p.model.data
+    pm_apply(p,close_popup(&p.stack,&p.input,pm_nodes(p),p.stack.family))
+    if chosen != null { chosen(data,r.target,time) }
+    return true
+}
+
+fn pm_release(p: *PopupMenu) {
+    let was = p.pressing
+    p.pressing = false
+    if was && p.model.pressed != null { p.model.pressed(p.model.data,ControlKey {}) }
+}
+
+fn pm_repaint(p: *PopupMenu, before: *const PopupMenuStamp) -> bool {
+    if !p.live || p.level_count == 0 { return false }
+    let after = pm_stamp(p)
+    if pm_same(before,&after) { return false }
+    if !pm_paint_all(p) { pm_end(p) }
+    return true
+}
+
+// The window below a point of the root, in the way the server would report it.
+fn pm_below(d: *const x.Display, e: ev.Event) -> ev.Event {
+    var out = e
+    let root = d.screen.root
+    out.window = root
+    out.x = e.root_x
+    out.y = e.root_y
+    out.child = 0
+    for depth in 0..16 {
+        let r = xcb_translate_coordinates_reply(d.conn,
+            xcb_translate_coordinates(d.conn,root,out.window,e.root_x,e.root_y),null)
+        if r == null { break }
+        let child = r.words[2]
+        out.x = r.shorts[6] as i16
+        out.y = r.shorts[7] as i16
+        d.release(r as *void)
+        if child == 0 { break }
+        out.window = child
+    }
+    return out
+}
+
+extern "libxcb.so.1" fn xcb_get_setup(c: *void) -> *const u32
+fn pm_own(d: *const x.Display, id: u32) -> bool {
+    let setup = xcb_get_setup(d.conn)
+    return (id & ~setup[4]) == setup[3]
+}
+
+fn pm_foreign_cover(p: *const PopupMenu, e: *const ev.Event) -> bool {
+    if !e.override_redirect || e.window == p.request.owner { return false }
+    for i in 0..p.level_count { if p.levels[i].window == e.window { return false } }
+    return popup_covered(p.display,p.request.monitor,e.window)
+}
+
+// Pass every event of the connection while live, before anything else sees it.
+// Leave an event alone when it was not handled.
+fn popup_menu_event(p: *PopupMenu, e: *const ev.Event, now: i64) -> PopupMenuResult {
+    if !p.live { return PopupMenuResult {} }
+    let handled = PopupMenuResult { handled:true }
+    // The place of the pointer before a key or a button counts.
+    if e.kind >= 2 && e.kind <= 5 {
+        pm_catch_up(p)
+        if !p.live { return PopupMenuResult {} }
+    }
+    if p.keys_ready { kb.observe(&p.keys,e) }
+    let root = p.display.screen.root
+    if e.kind >= 16 && e.kind <= 28 {
+        if e.kind == 19 && e.parent == root && pm_foreign_cover(p,e) { pm_end(p) }
+        else if e.kind == 22 && e.window == root { pm_end(p) }
+        else if (e.kind == 17 || e.kind == 18) && !pm_viewable(p) { pm_end(p) }
+        // Only events nobody asked for before the menu stay here.
+        let extra = e.parent == root && e.window != root && (p.root_events & ev.SUBSTRUCTURE) != 0
+        return PopupMenuResult { handled:extra }
+    }
+    var mine = e.window == p.request.owner
+    for i in 0..p.level_count {
+        if p.levels[i].window != e.window { continue }
+        if e.kind == 12 { pm_paint(p,i); return handled }
+        mine = true
+    }
+    if !mine || e.kind < 2 || e.kind > 6 { return PopupMenuResult {} }
+    if e.kind == 6 {
+        if !pace_hold(&p.moves,e) { pm_catch_up(p); if p.live { pace_hold(&p.moves,e) } }
+        p.moved = now
+        pm_follow(p)
+        return handled
+    }
+    return pm_input(p,e,now)
+}
+
+// The newest move, when the server has painted what came before it.
+fn pm_follow(p: *PopupMenu) -> bool {
+    var e: ev.Event
+    if p.request.dry { return false }
+    pace_settle(&p.moves,p.display)
+    if !p.moves.holding || !pace_idle(&p.moves,p.display) || !pace_release(&p.moves,&e) { return false }
+    let paints = p.paints
+    pm_input(p,&e,p.moved)
+    if p.live { pace_mark(&p.moves,p.display) }
+    return !p.live || p.paints != paints
+}
+fn pm_catch_up(p: *PopupMenu) {
+    var e: ev.Event
+    if !pace_take(&p.moves,&e) { return }
+    pm_input(p,&e,p.moved)
+    if p.live { pace_mark(&p.moves,p.display) }
+}
+
+fn pm_input(p: *PopupMenu, e: *const ev.Event, now: i64) -> PopupMenuResult {
+    let handled = PopupMenuResult { handled:true }
+    if !pm_viewable(p) { pm_end(p); return handled }
+    var event: InputEvent
+    var button: u8
+    match e.kind {
+        2,3 => {
+            var key: kb.Key
+            if !p.keys_ready { return handled }
+            var known = false
+            if e.kind == 2 { known = kb.press(&p.keys,e,&key) } else { known = kb.resolve(&p.keys,e,&key) }
+            if !known { return handled }
+            event = InputEvent { kind:InputKind.KeyUp,sym:key.sym,backwards:(e.state & 1) != 0 }
+            if e.kind == 2 { event.kind = InputKind.KeyDown; event.repeat = p.held[e.detail] }
+            p.held[e.detail] = e.kind == 2
+        }
+        4 => { event.kind = InputKind.Down; button = e.detail }
+        5 => { event.kind = InputKind.Up; button = e.detail }
+        _ => { event.kind = InputKind.Move }
+    }
+    let shown = p.stack.count > 0
+    let r = popup_menu_input(p,event,e.state as u32 & PM_MODS,e.root_x as i64,e.root_y as i64,button,e.time,now)
+    if shown && r.outside && e.kind == 4 && button == 3 && p.stack.count == 0 {
+        let below = pm_below(p.display,*e)
+        return PopupMenuResult { handled:true,again:pm_own(p.display,below.window),event:below }
+    }
+    return handled
+}
+
+struct PopupMenuStep { outside: bool }
+// One key or pointer event that was resolved already, in root pixels.
+fn popup_menu_input(p: *PopupMenu, event: InputEvent, mods: u32, rx: i64, ry: i64, button: u8, time: u32, now: i64) -> PopupMenuStep {
+    var outside = true
+    for i in 0..p.level_count { if contains(p.views[i].bounds,rx,ry) { outside = false } }
+    let before = pm_stamp(p)
+    let r = dispatch_menu(&p.stack,&p.input,pm_nodes(p),p.views[..p.level_count],event,
+        mods,rx,ry,button,now)
+    if p.model.pressed != null && !same_key(before.capture,p.input.capture) {
+        var target: ControlKey
+        if valid_key(p.input.capture) && p.level_count > 0 {
+            let i = pm_row(p,p.level_count-1,p.input.capture)
+            if i >= 0 { target = p.views[p.level_count-1].rows[i].item.target }
+        }
+        // A finished press still belongs to the choice it makes.
+        if valid_key(target) { p.pressing = true; p.model.pressed(p.model.data,target) }
+        else if r.action != MenuAction.Invoke { pm_release(p) }
+    }
+    let out = PopupMenuStep { outside:outside }
+    if pm_act(p,r,time) && r.action == MenuAction.Invoke { return out }
+    pm_repaint(p,&before)
+    return out
+}
+
+// Milliseconds to the next popup_menu_tick, -1 for none.
+fn popup_menu_timeout(p: *const PopupMenu, now: i64) -> i32 {
+    if !p.live { return -1 }
+    // The reply of the server wakes the loop too. It may have been read already.
+    if p.moves.holding && !p.moves.busy { return 0 }
+    var wait: i32 = -1
+    if p.moves.holding { wait = PM_LOOK }
+    if !popup_menu_shown(p) { return wait }
+    let due = menu_deadline(p.views[..p.level_count])
+    if due == 0 { return wait }
+    if due <= now { return 0 }
+    if wait >= 0 && due-now > wait as i64 { return wait }
+    return (due-now) as i32
+}
+
+// True when a submenu opened or closed or the highlight moved.
+fn popup_menu_tick(p: *PopupMenu, now: i64) -> bool {
+    if !popup_menu_sync(p) { return false }
+    let followed = pm_follow(p)
+    if !p.live || p.stack.count == 0 { return followed }
+    let before = pm_stamp(p)
+    let r = menu_tick(&p.stack,&p.input,pm_nodes(p),p.views[..p.level_count],now)
+    let acted = pm_act(p,r,0)
+    return pm_repaint(p,&before) || acted || followed
+}
+
+// Call once per turn of the event loop. Closes when the owner has gone.
+fn popup_menu_sync(p: *PopupMenu) -> bool {
+    // The question waits for the server, so ask only when it is not painting.
+    if p.live && !p.request.dry && pace_idle(&p.moves,p.display) && !pm_viewable(p) { pm_end(p) }
+    return p.live
+}
+
+// The rows have changed. A press is given up, and a submenu whose row has gone
+// closes. False when the whole menu closed.
+fn popup_menu_refresh(p: *PopupMenu) -> bool {
+    if !popup_menu_shown(p) { return p.live }
+    cancel_input(&p.input)
+    pm_release(p)
+    let old = p.level_count
+    var kept: i64
+    for i in 0..old {
+        let v = &p.views[i]
+        var anchor = pm_anchor()
+        var box = p.request.anchor
+        var edge = p.request.edge
+        if i > 0 {
+            anchor = p.levels[i].parent
+            let row = pm_row(p,i-1,anchor)
+            if row < 0 || p.views[i-1].rows[row].item.role != MenuRole.Submenu ||
+                p.views[i-1].nodes[row].disabled { break }
+            box = menu_anchor(&p.views[i-1],row)
+            edge = PopupEdge.Trailing
+        }
+        let token = v.request.token
+        if !pm_arrange(p,i,token,anchor,box,edge,v.keyboard) { v.request.token = token; break }
+        p.stack.entries[i].request = v.request
+        p.stack.entries[i].placement = place_popup(v.request.measure)
+        let b = popup_window(v.bounds,p.percent,p.levels[i].composited)
+        if !p.request.dry && win.configure(p.display,p.levels[i].window,win.POSITION | win.SIZE,win.Changes {
+            x:b.x as i16,y:b.y as i16,width:b.w as u16,height:b.h as u16 }) != 0 { break }
+        kept = i+1
+    }
+    if kept == 0 { pm_end(p); return false }
+    pm_rebuild(p)
+    if kept < old && !pm_apply(p,close_popup(&p.stack,&p.input,pm_nodes(p),p.stack.entries[kept].request.token)) {
+        return false
+    }
+    reconcile_input(&p.input,pm_nodes(p))
+    let top = &p.views[p.level_count-1]
+    if !valid_key(p.input.focus) {
+        focus_input(&p.input,pm_nodes(p),top.request.initial)
+        menu_reveal(top,top.request.initial)
+    }
+    if !pm_paint_all(p) { pm_end(p) }
+    return p.live
+}
+
+// Rows that a refresh has taken away.
+fn pm_drop_gone(b: *at.Bridge, v: *const MenuView, menu: ControlKey) -> bool {
+    let parent = at.access_find_key(b,menu)
+    if parent == null { return true }
+    for &n in b.nodes {
+        if n.path == null || n.kind != at.Kind.Keyed || n.parent != parent { continue }
+        let key = n.native.key
+        var kept = false
+        for i in 0..v.count { if same_key(v.nodes[i].key,key) { kept = true } }
+        if !kept && !at.remove_key(b,key) { return false }
+    }
+    return true
+}
+
+// The rows for a screen reader, in root pixels. Call after every event, tick
+// and refresh, and once after the menu has closed. Name says what it is for.
+fn popup_menu_publish(p: *PopupMenu, b: *at.Bridge, name: *const u8) -> bool { return popup_menu_publish_in(p,b,name,0,0) }
+// The same within a bridge whose window begins at this place of the root.
+fn popup_menu_publish_in(p: *PopupMenu, b: *at.Bridge, name: *const u8, left: i64, top: i64) -> bool {
+    var levels: i64
+    if popup_menu_shown(p) { levels = p.level_count }
+    // Children go first, also when a level was replaced by another one.
+    var same: i64
+    while same < levels && same < p.published_count &&
+        p.published[same].surface == p.views[same].request.token { same += 1 }
+    while p.published_count > same {
+        if !at.remove_key(b,p.published[p.published_count-1]) { return false }
+        p.published_count -= 1
+    }
+    for i in 0..levels {
+        let v = &p.views[i]
+        let key = ControlKey { surface:v.request.token,page:1,object:1,generation:v.request.token,name:255 }
+        var parent: ControlKey
+        var label = name
+        if i > 0 {
+            parent = p.levels[i].parent
+            label = p.views[i-1].rows[pm_row(p,i-1,parent)].item.name
+        }
+        var box = v.bounds
+        box.x -= left
+        box.y -= top
+        if !at.publish_key(b,at.Publication { key:key,parent:parent,role:at.NativeRole.Menu,name:label,
+            state:InputSemantics { visible:true,enabled:true },device:box }) { return false }
+        p.published[i] = key
+        p.published_count = max_i64(p.published_count,i+1)
+        if !pm_drop_gone(b,v,key) || !publish_menu_rows(b,v,&p.input,pm_child(p,i),key,box) { return false }
+    }
+    return true
+}
+
+// For the Bridge handler. Only rows of the innermost menu answer.
+fn popup_menu_request(p: *PopupMenu, key: ControlKey, request: at.Request) -> bool {
+    if !popup_menu_shown(p) { return false }
+    let v = &p.views[p.level_count-1]
+    let i = pm_row(p,p.level_count-1,key)
+    if i < 0 || v.nodes[i].disabled { return false }
+    let before = pm_stamp(p)
+    if request == at.Request.Focus {
+        if !menu_focus(v,&p.input,pm_nodes(p),key) { return false }
+        pm_repaint(p,&before)
+        return true
+    }
+    if request != at.Request.Activate { return false }
+    let r = menu_result(v,&p.input,pm_nodes(p),
+        dispatch_input(&p.input,pm_nodes(p),InputEvent { kind:InputKind.Invoke,target:key }))
+    if r.action == MenuAction.None { return false }
+    let done = pm_act(p,r,0)
+    if done && r.action == MenuAction.Expand { pm_repaint(p,&before) }
+    return done
+}

@@ -1,0 +1,665 @@
+// Clean-room XDND v5 drag-and-drop protocol handler.
+// Source and target helpers on caller-supplied *Display. Explicit MIME
+// allowlist only: UTF8_STRING, text/plain;charset=utf-8, text/uri-list,
+// image/png. Caps 4 MiB per payload, at most 16 types.
+import lopix.x11.core
+import lopix.x11.properties
+import lopix.x11.events
+import lopix.x11.windows
+import lopix.draw.boundaries as unicode
+import std.mem
+import std.os
+
+const CHUNK = 8192
+const MAX_PAYLOAD = 4194304
+const MAX_TYPES = 16
+const DEADLINE_MS = 5000
+const ATOM = 4u32
+const FILES = 1u32
+const TEXT = 2u32
+const INTEGER = 19u32
+
+struct Entry { target: u32, data: *u8, len: i64 }
+struct Source {
+    display: *const Display, win: u32, aware: u32, selection: u32, enter: u32,
+    position: u32, status: u32, leave: u32, drop: u32, finished: u32, typelist: u32,
+    action_copy: u32, action_move: u32, action_ask: u32, utf8: u32, plain_utf8: u32,
+    uri: u32, png: u32, incr: u32, xa_atom: u32,
+    active: bool, target_win: u32, timestamp: u32, action: u32, deadline: i64,
+    status_accepted: bool, status_action: u32,
+    entries: [16]Entry, count: i64,
+    send_active: bool, send_id: u32, send_key: u32, send_kind: u32,
+    send_offset: i64, send_size: i64, send_data: *u8, subscribed: bool,
+    // The next session sends to this window instead, see XdndProxy, and with
+    // this version when the target knows less than 5. Zero is the usual way.
+    proxy: u32, version: u32,
+    // The last target has the data, and what it did with it. Stays until the
+    // next source_begin.
+    ended: bool, ended_ok: bool, ended_action: u32,
+}
+struct Target {
+    display: *const Display, win: u32, aware: u32, selection: u32, enter: u32,
+    position: u32, status: u32, leave: u32, drop: u32, finished: u32, typelist: u32,
+    action_copy: u32, action_move: u32, action_ask: u32, utf8: u32, plain_utf8: u32,
+    uri: u32, png: u32, incr: u32, xa_atom: u32,
+    active: bool, source_win: u32, timestamp: u32, deadline: i64,
+    types: [16]u32, type_count: i64, pending_action: u32,
+    recv_active: bool, recv_id: u32, recv_key: u32, recv_kind: u32,
+    recv_incremental: bool, recv_minimum: i64, recv_chunks: i64,
+    recv_data: *u8, recv_len: i64, recv_cap: i64,
+    result_valid: bool, result_target: u32, result_data: *u8, result_len: i64,
+    last_accepted: bool, last_action: u32,
+    // FILES, TEXT or both for a target that takes nothing else, zero for all. The
+    // owner sets refused for a place that takes nothing before it passes on a
+    // position. Offered is the last answer.
+    only: u32, refused: bool, offered: bool,
+    // The action to allow in place of the wished one, zero for none.
+    answer: u32,
+    // Late: the owner says with target_finish() how it went, to this window.
+    late: bool, finish_win: u32, finish_action: u32,
+}
+
+fn now_ms() -> i64 { return os_clock_ns() / 1000000 }
+
+fn eligible_atom(utf8: u32, plain_utf8: u32, uri: u32, png: u32, target: u32) -> bool {
+    return target == utf8 || target == plain_utf8 || target == uri || target == png
+}
+
+fn takes(t: *const Target, kind: u32) -> bool {
+    if t.only != 0 {
+        return ((t.only & FILES) != 0 && kind == t.uri) || ((t.only & TEXT) != 0 && (kind == t.utf8 || kind == t.plain_utf8))
+    }
+    return eligible_atom(t.utf8, t.plain_utf8, t.uri, t.png, kind)
+}
+
+fn is_text_atom(utf8: u32, plain_utf8: u32, uri: u32, target: u32) -> bool {
+    return target == utf8 || target == plain_utf8 || target == uri
+}
+
+fn valid_utf8(data: *u8, len: i64) -> bool {
+    return len == 0 || (data != null && unicode.g_utf8_validate_len(data, len as u64, null) != 0)
+}
+
+fn valid_uri_list(data: *u8, len: i64) -> bool {
+    if data == null || len <= 0 || !valid_utf8(data, len) { return false }
+    var start: i64 = 0
+    while start < len {
+        var end: i64 = start
+        while end < len && data[end] != 10 { end += 1 }
+        var line_end: i64 = end
+        if line_end > start && data[line_end - 1] == 13 { line_end -= 1 }
+        if line_end <= start { return false }
+        if line_end - start < 8 { return false }
+        if data[start] != 102 || data[start + 1] != 105 || data[start + 2] != 108 ||
+           data[start + 3] != 101 || data[start + 4] != 58 || data[start + 5] != 47 ||
+           data[start + 6] != 47 || data[start + 7] != 47 { return false }
+        for i in start..line_end { if data[i] == 32 || data[i] < 32 { return false } }
+        start = end + 1
+    }
+    return true
+}
+
+fn read_prop_delete(d: *const Display, id: u32, key: u32, out_kind: *u32, out_format: *u8,
+                    out_count: *i64, out_data: **u8) -> i64 {
+    *out_data = null
+    let seq = xcb_get_property(d.conn, 1, id, key, 0, 0, 262144)
+    let p = xcb_get_property_reply(d.conn, seq, null)
+    if p == null { return -1 }
+    defer d.release(p as *void)
+    let bytes_per = p.format as i64 / 8
+    if bytes_per == 0 { return -1 }
+    let n = p.count as i64
+    let bytes = n * bytes_per
+    if bytes > MAX_PAYLOAD { return -1 }
+    *out_kind = p.kind
+    *out_format = p.format
+    *out_count = n
+    if bytes > 0 {
+        let buf = heap_alloc(bytes)
+        if buf == null { return -1 }
+        mem_copy_bytes(buf, (p as *u8) + 32, bytes)
+        *out_data = buf
+    }
+    return 0
+}
+
+fn append_bytes(cur: **u8, len: *i64, cap: *i64, data: *const u8, n: i64) -> bool {
+    if n == 0 { return true }
+    if data == null { return false }
+    if *len + n > MAX_PAYLOAD { return false }
+    if *cap == 0 {
+        let buf = heap_alloc(MAX_PAYLOAD)
+        if buf == null { return false }
+        *cur = buf
+        *cap = MAX_PAYLOAD
+    }
+    mem_copy_bytes(*cur + *len, data, n)
+    *len += n
+    return true
+}
+
+fn set_aware(d: *const Display, win: u32, aware_atom: u32) -> bool {
+    if win == 0 || aware_atom == 0 { return false }
+    var v: [1]u32 = [5]
+    return put32(d, win, aware_atom, ATOM, v[..])
+}
+
+fn intern_all(d: *const Display, aware: *u32, selection: *u32, enter: *u32, position: *u32,
+              status: *u32, leave: *u32, drop: *u32, finished: *u32, typelist: *u32,
+              action_copy: *u32, action_move: *u32, action_ask: *u32, utf8: *u32,
+              plain_utf8: *u32, uri: *u32, png: *u32, incr: *u32, xa_atom: *u32) -> bool {
+    *aware = atom(d, "XdndAware"[..])
+    *selection = atom(d, "XdndSelection"[..])
+    *enter = atom(d, "XdndEnter"[..])
+    *position = atom(d, "XdndPosition"[..])
+    *status = atom(d, "XdndStatus"[..])
+    *leave = atom(d, "XdndLeave"[..])
+    *drop = atom(d, "XdndDrop"[..])
+    *finished = atom(d, "XdndFinished"[..])
+    *typelist = atom(d, "XdndTypeList"[..])
+    *action_copy = atom(d, "XdndActionCopy"[..])
+    *action_move = atom(d, "XdndActionMove"[..])
+    *action_ask = atom(d, "XdndActionAsk"[..])
+    *utf8 = atom(d, "UTF8_STRING"[..])
+    *plain_utf8 = atom(d, "text/plain;charset=utf-8"[..])
+    *uri = atom(d, "text/uri-list"[..])
+    *png = atom(d, "image/png"[..])
+    *incr = atom(d, "INCR"[..])
+    *xa_atom = ATOM
+    return *aware != 0 && *selection != 0 && *enter != 0 && *position != 0 && *status != 0 &&
+           *leave != 0 && *drop != 0 && *finished != 0 && *typelist != 0 &&
+           *action_copy != 0 && *action_move != 0 && *action_ask != 0 && *utf8 != 0 &&
+           *plain_utf8 != 0 && *uri != 0 && *png != 0 && *incr != 0
+}
+
+fn source_init(s: *Source, d: *const Display, win: u32) -> bool {
+    if s.display != null || win == 0 { return false }
+    if !intern_all(d, &s.aware, &s.selection, &s.enter, &s.position, &s.status, &s.leave,
+                   &s.drop, &s.finished, &s.typelist, &s.action_copy, &s.action_move,
+                   &s.action_ask, &s.utf8, &s.plain_utf8, &s.uri, &s.png, &s.incr, &s.xa_atom) { return false }
+    s.display = d
+    s.win = win
+    return true
+}
+
+fn target_init(t: *Target, d: *const Display, win: u32) -> bool {
+    if t.display != null || win == 0 { return false }
+    if !intern_all(d, &t.aware, &t.selection, &t.enter, &t.position, &t.status, &t.leave,
+                   &t.drop, &t.finished, &t.typelist, &t.action_copy, &t.action_move,
+                   &t.action_ask, &t.utf8, &t.plain_utf8, &t.uri, &t.png, &t.incr, &t.xa_atom) { return false }
+    t.display = d
+    t.win = win
+    return set_aware(d, win, t.aware)
+}
+
+fn send_msg(d: *const Display, dest: u32, target_win: u32, type_atom: u32,
+            d0: u32, d1: u32, d2: u32, d3: u32, d4: u32) -> bool {
+    if dest == 0 || type_atom == 0 { return false }
+    var m = Message { window: target_win, atom: type_atom, data: [d0, d1, d2, d3, d4] }
+    return send_message(d, dest, 0, &m) == 0
+}
+
+fn stop_send_source(s: *Source) {
+    if !s.send_active { return }
+    if s.subscribed {
+        var a: Attributes
+        if attributes(s.display, s.send_id, &a) == 0 { select_events(s.display, s.send_id, a.your_events & ~PROPERTY) }
+    }
+    if s.send_data != null { heap_free(s.send_data); s.send_data = null }
+    s.send_active = false
+    s.send_id = 0
+    s.send_key = 0
+    s.send_kind = 0
+    s.send_offset = 0
+    s.send_size = 0
+    s.subscribed = false
+}
+
+fn send_chunk_source(s: *Source) {
+    if !s.send_active { return }
+    let seq = xcb_get_property(s.display.conn, 0, s.send_id, s.send_key, 0, 0, 0)
+    let p = xcb_get_property_reply(s.display.conn, seq, null)
+    if p == null { stop_send_source(s); return }
+    defer s.display.release(p as *void)
+    if s.send_offset >= s.send_size {
+        check(s.display, xcb_change_property_checked(s.display.conn, 0, s.send_id, s.send_key, s.send_kind, 8, 0, s.send_data as *const void))
+        stop_send_source(s)
+        return
+    }
+    var end = s.send_offset + CHUNK
+    if end > s.send_size { end = s.send_size }
+    if check(s.display, xcb_change_property_checked(s.display.conn, 0, s.send_id, s.send_key, s.send_kind, 8, (end - s.send_offset) as u32, (s.send_data + s.send_offset) as *const void)) != 0 { stop_send_source(s); return }
+    s.send_offset = end
+}
+
+fn clear_source_session(s: *Source) {
+    stop_send_source(s)
+    s.active = false
+    s.target_win = 0
+    s.timestamp = 0
+    s.action = 0
+    s.deadline = 0
+    s.status_accepted = false
+    s.status_action = 0
+    s.count = 0
+    s.proxy = 0
+    s.version = 0
+}
+
+fn send_source(s: *const Source, kind: u32, d1: u32, d2: u32, d3: u32, d4: u32) -> bool {
+    var to = s.proxy
+    if to == 0 { to = s.target_win }
+    return send_msg(s.display, to, s.target_win, kind, s.win, d1, d2, d3, d4)
+}
+
+fn source_begin(s: *Source, target_win: u32, timestamp: u32, action: u32, entries: [16]Entry, count: i64) -> bool {
+    if s.display == null || s.active || target_win == 0 || timestamp == 0 || count <= 0 || count > MAX_TYPES { return false }
+    if action != s.action_copy && action != s.action_move && action != s.action_ask { return false }
+    for i in 0..count {
+        if entries[i].target == 0 || entries[i].len < 0 || entries[i].len > MAX_PAYLOAD { return false }
+        if entries[i].len > 0 && entries[i].data == null { return false }
+    }
+    var more: u32 = 0
+    if count > 3 {
+        var list: [16]u32
+        for i in 0..count { list[i] = entries[i].target }
+        if !put32(s.display, s.win, s.typelist, s.xa_atom, list[..count]) { return false }
+        more = 1
+    }
+    var inline_types: [3]u32 = [0, 0, 0]
+    var n_inline = count
+    if n_inline > 3 { n_inline = 3 }
+    for i in 0..n_inline { inline_types[i] = entries[i].target }
+    if check(s.display, xcb_set_selection_owner_checked(s.display.conn, s.win, s.selection, timestamp)) != 0 { return false }
+    var cur: u32
+    if !owner(s.display, s.selection, &cur) || cur != s.win { return false }
+    s.ended = false
+    s.ended_ok = false
+    s.ended_action = 0
+    s.entries = entries
+    s.count = count
+    s.active = true
+    s.target_win = target_win
+    s.timestamp = timestamp
+    s.action = action
+    s.deadline = now_ms() + DEADLINE_MS
+    s.status_accepted = false
+    s.status_action = 0
+    if s.version < 3 || s.version > 5 { s.version = 5 }
+    return send_source(s, s.enter, (s.version << 24) | more, inline_types[0], inline_types[1], inline_types[2])
+}
+
+fn source_position(s: *Source, x: i16, y: i16) -> bool {
+    if !s.active || s.target_win == 0 { return false }
+    let packed = ((x as u32) << 16) | (y as u32 & 0xFFFF)
+    return send_source(s, s.position, 0, packed, s.timestamp, s.action)
+}
+
+fn source_drop(s: *Source) -> bool {
+    if !s.active || s.target_win == 0 { return false }
+    return send_source(s, s.drop, 0, s.timestamp, 0, 0)
+}
+
+fn source_leave(s: *Source) -> bool {
+    if !s.active || s.target_win == 0 { return false }
+    let ok = send_source(s, s.leave, 0, 0, 0, 0)
+    clear_source_session(s)
+    return ok
+}
+
+fn source_serve(s: *Source, q: *const Selection) -> u32 {
+    if q.requestor == 0 || q.target == 0 { return 0 }
+    if !eligible_atom(s.utf8, s.plain_utf8, s.uri, s.png, q.target) { return 0 }
+    var found = false
+    var entry: Entry
+    for i in 0..s.count { if s.entries[i].target == q.target { entry = s.entries[i]; found = true } }
+    if !found { return 0 }
+    var key = q.property
+    if key == 0 { key = q.target }
+    if entry.len <= CHUNK {
+        var out: u32 = 0
+        if put8(s.display, q.requestor, key, q.target, entry.data[..entry.len]) { out = key }
+        return out
+    }
+    if s.send_active { return 0 }
+    let sz = entry.len
+    if sz <= 0 || sz > MAX_PAYLOAD { return 0 }
+    var a: Attributes
+    if attributes(s.display, q.requestor, &a) != 0 { return 0 }
+    s.subscribed = true
+    if select_events(s.display, q.requestor, a.your_events | PROPERTY) != 0 { s.subscribed = false; return 0 }
+    s.send_active = true
+    s.send_kind = q.target
+    s.send_id = q.requestor
+    s.send_key = key
+    s.send_offset = 0
+    s.send_size = sz
+    if sz > MAX_PAYLOAD { stop_send_source(s); return 0 }
+    s.send_data = heap_alloc(sz)
+    if s.send_data == null { stop_send_source(s); return 0 }
+    mem_copy_bytes(s.send_data, entry.data, sz)
+    let hint = [sz as u32]
+    if put32(s.display, q.requestor, key, s.incr, hint[..]) { return key }
+    stop_send_source(s)
+    return 0
+}
+
+fn source_handle_event(s: *Source, ev: *const Event) -> bool {
+    if s.display == null { return false }
+    if ev.kind == 28 && !ev.synthetic {
+        if s.send_active && ev.window == s.send_id && ev.atom == s.send_key && ev.state == 1 { send_chunk_source(s); return true }
+        return false
+    }
+    if ev.kind == 29 && !ev.synthetic {
+        if ev.atom == s.selection && ev.window == s.win { stop_send_source(s); return true }
+        return false
+    }
+    if ev.kind == 30 && !ev.synthetic {
+        var q: Selection
+        if !selection(ev, &q) { return false }
+        if q.selection != s.selection { return false }
+        if !s.active { return false }
+        if q.time != s.timestamp {
+            notify_selection(s.display, &q, 0)
+            return true
+        }
+        let key = source_serve(s, &q)
+        if notify_selection(s.display, &q, key) != 0 { stop_send_source(s) }
+        return true
+    }
+    if ev.kind == 33 {
+        var m: Message
+        if !message32(ev, &m) { return false }
+        if m.atom == s.status {
+            if !s.active || m.data[0] != s.target_win { return false }
+            s.status_accepted = (m.data[1] & 1) != 0
+            s.status_action = m.data[4]
+            return true
+        }
+        if m.atom == s.finished {
+            if !s.active || m.data[0] != s.target_win { return false }
+            s.ended = true
+            s.ended_ok = (m.data[1] & 1) != 0
+            s.ended_action = m.data[2]
+            clear_source_session(s)
+            return true
+        }
+        return false
+    }
+    return false
+}
+
+fn tick_source(s: *Source, now: i64) -> bool {
+    if s.active && now >= s.deadline { clear_source_session(s); return true }
+    return false
+}
+
+fn close_source(s: *Source) {
+    if s.display == null { return }
+    clear_source_session(s)
+    s.display = null
+}
+
+fn free_recv(t: *Target) {
+    if t.recv_id != 0 && t.display != null { destroy(t.display, t.recv_id) }
+    if t.recv_data != null { heap_free(t.recv_data); t.recv_data = null }
+    t.recv_len = 0
+    t.recv_cap = 0
+    t.recv_incremental = false
+    t.recv_minimum = 0
+    t.recv_chunks = 0
+    t.recv_active = false
+    t.recv_id = 0
+    t.recv_key = 0
+    t.recv_kind = 0
+}
+
+fn clear_target_pending(t: *Target) {
+    free_recv(t)
+    t.active = false
+    t.source_win = 0
+    t.timestamp = 0
+    t.deadline = 0
+    t.type_count = 0
+    t.pending_action = 0
+    t.last_accepted = false
+    t.last_action = 0
+}
+
+fn target_clear_result(t: *Target) {
+    if t.result_data != null { heap_free(t.result_data); t.result_data = null }
+    t.result_valid = false
+    t.result_target = 0
+    t.result_len = 0
+}
+
+fn close_target(t: *Target) {
+    if t.display == null { return }
+    free_recv(t)
+    target_clear_result(t)
+    t.active = false
+    t.display = null
+}
+
+fn fail_drop(t: *Target) {
+    let src = t.source_win
+    let ts = t.timestamp
+    free_recv(t)
+    t.active = false
+    t.deadline = 0
+    t.type_count = 0
+    t.pending_action = 0
+    t.last_accepted = false
+    t.last_action = 0
+    if src != 0 { send_msg(t.display, src, src, t.finished, t.win, 0, 0, 0, 0) }
+}
+
+fn accept_drop(t: *Target) {
+    let src = t.source_win
+    let act = t.pending_action
+    if t.recv_id != 0 && t.display != null { destroy(t.display, t.recv_id) }
+    t.recv_active = false
+    t.recv_id = 0
+    t.recv_key = 0
+    t.recv_kind = 0
+    t.recv_incremental = false
+    t.recv_minimum = 0
+    t.recv_chunks = 0
+    t.recv_data = null
+    t.recv_len = 0
+    t.recv_cap = 0
+    t.active = false
+    t.deadline = 0
+    t.type_count = 0
+    t.pending_action = 0
+    t.last_accepted = true
+    t.last_action = act
+    if t.late { t.finish_win = src; t.finish_action = act; return }
+    if src != 0 { send_msg(t.display, src, src, t.finished, t.win, 1, act, 0, 0) }
+}
+
+// The answer of a late target. Without ok the source knows that nothing it may
+// rely on has happened.
+fn target_finish(t: *const Target, source: u32, action: u32, ok: bool) {
+    if t.display == null || source == 0 { return }
+    var flags: u32
+    var done: u32
+    if ok { flags = 1; done = action }
+    send_msg(t.display, source, source, t.finished, t.win, flags, done, 0, 0)
+}
+
+fn validate_recv(t: *Target) -> bool {
+    if t.recv_len > MAX_PAYLOAD { return false }
+    if t.recv_kind == t.uri { return valid_uri_list(t.recv_data, t.recv_len) }
+    if is_text_atom(t.utf8, t.plain_utf8, t.uri, t.recv_kind) { return valid_utf8(t.recv_data, t.recv_len) }
+    return true
+}
+
+fn handle_recv_notify(t: *Target, q: *const Selection) -> bool {
+    if q.property == 0 || q.property != t.recv_key { fail_drop(t); return true }
+    var kind: u32
+    var format: u8
+    var count: i64
+    var data: *u8
+    if read_prop_delete(t.display, t.recv_id, t.recv_key, &kind, &format, &count, &data) != 0 { fail_drop(t); return true }
+    defer { if data != null { heap_free(data) } }
+    if !t.recv_incremental && kind == t.incr {
+        if format != 32 || count != 1 { fail_drop(t); return true }
+        let minimum = (data as *u32)[0] as i64
+        if minimum > MAX_PAYLOAD { fail_drop(t); return true }
+        t.recv_incremental = true
+        t.recv_minimum = minimum
+        return true
+    }
+    if format != 8 { fail_drop(t); return true }
+    if count > MAX_PAYLOAD { fail_drop(t); return true }
+    if !append_bytes(&t.recv_data, &t.recv_len, &t.recv_cap, data, count) { fail_drop(t); return true }
+    if t.recv_incremental { return true }
+    if !validate_recv(t) { fail_drop(t); return true }
+    t.result_valid = true
+    t.result_target = t.recv_kind
+    t.result_data = t.recv_data
+    t.result_len = t.recv_len
+    accept_drop(t)
+    return true
+}
+
+fn handle_recv_chunk(t: *Target) -> bool {
+    var kind: u32
+    var format: u8
+    var count: i64
+    var data: *u8
+    if read_prop_delete(t.display, t.recv_id, t.recv_key, &kind, &format, &count, &data) != 0 { return true }
+    if kind == 0 { if data != null { heap_free(data) }; return true }
+    defer { if data != null { heap_free(data) } }
+    if kind != t.recv_kind { fail_drop(t); return true }
+    if format != 8 { fail_drop(t); return true }
+    if count > MAX_PAYLOAD { fail_drop(t); return true }
+    t.recv_chunks += 1
+    if t.recv_chunks > 1024 { fail_drop(t); return true }
+    if !append_bytes(&t.recv_data, &t.recv_len, &t.recv_cap, data, count) { fail_drop(t); return true }
+    if count == 0 {
+        if t.recv_len < t.recv_minimum || !validate_recv(t) { fail_drop(t); return true }
+        t.result_valid = true
+        t.result_target = t.recv_kind
+        t.result_data = t.recv_data
+        t.result_len = t.recv_len
+        accept_drop(t)
+    }
+    return true
+}
+
+fn target_handle_event(t: *Target, ev: *const Event) -> bool {
+    if t.display == null { return false }
+    if ev.kind == 28 && !ev.synthetic {
+        if t.recv_active && t.recv_incremental && ev.window == t.recv_id && ev.atom == t.recv_key && ev.state == 0 { return handle_recv_chunk(t) }
+        return false
+    }
+    if ev.kind == 31 {
+        var q: Selection
+        if !selection(ev, &q) { return false }
+        if !t.recv_active || q.requestor != t.recv_id || q.time != t.timestamp || q.selection != t.selection { return false }
+        return handle_recv_notify(t, &q)
+    }
+    if ev.kind == 33 {
+        var m: Message
+        if !message32(ev, &m) { return false }
+        if m.atom == t.enter {
+            let ver = m.data[1] >> 24
+            if m.data[0] == 0 || ver < 3 || ver > 5 { return false }
+            free_recv(t)
+            target_clear_result(t)
+            t.active = true
+            t.source_win = m.data[0]
+            t.refused = false
+            t.offered = false
+            t.timestamp = 0
+            t.deadline = now_ms() + DEADLINE_MS
+            t.type_count = 0
+            t.pending_action = 0
+            t.last_accepted = false
+            t.last_action = 0
+            if (m.data[1] & 1) != 0 {
+                var buf: [16]u32
+                let n = get32(t.display, m.data[0], t.typelist, t.xa_atom, buf[..])
+                if n < 0 || n == 0 || n > MAX_TYPES { clear_target_pending(t); return true }
+                for i in 0..n { t.types[i] = buf[i] }
+                t.type_count = n
+            } else {
+                for j in 2..5 {
+                    if m.data[j] != 0 && t.type_count < MAX_TYPES {
+                        t.types[t.type_count] = m.data[j]
+                        t.type_count += 1
+                    }
+                }
+            }
+            return true
+        }
+        if m.atom == t.position {
+            if !t.active || m.data[0] != t.source_win { return false }
+            if m.data[3] != 0 { t.timestamp = m.data[3] }
+            var eligible = false
+            for i in 0..t.type_count { if !t.refused && takes(t, t.types[i]) { eligible = true } }
+            var allowed = m.data[4]
+            if allowed != t.action_copy && allowed != t.action_move && allowed != t.action_ask { allowed = t.action_copy }
+            if t.answer != 0 { allowed = t.answer }
+            t.pending_action = allowed
+            t.offered = eligible
+            // Somebody may hold a file over the target for a long time.
+            t.deadline = now_ms() + DEADLINE_MS
+            var flags: u32 = 0
+            var act: u32 = 0
+            if eligible { flags = 1; act = allowed }
+            return send_msg(t.display, t.source_win, t.source_win, t.status, t.win, flags, 0, 0, act)
+        }
+        if m.atom == t.leave {
+            if !t.active || m.data[0] != t.source_win { return false }
+            clear_target_pending(t)
+            return true
+        }
+        if m.atom == t.drop {
+            if !t.active || m.data[0] != t.source_win || m.data[2] == 0 {
+                if m.data[0] != 0 { send_msg(t.display, m.data[0], m.data[0], t.finished, t.win, 0, 0, 0, 0) }
+                clear_target_pending(t)
+                return true
+            }
+            t.timestamp = m.data[2]
+            var chosen: u32 = 0
+            for i in 0..t.type_count { if !t.refused && takes(t, t.types[i]) { chosen = t.types[i]; break } }
+            if (t.only & FILES) != 0 { for kind in t.types[..t.type_count] { if !t.refused && kind == t.uri { chosen = kind } } }
+            if chosen == 0 { fail_drop(t); return true }
+            let id = window(t.display, t.display.screen.root, 0, 0, 1, 1, 0, PROPERTY, true)
+            if id == 0 { fail_drop(t); return true }
+            if check(t.display, xcb_convert_selection_checked(t.display.conn, id, t.selection, chosen, chosen, t.timestamp)) != 0 {
+                destroy(t.display, id)
+                fail_drop(t)
+                return true
+            }
+            free_recv(t)
+            t.recv_active = true
+            t.recv_id = id
+            t.recv_key = chosen
+            t.recv_kind = chosen
+            t.recv_incremental = false
+            t.recv_minimum = 0
+            t.recv_chunks = 0
+            t.recv_data = null
+            t.recv_len = 0
+            t.recv_cap = 0
+            return true
+        }
+        return false
+    }
+    return false
+}
+
+// When tick_target has something to do, zero for never.
+fn target_deadline(t: *const Target) -> i64 {
+    if t.active || t.recv_active { return t.deadline }
+    return 0
+}
+
+fn tick_target(t: *Target, now: i64) -> bool {
+    if (t.active || t.recv_active) && now >= t.deadline { clear_target_pending(t); return true }
+    return false
+}

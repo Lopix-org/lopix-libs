@@ -1,0 +1,142 @@
+// The message with Undo that follows a choice. Wraps lopix.platform.message:
+// visual, clock and screen reader. One per process.
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.platform.message
+import lopix.theme.index
+import lopix.ui.state
+import lopix.ui.toast
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.keyboard as kb
+import lopix.x11.popups
+import lopix.x11.windows as win
+import std.env
+import std.os
+
+// The bridge finishes its greeting in a few short turns.
+const PG_READER_MS = 20
+
+// Do not copy or move after the first message.
+struct PopupMessage {
+    display: *const x.Display, host: MessageHost, visual: PopupVisual, token: i64,
+    // Gets the token that popup_message_show returned.
+    undo: fn(*void, i64), data: *void,
+    bridge: at.Bridge, slots: [8]at.Node, reading: bool, asked: bool,
+    // Optional. The bus of the screen readers for a program that did not get it
+    // in its environment. Returns the length, zero for none.
+    reader: fn(*void, []u8) -> i64, reader_data: *void,
+}
+
+fn pg_now() -> i64 { return os_clock_ns()/1000000 }
+
+fn pg_done(m: *PopupMessage, r: MessageResult) {
+    let undo = m.undo
+    let data = m.data
+    if r.closed { m.token = 0 }
+    if r.undone != 0 && undo != null { undo(data,r.undone) }
+}
+
+fn pg_request(context: *void, key: ControlKey, request: at.Request) -> bool {
+    let m = context as *PopupMessage
+    let r = message_request(&m.host,key,request,pg_now())
+    pg_done(m,r)
+    return r.handled
+}
+
+fn pg_publish(m: *PopupMessage) {
+    if m.reading && !publish_message(&m.host,&m.bridge) { at.close(&m.bridge); m.reading = false }
+}
+
+// Work is the usable part of the monitor in root pixels. Label is the button,
+// null for none. Any earlier message goes, and its Undo with it. Zero means
+// the message cannot be shown.
+fn popup_message_show(m: *PopupMessage, d: *const x.Display, text: *const u8, label: *const u8, work: Box,
+                      theme: *const Theme, rtl: bool, undo: fn(*void, i64), data: *void) -> i64 {
+    if m.display == null {
+        if !open_message(&m.host,d,1) { return 0 }
+        m.display = d
+        popup_visual(d,&m.visual)
+    }
+    if !m.asked {
+        m.asked = true
+        var address: [4096]u8
+        var n = env_get("AT_SPI_BUS_ADDRESS",address[..])
+        if n <= 0 && m.reader != null { n = m.reader(m.reader_data,address[..]) }
+        if n > 0 && n < address[..].len {
+            m.reading = at.open_keyed(&m.bridge,&address,"Lopix Message",m.slots[..],pg_request,m as *void)
+        }
+    }
+    var visual: win.Attributes
+    if popup_composited(d,&m.visual) { visual = win.Attributes { visual:m.visual.visual,colormap:m.visual.colormap } }
+    m.undo = undo
+    m.data = data
+    m.token = show_message(&m.host,MessageRequest { text:text,undo:label,work:work,theme:theme,rtl:rtl,visual:visual },pg_now())
+    pg_publish(m)
+    return m.token
+}
+
+// Moves the keyboard to Undo. Only when the user asks, for example with a
+// shortcut. Undo, Escape and the end of the message give it back.
+fn popup_message_focus(m: *PopupMessage) -> bool {
+    if m.display == null || m.token == 0 || !focus_message(&m.host,pg_now()) { return false }
+    pg_publish(m)
+    return true
+}
+
+// Pass every event after kb.observe. True when it was for the message.
+fn popup_message_event(m: *PopupMessage, keys: *kb.Keyboard, e: *const ev.Event) -> bool {
+    if m.display == null { return false }
+    let r = message_event(&m.host,keys,e,pg_now())
+    pg_done(m,r)
+    if r.handled { pg_publish(m) }
+    return r.handled
+}
+
+// Once per turn, after the events. Milliseconds to the next one, -1 for none.
+fn popup_message_turn(m: *PopupMessage) -> i32 {
+    if m.display == null { return -1 }
+    let now = pg_now()
+    if message_time(&m.host,now) { m.token = 0; pg_publish(m) }
+    if m.reading {
+        for i in 0..32 {
+            let r = at.pump(&m.bridge)
+            if r < 0 { at.close(&m.bridge); m.reading = false }
+            if r <= 0 { break }
+        }
+        pg_publish(m)
+    }
+    if m.token == 0 {
+        // Nothing wakes the program for a reader from here on, and one that
+        // asks would hang until it gives up. The next message greets again.
+        if m.reading { at.close(&m.bridge); m.reading = false }
+        m.asked = false
+        return -1
+    }
+    var wait: i64 = -1
+    let due = message_due(&m.host.state)
+    if due >= 0 {
+        wait = due-now
+        if wait < 0 { wait = 0 }
+    }
+    if m.reading && (wait < 0 || wait > PG_READER_MS) { wait = PG_READER_MS }
+    return wait as i32
+}
+
+// Closes the message with this token, whichever is shown for zero. A newer
+// message stays.
+fn popup_message_close(m: *PopupMessage, token: i64) {
+    if m.display == null || m.token == 0 || (token != 0 && token != m.token) { return }
+    close_message(&m.host)
+    m.token = 0
+    pg_publish(m)
+}
+
+// Before disconnecting.
+fn popup_message_dispose(m: *PopupMessage) {
+    if m.display == null { return }
+    popup_message_close(m,0)
+    if m.reading { at.close(&m.bridge) }
+    close_popup_visual(m.display,&m.visual)
+    *m = PopupMessage {}
+}

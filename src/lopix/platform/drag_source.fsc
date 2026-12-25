@@ -1,0 +1,215 @@
+// Dragging out of a window of this program with XDND: which window lies below
+// the pointer, what it answers, and the drop. The protocol is in lopix.x11.xdnd.
+// One position is on the way at a time. A newer one waits for the answer, so a
+// slow program never gets a queue of them.
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.properties
+import lopix.x11.windows as win
+import lopix.x11.xdnd as dnd
+import std.os
+
+extern "libxcb.so.1" fn xcb_translate_coordinates(c: *void, src: u32, dst: u32, x: i16, y: i16) -> u32
+extern "libxcb.so.1" fn xcb_translate_coordinates_reply(c: *void, seq: u32, err: **u8) -> *win.Reply
+
+extern "libxcb.so.1" fn xcb_query_pointer(c: *void, id: u32) -> u32
+extern "libxcb.so.1" fn xcb_query_pointer_reply(c: *void, seq: u32, err: **u8) -> *win.Reply
+
+const DRAG_COPY = 1
+const DRAG_MOVE = 2
+const DRAG_REPLY_MS = 3000           // for the answer to a position
+const DRAG_FETCH_MS = 60000          // for a program to take what was dropped
+const DRAG_DEEPEST = 16
+
+// Do not copy or move. What the entries point to must stay until the next give.
+struct DragSource {
+    protocol: dnd.Source, display: *const Display, window: u32, list: u32, proxy: u32,
+    entries: [16]dnd.Entry, count: i64,
+    // The time of the last event.
+    stamp: u32,
+    // The actions on the window now.
+    offered: i64,
+    // When the open position was sent, zero for none. A newer one waits.
+    asked: i64, owed: bool, owed_x: i64, owed_y: i64,
+    // The button is up, the answer is not there yet. Then: the other has it.
+    dropping: bool, dropped: bool,
+    // The target speaks a version that cannot say how a drop went.
+    silent: bool,
+}
+// Desktop is the window where the search ended because the caller named it.
+struct DragFound { window: u32, proxy: u32, version: u32, desktop: bool }
+// Answered: draw again what the target thinks. Ended: the drop is over, and
+// protocol.ended says whether the target told how it went.
+enum DragNews { None, Used, Answered, Ended }
+
+// Where the pointer is on the root, with the keys and buttons that are down.
+fn drag_pointer(d: *const Display, x: *i64, y: *i64, mods: *u32) -> bool {
+    let r = xcb_query_pointer_reply(d.conn,xcb_query_pointer(d.conn,d.screen.root),null)
+    if r == null { return false }
+    *x = r.shorts[8] as i16 as i64
+    *y = r.shorts[9] as i16 as i64
+    *mods = r.shorts[12] as u32
+    d.release(r as *void)
+    return true
+}
+fn drag_now() -> i64 { return os_clock_ns()/1000000 }
+fn drag_source_open(s: *DragSource, d: *const Display, id: u32) -> bool {
+    s.display = d
+    s.window = id
+    s.list = atom(d,"XdndActionList"[..])
+    s.proxy = atom(d,"XdndProxy"[..])
+    return dnd.source_init(&s.protocol,d,id)
+}
+fn drag_source_close(s: *DragSource) {
+    if s.display == null { return }
+    drag_source_leave(s)
+    dnd.close_source(&s.protocol)
+    *s = DragSource {}
+}
+// What the next drag carries, in the order of preference.
+fn drag_source_give(s: *DragSource, entries: []const dnd.Entry, time: u32) {
+    drag_source_leave(s)
+    s.count = 0
+    for e in entries { if s.count < 16 { s.entries[s.count] = e; s.count += 1 } }
+    s.stamp = time
+    // A position from the last drag says nothing about this one.
+    s.offered = 0
+}
+
+fn drag_version(s: *const DragSource, id: u32) -> u32 {
+    var v: [1]u32
+    if get32(s.display,id,s.protocol.aware,4,v[..]) != 1 || v[0] < 3 { return 0 }
+    return v[0]
+}
+// The first window from the top that knows XDND. Stop is a window that the
+// caller looks after itself, or zero.
+fn drag_source_find(s: *const DragSource, x: i64, y: i64, stop: u32) -> DragFound {
+    var out: DragFound
+    let d = s.display
+    let root = d.screen.root
+    var at = root
+    for i in 0..DRAG_DEEPEST {
+        let r = xcb_translate_coordinates_reply(d.conn,xcb_translate_coordinates(d.conn,root,at,x as i16,y as i16),null)
+        if r == null { break }
+        at = r.words[2]
+        d.release(r as *void)
+        if at == 0 { break }
+        if at == stop { out.desktop = true; break }
+        // A proxy that is gone does not name itself any more.
+        var by: [1]u32
+        var same: [1]u32
+        if get32(d,at,s.proxy,33,by[..]) == 1 && by[0] != 0 &&
+           get32(d,by[0],s.proxy,33,same[..]) == 1 && same[0] == by[0] {
+            out.version = drag_version(s,by[0])
+            if out.version != 0 { out.window = at; out.proxy = by[0]; break }
+        }
+        out.version = drag_version(s,at)
+        if out.version != 0 { out.window = at; break }
+    }
+    return out
+}
+
+// Which is DRAG_COPY, DRAG_MOVE or both. With both the wish is a copy.
+fn drag_source_actions(s: *DragSource, which: i64) {
+    let p = &s.protocol
+    p.action = p.action_copy
+    if which == DRAG_MOVE { p.action = p.action_move }
+    if which == s.offered { return }
+    var list: [2]u32
+    var n: i64
+    if (which & DRAG_COPY) != 0 { list[n] = p.action_copy; n += 1 }
+    if (which & DRAG_MOVE) != 0 { list[n] = p.action_move; n += 1 }
+    if put32(s.display,s.window,s.list,4,list[..n]) { s.offered = which }
+}
+
+// The pointer is over this window, or over none that takes anything. True when
+// a drag began there, so call drag_source_tick from now on.
+fn drag_source_over(s: *DragSource, w: *const DragFound, x: i64, y: i64, which: i64) -> bool {
+    let p = &s.protocol
+    if w.window == 0 || s.count == 0 { drag_source_leave(s); return false }
+    if p.active && (s.dropped || p.target_win != w.window) { drag_source_leave(s) }
+    drag_source_actions(s,which)
+    let action = p.action
+    let new = !p.active
+    if new {
+        p.proxy = w.proxy
+        p.version = w.version
+        if !dnd.source_begin(p,w.window,s.stamp,action,s.entries,s.count) { dnd.clear_source_session(p); return false }
+        s.asked = 0; s.owed = false
+    }
+    if s.asked != 0 { s.owed = true; s.owed_x = x; s.owed_y = y } else { drag_source_send(s,x,y) }
+    return new
+}
+fn drag_source_send(s: *DragSource, x: i64, y: i64) {
+    s.owed = false
+    s.asked = drag_now()
+    if !dnd.source_position(&s.protocol,x as i16,y as i16) { drag_source_forget(s) }
+}
+fn drag_source_forget(s: *DragSource) {
+    dnd.clear_source_session(&s.protocol)
+    s.asked = 0; s.owed = false; s.dropping = false; s.dropped = false
+}
+// Not the other program any more. After the drop it still gets the data, until
+// the next drag begins.
+fn drag_source_leave(s: *DragSource) {
+    if s.protocol.active && !s.dropped { let _ = dnd.source_leave(&s.protocol) }
+    drag_source_forget(s)
+}
+
+// The window takes it here, and with which action.
+fn drag_source_taken(s: *const DragSource) -> bool { return s.protocol.active && s.protocol.status_accepted }
+fn drag_source_copies(s: *const DragSource) -> bool { return s.protocol.status_action == s.protocol.action_copy }
+
+// The button is up. False when nobody is there to take it.
+fn drag_source_drop(s: *DragSource) -> bool {
+    if !s.protocol.active { return false }
+    s.dropping = true
+    if s.asked == 0 { drag_source_let_go(s) }
+    return s.protocol.active
+}
+// The answer to the last position is there, and the button is up.
+fn drag_source_let_go(s: *DragSource) {
+    s.dropping = false
+    if !s.protocol.status_accepted { drag_source_leave(s); return }
+    s.dropped = true
+    s.silent = s.protocol.version < 5
+    s.protocol.deadline = drag_now()+DRAG_FETCH_MS
+    if !dnd.source_drop(&s.protocol) { drag_source_forget(s) }
+}
+
+// Every event of the kinds 28, 29, 30 and 33.
+fn drag_source_event(s: *DragSource, e: *const Event) -> DragNews {
+    if s.display == null { return DragNews.None }
+    let p = &s.protocol
+    var m: Message
+    let status = e.kind == 33 && message32(e,&m) && m.atom == p.status
+    let was = s.dropped
+    if !dnd.source_handle_event(p,e) { return DragNews.None }
+    if !p.active { drag_source_forget(s); if was { return DragNews.Ended } return DragNews.Used }
+    if !status || s.dropped { return DragNews.Used }
+    s.asked = 0
+    if s.owed { drag_source_send(s,s.owed_x,s.owed_y); return DragNews.Used }
+    if s.dropping {
+        drag_source_let_go(s)
+        if !p.active { return DragNews.Ended }
+        return DragNews.Used
+    }
+    return DragNews.Answered
+}
+
+// After DragNews.Ended: DRAG_COPY, DRAG_MOVE, or zero when the target has nothing.
+fn drag_source_outcome(s: *const DragSource) -> i64 {
+    let p = &s.protocol
+    if !p.ended || (!p.ended_ok && !s.silent) { return 0 }
+    if !s.silent && p.ended_action == p.action_move { return DRAG_MOVE }
+    return DRAG_COPY
+}
+fn drag_source_busy(s: *const DragSource) -> bool { return s.protocol.active }
+// A program can vanish without a word. Call it twice a second while busy. True
+// when that ended a drop.
+fn drag_source_tick(s: *DragSource, now: i64) -> bool {
+    let was = s.dropped || s.dropping
+    if s.dropped && now >= s.protocol.deadline { drag_source_forget(s) }
+    if s.dropping && s.asked != 0 && now-s.asked > DRAG_REPLY_MS { drag_source_leave(s) }
+    return was && !s.protocol.active
+}

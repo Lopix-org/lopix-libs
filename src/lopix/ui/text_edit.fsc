@@ -1,0 +1,480 @@
+// A long text with cursor, selection and Undo. No window, no font. The rules are
+// those of the single-line field in edit.fsc: the same stops, the same words.
+// The model owns a TextState and never moves it. A cleared one is an empty text.
+import std.mem
+import std.math
+import lopix.draw.boundaries
+import lopix.ui.edit
+import lopix.ui.text_store
+import lopix.ui.text_find
+import lopix.ui.text_view
+
+const STEP_LIMIT = 4096
+// Bytes around a place that decide about its stops.
+const STOP_REACH = 1024
+const STOP_SPAN = 2048
+
+enum StepKind { Other, Typing, Back, Forward }
+struct Step {
+    at: i64, old: PieceList, new: PieceList, kind: StepKind, sealed: bool,
+    anchor: i64, caret: i64, anchor_after: i64, caret_after: i64,
+}
+// What changed since the screen reader heard of the text, in characters.
+const NEWS_LIMIT = 4
+const NEWS_TEXT = 512
+struct News { at: i64, removed: i64, added: i64, old: [NEWS_TEXT+1]u8, new: [NEWS_TEXT+1]u8 }
+struct TextState {
+    store: TextStore, anchor: i64, caret: i64,
+    // The cursor stands at the end of a wrapped row, not at the start of the next.
+    tail: bool,
+    steps: *Step, step_count: i64, step_room: i64, done: i64, saved: i64, sealed: bool,
+    // New lines end like the first line of the file.
+    crlf: bool,
+    // Another number after each change. No two texts share one.
+    revision: i64,
+    find: TextFind, view: TextView, news: [NEWS_LIMIT]News, news_count: i64,
+}
+// How it is shown.
+struct TextSpec {
+    name: *const u8,
+    // Rows end at the edge instead of scrolling sideways.
+    wrap: bool, numbers: bool,
+    // A font with letters of one width.
+    mono: bool,
+    // It can be read, selected and copied.
+    read_only: bool,
+    // Without the edge of a field, for a window that is all text.
+    bare: bool,
+    // Blanks that a tab is wide. Zero is 4.
+    tab: i64,
+    // Why it cannot be used now, or null.
+    reason: *const u8,
+}
+struct TextPosition {
+    // From 1. Column counts characters. Selected is the size of the selection.
+    line: i64, column: i64, selected: i64,
+}
+
+var last_stamp: i64
+fn text_stamp() -> i64 { last_stamp += 1; return last_stamp }
+fn step_close(p: *Step) { pieces_close(&p.old); pieces_close(&p.new) }
+fn text_close(s: *TextState) {
+    view_close(&s.view)
+    for i in 0..s.step_count { step_close(&s.steps[i]) }
+    if s.steps != null { heap_free(s.steps as *u8) }
+    store_close(&s.store)
+    *s = TextState {}
+}
+
+// ---- Whole text ----
+
+// Replaces everything, also Undo. The bytes are copied and come back unchanged,
+// whatever they are. False when they are more than STORE_LIMIT or there is no
+// memory; then the old text stays.
+fn text_load(s: *TextState, bytes: []const u8) -> bool {
+    if bytes.len < 0 || bytes.len > STORE_LIMIT { return false }
+    var fresh: TextStore
+    var list: PieceList
+    defer pieces_close(&list)
+    if !store_add(&fresh,bytes,&list) || !store_splice(&fresh,0,0,&list) { store_close(&fresh); return false }
+    let find = s.find
+    text_close(s)
+    s.store = fresh
+    s.find = find
+    s.revision = text_stamp()
+    s.news_count = -1
+    let end = store_line_end(&s.store,0)
+    s.crlf = end > 0 && end < s.store.len && store_byte(&s.store,end-1) == 13
+    return true
+}
+fn text_size(s: *const TextState) -> i64 { return s.store.len }
+// For saving: write this part, then ask for the one behind it until it is empty.
+// Valid until the next change.
+fn text_part(s: *const TextState, at: i64) -> []const u8 { return store_part(&s.store,at) }
+// Bytes from lo to hi. Out has the room.
+fn text_read(s: *const TextState, lo: i64, hi: i64, out: *u8) {
+    if lo >= 0 && lo <= hi && hi <= s.store.len { store_read(&s.store,lo,hi,out) }
+}
+// The text as it is now lies in the file. Undo back to here is unchanged again.
+fn text_saved(s: *TextState) { s.saved = s.done; s.sealed = true }
+fn text_unsaved(s: *const TextState) -> bool { return s.saved != s.done }
+
+fn selection_start(s: *const TextState) -> i64 { return min_i64(s.anchor,s.caret) }
+fn selection_end(s: *const TextState) -> i64 { return max_i64(s.anchor,s.caret) }
+fn text_position(s: *const TextState) -> TextPosition {
+    let t = &s.store
+    let line = store_line_of(t,s.caret)
+    return TextPosition { line:line+1,column:store_char_of(t,s.caret)-store_char_of(t,store_line_start(t,line))+1,
+        selected:store_char_of(t,selection_end(s))-store_char_of(t,selection_start(s)) }
+}
+// Line and column from 1. A place behind the end becomes the end.
+fn text_go_to(s: *TextState, line: i64, column: i64) {
+    let t = &s.store
+    let n = layout_line(t,max_i64(0,line-1))
+    let at = store_from_char(t,store_char_of(t,n.start)+max_i64(0,column-1))
+    text_set(s,text_stop(s,min_i64(at,n.end),false),false)
+}
+// Bytes. Both move to a place where a cursor may stand.
+fn text_select(s: *TextState, anchor: i64, caret: i64) {
+    let a = text_stop(s,anchor,false)
+    text_set(s,text_stop(s,caret,false),false)
+    s.anchor = a
+}
+fn text_select_all(s: *TextState) { text_select(s,0,s.store.len) }
+
+// ---- Lines and stops ----
+
+// End excludes the line's ending. Next is the start of the next line, or the end.
+struct TextLine { number: i64, start: i64, end: i64, next: i64, last: bool }
+fn layout_line(t: *const TextStore, number: i64) -> TextLine {
+    var l = TextLine { number:min_i64(number,t.lines) }
+    l.start = store_line_start(t,l.number)
+    l.end = store_line_end(t,l.number)
+    l.last = l.number == t.lines
+    l.next = l.end
+    if !l.last {
+        l.next += 1
+        if l.end > l.start && store_byte(t,l.end-1) == 13 { l.end -= 1 }
+    }
+    return l
+}
+fn line_at(t: *const TextStore, at: i64) -> TextLine { return layout_line(t,store_line_of(t,at)) }
+
+struct Stops { lo: i64, hi: i64, count: i64, flags: [STOP_SPAN+1]u8, attrs: [STOP_SPAN+1]u32, bytes: [STOP_SPAN+1]u8 }
+// The stops of a part of one line, from lo on. A part that begins within a
+// character begins after it instead.
+fn read_stops(t: *const TextStore, line: *const TextLine, lo: i64, hi: i64, out: *Stops) {
+    out.lo = max_i64(line.start,lo)
+    out.hi = min_i64(line.end,min_i64(hi,out.lo+STOP_SPAN))
+    store_read(t,out.lo,out.hi,&out.bytes)
+    if out.lo > line.start {
+        var skip = 0
+        while skip < 3 && out.lo+skip < out.hi && (out.bytes[skip] & 0xc0) == 0x80 { skip += 1 }
+        out.lo += skip
+        let n = out.hi-out.lo
+        for i in 0..n { out.bytes[i] = out.bytes[i+skip] }
+    }
+    let n = out.hi-out.lo
+    if out.hi < line.end {
+        // Do not call the first half of a character broken.
+        var cut = n
+        while cut > 0 && n-cut < 3 && (out.bytes[cut-1] & 0xc0) == 0x80 { cut -= 1 }
+        if cut > 0 && out.bytes[cut-1] >= 0xc0 && utf8_size(out.bytes[..n],cut-1) == 0 { out.hi = out.lo+cut-1 }
+    }
+    out.count = out.hi-out.lo
+    utf8_mend(out.bytes[..out.count])
+    if out.count == 0 { out.flags[0] = TEXT_CURSOR; return }
+    text_boundaries(out.bytes[..out.count],&out.flags,&out.attrs)
+}
+fn is_stop(p: *const Stops, at: i64) -> bool { return p.flags[at-p.lo] != 0 }
+
+// This place, or the nearest before or behind it where a cursor may stand.
+fn text_stop(s: *const TextState, at: i64, forward: bool) -> i64 {
+    let t = &s.store
+    let pos = max_i64(0,min_i64(at,t.len))
+    let l = line_at(t,pos)
+    if pos <= l.start { return l.start }
+    if pos >= l.end {
+        if pos > l.end && forward { return l.next }
+        return l.end
+    }
+    var p: Stops
+    read_stops(t,&l,pos-256,pos+256,&p)
+    var i = pos
+    if i <= p.lo || i >= p.hi { return i }
+    while i > p.lo && i < p.hi && !is_stop(&p,i) { if forward { i += 1 } else { i -= 1 } }
+    return i
+}
+fn text_next(s: *const TextState, at: i64) -> i64 {
+    let t = &s.store
+    let l = line_at(t,at)
+    if at >= l.end { return l.next }
+    return text_stop(s,at+1,true)
+}
+fn text_previous(s: *const TextState, at: i64) -> i64 {
+    let t = &s.store
+    let l = line_at(t,at)
+    if at > l.start { return text_stop(s,at-1,false) }
+    if l.number == 0 { return 0 }
+    return layout_line(t,l.number-1).end
+}
+// The start of the word before, or the end of the word behind. Over lines.
+fn text_word(s: *const TextState, from: i64, forward: bool) -> i64 {
+    let t = &s.store
+    var at = from
+    var p: Stops
+    loop {
+        let l = line_at(t,at)
+        if forward && at < l.end {
+            read_stops(t,&l,at-64,at+STOP_REACH,&p)
+            for i in at+1..p.hi+1 { if i > p.lo && (p.flags[i-p.lo] & TEXT_WORD_END) != 0 && (i < p.hi || p.hi == l.end) { return i } }
+            at = l.end
+            // The end of the part may lie within a word.
+            if p.hi < l.end { at = p.hi-64 }
+        } else if !forward && at > l.start {
+            read_stops(t,&l,at-STOP_REACH,at+64,&p)
+            for i in p.lo..at rev { if (p.flags[i-p.lo] & TEXT_WORD_START) != 0 && (i > p.lo || p.lo == l.start) { return i } }
+            at = l.start
+            if p.lo > l.start { at = p.lo+64 }
+        } else if forward {
+            if l.last { return t.len }
+            at = l.next
+        } else {
+            if l.number == 0 { return 0 }
+            at = layout_line(t,l.number-1).end
+        }
+    }
+}
+// The word around a place, or the signs or blanks that stand there.
+struct TextRange { lo: i64, hi: i64 }
+fn text_word_around(s: *const TextState, at: i64) -> TextRange {
+    let t = &s.store
+    let l = line_at(t,at)
+    if l.start == l.end { return TextRange { lo:l.start,hi:l.start } }
+    var p: Stops
+    let pos = min_i64(at,l.end)
+    read_stops(t,&l,pos-STOP_REACH,pos+STOP_REACH,&p)
+    var lo = pos
+    while lo > p.lo && (p.flags[lo-p.lo] & TEXT_WORD_START) == 0 { lo -= 1 }
+    var hi = lo+1
+    while hi < p.hi && (p.flags[hi-p.lo] & TEXT_WORD_END) == 0 { hi += 1 }
+    if (p.flags[lo-p.lo] & TEXT_WORD_START) != 0 && pos <= hi { return TextRange { lo:lo,hi:hi } }
+    // Between words. Take all blanks together, else one sign.
+    lo = pos
+    if lo == p.hi { lo = text_previous(s,lo) }
+    hi = text_next(s,lo)
+    if blank(p.bytes[lo-p.lo]) {
+        while lo > p.lo && blank(p.bytes[lo-1-p.lo]) { lo -= 1 }
+        while hi < p.hi && blank(p.bytes[hi-p.lo]) { hi += 1 }
+    }
+    return TextRange { lo:lo,hi:hi }
+}
+fn blank(b: u8) -> bool { return b == 32 || b == 9 }
+
+// ---- Moving ----
+
+// Every move ends a step of Undo and forgets the column that Up and Down keep.
+fn text_set(s: *TextState, at: i64, extend: bool) {
+    s.caret = at
+    if !extend { s.anchor = at }
+    s.tail = false
+    s.sealed = true
+    s.view.goal = -1
+    s.view.follow = true
+}
+fn text_move(s: *TextState, motion: EditMotion, extend: bool) {
+    let a = selection_start(s)
+    let b = selection_end(s)
+    var at = s.caret
+    match motion {
+        EditMotion.Previous => { if !extend && a != b { at = a } else { at = text_previous(s,at) } }
+        EditMotion.Next => { if !extend && a != b { at = b } else { at = text_next(s,at) } }
+        EditMotion.WordPrevious => { at = text_word(s,at,false) }
+        EditMotion.WordNext => { at = text_word(s,at,true) }
+        EditMotion.Home => { at = 0 }
+        EditMotion.End => { at = s.store.len }
+    }
+    text_set(s,at,extend)
+}
+
+// ---- Changing ----
+
+// Replaces the bytes from lo to hi. False when nothing changed: too much text,
+// no memory, or a place within a character.
+fn text_replace(s: *TextState, lo: i64, hi: i64, bytes: []const u8, kind: StepKind) -> bool {
+    let t = &s.store
+    if lo < 0 || hi < lo || hi > t.len || (lo == hi && bytes.len == 0) || t.len-(hi-lo)+bytes.len > STORE_LIMIT { return false }
+    if text_stop(s,lo,false) != lo || text_stop(s,hi,false) != hi { return false }
+    var p = Step { at:lo,kind:kind,anchor:s.anchor,caret:s.caret }
+    if !store_list(t,lo,hi,&p.old) || !store_add(t,bytes,&p.new) || !steps_room(s) { step_close(&p); return false }
+    let merge = kind != StepKind.Other && !s.sealed && s.done > 0 && s.done == s.step_count && s.done != s.saved &&
+        merges(&s.steps[s.done-1],&p)
+    if merge {
+        let q = &s.steps[s.done-1]
+        if !pieces_room(&q.old,p.old.count) || !pieces_room(&q.new,p.new.count) { step_close(&p); return false }
+    }
+    var news: News
+    news_begin(s,lo,hi,&news)
+    let lines = t.lines
+    if !store_splice(t,lo,hi-lo,&p.new) { step_close(&p); return false }
+    changed(s,lo,hi-lo,bytes.len,t.lines-lines,&news)
+    text_set(s,text_stop(s,lo+bytes.len,true),false)
+    s.sealed = false
+    if merge { merge_step(s,&s.steps[s.done-1],&p); return true }
+    // What was undone is gone now, and perhaps the saved text with it.
+    for i in s.done..s.step_count { step_close(&s.steps[i]) }
+    if s.saved > s.done { s.saved = -1 }
+    p.anchor_after = s.anchor
+    p.caret_after = s.caret
+    s.steps[s.done] = p
+    s.done += 1
+    s.step_count = s.done
+    return true
+}
+fn steps_room(s: *TextState) -> bool {
+    if s.done == STEP_LIMIT {
+        let drop = STEP_LIMIT/4
+        for i in 0..drop { step_close(&s.steps[i]) }
+        mem_move_bytes(s.steps as *u8,&s.steps[drop] as *const u8,(s.step_count-drop)*sizeof(Step))
+        s.step_count -= drop
+        s.done -= drop
+        s.saved = max_i64(-1,s.saved-drop)
+    }
+    if s.done < s.step_room { return true }
+    let room = min_i64(STEP_LIMIT,max_i64(32,s.step_room*2))
+    let fresh = store_memory(room*sizeof(Step)) as *Step
+    if fresh == null { return false }
+    if s.steps != null {
+        mem_copy_bytes(fresh as *u8,s.steps as *const u8,s.step_count*sizeof(Step))
+        heap_free(s.steps as *u8)
+    }
+    s.steps = fresh
+    s.step_room = room
+    return true
+}
+// One step of Undo is a word with the blanks behind it, or a row of the same
+// deletions without a move between them.
+fn merges(q: *const Step, p: *const Step) -> bool {
+    if q.kind != p.kind { return false }
+    match p.kind {
+        StepKind.Typing => {
+            if p.old.len > 0 || p.at != q.at+q.new.len || q.new.count == 0 || p.new.count == 0 { return false }
+            let a = &q.new.list[q.new.count-1]
+            let last = a.ptr[a.len-1]
+            let next = p.new.list[0].ptr[0]
+            return last != 10 && next != 10 && next != 13 && (!blank(last) || blank(next))
+        }
+        StepKind.Back => { return q.new.len == 0 && p.new.len == 0 && p.at+p.old.len == q.at }
+        StepKind.Forward => { return q.new.len == 0 && p.new.len == 0 && p.at == q.at }
+        StepKind.Other => { return false }
+    }
+}
+fn merge_step(s: *TextState, q: *Step, p: *Step) {
+    if p.kind == StepKind.Back { q.at = p.at; pieces_push_front(&q.old,&p.old) }
+    else {
+        for i in 0..p.old.count { pieces_push(&s.store,&q.old,p.old.list[i]) }
+        for i in 0..p.new.count { pieces_push(&s.store,&q.new,p.new.list[i]) }
+    }
+    q.anchor_after = s.anchor
+    q.caret_after = s.caret
+    step_close(p)
+}
+fn changed(s: *TextState, at: i64, removed: i64, added: i64, lines: i64, news: *News) {
+    s.revision = text_stamp()
+    view_changed(&s.view,at,removed,added,lines)
+    news_end(s,at,at+added,news)
+}
+fn text_can_undo(s: *const TextState) -> bool { return s.done > 0 }
+fn text_can_redo(s: *const TextState) -> bool { return s.done < s.step_count }
+fn text_undo(s: *TextState) -> bool {
+    if s.done == 0 { return false }
+    let p = &s.steps[s.done-1]
+    if !swap_step(s,p.at,p.new.len,&p.old) { return false }
+    s.done -= 1
+    text_set(s,p.caret,false)
+    s.anchor = p.anchor
+    return true
+}
+fn text_redo(s: *TextState) -> bool {
+    if s.done == s.step_count { return false }
+    let p = &s.steps[s.done]
+    if !swap_step(s,p.at,p.old.len,&p.new) { return false }
+    s.done += 1
+    text_set(s,p.caret_after,false)
+    s.anchor = p.anchor_after
+    return true
+}
+fn swap_step(s: *TextState, at: i64, size: i64, list: *const PieceList) -> bool {
+    var news: News
+    news_begin(s,at,at+size,&news)
+    let lines = s.store.lines
+    if !store_splice(&s.store,at,size,list) { return false }
+    changed(s,at,size,list.len,s.store.lines-lines,&news)
+    return true
+}
+
+// ---- What a person does ----
+
+// Letters replace the selection.
+fn text_type(s: *TextState, bytes: []const u8) -> bool {
+    return text_replace(s,selection_start(s),selection_end(s),bytes,StepKind.Typing)
+}
+fn text_new_line(s: *TextState) -> bool {
+    if s.crlf { return text_type(s,"\r\n"[..]) }
+    return text_type(s,"\n"[..])
+}
+// Line endings become those of this text.
+fn text_paste(s: *TextState, bytes: []const u8) -> bool { return text_paste_at(s,selection_start(s),selection_end(s),bytes) }
+fn text_paste_at(s: *TextState, lo: i64, hi: i64, bytes: []const u8) -> bool {
+    if bytes.len <= 0 || bytes.len > STORE_LIMIT { return false }
+    let out = store_memory(bytes.len*2)
+    if out == null { return false }
+    defer heap_free(out)
+    var n: i64
+    for i, b in bytes {
+        if b == 13 && i+1 < bytes.len && bytes[i+1] == 10 { continue }
+        if b == 10 || b == 13 {
+            if s.crlf { out[n] = 13; n += 1 }
+            out[n] = 10
+        } else { out[n] = b }
+        n += 1
+    }
+    return text_replace(s,lo,hi,out[..n],StepKind.Other)
+}
+fn text_delete(s: *TextState, back: bool, word: bool) -> bool {
+    var lo = selection_start(s)
+    var hi = selection_end(s)
+    var kind = StepKind.Other
+    if lo == hi {
+        if back {
+            if word { lo = text_word(s,lo,false) } else { lo = text_previous(s,lo); kind = StepKind.Back }
+        } else if word { hi = text_word(s,hi,true) } else { hi = text_next(s,hi); kind = StepKind.Forward }
+    }
+    return text_replace(s,lo,hi,""[..],kind)
+}
+// The selection as valid UTF-8 for another program. Null without one. The caller
+// frees it with heap_free.
+fn text_copy(s: *const TextState, size: *i64) -> *u8 { return text_copy_range(s,selection_start(s),selection_end(s),size) }
+fn text_copy_range(s: *const TextState, lo: i64, hi: i64, size: *i64) -> *u8 {
+    let n = hi-lo
+    if n <= 0 { return null }
+    let raw = store_memory(n)
+    if raw == null { return null }
+    store_read(&s.store,lo,hi,raw)
+    var room = n
+    var i: i64
+    while i < n {
+        let step = utf8_size(raw[..n],i)
+        if step == 0 { room += 2 }
+        i += max_i64(1,step)
+    }
+    if room == n { *size = n; return raw }
+    let out = store_memory(room)
+    if out != null { *size = utf8_clean(raw[..n],out) }
+    heap_free(raw)
+    return out
+}
+
+// ---- News for the screen reader ----
+
+fn news_begin(s: *const TextState, lo: i64, hi: i64, n: *News) {
+    n.at = store_char_of(&s.store,lo)
+    n.removed = store_char_of(&s.store,hi)-n.at
+    sample(s,lo,hi,&n.old)
+}
+fn news_end(s: *TextState, lo: i64, hi: i64, n: *News) {
+    if s.news_count < 0 { return }
+    if s.news_count == NEWS_LIMIT { s.news_count = -1; return }
+    n.added = store_char_of(&s.store,hi)-n.at
+    sample(s,lo,hi,&n.new)
+    s.news[s.news_count] = *n
+    s.news_count += 1
+}
+// The first characters, ending in zero.
+fn sample(s: *const TextState, lo: i64, hi: i64, out: *u8) {
+    var raw: [NEWS_TEXT/3]u8
+    var end = min_i64(hi,lo+NEWS_TEXT/3)
+    if end < hi { end = max_i64(lo,text_stop(s,end,false)) }
+    store_read(&s.store,lo,end,&raw)
+    out[utf8_clean(raw[..end-lo],out)] = 0
+}

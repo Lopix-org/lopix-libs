@@ -1,0 +1,170 @@
+// Linux desktop handler boundary. Borrow labels and IDs only until release().
+import std.mem
+
+struct Association { key: [256]u8 }
+struct Candidate { id: *const u8, name: *const u8, current: bool }
+struct Node { data: *void, next: *Node, prev: *Node }
+struct Choices { head: *Node, cursor: *Node, preferred: *void, link: bool }
+enum Result { Ok, Invalid, Unavailable, LaunchFailed, Refused }
+
+extern "libgio-2.0.so.0" fn g_app_info_get_all_for_type(key: *const u8) -> *Node
+extern "libgio-2.0.so.0" fn g_app_info_get_default_for_type(key: *const u8, uri: i32) -> *void
+extern "libgio-2.0.so.0" fn g_app_info_get_id(app: *void) -> *const u8
+extern "libgio-2.0.so.0" fn g_app_info_get_display_name(app: *void) -> *const u8
+extern "libgio-2.0.so.0" fn g_app_info_should_show(app: *void) -> i32
+extern "libgio-2.0.so.0" fn g_app_info_supports_files(app: *void) -> i32
+extern "libgio-2.0.so.0" fn g_app_info_supports_uris(app: *void) -> i32
+extern "libgio-2.0.so.0" fn g_desktop_app_info_get_is_hidden(app: *void) -> i32
+extern "libgio-2.0.so.0" fn g_desktop_app_info_new(id: *const u8) -> *void
+extern "libgio-2.0.so.0" fn g_app_info_launch(app: *void, files: *const Node, context: *void, error: **void) -> i32
+extern "libgio-2.0.so.0" fn g_app_info_launch_uris(app: *void, uris: *const Node, context: *void, error: **void) -> i32
+extern "libgio-2.0.so.0" fn g_file_new_for_path(path: *const u8) -> *void
+extern "libgio-2.0.so.0" fn g_file_query_info(file: *void, attributes: *const u8, flags: i32, cancel: *void, error: **void) -> *void
+extern "libgio-2.0.so.0" fn g_file_info_get_content_type(info: *void) -> *const u8
+extern "libgobject-2.0.so.0" fn g_object_unref(obj: *void)
+extern "libglib-2.0.so.0" fn g_list_free(items: *Node)
+extern "libglib-2.0.so.0" fn g_uri_is_valid(uri: *const u8, flags: i32, error: **void) -> i32
+extern "libglib-2.0.so.0" fn g_uri_parse_scheme(uri: *const u8) -> *u8
+extern "libglib-2.0.so.0" fn g_free(data: *void)
+extern "libglib-2.0.so.0" fn g_str_has_prefix(s: *const u8, prefix: *const u8) -> i32
+
+const SCHEME = "x-scheme-handler/"
+
+fn valid(a: *const Association) -> bool {
+    if a == null || a.key[255] != 0 { return false }
+    let link = g_str_has_prefix(&a.key,SCHEME) != 0
+    var slash = -1
+    for i, c in a.key {
+        if c == 0 { return slash > 0 && i > slash+1 }
+        if c == '/' && slash < 0 { slash = i; continue }
+        if c >= 'a' && c <= 'z' { continue }
+        if link && i == slash+1 && slash >= 0 { return false }
+        if (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.' { continue }
+        if !link && (c == '_' || c == '!' || c == '#' || c == '$' || c == '&' || c == '^') { continue }
+        return false
+    }
+    return false
+}
+
+fn parse(prefix: *const u8, value: *const u8) -> Association {
+    var a: Association
+    if value == null { return a }
+    let start = str_len(prefix)
+    let n = str_len(value)
+    if start+n >= 256 { return a }
+    mem_copy_bytes(&a.key,prefix,start)
+    for i in 0..n {
+        var c = value[i]
+        if c >= 'A' && c <= 'Z' { c += 32 }
+        a.key[start+i] = c
+    }
+    if !valid(&a) { return Association {} }
+    return a
+}
+
+fn mime(value: *const u8) -> Association { return parse("",value) }
+fn folder() -> Association { return mime("inode/directory") }
+fn scheme(value: *const u8) -> Association { return parse(SCHEME,value) }
+
+fn local(path: *const u8) -> Association {
+    if path == null || path[0] != '/' { return Association {} }
+    let file = g_file_new_for_path(path)
+    defer g_object_unref(file)
+    let info = g_file_query_info(file,"standard::content-type",0,null,null)
+    if info == null { return Association {} }
+    defer g_object_unref(info)
+    return mime(g_file_info_get_content_type(info))
+}
+
+fn discover(a: *const Association) -> Choices {
+    if !valid(a) { return Choices {} }
+    let link = g_str_has_prefix(&a.key,SCHEME) != 0
+    let head = g_app_info_get_all_for_type(&a.key)
+    return Choices { head:head,cursor:head,link:link,preferred:g_app_info_get_default_for_type(&a.key,link as i32) }
+}
+
+fn release(items: *Choices) {
+    var node = items.head
+    while node != null { g_object_unref(node.data); node = node.next }
+    g_list_free(items.head)
+    if items.preferred != null { g_object_unref(items.preferred) }
+    *items = Choices {}
+}
+
+fn suitable(app: *void, link: bool) -> bool {
+    if app == null || g_app_info_should_show(app) == 0 || g_desktop_app_info_get_is_hidden(app) != 0 { return false }
+    let name = g_app_info_get_display_name(app)
+    let id = g_app_info_get_id(app)
+    if name == null || name[0] == 0 || id == null || id[0] == 0 { return false }
+    for c in id[0..str_len(id)] {
+        if c < 32 || c == ';' || c == '/' || c == 92 { return false }
+    }
+    return g_app_info_supports_uris(app) != 0 || (!link && g_app_info_supports_files(app) != 0)
+}
+
+fn next_candidate(items: *Choices, out: *Candidate) -> bool {
+    while items.cursor != null {
+        let app = items.cursor.data
+        items.cursor = items.cursor.next
+        if !suitable(app,items.link) { continue }
+        let id = g_app_info_get_id(app)
+        let current = items.preferred != null && str_equal(id,g_app_info_get_id(items.preferred))
+        *out = Candidate { id:id,name:g_app_info_get_display_name(app),current:current }
+        return true
+    }
+    return false
+}
+
+// Any installed app that can take the target, made for the type or not. By ID
+// only: GIO looks for it in the application directories.
+fn installed(a: *const Association, id: *const u8) -> *void {
+    if id == null || !valid(a) { return null }
+    let app = g_desktop_app_info_new(id)
+    if app == null || suitable(app,g_str_has_prefix(&a.key,SCHEME) != 0) { return app }
+    g_object_unref(app)
+    return null
+}
+
+// Re-resolve membership and the installed entry at the time of the action.
+fn resolve(a: *const Association, id: *const u8) -> *void {
+    if id == null { return null }
+    var items = discover(a)
+    defer release(&items)
+    var row: Candidate
+    while next_candidate(&items,&row) {
+        if !str_equal(row.id,id) { continue }
+        let app = g_desktop_app_info_new(id)
+        if suitable(app,items.link) { return app }
+        if app != null { g_object_unref(app) }
+        break
+    }
+    return null
+}
+
+fn open_local(path: *const u8, id: *const u8) -> Result {
+    let a = local(path)
+    if !valid(&a) { return Result.Invalid }
+    let app = resolve(&a,id)
+    if app == null { return Result.Unavailable }
+    defer g_object_unref(app)
+    let file = g_file_new_for_path(path)
+    defer g_object_unref(file)
+    let files = Node { data:file }
+    if g_app_info_launch(app,&files,null,null) == 0 { return Result.LaunchFailed }
+    return Result.Ok
+}
+
+fn open_link(uri: *const u8, id: *const u8) -> Result {
+    if uri == null || g_uri_is_valid(uri,0,null) == 0 { return Result.Invalid }
+    let protocol = g_uri_parse_scheme(uri)
+    if protocol == null { return Result.Invalid }
+    defer g_free(protocol)
+    let a = scheme(protocol)
+    if !valid(&a) { return Result.Invalid }
+    let app = resolve(&a,id)
+    if app == null { return Result.Unavailable }
+    defer g_object_unref(app)
+    let uris = Node { data:uri as *void }
+    if g_app_info_launch_uris(app,&uris,null,null) == 0 { return Result.LaunchFailed }
+    return Result.Ok
+}

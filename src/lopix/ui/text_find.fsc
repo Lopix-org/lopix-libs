@@ -1,0 +1,196 @@
+// Finding in a long text, without a copy of it. One thread.
+import std.mem
+import std.math
+import lopix.ui.text_edit
+import lopix.ui.text_store
+
+extern "libglib-2.0.so.0" fn g_unichar_tolower(c: u32) -> u32
+
+const FIND_MAX = 256
+const FIND_WINDOW = 65536
+// Bytes that a match can have. A letter may be longer than its small one.
+const FIND_REACH = 1024
+struct TextFind {
+    size: i64, exact: bool, letters: [FIND_MAX]u32, count: i64,
+    // The number of matches, and for which text it was counted.
+    total: i64, counted: i64,
+}
+// The part of a text that was read last. A search for the next match goes on in it.
+var find_bytes: [FIND_WINDOW+FIND_REACH]u8
+var find_owner: *const TextState
+var find_revision: i64
+var find_lo: i64
+var find_size: i64
+
+struct Letter { code: u32, size: i64 }
+fn fold_letter(c: u32, exact: bool) -> u32 {
+    if exact { return c }
+    if c < 128 { if c >= 'A' && c <= 'Z' { return c+32 }; return c }
+    return g_unichar_tolower(c)
+}
+// A broken byte is only like itself.
+fn letter_at(s: []const u8, i: i64) -> Letter {
+    let n = utf8_size(s,i)
+    let a = s[i] as u32
+    match n {
+        1 => { return Letter { code:a,size:1 } }
+        2 => { return Letter { code:((a & 31) << 6) | (s[i+1] as u32 & 63),size:2 } }
+        3 => { return Letter { code:((a & 15) << 12) | ((s[i+1] as u32 & 63) << 6) | (s[i+2] as u32 & 63),size:3 } }
+        4 => { return Letter { code:((a & 7) << 18) | ((s[i+1] as u32 & 63) << 12) | ((s[i+2] as u32 & 63) << 6) | (s[i+3] as u32 & 63),size:4 } }
+        _ => { return Letter { code:0x1000000 | a,size:1 } }
+    }
+}
+// What to find, and to show in the text from now on. Empty ends it. Without
+// exact, small and capital letters are the same. False when it is longer than
+// FIND_MAX bytes; then nothing is found.
+fn text_search(s: *TextState, what: []const u8, exact: bool) -> bool {
+    let f = &s.find
+    *f = TextFind { exact:exact,counted:-1 }
+    if what.len > FIND_MAX { return false }
+    f.size = what.len
+    var i: i64
+    while i < what.len {
+        let c = letter_at(what,i)
+        f.letters[f.count] = fold_letter(c.code,exact)
+        f.count += 1
+        i += c.size
+    }
+    return true
+}
+// The end of the match that begins here, or -1.
+fn match_end(f: *const TextFind, s: []const u8, from: i64) -> i64 {
+    var i = from
+    for want in f.letters[..f.count] {
+        if i >= s.len { return -1 }
+        let c = letter_at(s,i)
+        if fold_letter(c.code,f.exact) != want { return -1 }
+        i += c.size
+    }
+    return i
+}
+// The first match that begins from lo on and before hi.
+fn find_forward(s: *const TextState, lo: i64, hi: i64, out: *TextRange) -> bool {
+    let f = &s.find
+    let t = &s.store
+    if f.count == 0 { return false }
+    let first = f.letters[0]
+    var capital = first as u8
+    if !f.exact && first >= 'a' && first <= 'z' { capital = first as u8-32 }
+    var at = lo
+    while at < min_i64(hi,t.len) {
+        // Behind this one a match could reach over the end of the part.
+        var full = find_lo+FIND_WINDOW
+        if find_lo+find_size == t.len { full = t.len }
+        if find_owner != s || find_revision != s.revision || at < find_lo || at >= full {
+            find_owner = s
+            find_revision = s.revision
+            find_lo = at
+            find_size = min_i64(t.len-at,FIND_WINDOW+FIND_REACH)
+            store_read(t,at,at+find_size,&find_bytes)
+            full = at+FIND_WINDOW
+            if at+find_size == t.len { full = t.len }
+        }
+        let bytes = find_bytes[..find_size]
+        let base = find_lo
+        for i in at-base..min_i64(full,hi)-base {
+            let b = bytes[i]
+            if first < 128 && b != first as u8 && b != capital && (f.exact || b < 128) { continue }
+            if (b & 0xc0) == 0x80 && first < 0x1000000 { continue }
+            let end = match_end(f,bytes,i)
+            if end >= 0 { *out = TextRange { lo:base+i,hi:base+end }; return true }
+        }
+        at = full
+    }
+    return false
+}
+// The last match that ends at hi or before.
+fn find_backward(s: *const TextState, hi: i64, out: *TextRange) -> bool {
+    var top = hi
+    while top > 0 {
+        let lo = max_i64(0,top-FIND_WINDOW)
+        var at = lo
+        var found = false
+        var r: TextRange
+        while find_forward(s,at,top,&r) {
+            if r.hi <= hi { *out = r; found = true }
+            at = r.lo+1
+        }
+        if found { return true }
+        top = lo
+    }
+    return false
+}
+// Selects the match behind the selection, or before it. At the end it goes on
+// from the start. False when there is none.
+fn text_find_next(s: *TextState, back: bool) -> bool {
+    var r: TextRange
+    var ok: bool
+    if back { ok = find_backward(s,selection_start(s),&r) || find_backward(s,s.store.len,&r) }
+    else { ok = find_forward(s,selection_end(s),s.store.len,&r) || find_forward(s,0,s.store.len,&r) }
+    if ok { text_set(s,r.hi,false); s.anchor = r.lo }
+    return ok
+}
+// The selection moves to the first match from its start on, for each letter
+// typed into the search field.
+fn text_find_here(s: *TextState) -> bool {
+    let at = selection_start(s)
+    text_set(s,at,false)
+    return text_find_next(s,false)
+}
+// How many there are. Counted once for each text.
+fn text_find_count(s: *TextState) -> i64 {
+    let f = &s.find
+    if f.counted == s.revision { return f.total }
+    var r: TextRange
+    var at: i64
+    var n: i64
+    while find_forward(s,at,s.store.len,&r) { n += 1; at = r.hi }
+    f.total = n
+    f.counted = s.revision
+    return n
+}
+// Whether the selection is a match.
+fn text_found(s: *const TextState) -> bool {
+    var r: TextRange
+    let a = selection_start(s)
+    return s.anchor != s.caret && find_forward(s,a,a+1,&r) && r.hi == selection_end(s)
+}
+// Replaces the selected match and selects the next one. Without a selected match
+// it only goes to the next.
+fn text_replace_found(s: *TextState, with: []const u8) -> bool {
+    if text_found(s) && !text_replace(s,selection_start(s),selection_end(s),with,StepKind.Other) { return false }
+    return text_find_next(s,false)
+}
+// All of them, as one step of Undo. Returns how many, or -1 when the text would
+// become too long.
+fn text_replace_all(s: *TextState, with: []const u8) -> i64 {
+    var r: TextRange
+    var first = -1
+    var last: i64
+    var at: i64
+    var count: i64
+    var room: i64
+    while find_forward(s,at,s.store.len,&r) {
+        if first < 0 { first = r.lo; at = first }
+        room += r.lo-at+with.len
+        at = r.hi
+        last = r.hi
+        count += 1
+        if room > STORE_LIMIT { return -1 }
+    }
+    if count == 0 { return 0 }
+    let out = store_memory(max_i64(1,room))
+    if out == null { return -1 }
+    defer heap_free(out)
+    var n: i64
+    at = first
+    while at < last && find_forward(s,at,last,&r) {
+        store_read(&s.store,at,r.lo,out+n)
+        n += r.lo-at
+        if with.len > 0 { mem_copy_bytes(out+n,with.ptr,with.len) }
+        n += with.len
+        at = r.hi
+    }
+    if !text_replace(s,first,last,out[..n],StepKind.Other) { return -1 }
+    return count
+}

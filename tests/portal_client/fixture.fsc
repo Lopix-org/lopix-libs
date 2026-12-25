@@ -1,0 +1,274 @@
+// Private fixture for shared.portal_client. Owns
+// org.freedesktop.portal.Desktop on the private session bus only.
+// Token counter mirrors the client's r<N> sequence per portal method.
+import lopix.service.bus
+import std.env
+import std.mem
+import std.os
+
+extern "libsystemd.so.0" fn sd_bus_request_name(bus: *void, name: *const u8, flags: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_wait(bus: *void, us: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_flush(bus: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_is_method_call(m: *void, interface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_method_return(m: *void, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_reply_method_error(m: *void, e: *const BusError) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_signal(bus: *void, ret: **void, path: *const u8, interface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_get_path(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_get_interface(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_get_member(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_has_signature(m: *void, signature: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_get_sender(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_skip(m: *void, types: *const u8) -> i32
+
+const PATH = "/org/freedesktop/portal/desktop"
+const FC = "org.freedesktop.portal.FileChooser"
+const OU = "org.freedesktop.portal.OpenURI"
+const REQ = "org.freedesktop.portal.Request"
+const PROPS = "org.freedesktop.DBus.Properties"
+const CONTROL = "org.lopix.PortalFixture"
+
+// What the user picks in the file chooser, instead of two text files.
+const PICK = "PORTAL_PICK"
+
+struct Fixture {
+    bus: *void, partial: bool, deny_next: bool, malformed_next: bool, oversized_next: bool, hold_next: bool, refuse_close: i64,
+    token_counter: i64, openfile_count: i64, savefile_count: i64, openuri_count: i64, close_count: i64, response_count: i64,
+    held_path: [512]u8, held_kind: i64, held: bool, stopping: bool,
+}
+
+fn reply_empty(f: *Fixture, m: *void) -> bool {
+    var reply: *void
+    if sd_bus_message_new_method_return(m, &reply) < 0 { return false }
+    let ok = sd_bus_send(f.bus, reply, null) >= 0
+    sd_bus_message_unref(reply)
+    return ok
+}
+fn reply_error(m: *void, name: *const u8, message: *const u8) -> bool {
+    let e = BusError { name: name, message: message }
+    return sd_bus_reply_method_error(m, &e) >= 0
+}
+fn sanitize(dst: *u8, src: *const u8) -> bool {
+    if src == null || src[0] == 0 { return false }
+    var start: i64 = 0
+    if src[0] == ':' { start = 1 }
+    let n = str_len(src)
+    if n - start < 1 || n - start > 255 { return false }
+    mem_set_bytes(dst, 0, 256)
+    for i in start..n {
+        let c = src[i]
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' { dst[i - start] = c } else { dst[i - start] = '_' }
+    }
+    return true
+}
+fn make_path(sender: *const u8, token: *const u8, out: *u8) -> bool {
+    var sanitized: [256]u8
+    if !sanitize(&sanitized[0], sender) || token == null || token[0] == 0 { return false }
+    let tlen = str_len(token)
+    if tlen < 1 || tlen > 63 { return false }
+    let base = str_len(PATH) + 9 + str_len(&sanitized[0])
+    if base + tlen + 1 > 511 { return false }
+    mem_set_bytes(out, 0, 512)
+    mem_copy_bytes(out, PATH, str_len(PATH))
+    mem_copy_bytes(out + str_len(PATH), "/request/", 9)
+    mem_copy_bytes(out + str_len(PATH) + 9, &sanitized[0], str_len(&sanitized[0]))
+    mem_copy_bytes(out + base, "/", 1)
+    mem_copy_bytes(out + base + 1, token, tlen)
+    out[base + 1 + tlen] = 0
+    return true
+}
+fn read_handle_token(m: *void, out_tok: *u8) -> bool {
+    var parent: *const u8; var second: *const u8
+    if sd_bus_message_read_basic(m, 's', &parent) <= 0 || sd_bus_message_read_basic(m, 's', &second) <= 0 { return false }
+    if sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
+    var got = false
+    for _ in 0..17 {
+        if sd_bus_message_enter_container(m, 'e', "sv") <= 0 { break }
+        var key: *const u8
+        if sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null { return false }
+        if str_equal(key, "handle_token") {
+            var tok: *const u8
+            if sd_bus_message_enter_container(m, 'v', "s") <= 0 ||
+                sd_bus_message_read_basic(m, 's', &tok) <= 0 || tok == null || tok[0] == 0 ||
+                str_len(tok) > 63 || sd_bus_message_exit_container(m) < 0 { return false }
+            mem_set_bytes(out_tok, 0, 64)
+            mem_copy_bytes(out_tok, tok, str_len(tok) + 1)
+            got = true
+        } else if sd_bus_message_skip(m, "v") < 0 { return false }
+        if sd_bus_message_exit_container(m) < 0 { return false }
+    }
+    if sd_bus_message_exit_container(m) < 0 { return false }
+    return got
+}
+fn send_response(f: *Fixture, path: *const u8, kind: i64, code: u32, mode: i64) -> bool {
+    var m: *void
+    if sd_bus_message_new_signal(f.bus, &m, path, REQ, "Response") < 0 { return false }
+    var ok = sd_bus_message_append_basic(m, 'u', &code) >= 0
+    if mode == 3 { // malformed: wrong signature (no dict)
+        sd_bus_send(f.bus, m, null); sd_bus_message_unref(m); return ok
+    }
+    if !ok || sd_bus_message_open_container(m, 'a', "{sv}") < 0 { sd_bus_message_unref(m); return false }
+    if kind == 1 || kind == 2 { // FileChooser
+        if sd_bus_message_open_container(m, 'e', "sv") < 0 || sd_bus_message_append_basic(m, 's', "uris") < 0 ||
+            sd_bus_message_open_container(m, 'v', "as") < 0 || sd_bus_message_open_container(m, 'a', "s") < 0 {
+            sd_bus_message_unref(m); return false
+        }
+        var count: i64 = 2
+        if kind == 2 { count = 1 }
+        if mode == 2 { count = 257 }
+        var pick: [512]u8
+        let picked = env_get(PICK,pick[..511]) > 0
+        if picked { count = 1 }
+        for i in 0..count {
+            var uri: [64]u8
+            mem_set_bytes(&uri[0], 0, 64)
+            mem_copy_bytes(&uri[0], "file:///tmp/", 12)
+            uri[12] = ((i%10 + '0') as u8)
+            uri[13] = '.'; uri[14] = 't'; uri[15] = 'x'; uri[16] = 't'; uri[17] = 0
+            var chosen = &uri[0]
+            if picked { chosen = &pick[0] }
+            if sd_bus_message_append_basic(m, 's', chosen) < 0 { sd_bus_message_unref(m); return false }
+        }
+        if sd_bus_message_close_container(m) < 0 || sd_bus_message_close_container(m) < 0 || sd_bus_message_close_container(m) < 0 {
+            sd_bus_message_unref(m); return false
+        }
+    }
+    if mode == 4 { // malformed variant: uris as string
+        if sd_bus_message_open_container(m, 'e', "sv") < 0 || sd_bus_message_append_basic(m, 's', "uris") < 0 ||
+            sd_bus_message_open_container(m, 'v', "s") < 0 || sd_bus_message_append_basic(m, 's', "file:///tmp/x") < 0 ||
+            sd_bus_message_close_container(m) < 0 || sd_bus_message_close_container(m) < 0 { sd_bus_message_unref(m); return false }
+    }
+    let sent = sd_bus_message_close_container(m) >= 0 && sd_bus_send(f.bus, m, null) >= 0 && sd_bus_flush(f.bus) >= 0
+    sd_bus_message_unref(m)
+    if sent { f.response_count += 1 }
+    return sent
+}
+fn handle_get(f: *Fixture, m: *void) -> bool {
+    var iface: *const u8; var key: *const u8
+    if sd_bus_message_read_basic(m, 's', &iface) <= 0 || sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null || !str_equal(key, "version") { return reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Bad Get") }
+    var version: u32
+    if str_equal(iface, FC) { version = 4 }
+    else if str_equal(iface, OU) { if f.partial { return reply_error(m, "org.freedesktop.DBus.Error.UnknownInterface", "No OpenURI") }; version = 2 }
+    else { return reply_error(m, "org.freedesktop.DBus.Error.UnknownInterface", "Unknown interface") }
+    var reply: *void
+    if sd_bus_message_new_method_return(m, &reply) < 0 { return false }
+    let ok = sd_bus_message_open_container(reply, 'v', "u") >= 0 && sd_bus_message_append_basic(reply, 'u', &version) >= 0 && sd_bus_message_close_container(reply) >= 0 && sd_bus_send(f.bus, reply, null) >= 0
+    sd_bus_message_unref(reply)
+    return ok
+}
+fn handle_portal(f: *Fixture, m: *void, kind: i64) -> bool {
+    var token: [64]u8
+    if !read_handle_token(m, &token[0]) { return reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Missing handle_token") }
+    var path: [512]u8
+    if !make_path(sd_bus_message_get_sender(m), &token[0], &path[0]) { return reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Bad sender") }
+    var reply: *void
+    if sd_bus_message_new_method_return(m, &reply) < 0 { return false }
+    let ok = sd_bus_message_append_basic(reply, 'o', &path[0]) >= 0 && sd_bus_send(f.bus, reply, null) >= 0
+    sd_bus_message_unref(reply)
+    if !ok { return false }
+    if kind == 1 { f.openfile_count += 1 } else if kind == 2 { f.savefile_count += 1 } else { f.openuri_count += 1 }
+    if f.hold_next { f.hold_next = false; mem_copy_bytes(&f.held_path[0], &path[0], 512); f.held_kind = kind; f.held = true; return true }
+    var mode: i64 = 0
+    if f.deny_next { f.deny_next = false; return send_response(f, &path[0], kind, 2, 0) }
+    if f.malformed_next { f.malformed_next = false; return send_response(f, &path[0], kind, 0, 3) }
+    if f.oversized_next { f.oversized_next = false; return send_response(f, &path[0], kind, 0, 2) }
+    return send_response(f, &path[0], kind, 0, 0)
+}
+fn handle_control(f: *Fixture, m: *void) -> bool {
+    let member = sd_bus_message_get_member(m)
+    if member == null { return reply_error(m, "org.freedesktop.DBus.Error.UnknownMethod", "Unknown") }
+    if str_equal(member, "SetPartial") { f.partial = true; return reply_empty(f, m) }
+    if str_equal(member, "SetFull") { f.partial = false; return reply_empty(f, m) }
+    if str_equal(member, "DenyNext") { f.deny_next = true; return reply_empty(f, m) }
+    if str_equal(member, "MalformedNext") { f.malformed_next = true; return reply_empty(f, m) }
+    if str_equal(member, "OversizedNext") { f.oversized_next = true; return reply_empty(f, m) }
+    if str_equal(member, "HoldNext") { f.hold_next = true; return reply_empty(f, m) }
+    if str_equal(member, "RefuseClose") { f.refuse_close = 1; return reply_empty(f, m) }
+    if str_equal(member, "AnswerClose") { f.refuse_close = 2; return reply_empty(f, m) }
+    if str_equal(member, "SlowClose") { f.refuse_close = 3; return reply_empty(f, m) }
+    if str_equal(member, "ReleaseHeld") {
+        if f.held { f.held = false; let ok = send_response(f, &f.held_path[0], f.held_kind, 0, 0); return reply_empty(f, m) && ok }
+        return reply_empty(f, m)
+    }
+    if str_equal(member, "EmitStale") {
+        var bad: [512]u8
+        mem_copy_bytes(&bad[0], PATH, str_len(PATH))
+        mem_copy_bytes(&bad[str_len(PATH)], "/request/_/r999", 15)
+        bad[str_len(PATH) + 15] = 0
+        return reply_empty(f, m) && send_response(f, &bad[0], 1, 0, 0)
+    }
+    if str_equal(member, "EmitMalformed") {
+        var bad: [512]u8
+        mem_copy_bytes(&bad[0], PATH, str_len(PATH))
+        mem_copy_bytes(&bad[str_len(PATH)], "/request/_/r999", 15)
+        bad[str_len(PATH) + 15] = 0
+        return reply_empty(f, m) && send_response(f, &bad[0], 1, 0, 4)
+    }
+    if str_equal(member, "Counts") {
+        var reply: *void
+        if sd_bus_message_new_method_return(m, &reply) < 0 { return false }
+        var a = f.openfile_count as u32; var b = f.savefile_count as u32; var c = f.openuri_count as u32; var d = f.close_count as u32; var e = f.response_count as u32
+        let ok = sd_bus_message_append_basic(reply, 'u', &a) >= 0 && sd_bus_message_append_basic(reply, 'u', &b) >= 0 && sd_bus_message_append_basic(reply, 'u', &c) >= 0 && sd_bus_message_append_basic(reply, 'u', &d) >= 0 && sd_bus_message_append_basic(reply, 'u', &e) >= 0 && sd_bus_send(f.bus, reply, null) >= 0
+        sd_bus_message_unref(reply)
+        return ok
+    }
+    if str_equal(member, "Stop") { f.stopping = true; return reply_empty(f, m) }
+    return reply_error(m, "org.freedesktop.DBus.Error.UnknownMethod", "Unknown control")
+}
+fn main() -> i64 {
+    if !env_has("DBUS_SESSION_BUS_ADDRESS") { return 1 }
+    var f = Fixture {}
+    if sd_bus_open_user(&f.bus) < 0 { return 2 }
+    defer sd_bus_close_unref(f.bus)
+    if sd_bus_request_name(f.bus, "org.freedesktop.portal.Desktop", 2) <= 0 { return 3 }
+    let limit = os_clock_ns() + 60000000000
+    loop {
+        if f.stopping { return 0 }
+        let left = limit - os_clock_ns()
+        if left <= 0 { return 6 }
+        var m: *void
+        let rc = sd_bus_process(f.bus, &m)
+        if rc < 0 { return 7 }
+        if rc == 0 { if sd_bus_wait(f.bus, (left / 1000) as u64) < 0 { return 8 }; continue }
+        if m == null { continue }
+        if sd_bus_message_is_method_call(m, null, null) <= 0 { sd_bus_message_unref(m); continue }
+        let path = sd_bus_message_get_path(m)
+        let iface = sd_bus_message_get_interface(m)
+        if path == null || iface == null { reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Bad path"); sd_bus_message_unref(m); continue }
+        if str_equal(iface, REQ) && sd_bus_message_get_member(m) != null && str_equal(sd_bus_message_get_member(m), "Close") {
+            if sd_bus_message_has_signature(m, "") <= 0 { reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Bad signature"); sd_bus_message_unref(m); continue }
+            f.close_count += 1
+            var ok = true
+            // 1: the backend does not know the request yet.
+            // 2: the user answered first, so the request is already gone.
+            // 3: the backend is busy with the dialog and answers late.
+            if f.refuse_close == 3 { f.refuse_close = 0; os_sleep_ms(1500) }
+            if f.refuse_close != 0 {
+                if f.refuse_close == 2 { f.held = false; ok = send_response(&f, &f.held_path[0], f.held_kind, 0, 0) }
+                f.refuse_close = 0
+                ok = reply_error(m, "org.freedesktop.DBus.Error.UnknownMethod", "Object does not exist") && ok
+            } else { ok = reply_empty(&f, m) }
+            sd_bus_message_unref(m)
+            if !ok { return 9 }
+            continue
+        }
+        if !str_equal(path, PATH) { reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Bad path"); sd_bus_message_unref(m); continue }
+        let member = sd_bus_message_get_member(m)
+        var ok = true
+        if str_equal(iface, PROPS) && member != null && str_equal(member, "Get") {
+            if sd_bus_message_has_signature(m, "ss") <= 0 { ok = reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Bad signature") } else { ok = handle_get(&f, m) }
+        } else if str_equal(iface, FC) && member != null && str_equal(member, "OpenFile") {
+            if sd_bus_message_has_signature(m, "ssa{sv}") <= 0 { ok = reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Bad signature") } else { ok = handle_portal(&f, m, 1) }
+        } else if str_equal(iface, FC) && member != null && str_equal(member, "SaveFile") {
+            if sd_bus_message_has_signature(m, "ssa{sv}") <= 0 { ok = reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Bad signature") } else { ok = handle_portal(&f, m, 2) }
+        } else if str_equal(iface, OU) && member != null && str_equal(member, "OpenURI") {
+            if sd_bus_message_has_signature(m, "ssa{sv}") <= 0 { ok = reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Bad signature") } else { ok = handle_portal(&f, m, 3) }
+        } else if str_equal(iface, REQ) && member != null && str_equal(member, "Close") {
+            if sd_bus_message_has_signature(m, "") <= 0 { ok = reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Bad signature") } else { f.close_count += 1; ok = reply_empty(&f, m) }
+        } else if str_equal(iface, CONTROL) && member != null {
+            ok = handle_control(&f, m)
+        } else { ok = reply_error(m, "org.freedesktop.DBus.Error.UnknownMethod", "Unknown") }
+        sd_bus_message_unref(m)
+        if !ok { return 9 }
+    }
+}

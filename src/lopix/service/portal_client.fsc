@@ -1,0 +1,529 @@
+import lopix.service.client as svc
+import lopix.service.bus as sd
+import std.mem
+import std.os as os
+import std.sync
+
+// Clean-room xdg-desktop-portal FileChooser/OpenURI client adapter.
+// Uses pinned lopix.service.client on the session bus for
+// org.freedesktop.portal.Desktop at /org/freedesktop/portal/desktop.
+// svc.open only watches NameOwnerChanged/GetNameOwner; every call is
+// directed by svc to the observed unique owner. No bus activation,
+// no host portal access, no app spawning, no UI/startup wiring.
+// Actions are explicit only: open/refresh/close write nothing, and
+// denial/cancel/timeout/owner loss are never auto-replayed.
+const PORTAL_NAME = "org.freedesktop.portal.Desktop"
+const PORTAL_PATH = "/org/freedesktop/portal/desktop"
+const FILECHOOSER_IFACE = "org.freedesktop.portal.FileChooser"
+const OPENURI_IFACE = "org.freedesktop.portal.OpenURI"
+const REQUEST_IFACE = "org.freedesktop.portal.Request"
+const PROPS_IFACE = "org.freedesktop.DBus.Properties"
+const RESPONSE_RULE = "type='signal',interface='org.freedesktop.portal.Request',member='Response'"
+const REQUEST_TIMEOUT_MS = 1000
+// The portal answers Close only after its backend does, and the backend may
+// first have to finish the dialog. Giving up early would forget a dialog that
+// still opens. This is the usual D-Bus limit.
+const CLOSE_TIMEOUT_MS = 25000
+const MAX_URIS = 256
+const MAX_URI_BYTES = 12288
+const MAX_LIST_BYTES = 65536
+// Of an address that OpenURI gets.
+const MAX_LINK_BYTES = 511
+const MAX_TITLE_BYTES = 255
+const MAX_NAME_BYTES = 255
+
+extern "libsystemd.so.0" fn sd_bus_message_skip(msg: *void, types: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_append_array(msg: *void, kind: i8, data: *const void, size: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_get_path(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_message_get_sender(m: *void) -> *const u8
+extern "libsystemd.so.0" fn sd_bus_get_unique_name(bus: *void, out: **const u8) -> i32
+
+enum Status { Closed, Absent, Ready, Pending, Cancelled, Denied, Failed, Malformed }
+enum ResponseCode { Accepted = 0, Cancelled = 1, Failed = 2 }
+enum Kind { None, FileChooser, OpenURI, Cancel }
+
+struct Capabilities { file_chooser_version: u32, open_uri_version: u32, has_file_chooser: bool, has_open_uri: bool }
+struct Request {
+    generation: u64, owner: [256]u8, path: [512]u8, token: [64]u8,
+    kind: Kind, active: bool,
+}
+struct Result {
+    status: Status, response: u32, count: i64,
+    // The addresses one after the other, each with a zero. See result_uri.
+    text: [MAX_LIST_BYTES]u8, size: i64, starts: [MAX_URIS]i64,
+    // More than this can take. The status is Malformed.
+    too_many: bool,
+}
+struct Args {
+    parent: [128]u8, title: [256]u8, extra: [512]u8, token: [64]u8,
+    multiple: bool, has_extra: bool,
+    // Where the window begins, or empty.
+    folder: [4096]u8,
+}
+struct Adapter {
+    client: svc.Client, match_slot: *void, match_failed: bool,
+    status: Status, caps: Capabilities, probed: bool,
+    pending_kind: Kind, pending_generation: u64, pending_token: [64]u8,
+    pending_owner: [256]u8, pending_path_prefix: [512]u8,
+    active: Request, result: Result, response_seen: bool,
+    cancel_pending: bool, cancel_ended: bool, observed_generation: u64,
+    req_args: Args,
+}
+
+var pc_counter: AtomicU64 = AtomicU64 { val: 0 }
+
+fn next_token(out: *u8) -> bool {
+    var value = au64_fetch_add(&pc_counter, 1u64) + 1
+    if value == 0 { value = au64_fetch_add(&pc_counter, 1u64) + 1 }
+    // Bounded decimal token: "r" + up to 20 digits, all [A-Za-z0-9_].
+    var digits: [20]u8
+    var n: i64 = 0
+    var v = value
+    while v > 0 { digits[n] = ((v % 10) + '0') as u8; v /= 10; n += 1 }
+    if n < 1 || n > 20 { return false }
+    mem_set_bytes(out, 0, 64)
+    out[0] = 'r'
+    for i in 0..n { out[1 + i] = digits[n - 1 - i] }
+    return true
+}
+
+fn utf8_valid(p: *const u8, len: i64) -> bool {
+    var i: i64 = 0
+    while i < len {
+        let b = p[i]
+        if b < 0x80 { i += 1; continue }
+        var extra: i64; var min_cp: u32; var cp: u32
+        if b >= 0xC2 && b <= 0xDF { extra = 1; min_cp = 0x80; cp = (b & 0x1F) as u32 }
+        else if b >= 0xE0 && b <= 0xEF { extra = 2; min_cp = 0x800; cp = (b & 0x0F) as u32 }
+        else if b >= 0xF0 && b <= 0xF4 { extra = 3; min_cp = 0x10000; cp = (b & 0x07) as u32 }
+        else { return false }
+        if i + extra >= len { return false }
+        for j in 1..extra+1 {
+            let c = p[i+j]
+            if c < 0x80 || c > 0xBF { return false }
+            cp = (cp << 6) | (c & 0x3F) as u32
+        }
+        if cp < min_cp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) { return false }
+        i += extra + 1
+    }
+    return true
+}
+
+fn no_control(p: *const u8, len: i64) -> bool {
+    for i in 0..len { if p[i] < 0x20 || p[i] == 0x7F { return false } }
+    return true
+}
+
+fn valid_title(s: *const u8) -> bool {
+    if s == null || s[0] == 0 { return false }
+    let n = str_len(s)
+    return n >= 1 && n <= MAX_TITLE_BYTES && no_control(s, n) && utf8_valid(s, n)
+}
+fn valid_name(s: *const u8) -> bool {
+    if s == null || s[0] == 0 { return false }
+    let n = str_len(s)
+    return n >= 1 && n <= MAX_NAME_BYTES && no_control(s, n) && utf8_valid(s, n)
+}
+fn valid_uri(s: *const u8) -> bool {
+    if s == null || s[0] == 0 { return false }
+    let n = str_len(s)
+    if n < 1 || n > MAX_LINK_BYTES || !no_control(s, n) || !utf8_valid(s, n) { return false }
+    for i in 0..n { if s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' { return false } }
+    return str_equal_prefix(s, "http://") || str_equal_prefix(s, "https://") || str_equal_prefix(s, "file:///")
+}
+fn str_equal_prefix(s: *const u8, prefix: *const u8) -> bool {
+    let plen = str_len(prefix)
+    if str_len(s) < plen { return false }
+    for i in 0..plen { if s[i] != prefix[i] { return false } }
+    return true
+}
+fn valid_result_uri(s: *const u8) -> bool {
+    if s == null || s[0] == 0 { return false }
+    let n = str_len(s)
+    return n >= 1 && n <= MAX_URI_BYTES && no_control(s, n) && utf8_valid(s, n)
+}
+
+fn sanitize_owner(dst: *u8, src: *const u8) -> bool {
+    if src == null || src[0] == 0 { return false }
+    var start: i64 = 0
+    if src[0] == ':' { start = 1 }
+    let n = str_len(src)
+    if n - start < 1 || n - start > 255 { return false }
+    mem_set_bytes(dst, 0, 256)
+    for i in start..n {
+        let c = src[i]
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' { dst[i - start] = c }
+        else { dst[i - start] = '_' }
+    }
+    return true
+}
+
+fn build_expected_prefix(out: *u8, owner: *const u8, token: *const u8) -> bool {
+    var sanitized: [256]u8
+    if !sanitize_owner(&sanitized[0], owner) { return false }
+    let base = str_len(PORTAL_PATH) + str_len("/request/") + str_len(&sanitized[0])
+    if base + str_len(token) + 1 > 511 { return false }
+    mem_set_bytes(out, 0, 512)
+    mem_copy_bytes(out, PORTAL_PATH, str_len(PORTAL_PATH))
+    mem_copy_bytes(out + str_len(PORTAL_PATH), "/request/", 9)
+    mem_copy_bytes(out + str_len(PORTAL_PATH) + 9, &sanitized[0], str_len(&sanitized[0]))
+    mem_copy_bytes(out + base, "/", 1)
+    mem_copy_bytes(out + base + 1, token, str_len(token))
+    out[base + 1 + str_len(token)] = 0
+    return true
+}
+
+fn copy_bounded(dst: *u8, cap: i64, src: *const u8) -> bool {
+    if src == null || src[0] == 0 { return false }
+    let n = str_len(src)
+    if n < 1 || n > cap { return false }
+    mem_set_bytes(dst, 0, cap + 1)
+    mem_copy_bytes(dst, src, n + 1)
+    return true
+}
+
+fn map_err(e: svc.Error) -> Status {
+    if e == svc.Error.Unavailable { return Status.Absent }
+    if e == svc.Error.Denied { return Status.Denied }
+    if e == svc.Error.Cancelled { return Status.Cancelled }
+    if e == svc.Error.Protocol || e == svc.Error.Invalid { return Status.Malformed }
+    return Status.Failed
+}
+
+fn response_installed(m: *void, data: *void, err: *void) -> i32 {
+    if data != null && sd.sd_bus_message_get_error(m) != null { (data as *Adapter).match_failed = true }
+    return 1
+}
+
+fn add_uri(r: *Result, uri: *const u8) -> bool {
+    let n = str_len(uri)+1
+    if r.count >= MAX_URIS || r.size+n > MAX_LIST_BYTES { r.too_many = true; return false }
+    mem_copy_bytes(&r.text[r.size], uri, n)
+    r.starts[r.count] = r.size
+    r.size += n
+    r.count += 1
+    return true
+}
+fn result_uri(r: *const Result, i: i64) -> *const u8 { return &r.text[r.starts[i]] }
+
+fn handle_response(a: *Adapter, m: *void) {
+    if !a.active.active && !a.cancel_pending { return }
+    let sender = sd_bus_message_get_sender(m)
+    if sender == null || !str_equal(sender, &a.active.owner[0]) { return }
+    let path = sd_bus_message_get_path(m)
+    if path == null || !str_equal(path, &a.active.path[0]) { return }
+    if a.active.generation != a.observed_generation && a.observed_generation != 0 { return }
+    // The user answered while Close was on its way. Drop the answer.
+    if a.cancel_pending { a.cancel_ended = true; return }
+    // Signature must be exactly ua{sv}.
+    if sd.sd_bus_message_has_signature(m, "ua{sv}") <= 0 { a.result.status = Status.Malformed; a.active.active = false; a.status = Status.Malformed; a.response_seen = true; return }
+    var code: u32
+    if sd.sd_bus_message_read_basic(m, 'u', &code) <= 0 { a.result.status = Status.Malformed; a.active.active = false; a.status = Status.Malformed; a.response_seen = true; return }
+    if code != ResponseCode.Accepted && code != ResponseCode.Cancelled && code != ResponseCode.Failed {
+        a.result.status = Status.Malformed; a.active.active = false; a.status = Status.Malformed; a.response_seen = true; return
+    }
+    if sd.sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { a.result.status = Status.Malformed; a.active.active = false; a.status = Status.Malformed; a.response_seen = true; return }
+    // Read in place. A failure below says so in the status.
+    let res = &a.result
+    *res = Result { status: Status.Failed, response: code }
+    var bad = false
+    for _ in 0..65 {
+        if sd.sd_bus_message_enter_container(m, 'e', "sv") <= 0 { break }
+        var key: *const u8
+        if sd.sd_bus_message_read_basic(m, 's', &key) <= 0 || key == null { bad = true; break }
+        if str_equal(key, "uris") {
+            if sd.sd_bus_message_enter_container(m, 'v', "as") <= 0 { bad = true; break }
+            if sd.sd_bus_message_enter_container(m, 'a', "s") <= 0 { bad = true; break }
+            for _ in 0..MAX_URIS+1 {
+                var uri: *const u8
+                if sd.sd_bus_message_read_basic(m, 's', &uri) <= 0 { break }
+                if uri == null || !valid_result_uri(uri) { bad = true; break }
+                if !add_uri(res, uri) { bad = true; break }
+            }
+            if bad { break }
+            if sd.sd_bus_message_exit_container(m) < 0 || sd.sd_bus_message_exit_container(m) < 0 { bad = true; break }
+        } else if str_equal(key, "uri") {
+            if sd.sd_bus_message_enter_container(m, 'v', "s") <= 0 { bad = true; break }
+            var uri: *const u8
+            if sd.sd_bus_message_read_basic(m, 's', &uri) <= 0 || !valid_result_uri(uri) { bad = true; break }
+            if !add_uri(res, uri) { bad = true; break }
+            if sd.sd_bus_message_exit_container(m) < 0 { bad = true; break }
+        } else {
+            if sd_bus_message_skip(m, "v") < 0 { bad = true; break }
+        }
+        if sd.sd_bus_message_exit_container(m) < 0 { bad = true; break }
+        if bad { break }
+    }
+    if bad || sd.sd_bus_message_exit_container(m) < 0 {
+        a.result.status = Status.Malformed; a.active.active = false; a.status = Status.Malformed; a.response_seen = true; return
+    }
+    a.active.active = false
+    a.response_seen = true
+    if code == ResponseCode.Accepted {
+        if a.active.kind == Kind.FileChooser && res.count < 1 { a.result.status = Status.Malformed; a.status = Status.Malformed; return }
+        a.result.status = Status.Ready; a.status = Status.Ready
+    } else if code == ResponseCode.Cancelled { a.result.status = Status.Cancelled; a.status = Status.Cancelled }
+    else { a.result.status = Status.Denied; a.status = Status.Denied }
+}
+
+fn response_handler(m: *void, data: *void, err: *void) -> i32 {
+    if m == null || data == null { return 0 }
+    let a = data as *Adapter
+    if a.client.bus == null || a.client.state == svc.State.Failed { return 0 }
+    handle_response(a, m)
+    return 0
+}
+
+fn open(a: *Adapter) -> bool {
+    if a.client.bus != null { return false }
+    *a = Adapter {}
+    if svc.open(&a.client, PORTAL_NAME, false) != svc.Error.None { return false }
+    if sd.sd_bus_add_match_async(a.client.bus, &a.match_slot, RESPONSE_RULE, response_handler, response_installed, a) < 0 { close(a); return false }
+    a.match_failed = false
+    a.status = Status.Absent
+    a.observed_generation = 0
+    return true
+}
+fn close(a: *Adapter) {
+    if a.match_slot != null { a.match_slot = sd.sd_bus_slot_unref(a.match_slot) }
+    svc.close(&a.client)
+    *a = Adapter {}
+    a.status = Status.Closed
+}
+fn dispatch(a: *Adapter) -> i64 {
+    let rc = svc.dispatch(&a.client)
+    if rc < 0 { a.status = Status.Failed; return -1 }
+    if a.match_failed { svc.fail(&a.client, svc.Error.Transport); a.status = Status.Failed; return -1 }
+    if a.client.generation != a.observed_generation {
+        let was_pending = a.pending_kind != Kind.None || a.active.active
+        a.observed_generation = a.client.generation
+        a.pending_kind = Kind.None
+        a.pending_generation = 0
+        a.active.active = false
+        a.response_seen = false
+        a.cancel_pending = false
+        a.probed = false
+        a.caps = Capabilities {}
+        if was_pending { a.status = Status.Failed }
+        else if !svc.available(&a.client) { a.status = Status.Absent }
+        else { a.status = Status.Ready }
+    }
+    return rc as i64
+}
+fn interest(a: *Adapter, out: *svc.Interest) -> bool {
+    if a.match_failed { return false }
+    return svc.interest(&a.client, out)
+}
+fn available(a: *const Adapter) -> bool { return svc.available(&a.client) }
+fn pending(a: *const Adapter) -> bool { return a.pending_kind != Kind.None || a.active.active || a.cancel_pending }
+
+fn append_opt_str(m: *void, key: *const u8, val: *const u8) -> bool {
+    return sd.sd_bus_message_open_container(m, 'e', "sv") >= 0 &&
+        sd.sd_bus_message_append_basic(m, 's', key) >= 0 &&
+        sd.sd_bus_message_open_container(m, 'v', "s") >= 0 &&
+        sd.sd_bus_message_append_basic(m, 's', val) >= 0 &&
+        sd.sd_bus_message_close_container(m) >= 0 &&
+        sd.sd_bus_message_close_container(m) >= 0
+}
+fn copy_opt_str(dst: *u8, cap: i64, src: *const u8) -> bool {
+    mem_set_bytes(dst, 0, cap + 1)
+    if src == null || src[0] == 0 { return true }
+    let n = str_len(src)
+    if n > cap || !no_control(src, n) || !utf8_valid(src, n) { return false }
+    mem_copy_bytes(dst, src, n + 1)
+    return true
+}
+// A path is bytes with a zero at the end, for names that are not UTF-8.
+fn append_folder(m: *void, folder: *const u8) -> bool {
+    if folder[0] == 0 { return true }
+    return sd.sd_bus_message_open_container(m, 'e', "sv") >= 0 &&
+        sd.sd_bus_message_append_basic(m, 's', "current_folder") >= 0 &&
+        sd.sd_bus_message_open_container(m, 'v', "ay") >= 0 &&
+        sd_bus_message_append_array(m, 'y', folder, (str_len(folder)+1) as u64) >= 0 &&
+        sd.sd_bus_message_close_container(m) >= 0 && sd.sd_bus_message_close_container(m) >= 0
+}
+fn encode_open_file(m: *void, data: *void) -> bool {
+    let args = data as *Args
+    if sd.sd_bus_message_append_basic(m, 's', &args.parent[0]) < 0 ||
+        sd.sd_bus_message_append_basic(m, 's', &args.title[0]) < 0 ||
+        sd.sd_bus_message_open_container(m, 'a', "{sv}") < 0 ||
+        !append_opt_str(m, "handle_token", &args.token[0]) { return false }
+    if args.multiple {
+        if sd.sd_bus_message_open_container(m, 'e', "sv") < 0 ||
+            sd.sd_bus_message_append_basic(m, 's', "multiple") < 0 ||
+            sd.sd_bus_message_open_container(m, 'v', "b") < 0 { return false }
+        var v: i32 = 1
+        if sd.sd_bus_message_append_basic(m, 'b', &v) < 0 ||
+            sd.sd_bus_message_close_container(m) < 0 || sd.sd_bus_message_close_container(m) < 0 { return false }
+    }
+    return append_folder(m, &args.folder[0]) && sd.sd_bus_message_close_container(m) >= 0
+}
+fn encode_save_file(m: *void, data: *void) -> bool {
+    let args = data as *Args
+    if sd.sd_bus_message_append_basic(m, 's', &args.parent[0]) < 0 ||
+        sd.sd_bus_message_append_basic(m, 's', &args.title[0]) < 0 ||
+        sd.sd_bus_message_open_container(m, 'a', "{sv}") < 0 ||
+        !append_opt_str(m, "handle_token", &args.token[0]) { return false }
+    if args.has_extra && !append_opt_str(m, "current_name", &args.extra[0]) { return false }
+    return append_folder(m, &args.folder[0]) && sd.sd_bus_message_close_container(m) >= 0
+}
+fn encode_open_uri(m: *void, data: *void) -> bool {
+    let args = data as *Args
+    if sd.sd_bus_message_append_basic(m, 's', &args.parent[0]) < 0 ||
+        sd.sd_bus_message_append_basic(m, 's', &args.extra[0]) < 0 ||
+        sd.sd_bus_message_open_container(m, 'a', "{sv}") < 0 ||
+        !append_opt_str(m, "handle_token", &args.token[0]) { return false }
+    return sd.sd_bus_message_close_container(m) >= 0
+}
+fn encode_get_fc(m: *void, data: *void) -> bool { return sd.sd_bus_message_append_basic(m, 's', FILECHOOSER_IFACE) >= 0 && sd.sd_bus_message_append_basic(m, 's', "version") >= 0 }
+fn encode_get_ou(m: *void, data: *void) -> bool { return sd.sd_bus_message_append_basic(m, 's', OPENURI_IFACE) >= 0 && sd.sd_bus_message_append_basic(m, 's', "version") >= 0 }
+
+fn probe_one(a: *Adapter, iface: *const u8, encode: fn(*void, *void) -> bool, out_version: *u32, out_has: *bool) -> bool {
+    if !svc.available(&a.client) { *out_has = false; *out_version = 0; return false }
+    let method = svc.Method { path: PORTAL_PATH, interface: PROPS_IFACE, member: "Get", signature: "v", encode: encode, data: null }
+    let rc = svc.request(&a.client, method, REQUEST_TIMEOUT_MS)
+    if rc != svc.Error.None { *out_has = false; *out_version = 0; return false }
+    a.pending_kind = Kind.None
+    // Caller must dispatch until Complete, then call complete_probe.
+    return rc == svc.Error.None
+}
+fn complete_probe(a: *Adapter, out_version: *u32, out_has: *bool) -> bool {
+    if a.client.state != svc.State.Complete { return false }
+    if a.client.error != svc.Error.None { *out_has = false; *out_version = 0; a.status = map_err(a.client.error); return false }
+    if sd.sd_bus_message_enter_container(a.client.reply, 'v', "u") <= 0 { *out_has = false; *out_version = 0; a.status = Status.Malformed; return false }
+    var v: u32
+    if sd.sd_bus_message_read_basic(a.client.reply, 'u', &v) <= 0 || sd.sd_bus_message_exit_container(a.client.reply) < 0 { *out_has = false; *out_version = 0; a.status = Status.Malformed; return false }
+    *out_version = v; *out_has = true
+    return true
+}
+fn probe(a: *Adapter) -> bool {
+    if a.pending_kind != Kind.None || a.active.active || a.cancel_pending { return false }
+    if !svc.available(&a.client) { a.status = Status.Absent; a.probed = false; a.caps = Capabilities {}; return false }
+    var fc_v: u32; var fc_has: bool
+    if !probe_one(a, FILECHOOSER_IFACE, encode_get_fc, &fc_v, &fc_has) { return false }
+    // Wait handled by caller via dispatch loop; probe_one only issues.
+    // This function is intentionally split: use probe_fc then probe_ou.
+    return true
+}
+// Split probe helpers used by run.fsc dispatch loops.
+fn probe_fc(a: *Adapter) -> bool { return probe_one(a, FILECHOOSER_IFACE, encode_get_fc, &a.caps.file_chooser_version, &a.caps.has_file_chooser) }
+fn probe_ou(a: *Adapter) -> bool { return probe_one(a, OPENURI_IFACE, encode_get_ou, &a.caps.open_uri_version, &a.caps.has_open_uri) }
+fn finish_probe(a: *Adapter, is_fc: bool) -> bool {
+    var v: u32; var has: bool
+    if !complete_probe(a, &v, &has) {
+        if is_fc { a.caps.file_chooser_version = 0; a.caps.has_file_chooser = false }
+        else { a.caps.open_uri_version = 0; a.caps.has_open_uri = false }
+        return false
+    }
+    if is_fc { a.caps.file_chooser_version = v; a.caps.has_file_chooser = has }
+    else { a.caps.open_uri_version = v; a.caps.has_open_uri = has }
+    a.probed = true
+    if a.caps.has_file_chooser || a.caps.has_open_uri { a.status = Status.Ready } else { a.status = Status.Failed }
+    return true
+}
+
+fn issue(a: *Adapter, kind: Kind, iface: *const u8, member: *const u8,
+         encode: fn(*void, *void) -> bool, req: *Request) -> bool {
+    if a.pending_kind != Kind.None || a.active.active || a.cancel_pending { a.status = Status.Failed; return false }
+    if !svc.available(&a.client) { a.status = Status.Absent; return false }
+    var token: [64]u8
+    if !next_token(&token[0]) { a.status = Status.Failed; return false }
+    mem_copy_bytes(&a.req_args.token[0], &token[0], 64)
+    var prefix: [512]u8
+    var own: *const u8
+    if sd_bus_get_unique_name(a.client.bus, &own) < 0 || own == null || !build_expected_prefix(&prefix[0], own, &token[0]) { a.status = Status.Failed; return false }
+    let method = svc.Method { path: PORTAL_PATH, interface: iface, member: member, signature: "o", encode: encode, data: &a.req_args }
+    let rc = svc.request(&a.client, method, REQUEST_TIMEOUT_MS)
+    if rc != svc.Error.None { a.status = map_err(rc); return false }
+    a.pending_kind = kind
+    a.pending_generation = a.client.generation
+    mem_copy_bytes(&a.pending_token[0], &token[0], 64)
+    mem_copy_bytes(&a.pending_owner[0], &a.client.owner[0], 256)
+    mem_copy_bytes(&a.pending_path_prefix[0], &prefix[0], 512)
+    a.response_seen = false
+    a.status = Status.Pending
+    return true
+}
+fn complete_issue(a: *Adapter, req: *Request) -> bool {
+    if a.pending_kind == Kind.None || a.client.state != svc.State.Complete { return false }
+    let kind = a.pending_kind
+    a.pending_kind = Kind.None
+    if a.client.error != svc.Error.None { a.status = map_err(a.client.error); return false }
+    var path: *const u8
+    if sd.sd_bus_message_read_basic(a.client.reply, 'o', &path) <= 0 || path == null { a.status = Status.Malformed; return false }
+    if !str_equal(path, &a.pending_path_prefix[0]) { a.status = Status.Malformed; return false }
+    if !copy_bounded(&req.path[0], 511, path) { a.status = Status.Malformed; return false }
+    mem_copy_bytes(&req.owner[0], &a.pending_owner[0], 256)
+    mem_copy_bytes(&req.token[0], &a.pending_token[0], 64)
+    req.generation = a.pending_generation
+    req.kind = kind
+    req.active = true
+    a.active = *req
+    a.result = Result { status: Status.Pending, response: 0, count: 0 }
+    a.response_seen = false
+    a.status = Status.Pending
+    return true
+}
+
+fn open_file(a: *Adapter, parent_window: *const u8, title: *const u8, multiple: bool, req: *Request) -> bool {
+    return open_file_in(a, parent_window, title, null, multiple, req)
+}
+// Folder is a whole path, or null.
+fn open_file_in(a: *Adapter, parent_window: *const u8, title: *const u8, folder: *const u8, multiple: bool, req: *Request) -> bool {
+    if !valid_title(title) || !a.probed || !a.caps.has_file_chooser { a.status = Status.Failed; return false }
+    a.req_args = Args { multiple: multiple, has_extra: false }
+    if folder != null && folder[0] == '/' { copy_bounded(&a.req_args.folder[0], 4095, folder) }
+    if !copy_opt_str(&a.req_args.parent[0], 127, parent_window) || !copy_bounded(&a.req_args.title[0], 255, title) { a.status = Status.Failed; return false }
+    return issue(a, Kind.FileChooser, FILECHOOSER_IFACE, "OpenFile", encode_open_file, req)
+}
+fn save_file(a: *Adapter, parent_window: *const u8, title: *const u8, current_name: *const u8, req: *Request) -> bool {
+    return save_file_in(a, parent_window, title, null, current_name, req)
+}
+fn save_file_in(a: *Adapter, parent_window: *const u8, title: *const u8, folder: *const u8, current_name: *const u8, req: *Request) -> bool {
+    if !valid_title(title) || !valid_name(current_name) || !a.probed || !a.caps.has_file_chooser { a.status = Status.Failed; return false }
+    a.req_args = Args { multiple: false, has_extra: true }
+    if folder != null && folder[0] == '/' { copy_bounded(&a.req_args.folder[0], 4095, folder) }
+    if !copy_opt_str(&a.req_args.parent[0], 127, parent_window) || !copy_bounded(&a.req_args.title[0], 255, title) ||
+        !copy_bounded(&a.req_args.extra[0], 511, current_name) { a.status = Status.Failed; return false }
+    return issue(a, Kind.FileChooser, FILECHOOSER_IFACE, "SaveFile", encode_save_file, req)
+}
+fn open_uri(a: *Adapter, parent_window: *const u8, uri: *const u8, req: *Request) -> bool {
+    if !valid_uri(uri) || !a.probed || !a.caps.has_open_uri { a.status = Status.Failed; return false }
+    a.req_args = Args { multiple: false, has_extra: true }
+    if !copy_opt_str(&a.req_args.parent[0], 127, parent_window) || !copy_bounded(&a.req_args.extra[0], 511, uri) { a.status = Status.Failed; return false }
+    return issue(a, Kind.OpenURI, OPENURI_IFACE, "OpenURI", encode_open_uri, req)
+}
+fn cancel(a: *Adapter, req: *Request) -> bool {
+    if req == null || !req.active || !a.active.active || !str_equal(&req.path[0], &a.active.path[0]) ||
+        !str_equal(&req.owner[0], &a.active.owner[0]) || req.generation != a.active.generation ||
+        !str_equal(&req.token[0], &a.active.token[0]) || req.kind != a.active.kind { return false }
+    if !svc.available(&a.client) || !str_equal(&a.client.owner[0], &a.active.owner[0]) { a.status = Status.Failed; return false }
+    let method = svc.Method { path: &a.active.path[0], interface: REQUEST_IFACE, member: "Close", signature: "", encode: null, data: null }
+    let rc = svc.request(&a.client, method, CLOSE_TIMEOUT_MS)
+    if rc != svc.Error.None { a.status = map_err(rc); return false }
+    a.active.active = false
+    a.cancel_pending = true
+    a.cancel_ended = false
+    a.status = Status.Cancelled
+    return true
+}
+fn finish_cancel(a: *Adapter) -> bool {
+    if !a.cancel_pending || a.client.state != svc.State.Complete { return false }
+    a.cancel_pending = false
+    // The portal answers OpenFile before its backend knows the request, and
+    // refuses Close until then. The dialog still opens, so keep the request
+    // for another cancel instead of leaving the dialog without an owner.
+    if a.client.error == svc.Error.Remote && !a.cancel_ended {
+        a.active.active = true
+        a.status = Status.Pending
+        return false
+    }
+    if a.client.error != svc.Error.None && a.client.error != svc.Error.Remote { a.status = map_err(a.client.error); return false }
+    a.status = Status.Cancelled
+    return true
+}
+fn result(a: *const Adapter, out: *Result) -> bool {
+    if !a.response_seen { return false }
+    *out = a.result
+    return true
+}

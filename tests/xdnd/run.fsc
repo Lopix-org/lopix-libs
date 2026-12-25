@@ -1,0 +1,401 @@
+import lopix.x11.xdnd
+import lopix.x11.core
+import lopix.x11.properties
+import lopix.x11.events
+import lopix.x11.windows
+import std.io
+import std.mem
+import std.os
+import std.process
+import std.fs
+
+fn clock_ms() -> i64 { return os_clock_ns() / 1000000 }
+
+fn pump_both(s: *Source, t: *Target, iterations: i64) {
+    for i in 0..iterations {
+        var ev: Event
+        var progress = false
+        while next(s.display, false, &ev) == 1 { source_handle_event(s, &ev); progress = true }
+        while next(t.display, false, &ev) == 1 { target_handle_event(t, &ev); progress = true }
+        tick_source(s, clock_ms())
+        tick_target(t, clock_ms())
+        if !progress { os_sleep_ms(2) }
+    }
+}
+
+fn pump_until_result(s: *Source, t: *Target, iterations: i64) -> bool {
+    for i in 0..iterations {
+        var ev: Event
+        var progress = false
+        while next(s.display, false, &ev) == 1 { source_handle_event(s, &ev); progress = true }
+        while next(t.display, false, &ev) == 1 { target_handle_event(t, &ev); progress = true }
+        tick_source(s, clock_ms())
+        tick_target(t, clock_ms())
+        if t.result_valid && !s.active { return true }
+        if !t.active && !t.recv_active && !s.active { return false }
+        if !progress { os_sleep_ms(2) }
+    }
+    return t.result_valid
+}
+
+fn expect_bytes(got: *u8, got_len: i64, want: *const u8, want_len: i64, name: *const u8) -> i64 {
+    if got == null || got_len != want_len { io_println(name); return 1 }
+    for i in 0..want_len { if got[i] != want[i] { io_println(name); return 1 } }
+    return 0
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    var server_args = ["/server",":91","--headless","--width","800","--height","600","--auth-out","/tmp/auth"]
+    var server = proc_spawn(server_args[..], null)
+    if server == null { io_println("server spawn"); return 1 }
+    defer { proc_kill(server); var st: ProcStatus; let _ = proc_wait(server, &st) }
+    for i in 0..200 {
+        if fs_exists("/tmp/auth") { break }
+        os_sleep_ms(10)
+    }
+    if !fs_exists("/tmp/auth") { return 2 }
+    var composite: *Process
+    if argc >= 2 && str_equal(argv[1], "composite") {
+        var cm_args = ["/composite","-n"]
+        composite = proc_spawn(cm_args[..], null)
+        if composite == null { return 3 }
+        defer { proc_kill(composite); var st2: ProcStatus; let _ = proc_wait(composite, &st2) }
+        os_sleep_ms(200)
+    }
+    var src_display: Display
+    if !connect(":91", &src_display) { io_println("source connect"); return 1 }
+    var tgt_display: Display
+    if !connect(":91", &tgt_display) { io_println("target connect"); return 2 }
+    let src_win = window(&src_display, src_display.screen.root, 0, 0, 1, 1, 0, PROPERTY, true)
+    if src_win == 0 { io_println("source win"); return 3 }
+    let tgt_win = window(&tgt_display, tgt_display.screen.root, 0, 0, 1, 1, 0, PROPERTY, true)
+    if tgt_win == 0 { io_println("target win"); return 4 }
+    var src: Source
+    if !source_init(&src, &src_display, src_win) { io_println("source init"); return 5 }
+    var tgt: Target
+    if !target_init(&tgt, &tgt_display, tgt_win) { io_println("target init"); return 6 }
+    // XdndAware v5 discovery.
+    var aware_buf: [1]u32
+    if get32(&tgt_display, tgt_win, tgt.aware, 4, aware_buf[..]) != 1 || aware_buf[0] != 5 { io_println("aware v5"); return 7 }
+    if !set_aware(&src_display, src_win, src.aware) { io_println("set aware"); return 8 }
+    // Unrelated events return false.
+    var unrelated = Event { kind: 12 }
+    if source_handle_event(&src, &unrelated) || target_handle_event(&tgt, &unrelated) { io_println("unrelated handled"); return 9 }
+    // UTF-8 text drag & drop (single-shot).
+    var unicode_text = "Hello \xC3\xA9\xE2\x82\xAC world"[..]
+    var d_unicode = heap_alloc(unicode_text.len)
+    if d_unicode == null { return 10 }
+    defer heap_free(d_unicode)
+    mem_copy_bytes(d_unicode, unicode_text.ptr, unicode_text.len)
+    var e1: [16]Entry
+    e1[0] = Entry { target: src.utf8, data: d_unicode, len: unicode_text.len }
+    if !source_begin(&src, tgt_win, 1000, src.action_copy, e1, 1) { io_println("utf8 begin"); return 11 }
+    if !source_position(&src, 10, 20) { io_println("utf8 position"); return 12 }
+    pump_both(&src, &tgt, 50)
+    if !source_drop(&src) { io_println("utf8 drop"); return 13 }
+    if !pump_until_result(&src, &tgt, 400) { io_println("utf8 result"); return 14 }
+    if tgt.result_target != tgt.utf8 || expect_bytes(tgt.result_data, tgt.result_len, unicode_text.ptr, unicode_text.len, "utf8 mismatch") != 0 { return 15 }
+    if !tgt.last_accepted || tgt.last_action != tgt.action_copy { io_println("utf8 finished"); return 16 }
+    target_clear_result(&tgt)
+    // image/png binary (small).
+    var png_data: [8]u8 = [137, 80, 78, 71, 13, 10, 26, 10]
+    var d_png = heap_alloc(8)
+    if d_png == null { return 17 }
+    defer heap_free(d_png)
+    mem_copy_bytes(d_png, &png_data, 8)
+    var e2: [16]Entry
+    e2[0] = Entry { target: src.png, data: d_png, len: 8 }
+    if !source_begin(&src, tgt_win, 2000, src.action_copy, e2, 1) { io_println("png begin"); return 18 }
+    if !source_position(&src, 10, 20) { io_println("png position"); return 19 }
+    pump_both(&src, &tgt, 50)
+    if !source_drop(&src) { io_println("png drop"); return 20 }
+    if !pump_until_result(&src, &tgt, 400) { io_println("png result"); return 21 }
+    if tgt.result_target != tgt.png || expect_bytes(tgt.result_data, tgt.result_len, &png_data, 8, "png mismatch") != 0 { return 22 }
+    target_clear_result(&tgt)
+    // Multiple text/uri-list file URIs.
+    var uri_text = "file:///tmp/a.txt\r\nfile:///tmp/b.txt\r\n"[..]
+    var d_uri = heap_alloc(uri_text.len)
+    if d_uri == null { return 23 }
+    defer heap_free(d_uri)
+    mem_copy_bytes(d_uri, uri_text.ptr, uri_text.len)
+    var e3: [16]Entry
+    e3[0] = Entry { target: src.uri, data: d_uri, len: uri_text.len }
+    if !source_begin(&src, tgt_win, 3000, src.action_copy, e3, 1) { io_println("uri begin"); return 24 }
+    if !source_position(&src, 10, 20) { io_println("uri position"); return 25 }
+    pump_both(&src, &tgt, 50)
+    if !source_drop(&src) { io_println("uri drop"); return 26 }
+    if !pump_until_result(&src, &tgt, 400) { io_println("uri result"); return 27 }
+    if tgt.result_target != tgt.uri || expect_bytes(tgt.result_data, tgt.result_len, uri_text.ptr, uri_text.len, "uri mismatch") != 0 { return 28 }
+    target_clear_result(&tgt)
+    // Large image/png >128 KiB INCR, exact bytes.
+    var large_len: i64 = 200000
+    var large_data = heap_alloc(large_len)
+    if large_data == null { return 29 }
+    defer heap_free(large_data)
+    for i in 0..large_len { large_data[i] = (i % 251) as u8 }
+    var e4: [16]Entry
+    e4[0] = Entry { target: src.png, data: large_data, len: large_len }
+    if !source_begin(&src, tgt_win, 4000, src.action_copy, e4, 1) { io_println("large begin"); return 30 }
+    if !source_position(&src, 10, 20) { io_println("large position"); return 31 }
+    pump_both(&src, &tgt, 50)
+    if !source_drop(&src) { io_println("large drop"); return 32 }
+    if !pump_until_result(&src, &tgt, 800) { io_println("large result"); return 33 }
+    if tgt.result_target != tgt.png || expect_bytes(tgt.result_data, tgt.result_len, large_data, large_len, "large mismatch") != 0 { return 34 }
+    target_clear_result(&tgt)
+    // XdndTypeList (>3 types) negotiation.
+    var tl_text = "type-list-text"[..]
+    var tl_plain = "plain-text"[..]
+    var tl_uri = "file:///tmp/a.txt\r\n"[..]
+    var d_tl1 = heap_alloc(tl_text.len)
+    if d_tl1 == null { return 35 }
+    defer heap_free(d_tl1)
+    mem_copy_bytes(d_tl1, tl_text.ptr, tl_text.len)
+    var d_tl2 = heap_alloc(tl_plain.len)
+    if d_tl2 == null { return 36 }
+    defer heap_free(d_tl2)
+    mem_copy_bytes(d_tl2, tl_plain.ptr, tl_plain.len)
+    var d_tl3 = heap_alloc(tl_uri.len)
+    if d_tl3 == null { return 37 }
+    defer heap_free(d_tl3)
+    mem_copy_bytes(d_tl3, tl_uri.ptr, tl_uri.len)
+    var d_tl4 = heap_alloc(8)
+    if d_tl4 == null { return 38 }
+    defer heap_free(d_tl4)
+    mem_copy_bytes(d_tl4, &png_data, 8)
+    var e5: [16]Entry
+    e5[0] = Entry { target: src.utf8, data: d_tl1, len: tl_text.len }
+    e5[1] = Entry { target: src.plain_utf8, data: d_tl2, len: tl_plain.len }
+    e5[2] = Entry { target: src.uri, data: d_tl3, len: tl_uri.len }
+    e5[3] = Entry { target: src.png, data: d_tl4, len: 8 }
+    if !source_begin(&src, tgt_win, 5000, src.action_copy, e5, 4) { io_println("typelist begin"); return 39 }
+    pump_both(&src, &tgt, 50)
+    if tgt.type_count != 4 { io_println("typelist fetch"); return 40 }
+    if !source_position(&src, 10, 20) { io_println("typelist position"); return 41 }
+    pump_both(&src, &tgt, 50)
+    if !source_drop(&src) { io_println("typelist drop"); return 42 }
+    if !pump_until_result(&src, &tgt, 400) { io_println("typelist result"); return 43 }
+    if tgt.result_target != tgt.utf8 || expect_bytes(tgt.result_data, tgt.result_len, tl_text.ptr, tl_text.len, "typelist mismatch") != 0 { return 44 }
+    target_clear_result(&tgt)
+    // XdndLeave cancel mid-drag: zero transfer, clean state.
+    var d_leave = heap_alloc(4)
+    if d_leave == null { return 45 }
+    defer heap_free(d_leave)
+    mem_copy_bytes(d_leave, "bye"[..].ptr, 3)
+    var e6: [16]Entry
+    e6[0] = Entry { target: src.utf8, data: d_leave, len: 3 }
+    if !source_begin(&src, tgt_win, 6000, src.action_copy, e6, 1) { io_println("leave begin"); return 46 }
+    if !source_position(&src, 10, 20) { io_println("leave position"); return 47 }
+    pump_both(&src, &tgt, 50)
+    if !source_leave(&src) { io_println("leave send"); return 48 }
+    pump_both(&src, &tgt, 50)
+    if tgt.active || tgt.result_valid || src.active { io_println("leave state"); return 49 }
+    // Unsupported MIME rejected with XdndFinished accepted=0.
+    var u1 = atom(&src_display, "application/x-unknown"[..])
+    var u2 = atom(&src_display, "application/x-other"[..])
+    var u3 = atom(&src_display, "text/html"[..])
+    var u4 = atom(&src_display, "application/octet-stream"[..])
+    if u1 == 0 || u2 == 0 || u3 == 0 || u4 == 0 { io_println("unsupported atoms"); return 50 }
+    var d_u = heap_alloc(3)
+    if d_u == null { return 51 }
+    defer heap_free(d_u)
+    mem_copy_bytes(d_u, "bad"[..].ptr, 3)
+    var e7: [16]Entry
+    e7[0] = Entry { target: u1, data: d_u, len: 3 }
+    e7[1] = Entry { target: u2, data: d_u, len: 3 }
+    e7[2] = Entry { target: u3, data: d_u, len: 3 }
+    e7[3] = Entry { target: u4, data: d_u, len: 3 }
+    if !source_begin(&src, tgt_win, 7000, src.action_copy, e7, 4) { io_println("unsupported begin"); return 52 }
+    pump_both(&src, &tgt, 50)
+    if !source_position(&src, 10, 20) { io_println("unsupported position"); return 53 }
+    pump_both(&src, &tgt, 50)
+    if !source_drop(&src) { io_println("unsupported drop"); return 54 }
+    pump_both(&src, &tgt, 200)
+    if tgt.active || tgt.result_valid || src.active || tgt.last_accepted { io_println("unsupported accepted"); return 55 }
+    // Invalid UTF-8 rejected.
+    var d_bad = heap_alloc(3)
+    if d_bad == null { return 56 }
+    defer heap_free(d_bad)
+    d_bad[0] = 255; d_bad[1] = 254; d_bad[2] = 0
+    var e8: [16]Entry
+    e8[0] = Entry { target: src.utf8, data: d_bad, len: 3 }
+    if !source_begin(&src, tgt_win, 8000, src.action_copy, e8, 1) { io_println("bad utf8 begin"); return 57 }
+    if !source_position(&src, 10, 20) { io_println("bad utf8 position"); return 58 }
+    pump_both(&src, &tgt, 50)
+    if !source_drop(&src) { io_println("bad utf8 drop"); return 59 }
+    pump_both(&src, &tgt, 200)
+    if tgt.active || tgt.result_valid || src.active || tgt.last_accepted { io_println("bad utf8 accepted"); return 60 }
+    // Bad URI rejected.
+    var bad_uri = "http://example.com\r\n"[..]
+    var d_baduri = heap_alloc(bad_uri.len)
+    if d_baduri == null { return 61 }
+    defer heap_free(d_baduri)
+    mem_copy_bytes(d_baduri, bad_uri.ptr, bad_uri.len)
+    var e9: [16]Entry
+    e9[0] = Entry { target: src.uri, data: d_baduri, len: bad_uri.len }
+    if !source_begin(&src, tgt_win, 9000, src.action_copy, e9, 1) { io_println("bad uri begin"); return 62 }
+    if !source_position(&src, 10, 20) { io_println("bad uri position"); return 63 }
+    pump_both(&src, &tgt, 50)
+    if !source_drop(&src) { io_println("bad uri drop"); return 64 }
+    pump_both(&src, &tgt, 200)
+    if tgt.active || tgt.result_valid || src.active || tgt.last_accepted { io_println("bad uri accepted"); return 65 }
+    // Stalled INCR timeout via tick, then clean subsequent drag.
+    var stall_data = heap_alloc(200000)
+    if stall_data == null { return 66 }
+    defer heap_free(stall_data)
+    for i in 0..200000 { stall_data[i] = (i % 251) as u8 }
+    var e10: [16]Entry
+    e10[0] = Entry { target: src.png, data: stall_data, len: 200000 }
+    if !source_begin(&src, tgt_win, 10000, src.action_copy, e10, 1) { io_println("stall begin"); return 67 }
+    if !source_position(&src, 10, 20) { io_println("stall position"); return 68 }
+    pump_both(&src, &tgt, 50)
+    if !source_drop(&src) { io_println("stall drop"); return 69 }
+    var entered = false
+    for i in 0..200 {
+        var ev: Event
+        while next(&src_display, false, &ev) == 1 { source_handle_event(&src, &ev) }
+        while next(&tgt_display, false, &ev) == 1 { target_handle_event(&tgt, &ev) }
+        if tgt.recv_incremental { entered = true; break }
+        os_sleep_ms(2)
+    }
+    if !entered || !tgt.recv_active { io_println("stall incr"); return 70 }
+    if !tick_target(&tgt, clock_ms() + 6000) || tgt.active || tgt.recv_active { io_println("stall tick target"); return 71 }
+    if !tick_source(&src, clock_ms() + 6000) || src.active { io_println("stall tick source"); return 72 }
+    var d_okay = heap_alloc(4)
+    if d_okay == null { return 73 }
+    defer heap_free(d_okay)
+    mem_copy_bytes(d_okay, "okay"[..].ptr, 4)
+    var e11: [16]Entry
+    e11[0] = Entry { target: src.utf8, data: d_okay, len: 4 }
+    if !source_begin(&src, tgt_win, 11000, src.action_copy, e11, 1) { io_println("after stall begin"); return 74 }
+    if !source_position(&src, 10, 20) { io_println("after stall position"); return 75 }
+    pump_both(&src, &tgt, 50)
+    if !source_drop(&src) { io_println("after stall drop"); return 76 }
+    if !pump_until_result(&src, &tgt, 400) { io_println("after stall result"); return 77 }
+    if expect_bytes(tgt.result_data, tgt.result_len, "okay"[..].ptr, 4, "after stall mismatch") != 0 { return 78 }
+    target_clear_result(&tgt)
+
+    // Raw freedesktop XDND v5 wire-slot verification via an independent 3rd X11 client.
+    var peer_display: Display
+    if !connect(":91", &peer_display) { io_println("peer connect"); return 79 }
+    defer disconnect(&peer_display)
+    let peer_win = window(&peer_display, peer_display.screen.root, 0, 0, 1, 1, 0, PROPERTY, true)
+    if peer_win == 0 { io_println("peer win"); return 80 }
+    // Unsupported protocol version (99) must be rejected.
+    var bad_enter = Message { window: tgt_win, atom: tgt.enter, data: [peer_win, 99u32 << 24, tgt.utf8, 0, 0] }
+    if send_message(&peer_display, tgt_win, 0, &bad_enter) != 0 { return 81 }
+    pump_both(&src, &tgt, 30)
+    if tgt.active { io_println("bad version accepted"); return 82 }
+    // Valid v5 inline XdndEnter (<=3 types, more=0), XdndPosition, raw XdndStatus reply check, XdndLeave.
+    var raw_enter = Message { window: tgt_win, atom: tgt.enter, data: [peer_win, 5u32 << 24, tgt.utf8, 0, 0] }
+    if send_message(&peer_display, tgt_win, 0, &raw_enter) != 0 { return 83 }
+    var raw_pos = Message { window: tgt_win, atom: tgt.position, data: [peer_win, 0, (15u32 << 16) | 25u32, 7777, tgt.action_copy] }
+    if send_message(&peer_display, tgt_win, 0, &raw_pos) != 0 { return 84 }
+    var got_status = false
+    for i in 0..100 {
+        var ev: Event
+        while next(&tgt_display, false, &ev) == 1 { target_handle_event(&tgt, &ev) }
+        while next(&peer_display, false, &ev) == 1 {
+            if ev.kind == 33 {
+                var rm: Message
+                if message32(&ev, &rm) && rm.atom == tgt.status {
+                    if rm.window != peer_win || rm.data[0] != tgt_win || (rm.data[1] & 1) != 1 || rm.data[4] != tgt.action_copy {
+                        io_println("raw status slots"); return 85
+                    }
+                    got_status = true
+                }
+            }
+        }
+        if got_status { break }
+        os_sleep_ms(2)
+    }
+    if !got_status || !tgt.active || tgt.type_count != 1 || tgt.types[0] != tgt.utf8 { io_println("raw enter/pos"); return 86 }
+    var raw_leave = Message { window: tgt_win, atom: tgt.leave, data: [peer_win, 0, 0, 0, 0] }
+    if send_message(&peer_display, tgt_win, 0, &raw_leave) != 0 { return 87 }
+    pump_both(&src, &tgt, 30)
+    if tgt.active { io_println("raw leave"); return 88 }
+    // Verify raw outbound v5 slots from Source -> independent peer.
+    var e12: [16]Entry
+    e12[0] = Entry { target: src.utf8, data: d_okay, len: 4 }
+    if !source_begin(&src, peer_win, 8888, src.action_copy, e12, 1) { return 89 }
+    if !source_position(&src, 12, 34) { return 90 }
+    if !source_drop(&src) { return 91 }
+    var seen_enter = false
+    var seen_pos = false
+    var seen_drop = false
+    for i in 0..100 {
+        var ev: Event
+        while next(&peer_display, false, &ev) == 1 {
+            if ev.kind == 33 {
+                var rm: Message
+                if message32(&ev, &rm) {
+                    if rm.atom == src.enter {
+                        if rm.window != peer_win || rm.data[0] != src_win || rm.data[1] != (5u32 << 24) || rm.data[2] != src.utf8 || rm.data[3] != 0 || rm.data[4] != 0 {
+                            io_println("raw src enter slots"); return 92
+                        }
+                        seen_enter = true
+                    } else if rm.atom == src.position {
+                        if rm.data[0] != src_win || rm.data[1] != 0 || rm.data[2] != ((12u32 << 16) | 34u32) || rm.data[3] != 8888 || rm.data[4] != src.action_copy {
+                            io_println("raw src pos slots"); return 93
+                        }
+                        seen_pos = true
+                    } else if rm.atom == src.drop {
+                        if rm.data[0] != src_win || rm.data[1] != 0 || rm.data[2] != 8888 {
+                            io_println("raw src drop slots"); return 94
+                        }
+                        seen_drop = true
+                    }
+                }
+            }
+        }
+        if seen_enter && seen_pos && seen_drop { break }
+        os_sleep_ms(2)
+    }
+    if !seen_enter || !seen_pos || !seen_drop { io_println("raw src missing"); return 95 }
+    var raw_fin = Message { window: src_win, atom: src.finished, data: [peer_win, 1, src.action_copy, 0, 0] }
+    if send_message(&peer_display, src_win, 0, &raw_fin) != 0 { return 96 }
+    pump_both(&src, &tgt, 30)
+    if src.active { io_println("raw fin"); return 97 }
+
+    // A target that takes only files, and only at some places.
+    let code = file_target(&src, &tgt)
+    if code != 0 { return code }
+
+    close_source(&src)
+    close_target(&tgt)
+    disconnect(&src_display)
+    disconnect(&tgt_display)
+    return 0
+}
+
+fn hover(s: *Source, t: *Target, kind: u32, text: []const u8, time: u32) -> bool {
+    var e: [16]Entry
+    e[0] = Entry { target: kind, data: text.ptr as *u8, len: text.len }
+    if !source_begin(s, t.win, time, s.action_copy, e, 1) || !source_position(s, 10, 20) { return false }
+    pump_both(s, t, 30)
+    return true
+}
+
+fn file_target(s: *Source, t: *Target) -> i64 {
+    let file = "file:///tmp/a.desktop\r\n"[..]
+    t.only = FILES
+    if !hover(s, t, s.utf8, "text"[..], 9001) || t.offered || s.status_accepted { io_println("text on a file target"); return 98 }
+    if !source_leave(s) { return 99 }
+    pump_both(s, t, 30)
+    if t.active || s.active { io_println("leave a file target"); return 100 }
+    if !hover(s, t, s.uri, file, 9002) || !t.offered || !s.status_accepted { io_println("file on a file target"); return 101 }
+    // The owner says for each position whether that place takes a drop.
+    t.refused = true
+    if !source_position(s, 11, 20) { return 102 }
+    pump_both(s, t, 30)
+    if t.offered || s.status_accepted { io_println("refused place"); return 103 }
+    t.refused = false
+    // A drag that goes on may take longer than one answer may.
+    t.deadline = clock_ms() + 1000
+    if !source_position(s, 12, 20) { return 104 }
+    pump_both(s, t, 30)
+    if !t.offered || t.deadline < clock_ms() + 3000 { io_println("long drag"); return 105 }
+    if !source_drop(s) || !pump_until_result(s, t, 400) { io_println("drop on a file target"); return 106 }
+    if t.result_target != t.uri || expect_bytes(t.result_data, t.result_len, file.ptr, file.len, "file mismatch") != 0 { return 107 }
+    target_clear_result(t)
+    return 0
+}

@@ -1,0 +1,287 @@
+// Independent driver for lopix.service.portal_client against tests/portal_client/fixture.fsc.
+import lopix.service.portal_client as pc
+import lopix.service.client as svc
+import lopix.service.bus as sd
+import std.env
+import std.io
+import std.os
+import std.fs
+import std.process
+import std.mem
+
+extern "libc.so.6" fn poll(fds: *Poll, n: u64, ms: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_close(bus: *void) -> *void
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, m: *void, us: u64, err: *void, reply: **void) -> i32
+
+const PATH = "/org/freedesktop/portal/desktop"
+const CONTROL = "org.lopix.PortalFixture"
+const FIXTURE = "/suite/tests/portal_client/fixture"
+
+struct Poll { fd: i32, events: i16, returned: i16 }
+struct Counts { openfile: i64, savefile: i64, openuri: i64, close: i64, responses: i64 }
+
+fn fail(name: *const u8) -> bool { io_print("portal_client: FAIL "); io_println(name); return false }
+fn check(cond: bool, name: *const u8) -> bool { if !cond { return fail(name) }; return true }
+
+fn ctrl(bus: *void, member: *const u8) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, "org.freedesktop.portal.Desktop", PATH, CONTROL, member) < 0 { return false }
+    defer sd_bus_message_unref(m)
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    sd_bus_message_unref(reply)
+    return true
+}
+fn ctrl_counts(bus: *void, out: *Counts) -> bool {
+    var m: *void
+    if sd_bus_message_new_method_call(bus, &m, "org.freedesktop.portal.Desktop", PATH, CONTROL, "Counts") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    var reply: *void
+    if sd_bus_call(bus, m, 2000000, null, &reply) < 0 || reply == null { return false }
+    defer sd_bus_message_unref(reply)
+    var a = 0u32; var b = 0u32; var c = 0u32; var d = 0u32; var e = 0u32
+    if sd_bus_message_read_basic(reply, 'u', &a) <= 0 || sd_bus_message_read_basic(reply, 'u', &b) <= 0 ||
+        sd_bus_message_read_basic(reply, 'u', &c) <= 0 || sd_bus_message_read_basic(reply, 'u', &d) <= 0 ||
+        sd_bus_message_read_basic(reply, 'u', &e) <= 0 { return false }
+    *out = Counts { openfile: a as i64, savefile: b as i64, openuri: c as i64, close: d as i64, responses: e as i64 }
+    return true
+}
+fn alive(p: *Process) -> bool { return proc_try_wait(p, null) == 0 }
+fn stopped(slot: **Process) -> bool {
+    let p = *slot; *slot = null
+    var status: ProcStatus
+    return proc_wait(p, &status) == 0 && status.exited && status.exit_code == 0
+}
+fn cleanup(slot: **Process) {
+    let p = *slot
+    if p == null { return }
+    if alive(p) { proc_kill(p) }
+    let _ = proc_wait(p, null)
+}
+fn spawn_fixture() -> *Process {
+    let args = [FIXTURE]
+    var opts = ProcOpts { stdout_mode: PROC_STDIO_NULL, stderr_mode: PROC_STDIO_NULL }
+    return proc_spawn(args[..], &opts)
+}
+fn wait_loop(a: *pc.Adapter, ms: i64, done: fn(*pc.Adapter) -> bool) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if pc.dispatch(a) < 0 { return false }
+        if done(a) { return true }
+        if os_clock_ns() > end { return false }
+        var w: svc.Interest
+        if !pc.interest(a, &w) { return false }
+        var wait_ms: i32 = 10
+        if w.deadline_us != 0xffffffffffffffffu64 {
+            let rem = w.deadline_us as i64 - os_clock_ns() / 1000
+            if rem <= 0 { continue }
+            wait_ms = ((rem + 999) / 1000) as i32
+            if wait_ms > 50 { wait_ms = 50 }
+        }
+        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds, 1, wait_ms) < 0 { return false }
+    }
+}
+fn is_complete(a: *pc.Adapter) -> bool { return a.client.state == svc.State.Complete }
+fn wait_complete(a: *pc.Adapter, ms: i64) -> bool { return wait_loop(a, ms, is_complete) }
+fn wait_available(a: *pc.Adapter, ms: i64, want: bool) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if pc.dispatch(a) < 0 { return false }
+        if pc.available(a) == want && !pc.pending(a) { return true }
+        if os_clock_ns() > end { return false }
+        var w: svc.Interest
+        if !pc.interest(a, &w) { return false }
+        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds, 1, 10) < 0 { return false }
+    }
+}
+fn do_probe_fc(a: *pc.Adapter) -> bool {
+    if !pc.probe_fc(a) { return false }
+    if !wait_complete(a, 3000) { return false }
+    return pc.finish_probe(a, true)
+}
+fn do_probe_ou(a: *pc.Adapter) -> bool {
+    if !pc.probe_ou(a) { return false }
+    if !wait_complete(a, 3000) { return false }
+    return pc.finish_probe(a, false)
+}
+fn do_probe(a: *pc.Adapter) -> bool { return do_probe_fc(a) && do_probe_ou(a) }
+fn wait_response(a: *pc.Adapter, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if pc.dispatch(a) < 0 { return false }
+        if a.client.state == svc.State.Complete && a.pending_kind != pc.Kind.None {
+            var req = a.active
+            if !pc.complete_issue(a, &req) { return false }
+            continue
+        }
+        if a.response_seen { return true }
+        if os_clock_ns() > end { return false }
+        var w: svc.Interest
+        if !pc.interest(a, &w) { return false }
+        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds, 1, 10) < 0 { return false }
+    }
+}
+fn wait_active(a: *pc.Adapter, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if pc.dispatch(a) < 0 { return false }
+        if a.client.state == svc.State.Complete && a.pending_kind != pc.Kind.None {
+            var req = a.active
+            if !pc.complete_issue(a, &req) { return false }
+            continue
+        }
+        if a.active.active { return true }
+        if os_clock_ns() > end { return false }
+        var w: svc.Interest
+        if !pc.interest(a, &w) { return false }
+        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds, 1, 10) < 0 { return false }
+    }
+}
+fn wait_cancel_done(a: *pc.Adapter, ms: i64) -> bool {
+    let end = os_clock_ns() + ms * 1000000
+    loop {
+        if pc.dispatch(a) < 0 { return false }
+        if a.cancel_pending && a.client.state == svc.State.Complete { return pc.finish_cancel(a) }
+        if !a.cancel_pending { return true }
+        if os_clock_ns() > end { return false }
+        var w: svc.Interest
+        if !pc.interest(a, &w) { return false }
+        var fds = [Poll { fd: w.fd, events: w.events, returned: 0 }]
+        if poll(&fds, 1, 10) < 0 { return false }
+    }
+}
+
+fn main() -> i64 {
+    if !env_has("DBUS_SESSION_BUS_ADDRESS") || !fs_exists(FIXTURE) { return 1 }
+    var bus: *void
+    if sd_bus_open_user(&bus) < 0 { return 2 }
+    defer sd_bus_close_unref(bus)
+
+    var a: pc.Adapter
+    if !pc.open(&a) { return 3 }
+    defer pc.close(&a)
+
+    // Absent backend: no owner, zero requests.
+    if !wait_available(&a, 3000, false) || !check(a.status == pc.Status.Absent, "absent status") { return 4 }
+    var req: pc.Request
+    if !check(!pc.open_file(&a, "/", "Pick", true, &req), "open_file while absent") { return 5 }
+
+    var peer = spawn_fixture()
+    if peer == null { return 6 }
+    defer cleanup(&peer)
+    if !wait_available(&a, 5000, true) { return 7 }
+    if !do_probe(&a) || !check(a.caps.has_file_chooser && a.caps.file_chooser_version == 4 &&
+        a.caps.has_open_uri && a.caps.open_uri_version == 2, "full probe") { return 8 }
+
+    // OpenFile accepting multiple file:/// URIs.
+    var res: pc.Result
+    if !pc.open_file(&a, "/", "Pick", true, &req) { return 9 }
+    if !wait_response(&a, 3000) { return 9 }
+    if !pc.result(&a, &res) { return 9 }
+    if !check(res.status == pc.Status.Ready && res.response == 0 && res.count == 2 &&
+        str_equal(pc.result_uri(&res, 1), "file:///tmp/1.txt"), "openfile multiple") { return 9 }
+    // SaveFile accepting one URI.
+    if !pc.save_file(&a, "/", "Save", "doc.txt", &req) || !wait_response(&a, 3000) ||
+        !check(pc.result(&a, &res) && res.status == pc.Status.Ready && res.count == 1, "savefile one") { return 10 }
+    // OpenURI accepting https://.
+    if !pc.open_uri(&a, "/", "https://example.org/path", &req) || !wait_response(&a, 3000) ||
+        !check(pc.result(&a, &res) && res.status == pc.Status.Ready && res.response == 0, "openuri https") { return 11 }
+
+    // Local URI rejection: zero D-Bus calls.
+    var before: Counts
+    if !ctrl_counts(bus, &before) { return 12 }
+    if !check(!pc.open_uri(&a, "/", "javascript:alert(1)", &req), "reject javascript") { return 13 }
+    if !check(!pc.open_uri(&a, "/", "https://example.org/\x01", &req), "reject control") { return 14 }
+    var big: [600]u8
+    mem_set_bytes(&big[0], 0, 600)
+    mem_copy_bytes(&big[0], "https://example.org/", 19)
+    for i in 19..599 { big[i] = 'a' }
+    big[599] = 0
+    if !check(!pc.open_uri(&a, "/", &big[0], &req), "reject oversized uri") { return 15 }
+    var after: Counts
+    if !ctrl_counts(bus, &after) || !check(after.openuri == before.openuri, "local reject zero calls") { return 16 }
+
+    // Explicit cancel: HoldNext, issue, cancel, Close delivered, stale release ignored.
+    if !ctrl(bus, "HoldNext") { return 17 }
+    if !pc.open_file(&a, "/", "Hold", true, &req) { return 18 }
+    if !wait_active(&a, 3000) { return 18 }
+    req = a.active
+    if !check(pc.cancel(&a, &req), "cancel issued") { return 19 }
+    if !wait_cancel_done(&a, 3000) || !check(a.status == pc.Status.Cancelled, "cancel status") { return 20 }
+    if !ctrl_counts(bus, &after) || !check(after.close == before.close + 1, "close delivered") { return 21 }
+    if !ctrl(bus, "ReleaseHeld") { return 22 }
+    // Give stale response time, then ensure no result delivered.
+    for _ in 0..20 { if pc.dispatch(&a) < 0 { return 23 }; os_sleep_ms(10) }
+    if !check(!a.response_seen, "stale response ignored") { return 24 }
+    if !check(!pc.cancel(&a, &req), "cancel stale rejected") { return 25 }
+
+    // A refused Close keeps the request, and a second cancel closes it.
+    if !ctrl(bus, "HoldNext") || !ctrl(bus, "RefuseClose") || !pc.open_file(&a, "/", "Early", true, &req) ||
+        !wait_active(&a, 3000) { return 50 }
+    req = a.active
+    if !check(pc.cancel(&a, &req) && !wait_cancel_done(&a, 3000) && pc.pending(&a) && a.active.active &&
+        a.status == pc.Status.Pending, "refused cancel keeps the request") { return 51 }
+    if !check(pc.cancel(&a, &req) && wait_cancel_done(&a, 3000) && !pc.pending(&a) &&
+        a.status == pc.Status.Cancelled, "second cancel closes it") { return 52 }
+    if !ctrl(bus, "ReleaseHeld") { return 53 }
+    if !ctrl(bus, "HoldNext") || !ctrl(bus, "SlowClose") || !pc.open_file(&a, "/", "Slow", true, &req) ||
+        !wait_active(&a, 3000) { return 56 }
+    req = a.active
+    if !check(pc.cancel(&a, &req) && wait_cancel_done(&a, 20000) && !pc.pending(&a) &&
+        a.status == pc.Status.Cancelled, "slow Close is waited for") { return 57 }
+    if !ctrl(bus, "ReleaseHeld") { return 58 }
+    // An answer that beats Close ends the request without a result.
+    if !ctrl(bus, "HoldNext") || !ctrl(bus, "AnswerClose") || !pc.open_file(&a, "/", "Late", true, &req) ||
+        !wait_active(&a, 3000) { return 54 }
+    req = a.active
+    if !check(pc.cancel(&a, &req) && wait_cancel_done(&a, 3000) && !pc.pending(&a) && !a.response_seen &&
+        a.status == pc.Status.Cancelled, "answer during cancel is dropped") { return 55 }
+
+    // Stale/foreign Response signals ignored.
+    if !ctrl(bus, "EmitStale") || !ctrl(bus, "EmitMalformed") { return 26 }
+    for _ in 0..20 { if pc.dispatch(&a) < 0 { return 27 }; os_sleep_ms(10) }
+    if !check(!a.response_seen, "stale/foreign ignored") { return 28 }
+
+    // Denied response=2.
+    if !ctrl(bus, "DenyNext") { return 29 }
+    if !pc.open_file(&a, "/", "Deny", true, &req) || !wait_response(&a, 3000) ||
+        !check(pc.result(&a, &res) && res.status == pc.Status.Denied && res.response == 2, "denied") { return 30 }
+
+    // Malformed response.
+    if !ctrl(bus, "MalformedNext") { return 31 }
+    if !pc.open_file(&a, "/", "Bad", true, &req) || !wait_response(&a, 3000) ||
+        !check(a.status == pc.Status.Malformed, "malformed response") { return 32 }
+    // Oversized URI count.
+    if !ctrl(bus, "OversizedNext") { return 33 }
+    if !pc.open_file(&a, "/", "Many", true, &req) || !wait_response(&a, 3000) ||
+        !check(a.status == pc.Status.Malformed && a.result.too_many, "oversized count") { return 34 }
+
+    // Backend disappearance mid-request: hold, stop, fail closed, zero replay after restart.
+    if !ctrl(bus, "HoldNext") { return 35 }
+    if !pc.open_file(&a, "/", "Vanish", true, &req) || !wait_active(&a, 3000) { return 36 }
+    if !ctrl(bus, "Stop") || !stopped(&peer) { return 37 }
+    if !wait_available(&a, 5000, false) || !check(!a.active.active, "loss clears active") { return 38 }
+    var peer2 = spawn_fixture()
+    if peer2 == null { return 39 }
+    defer cleanup(&peer2)
+    if !wait_available(&a, 5000, true) { return 40 }
+    if !do_probe(&a) { return 41 }
+    var counts2: Counts
+    if !ctrl_counts(bus, &counts2) || !check(counts2.openfile == 0 && counts2.savefile == 0 && counts2.openuri == 0, "zero replay after restart") { return 42 }
+
+    // Partial backend: missing OpenURI.
+    if !ctrl(bus, "SetPartial") { return 43 }
+    // Re-probe: need fresh adapter state; probe_ou should fail with UnknownInterface.
+    if !do_probe_fc(&a) || !check(a.caps.has_file_chooser, "partial fc") { return 44 }
+    if !check(!do_probe_ou(&a) && !a.caps.has_open_uri, "partial ou missing") { return 45 }
+    if !check(!pc.open_uri(&a, "/", "https://example.org/", &req), "partial open_uri rejected") { return 46 }
+    if !ctrl(bus, "SetFull") { return 47 }
+    if !do_probe(&a) || !check(a.caps.has_open_uri, "full restored") { return 48 }
+    if !ctrl(bus, "Stop") || !stopped(&peer2) { return 49 }
+    io_println("portal_client passed")
+    return 0
+}

@@ -1,5 +1,5 @@
-// One application made with the kit on a private desktop: examples/note.fsc under
-// a real window manager, driven with XTEST and heard through AT-SPI. The kit's
+// Two applications made with the kit on a private desktop: examples/note.fsc and
+// examples/text.fsc under a real window manager, driven with XTEST and heard through AT-SPI. The kit's
 // code is not in this program. Argument: lopix or sonic. Pictures go to /output.
 import std.env
 import std.fs
@@ -23,6 +23,15 @@ extern "libX11.so.6" fn XGetPixel(i: *void, x: i32, y: i32) -> u64
 extern "libX11.so.6" fn XDestroyImage(i: *void) -> i32
 extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
 extern "libatspi.so.0" fn atspi_accessible_get_text_iface(o: *void) -> *void
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+struct TextUnit { start: i32, end: i32, content: *u8 }
+struct TextSpan { start: i32, end: i32 }
+extern "libatspi.so.0" fn atspi_text_get_caret_offset(o: *void, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_text_set_caret_offset(o: *void, at: i32, e: *void) -> i32
+extern "libatspi.so.0" fn atspi_text_get_string_at_offset(o: *void, at: i32, unit: i32, e: *void) -> *TextUnit
+extern "libatspi.so.0" fn atspi_text_get_selection(o: *void, n: i32, e: *void) -> *TextSpan
+extern "libatspi.so.0" fn atspi_text_get_character_extents(o: *void, at: i32, coords: i32, e: *void) -> *at.Rect
 extern "libatspi.so.0" fn atspi_text_get_text(o: *void, start: i32, end: i32, e: *void) -> *u8
 
 const ENTRY = 79
@@ -32,7 +41,12 @@ const DIALOG = 16
 const FOCUSED = 12
 const CHECKED = 4
 const SHOWING = 25
+const MULTI_LINE = 17
+const MENU_ITEM = 35
 const TAB = 0xff09u64
+const RIGHT = 0xff53u64
+const DOWN = 0xff54u64
+const END = 0xff57u64
 const ENTER = 0xff0du64
 const ESCAPE = 0xff1bu64
 var d: x.Display
@@ -60,8 +74,8 @@ fn shot(name: *const u8) {
 }
 fn read(id: u32, name: []const u8, kind: u32, out: []u32) -> i64 { return prop.get32(&d,id,prop.atom(&d,name),kind,out) }
 // The application's window from the window manager's list.
-fn window(ticks: i64) -> u32 {
-    let class = "org.example.Note\0org.example.Note\0"[..]
+fn window(ticks: i64) -> u32 { return window_with("org.example.Note\0org.example.Note\0"[..],ticks) }
+fn window_with(class: []const u8, ticks: i64) -> u32 {
     for i in 0..ticks {
         var ids: [32]u32
         let n = read(d.screen.root,"_NET_CLIENT_LIST"[..],33,ids[..])
@@ -266,6 +280,105 @@ fn use_it() -> bool {
     return true
 }
 
+// ---- A text with several lines ----
+
+var text_changes: i64
+var caret_moves: i64
+fn text_event(event: *at.Event, data: *void) {
+    if str_equal(event.kind,"object:text-caret-moved") { caret_moves += 1 } else { text_changes += 1 }
+    at.g_boxed_free(at.atspi_event_get_type(),event)
+}
+fn text_iface() -> *void {
+    let o = search(at.atspi_get_desktop(0),ENTRY,"Text",-1,true,8)
+    if o == null { return null }
+    return atspi_accessible_get_text_iface(o)
+}
+fn caret_is(want: i32) -> bool {
+    for i in 0..300 {
+        at.tick()
+        let o = text_iface()
+        if o != null && atspi_text_get_caret_offset(o,null) == want { return true }
+    }
+    return false
+}
+fn selected(lo: i32, hi: i32) -> bool {
+    for i in 0..300 {
+        at.tick()
+        let o = text_iface()
+        if o == null { continue }
+        let r = atspi_text_get_selection(o,0,null)
+        if r == null { continue }
+        let same = r.start == lo && r.end == hi
+        at.g_free(r as *void)
+        if same { return true }
+    }
+    return false
+}
+// Letter 0, word 1, line 3.
+fn unit(at_offset: i32, kind: i32, want: *const u8) -> bool {
+    let r = atspi_text_get_string_at_offset(text_iface(),at_offset,kind,null)
+    return r != null && r.content != null && str_equal(r.content,want)
+}
+// On a letter, where the reader says that it stands.
+fn click_letter(offset: i32, button: u32, count: i64) -> bool {
+    let r = atspi_text_get_character_extents(text_iface(),offset,0,null)
+    if r == null || r.width <= 0 || r.height <= 0 { return false }
+    XTestFakeMotionEvent(keys,-1,r.x+1,r.y+r.height/2,0)
+    for i in 0..count { XTestFakeButtonEvent(keys,button,1,0); XTestFakeButtonEvent(keys,button,0,0) }
+    XSync(keys,0)
+    return true
+}
+fn write_it() -> bool {
+    if !file("/tmp/home/sample.txt","first line\nsecond word here\n\nlast"[..]) { return fail("sample") }
+    let args = ["/suite/examples/text","/tmp/home/sample.txt"]
+    let p = proc_spawn(args[..],null)
+    if p == null { return fail("start the editor") }
+    defer proc_close(p)
+    let id = window_with("org.example.Text\0org.example.Text\0"[..],500)
+    if id == 0 || !active(id) { return fail("editor with the keyboard") }
+    if !heard(ENTRY,"Text",-1,true) || !heard(ENTRY,"Text",MULTI_LINE,true) { return fail("reader sees the text") }
+    let listener = at.atspi_event_listener_new(text_event,null,null)
+    at.atspi_event_listener_register(listener,"object:text-changed",null)
+    at.atspi_event_listener_register(listener,"object:text-caret-moved",null)
+    // The search field stands first. A click gives the text the keyboard.
+    if !click_letter(0,1,1) || !heard(ENTRY,"Text",FOCUSED,true) || !caret_is(0) { return fail("click into the text") }
+    press(0,'o')
+    press(0,'k')
+    press(0,ENTER)
+    if !says("Text","ok\nfirst line\nsecond word here\n\nlast") { return fail("typing in the text") }
+    press(0,DOWN)
+    if !caret_is(14) || !unit(14,3,"second word here\n") || !unit(14,1,"second ") || !unit(14,0,"s") { return fail("line, word and letter") }
+    if text_changes < 3 || caret_moves < 2 { return fail("events of the text") }
+    press(0xffe1,END)
+    if !selected(14,30) { return fail("Shift and End") }
+    press(0xffe3,'c')
+    press(0xffe3,END)
+    press(0xffe3,'v')
+    if !says("Text","ok\nfirst line\nsecond word here\n\nlastsecond word here") { return fail("copy and paste") }
+    press(0xffe3,'z')
+    if !says("Text","ok\nfirst line\nsecond word here\n\nlast") { return fail("Undo") }
+    // A word by double click, and its copy with the middle button.
+    if !click_letter(22,1,2) || !selected(21,25) { return fail("double click") }
+    shot("/output/text.png")
+    if !click_letter(3,2,1) || !says("Text","ok\nwordfirst line\nsecond word here\n\nlast") { return fail("middle button") }
+    if !click_letter(5,3,1) || !heard(MENU_ITEM,"Select all",-1,true) { return fail("menu of the text") }
+    shot("/output/text-menu.png")
+    press(0,END)
+    press(0,ENTER)
+    if !selected(0,40) || !heard(MENU_ITEM,"Select all",-1,false) { return fail("Select all in the menu") }
+    // The reader moves the cursor. Another look leaves it and the text there.
+    if atspi_text_set_caret_offset(text_iface(),9,null) == 0 || !caret_is(9) { return fail("cursor of the reader") }
+    press(0xffe1,RIGHT)
+    if !publish("lopix-theme 1 1\nlight=1\nbase=#f4f5f7\naction=#b9410d\ntext=20\n"[..]) || !shows(id,0xf4f5f7) { return fail("another look") }
+    if !selected(9,10) || !heard(ENTRY,"Text",FOCUSED,true) { return fail("selection after another look") }
+    shot("/output/text-look.png")
+    press(0xffe3,'s')
+    os_sleep_ms(100)
+    ask_to_close(id)
+    if !ended(p) { return fail("the editor closes") }
+    return true
+}
+
 // ---- The desktop around it ----
 
 fn start(args: []const *const u8) -> *Process { return proc_spawn(args,null) }
@@ -326,7 +439,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
         helper = thread_spawn[void](serve,null)
     }
     defer { if sonic { @atomic_store(&portal_ends,1,release); let _ = thread_join(&helper); mock.close(&portal) } }
-    if !use_it() { shot("/output/failed.png"); return 7 }
+    if !use_it() || !write_it() { shot("/output/failed.png"); return 7 }
     io_print("Kit application passed under "); io_println(argv[1])
     return 0
 }

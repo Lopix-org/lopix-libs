@@ -1,0 +1,467 @@
+// The long text without a window: storage, editing, Undo, lines, finding, rows.
+// Random edits are compared with a plain buffer and with a layout made anew.
+import std.io
+import std.mem
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.edit
+import lopix.ui.layout
+import lopix.ui.text_edit
+import lopix.ui.text_find
+import lopix.ui.text_store
+import lopix.ui.text_view
+
+const MODEL_MAX = 65536
+var failures: i64
+var seed: i64
+var s: TextState
+var model: [MODEL_MAX]u8
+var size: i64
+var got: [MODEL_MAX]u8
+var theme: Theme
+var paper: Canvas
+
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+fn random(n: i64) -> i64 {
+    seed = (seed*1103515245+12345) & 0x7fffffff
+    return (seed >> 8)%n
+}
+fn same(want: []const u8) -> bool {
+    if text_size(&s) != want.len || want.len > MODEL_MAX { return false }
+    text_read(&s,0,want.len,&got)
+    for i, b in want { if got[i] != b { return false } }
+    return true
+}
+fn load(text: []const u8) { check(text_load(&s,text),"load") }
+
+// ---- Storage and Undo against a buffer ----
+
+fn model_replace(lo: i64, hi: i64, part: []const u8) {
+    mem_move_bytes(&model[lo+part.len],&model[hi],size-hi)
+    mem_copy_bytes(&model[lo],part.ptr,part.len)
+    size += part.len-(hi-lo)
+}
+fn model_agrees() -> bool {
+    if !same(model[..size]) { return false }
+    var lines: i64
+    var chars: i64
+    let at = random(size+1)
+    var line_at_place: i64
+    var char_at_place: i64
+    var start: i64
+    for i in 0..size {
+        if i == at { line_at_place = lines; char_at_place = chars }
+        if (model[i] & 0xc0) != 0x80 { chars += 1 }
+        if model[i] == 10 { lines += 1; if i < at { start = i+1 } }
+    }
+    if at == size { line_at_place = lines; char_at_place = chars }
+    let t = &s.store
+    if t.lines != lines || t.chars != chars || store_line_of(t,at) != line_at_place { return false }
+    if store_char_of(t,at) != char_at_place || store_line_start(t,line_at_place) != start { return false }
+    let back = store_from_char(t,char_at_place)
+    if back < at || store_char_of(t,back) != char_at_place { return false }
+    // Whole parts for saving.
+    var n: i64
+    loop {
+        let part = text_part(&s,n)
+        if part.len == 0 { break }
+        n += part.len
+    }
+    return n == size
+}
+fn piece(i: i64) -> []const u8 {
+    match i {
+        0 => { return "a"[..] }
+        1 => { return " "[..] }
+        2 => { return "\n"[..] }
+        3 => { return "word and more\nline two\n\nafter an empty one"[..] }
+        4 => { return "\xc3\xa4\xe2\x82\xac"[..] }
+        5 => { return "\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d abc"[..] }
+        6 => { return "\xff\xc3 broken \x80"[..] }
+        7 => { return "\ttab\r\n"[..] }
+        8 => { return "e\xcc\x81\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbb"[..] }
+        _ => { return "x"[..] }
+    }
+}
+fn random_edits() {
+    load(""[..])
+    size = 0
+    for round in 0..3000 {
+        let lo = text_stop(&s,random(size+1),false)
+        var hi = lo
+        if random(3) == 0 { hi = text_stop(&s,min_size(lo+random(40)),true) }
+        let part = piece(random(10))
+        if size+part.len > MODEL_MAX-64 { break }
+        if !text_replace(&s,lo,hi,part,StepKind.Other) { check(false,"random replacement"); return }
+        model_replace(lo,hi,part)
+        if text_stop(&s,s.caret,false) != s.caret { check(false,"cursor on a stop"); return }
+        if !model_agrees() { check(false,"text after random edits"); return }
+    }
+    let end = size
+    var whole: [MODEL_MAX]u8
+    mem_copy_bytes(&whole,&model,end)
+    var steps: i64
+    while text_undo(&s) { steps += 1 }
+    check(steps == 3000 && text_size(&s) == 0,"all steps undone")
+    while text_redo(&s) { steps -= 1 }
+    check(steps == 0 && same(whole[..end]),"all steps redone")
+}
+fn min_size(n: i64) -> i64 { if n > size { return size }; return n }
+
+// ---- Editing ----
+
+fn type_word(text: []const u8) { for i in 0..text.len { text_type(&s,text[i..i+1]) } }
+fn undo_steps() {
+    load(""[..])
+    type_word("one two\nthree"[..])
+    text_undo(&s)
+    check(same("one two\n"[..]),"Undo takes a word")
+    text_undo(&s)
+    text_undo(&s)
+    check(same("one "[..]),"a newline is a step")
+    text_undo(&s)
+    check(same(""[..]) && !text_can_undo(&s),"the first word")
+    text_redo(&s)
+    text_redo(&s)
+    check(same("one two"[..]) && s.caret == 7,"Redo")
+    text_saved(&s)
+    check(!text_unsaved(&s),"saved")
+    type_word("x"[..])
+    check(text_unsaved(&s),"changed since saved")
+    text_undo(&s)
+    check(!text_unsaved(&s) && same("one two"[..]),"Undo back to the file")
+    text_undo(&s)
+    type_word("y"[..])
+    text_undo(&s)
+    check(text_unsaved(&s),"the saved text is gone")
+    type_word("y z x"[..])
+    for i in 0..4 { check(text_unsaved(&s),"as many steps as before are not the saved text"); text_undo(&s) }
+    // Letters behind each other do not make the list longer.
+    load("()"[..])
+    text_set(&s,1,false)
+    for i in 0..500 { type_word("ab"[..]) }
+    check(s.store.count <= 3 && text_size(&s) == 1002,"typed letters are one piece")
+    load("abc def"[..])
+    text_move(&s,EditMotion.End,false)
+    for i in 0..3 { text_delete(&s,true,false) }
+    check(same("abc "[..]),"Backspace")
+    text_undo(&s)
+    check(same("abc def"[..]) && s.caret == 7,"Backspaces are one step")
+    text_select(&s,0,3)
+    type_word("X"[..])
+    text_undo(&s)
+    check(same("abc def"[..]) && s.anchor == 0 && s.caret == 3,"the selection comes back")
+    // More than the limit of steps: the oldest go.
+    load(""[..])
+    for i in 0..5000 { text_replace(&s,0,0,"z"[..],StepKind.Other) }
+    var n: i64
+    while text_undo(&s) { n += 1 }
+    check(n >= 3072 && n < 5000 && text_size(&s) == 5000-n,"many steps")
+    check(text_unsaved(&s),"many steps, changed")
+}
+fn editing() {
+    load("first line\r\nsecond, line\r\n\r\nlast"[..])
+    check(s.crlf && layout_line(&s.store,0).end == 10 && layout_line(&s.store,1).start == 12,"CR LF")
+    text_go_to(&s,2,8)
+    var p = text_position(&s)
+    check(p.line == 2 && p.column == 8 && s.caret == 19,"line and column")
+    text_go_to(&s,2,999)
+    check(s.caret == 24,"behind the end of a line")
+    text_new_line(&s)
+    text_undo(&s)
+    text_move(&s,EditMotion.Next,false)
+    check(s.caret == 26,"over the line ending")
+    text_move(&s,EditMotion.Previous,false)
+    text_delete(&s,false,false)
+    check(same("first line\r\nsecond, line\r\nlast"[..]),"Delete joins lines")
+    text_paste(&s,"a\nb\rc\r\nd"[..])
+    check(same("first line\r\nsecond, linea\r\nb\r\nc\r\nd\r\nlast"[..]),"line endings of a paste")
+    text_move(&s,EditMotion.Home,false)
+    text_move(&s,EditMotion.WordNext,true)
+    p = text_position(&s)
+    check(s.caret == 5 && p.selected == 5,"word forward")
+    text_move(&s,EditMotion.WordNext,false)
+    text_move(&s,EditMotion.WordNext,false)
+    check(s.caret == 18,"word over lines")
+    text_move(&s,EditMotion.WordPrevious,false)
+    text_move(&s,EditMotion.WordPrevious,false)
+    check(s.caret == 6,"word back over lines")
+    let w = text_word_around(&s,14)
+    check(w.lo == 12 && w.hi == 18,"word under the pointer")
+    text_go_to(&s,1,11)
+    text_delete(&s,true,true)
+    check(s.caret == 6,"delete a word")
+    load("a\0b\xff\xe2\x82 c"[..])
+    var n: i64
+    text_select_all(&s)
+    let q = text_copy(&s,&n)
+    check(q != null && n == 13 && same("a\0b\xff\xe2\x82 c"[..]),"broken UTF-8 stays, a copy is valid")
+    if q != null { heap_free(q) }
+    load("e\xcc\x81\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbbx"[..])
+    text_move(&s,EditMotion.Next,false)
+    check(s.caret == 3,"letter with accent")
+    text_move(&s,EditMotion.Next,false)
+    check(s.caret == 14,"joined emoji")
+    check(!text_replace(&s,1,1,"x"[..],StepKind.Other),"not within a letter")
+}
+
+// ---- Finding ----
+
+fn finding() {
+    load("One one \xc3\x84rger \xc3\xa4rger\nONE"[..])
+    text_search(&s,"one"[..],false)
+    check(text_find_count(&s) == 3,"any case")
+    text_find_next(&s,false)
+    text_find_next(&s,false)
+    check(s.anchor == 4 && s.caret == 7 && text_found(&s),"next match")
+    text_find_next(&s,true)
+    check(s.anchor == 0,"match before")
+    text_find_next(&s,true)
+    check(text_position(&s).line == 2,"goes on from the end")
+    text_search(&s,"\xc3\xa4RG"[..],false)
+    check(text_find_count(&s) == 2,"any case beyond ASCII")
+    text_search(&s,"one"[..],true)
+    check(text_find_count(&s) == 1,"exact")
+    text_search(&s,"one"[..],false)
+    check(text_replace_all(&s,"1"[..]) == 3 && same("1 1 \xc3\x84rger \xc3\xa4rger\n1"[..]),"replace all")
+    text_undo(&s)
+    check(same("One one \xc3\x84rger \xc3\xa4rger\nONE"[..]),"replace all is one step")
+    // Over the border of two windows, forward and backward.
+    text_search(&s,"needle"[..],false)
+    size = 0
+    var r: TextRange
+    mem_set_bytes(&model,'-',MODEL_MAX)
+    text_load(&s,model[..])
+    text_replace(&s,65533,65533,"needle"[..],StepKind.Other)
+    check(text_find_count(&s) == 1 && find_backward(&s,text_size(&s),&r) && r.lo == 65533,"across the end of a window")
+    text_replace(&s,0,0,model[..5],StepKind.Other)
+    check(text_find_count(&s) == 1 && find_backward(&s,text_size(&s),&r) && r.lo == 65538,"over the window")
+    check(!find_backward(&s,65543,&r) && find_forward(&s,65538,65539,&r) && !find_forward(&s,65539,text_size(&s),&r),"bounds of a search")
+}
+
+// ---- Rows ----
+
+struct Seen { rows: [ROW_LIMIT]Row, count: i64, top: i64, x: i64, caret: Box }
+fn see(spec: *const TextSpec, view: Viewport, box: Box) { view_arrange(&s,&paper,&theme,view,box,false,spec) }
+fn seen(out: *Seen) {
+    out.count = s.view.count
+    out.top = s.view.top
+    for i in 0..s.view.count { out.rows[i] = s.view.rows[i] }
+    out.caret = caret_box(&s)
+}
+fn same_rows(a: *const Seen, b: *const Seen) -> bool {
+    if a.count != b.count || a.top != b.top || a.caret.x != b.caret.x || a.caret.y != b.caret.y { return false }
+    for i in 0..a.count {
+        let p = &a.rows[i]
+        let q = &b.rows[i]
+        if p.start != q.start || p.end != q.end || p.line != q.line || p.first != q.first || p.hard != q.hard { return false }
+    }
+    return true
+}
+// The kept shapes give the same picture as new ones, wherever the change was.
+fn kept_rows(spec: *const TextSpec, view: Viewport, long: i64, name: *const u8) {
+    let box = Box { w:300,h:200 }
+    for i in 0..long { model[i] = ('a'+i%25) as u8; if i%9 == 8 { model[i] = ' ' } }
+    load(model[..long])
+    see(spec,view,box)
+    var a: Seen
+    var b: Seen
+    for i in 0..400 {
+        let lo = text_stop(&s,random(text_size(&s)+1),false)
+        var hi = lo
+        if random(4) == 0 { hi = text_stop(&s,lo+random(60),true) }
+        if random(12) == 0 { text_undo(&s) } else { text_replace(&s,lo,hi,piece(random(10)),StepKind.Other) }
+        if random(3) == 0 { view_scroll(&s,random(40)-20) }
+        see(spec,view,box)
+        // The same place again: nothing may move.
+        s.view.wide = 0
+        see(spec,view,box)
+        seen(&a)
+        view_forget(&s.view)
+        s.view.wide = 0
+        see(spec,view,box)
+        seen(&b)
+        if !same_rows(&a,&b) { check(false,name); return }
+        // Rows follow each other without a gap.
+        for j in 1..a.count {
+            let p = &a.rows[j-1]
+            let q = &a.rows[j]
+            if q.start < p.end || q.start > p.end+2 { check(false,"rows without a gap"); return }
+        }
+    }
+}
+fn rows() {
+    let view = Viewport { percent:100,clip:Box { w:600,h:400 } }
+    let box = Box { w:300,h:200 }
+    var spec = TextSpec { name:"Text",wrap:true }
+    kept_rows(&spec,view,0,"kept rows, wrapped")
+    kept_rows(&spec,view,12000,"kept rows of a long line, wrapped")
+    let plain = TextSpec { name:"Text",numbers:true,mono:true }
+    kept_rows(&plain,Viewport { percent:150,clip:view.clip,rtl:true },0,"kept rows, not wrapped")
+    kept_rows(&plain,view,12000,"kept rows of a long line, not wrapped")
+    load("aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo\nshort\n\nend"[..])
+    see(&spec,view,box)
+    let v = &s.view
+    check(v.count > 4 && v.rows[0].end < 75 && v.rows[1].first == false && v.rows[v.count-1].line == 3,"wrapped rows")
+    text_row_end(&s,true,false)
+    check(s.caret == v.rows[0].end-1,"End of a wrapped row")
+    text_vertical(&s,1,false)
+    see(&spec,view,box)
+    check(row_shown(v,caret_row(&s).start) == 1,"Down goes to the next row")
+    text_vertical(&s,2,false)
+    text_vertical(&s,1,false)
+    see(&spec,view,box)
+    check(text_position(&s).line >= 3,"Down over an empty line")
+    text_move(&s,EditMotion.Home,false)
+    text_vertical(&s,-1,true)
+    check(s.caret == 0,"Up at the start")
+    // Click and cursor agree on every stop.
+    var ok = true
+    var at = 0
+    while at < text_size(&s) {
+        text_set(&s,at,false)
+        see(&spec,view,box)
+        let b = caret_box(&s)
+        if b.w == 0 || view_hit(&s,b.x,b.y+b.h/2).at != at { ok = false }
+        at = text_next(&s,at)
+    }
+    check(ok,"a click finds the cursor")
+}
+fn directions() {
+    let view = Viewport { percent:100,clip:Box { w:600,h:400 } }
+    let box = Box { w:300,h:200 }
+    let spec = TextSpec { name:"Text" }
+    // Latin, then Hebrew. Each line has its own direction.
+    load("abc \xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d def\n\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d abc"[..])
+    see(&spec,view,box)
+    let v = &s.view
+    check(!v.shapes[v.rows[0].shape].rtl && v.shapes[v.rows[1].shape].rtl,"direction of each line")
+    var last = caret_box(&s).x
+    var ok = true
+    for i in 0..12 {
+        text_side(&s,true,false,false)
+        see(&spec,view,box)
+        let x = caret_box(&s).x
+        if text_position(&s).line != 1 || x < last { ok = false }
+        last = x
+    }
+    check(ok,"Right goes to the right in mixed text")
+    text_go_to(&s,2,1)
+    see(&spec,view,box)
+    let right = caret_box(&s).x
+    text_side(&s,false,false,false)
+    see(&spec,view,box)
+    check(s.caret == 24-3 || caret_box(&s).x < right,"Left goes on in Hebrew")
+    text_row_end(&s,true,false)
+    see(&spec,view,box)
+    check(caret_box(&s).x < right,"a Hebrew line ends on the left")
+    // A tab goes to the next stop, wherever the letter before it ends.
+    load("a\tb\nabc\tb\nabcd\tb"[..])
+    let mono = TextSpec { name:"Text",mono:true }
+    see(&mono,view,box)
+    let one = text_letter_box(&s,2).x
+    check(one == text_letter_box(&s,8).x && text_letter_box(&s,15).x > one+20,"tabs")
+}
+fn long_line() {
+    let view = Viewport { percent:100,clip:Box { w:600,h:400 } }
+    let box = Box { w:300,h:200 }
+    let spec = TextSpec { name:"Text",wrap:true }
+    for i in 0..MODEL_MAX { model[i] = ('a'+i%25) as u8; if i%7 == 6 { model[i] = ' ' } }
+    load(model[..])
+    var at: i64
+    var n: i64
+    var ok = true
+    while at >= 0 {
+        let g = segment_at(&s.store,at)
+        if g.start != at || g.end-g.start > SEGMENT+256 || (g.next >= 0 && g.next <= at) || (at > 0 && model[at-1] != ' ') { ok = false; break }
+        for j in 0..3 { if segment_at(&s.store,g.start+random(max_one(g.end-g.start))).start != at { ok = false } }
+        at = g.next
+        n += 1
+    }
+    check(ok && n == MODEL_MAX/SEGMENT,"parts of a long line")
+    see(&spec,view,box)
+    text_move(&s,EditMotion.End,false)
+    see(&spec,view,box)
+    check(s.view.top == s.view.limit && caret_box(&s).w > 0,"the end of a long line")
+    // Up and down again over the border of two parts.
+    text_set(&s,segment_at(&s.store,30000).start,false)
+    see(&spec,view,box)
+    let from = caret_box(&s)
+    text_vertical(&s,-1,false)
+    see(&spec,view,box)
+    check(s.caret < segment_at(&s.store,30000).start && caret_box(&s).x == from.x,"over the border of two parts")
+    text_vertical(&s,1,false)
+    check(s.caret == segment_at(&s.store,30000).start,"and back")
+    // Without wrapping the parts are rows. Page and Down go on from any column.
+    let flat = TextSpec { name:"Text" }
+    text_set(&s,30000,false)
+    see(&flat,view,box)
+    for i in 0..3 {
+        let old = s.caret
+        text_page(&s,i < 2,false)
+        see(&flat,view,box)
+        check((s.caret > old) == (i < 2) && s.caret != old && caret_box(&s).w > 0,"pages of one long line")
+    }
+    see(&spec,view,box)
+    // The scrollbar reaches every place.
+    view_scroll_to(&s,&s.view.down,s.view.down.limit)
+    check(s.view.top == s.view.limit,"scrollbar to the end")
+    view_scroll_to(&s,&s.view.down,0)
+    see(&spec,view,box)
+    check(s.view.top == 0,"scrollbar to the start")
+    let middle = s.view.down.limit/2
+    view_scroll_to(&s,&s.view.down,middle)
+    see(&spec,view,box)
+    let off = s.view.down.offset-middle
+    check(off <= 0 && off >= -s.view.row*2,"scrollbar in the middle")
+}
+// Another font, scale, width or direction lays out again. Cursor, selection and
+// the text in sight stay.
+fn restyled() {
+    size = 0
+    for i in 0..400 { size += put(size,"some words in a line that is long enough to be wrapped once or twice\n"[..]) }
+    load(model[..size])
+    let box = Box { w:300,h:200 }
+    let clip = Box { w:600,h:400 }
+    var spec = TextSpec { name:"Text",wrap:true }
+    see(&spec,Viewport { percent:100,clip:clip },box)
+    text_select(&s,9000,9040)
+    see(&spec,Viewport { percent:100,clip:clip },box)
+    view_scroll(&s,2)
+    let top = s.view.top
+    for i in 0..5 {
+        var view = Viewport { percent:100,clip:clip }
+        var b = box
+        if i == 1 { view.percent = 200 }
+        if i == 2 { view.rtl = true }
+        if i == 3 { b.w = 420 }
+        if i == 4 { spec.mono = true }
+        see(&spec,view,b)
+        check(s.anchor == 9000 && s.caret == 9040,"selection after another look")
+        check(row_at(&s,Place { at:top }).start == s.view.top || (s.view.top <= top && top-s.view.top < 140),"place after another look")
+        check(caret_box(&s).w > 0,"cursor in sight after another look")
+    }
+}
+fn put(at: i64, part: []const u8) -> i64 { mem_copy_bytes(&model[at],part.ptr,part.len); return part.len }
+fn max_one(n: i64) -> i64 { if n < 1 { return 1 }; return n }
+
+fn main() -> i64 {
+    seed = 20260801
+    check(resolve(Appearance { scale:100 },&theme) && image(600,400,1.0,&paper),"picture")
+    random_edits()
+    undo_steps()
+    editing()
+    finding()
+    rows()
+    directions()
+    long_line()
+    restyled()
+    text_close(&s)
+    finish(&paper)
+    if failures > 0 { return 1 }
+    return 0
+}

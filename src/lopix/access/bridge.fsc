@@ -2,6 +2,7 @@
 import lopix.access.wire
 import lopix.access.text as tx
 import lopix.access.page as pg
+import lopix.access.text_area as long
 import lopix.ui.edit
 import lopix.service.bus
 import lopix.service.patience as pt
@@ -69,6 +70,8 @@ struct Publication {
     busy: bool, indeterminate: bool, image_locale: *const u8,
     table_rows: i64, table_cols: i64,
     table_key: ControlKey, cell_row: i64, cell_col: i64, row_span: i64, col_span: i64,
+    // An Entry with several lines that answers for itself.
+    area: long.AreaText,
 }
 struct Node {
     entry: *tx.Entry,
@@ -248,6 +251,7 @@ fn range(n: *Node) -> bool {
 fn is_table(n: *Node) -> bool { return n.kind == Kind.Keyed && n.native.role == NativeRole.Table }
 fn is_table_cell(n: *Node) -> bool { return n.kind == Kind.Keyed && n.native.role == NativeRole.TableCell }
 fn is_image(n: *Node) -> bool { return n.kind == Kind.Keyed && n.native.role == NativeRole.Image }
+fn is_area(n: *Node) -> bool { return n.kind == Kind.Keyed && n.native.area.reply != null }
 fn popup_cue(p: Publication) -> bool {
     return p.has_popup || p.role == NativeRole.MenuButton || p.role == NativeRole.Combo
 }
@@ -301,9 +305,10 @@ fn states(b: *Bridge, m: *void, n: *Node) -> bool {
     if n.kind == Kind.Keyed {
         let p = n.native
         if p.role == NativeRole.Entry {
-            bits |= 1u32 << 26
+            if is_area(n) { bits |= 1u32 << 17 } else { bits |= 1u32 << 26 }
             high |= 1u32 << 6
-            if s.actionable { bits |= 1u32 << 7 }
+            if is_area(n) && !p.area.editable { high |= 1u32 << 11 }
+            else if s.actionable { bits |= 1u32 << 7 }
         }
         if p.role == NativeRole.Terminal {
             bits |= 1u32 << 17
@@ -327,7 +332,7 @@ fn states(b: *Bridge, m: *void, n: *Node) -> bool {
 }
 fn interfaces(m: *void, n: *Node) -> bool {
     return container(m, 'a', "s") && string(m, ACCESS) &&
-        (role(n) != NativeRole.Entry as u32 || (string(m, tx.TEXT) && string(m, tx.EDITABLE))) &&
+        (role(n) != NativeRole.Entry as u32 || (string(m, tx.TEXT) && ((is_area(n) && !n.native.area.editable) || string(m, tx.EDITABLE)))) &&
         (n.page == null || string(m, tx.TEXT)) &&
         (n.parent != null || string(m, APP)) && (n.parent == null || string(m, COMPONENT)) &&
         (!action(n) || string(m, ACTION)) && (!range(n) || string(m, VALUE)) &&
@@ -655,6 +660,10 @@ fn property(b: *Bridge, n: *Node, m: *void, iface: *const u8, key: *const u8) ->
         if str_equal(key,"CharacterCount") { return container(m,'v',"i") && integer(m,n.page.count) }
         if str_equal(key,"CaretOffset") { return container(m,'v',"i") && integer(m,n.page.caret) }
     }
+    if is_area(n) && str_equal(iface,tx.TEXT) {
+        if str_equal(key,"CharacterCount") { return container(m,'v',"i") && integer(m,n.native.area.count) }
+        if str_equal(key,"CaretOffset") { return container(m,'v',"i") && integer(m,n.native.area.caret) }
+    }
     if str_equal(iface, ACCESS) {
         if str_equal(key, "Parent") { return container(m, 'v', "(so)") && parent_ref(b, m, n) }
         if str_equal(key, "ChildCount") { return container(m, 'v', "i") && integer(m, n.count) }
@@ -835,6 +844,12 @@ fn respond(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
     if n.page != null {
         var at = PageAt { b:b,n:n }
         return pg.page_reply(n.page,q,m,&at,page_origin)
+    }
+    if is_area(n) {
+        if sd_bus_message_is_method_call(q,tx.TEXT,"GetCharacterExtents") > 0 { return character_extents(b,n,q,m) }
+        if sd_bus_message_is_method_call(q,tx.TEXT,null) <= 0 && sd_bus_message_is_method_call(q,tx.EDITABLE,null) <= 0 { return false }
+        let answer = n.native.area.reply
+        return answer(b.context,n.native.key,q,m,n.info.state.actionable && (b.window.path == null || b.showing))
     }
     if n.entry != null {
         if sd_bus_message_is_method_call(q,tx.TEXT,"GetCharacterExtents") > 0 {
@@ -1144,7 +1159,7 @@ fn access_parent_box(r: Box, parent: Box) -> bool {
     return access_device_box(r,-parent.x,-parent.y)
 }
 fn publish_key(b: *Bridge, p: Publication) -> bool {
-    return p.role != NativeRole.Entry && publish_native(b,p)
+    return (p.role != NativeRole.Entry || p.area.reply != null) && publish_native(b,p)
 }
 fn publish_native(b: *Bridge, p: Publication) -> bool {
     let s = p.state
@@ -1220,22 +1235,44 @@ fn publish_native(b: *Bridge, p: Publication) -> bool {
         ((numeric && old.adjustment.current != info.value) ||
          str_equal(access_optional_text(old.value), access_optional_text(p.value)) ||
          emit(b, n, "PropertyChange", "accessible-value", 0, null)) &&
-        (old.state.selected == s.selected || emit(b, parent, "SelectionChanged", "", 0, null))
+        (old.state.selected == s.selected || emit(b, parent, "SelectionChanged", "", 0, null)) &&
+        (!is_area(n) || area_events(b, n, &old.area))
 }
 
 fn character_extents(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
     var i: i64
     var coords: u32
     var r: Box
-    if n.native.character == null || n.entry.composing || !tx.read_index(q,&i) || i < 0 ||
-       i >= n.entry.count || sd_bus_message_read_basic(q,'u',&coords) <= 0 || coords > 2 ||
-       !n.native.character(b.context,n.native.key,n.entry.bytes[i],&r) ||
+    if n.native.character == null || !tx.read_index(q,&i) || i < 0 { return false }
+    // The kit's long text takes characters, a field takes bytes.
+    var at = i
+    if n.entry != null {
+        if n.entry.composing || i >= n.entry.count { return false }
+        at = n.entry.bytes[i]
+    }
+    if sd_bus_message_read_basic(q,'u',&coords) <= 0 || coords > 2 ||
+       !n.native.character(b.context,n.native.key,at,&r) ||
        !access_device_box(r,b.screen_x,b.screen_y) { return false }
     if n.parent.kind == Kind.Keyed && !access_parent_box(r,n.parent.native.device) { return false }
     let origin = rect(b,n,coords)
     r.x += origin.x-n.native.device.x
     r.y += origin.y-n.native.device.y
     return integer(m,r.x) && integer(m,r.y) && integer(m,r.w) && integer(m,r.h)
+}
+// After the text itself was told with area_changed.
+fn area_events(b: *Bridge, n: *Node, old: *const long.AreaText) -> bool {
+    let now = &n.native.area
+    let selection = (old.anchor != old.caret || now.anchor != now.caret) && (old.anchor != now.anchor || old.caret != now.caret)
+    return (old.editable == now.editable || changed(b,n,"editable",old.editable,now.editable)) &&
+        (!selection || emit(b,n,"TextSelectionChanged","",0,null)) &&
+        (old.caret == now.caret || emit(b,n,"TextCaretMoved","",now.caret,null))
+}
+// One change of a long text, in characters. Long pieces come shortened.
+fn area_changed(b: *Bridge, key: ControlKey, at: i64, removed: i64, old: *const u8, added: i64, new: *const u8) -> bool {
+    let n = access_find_key(b,key)
+    if n == null || !is_area(n) { return true }
+    return (removed == 0 || access_signal(b,n,EVENT,"TextChanged","delete",at,removed,null,old)) &&
+        (added == 0 || access_signal(b,n,EVENT,"TextChanged","insert",at,added,null,new))
 }
 fn release_entry(n: *Node) {
     pg.free_page(n.page)

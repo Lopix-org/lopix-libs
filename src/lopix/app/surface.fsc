@@ -11,6 +11,7 @@ import lopix.app.rules as rules
 import lopix.app.single as single
 import lopix.app.rounds as rounds
 import lopix.app.voice as voice
+import lopix.app.text_area as text_areas
 import lopix.access.bridge as at
 import lopix.access.text as tx
 import lopix.draw.backing
@@ -63,7 +64,9 @@ struct Native {
     // Number of nodes without those of a popup.
     base: i64,
     child: u32, overlay: Backing, lease: ActiveGrabs,
-    editor: ed.Editor, editing: ControlKey, number: field.Transfer, counting: ControlKey, paste: i64, paste_from: u32,
+    editor: ed.Editor, editing: ControlKey, number: field.Transfer, counting: ControlKey, paste: i64,
+    // The text that asked for it, else the application, and which selection.
+    paste_key: ControlKey, paste_from: u32,
     // The control that had the focus before the window became too small for it.
     resized: bool, lost: ControlKey, stand_in: ControlKey,
     before: rules.Place, moved: i64,
@@ -577,10 +580,13 @@ fn field_result(w: *kit.Window, k: ControlKey, r: *const fields.FieldResult) {
     else if r.selection || r.composition { w.rebuild = true }
     if r.action == fields.FieldAction.Submit { parts.act(w,kit.Action { kind:kit.ActionKind.Submit,key:k }) }
 }
-fn open_editor_menu(w: *kit.Window, anchor: Box, keyboard: bool) {
-    let labels = EditLabels { names:["Undo","Redo","Cut","Copy","Paste","Select all","Clear"],
+fn edit_labels() -> EditLabels {
+    return EditLabels { names:["Undo","Redo","Cut","Copy","Paste","Select all","Clear"],
         shortcuts:["Ctrl+Z","Ctrl+Y","Ctrl+X","Ctrl+C","Ctrl+V","Ctrl+A","Esc"],
         no_history:"No history",no_selection:"No selection",no_text:"No text",no_clipboard:"Clipboard empty" }
+}
+fn open_editor_menu(w: *kit.Window, anchor: Box, keyboard: bool) {
+    let labels = edit_labels()
     w.token += 1
     let k = kit.picture(w)
     if ed.open_owned(&w.native.editor,owner(w),site(w),paper(w),&w.theme,&labels,
@@ -617,21 +623,36 @@ fn reset_keys(w: *kit.Window) { if w.app.native.open { kb.reset(&w.app.native.ke
 
 // ---- Clipboard ----
 
-// The clipboard, or what was selected last.
-fn board(c: *Connection, selected: bool) -> u32 {
-    if selected { return clip.PRIMARY }
-    return c.exchange.clipboard.atom
-}
-fn copy(w: *kit.Window, s: []const u8, selected: bool) -> bool {
+// More than this is refused.
+const COPY_MAX = clip.TEXT_MAX
+fn copy(w: *kit.Window, s: []const u8) -> bool {
     let c = &w.app.native
-    return c.open && clip.copy_text(&c.exchange,board(c,selected),c.time,s)
+    return c.open && clip.copy_text(&c.exchange,c.exchange.clipboard.atom,c.time,s)
 }
-fn paste(w: *kit.Window, id: i64, selected: bool) {
-    let c = &w.app.native
+fn paste(w: *kit.Window, id: i64, primary: bool) {
     if w.native.paste != 0 { return }
     w.paste_id = id
-    if c.open { w.native.paste_from = board(c,selected); w.native.paste = clip.paste(&c.exchange,w.native.paste_from,c.time,kit.now()) }
-    if w.native.paste == 0 { w.native.paste = -1 }
+    paste_into(w,ControlKey {},primary)
+}
+// For a text with several lines. Primary is what was selected last anywhere.
+fn paste_into(w: *kit.Window, k: ControlKey, primary: bool) {
+    let c = &w.app.native
+    let n = &w.native
+    if n.paste != 0 { return }
+    n.paste_key = k
+    n.paste_from = clip.PRIMARY
+    if !primary { n.paste_from = c.exchange.clipboard.atom }
+    if c.open { n.paste = clip.paste(&c.exchange,n.paste_from,c.time,kit.now()) }
+    if n.paste == 0 { n.paste = -1 }
+}
+fn offer(w: *kit.Window, s: []const u8) -> bool {
+    let c = &w.app.native
+    return c.open && clip.copy_text(&c.exchange,clip.PRIMARY,c.time,s)
+}
+fn has_clipboard(w: *kit.Window) -> bool {
+    let c = &w.app.native
+    var id: u32
+    return c.open && prop.owner(&c.display,c.exchange.clipboard.atom,&id) && id != 0
 }
 fn number_clipboard(w: *kit.Window, p: *parts.Part, f: fields.FieldEvent) -> bool {
     let c = &w.app.native
@@ -663,10 +684,12 @@ fn complete(w: *kit.Window) -> bool {
     if n.paste > 0 {
         let status = clip.result(&c.exchange,n.paste_from,n.paste,&text)
         if status == clip.Paste.Pending { return busy }
+        if status == clip.Paste.TooLarge { input.note(w,"This text is too long to paste",input.LONG_TEXT) }
     }
     let serial = n.paste
     n.paste = 0
-    parts.act(w,kit.Action { kind:kit.ActionKind.Paste,id:w.paste_id,text:text })
+    if valid_key(n.paste_key) { text_areas.pasted(w,n.paste_key,text) }
+    else { parts.act(w,kit.Action { kind:kit.ActionKind.Paste,id:w.paste_id,text:text }) }
     if serial > 0 { clip.discard(&c.exchange,n.paste_from,serial) }
     return true
 }

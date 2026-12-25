@@ -1,0 +1,79 @@
+// The small picture beside the pointer while something is dragged. It says
+// whether the place below takes it, and with a plus that it will be there twice.
+import lopix.draw.canvas
+import lopix.draw.xcb as render
+import lopix.theme.index
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.windows as win
+
+extern "libcairo.so.2" fn cairo_push_group(cr: *void)
+extern "libcairo.so.2" fn cairo_pop_group_to_source(cr: *void)
+extern "libcairo.so.2" fn cairo_paint_with_alpha(cr: *void, alpha: f64)
+extern "libcairo.so.2" fn cairo_set_source_surface(cr: *void, s: *void, x: f64, y: f64)
+
+// Units.
+const DRAG_PICTURE = 44
+const DRAG_THING = 28
+enum DragLook { None, Takes, Refused, Copies }
+struct DragPicture { display: *const Display, window: u32, look: i64, size: i64 }
+
+fn drag_picture_px(percent: i64, n: i64) -> i64 { return (n*percent+50)/100 }
+fn drag_picture_hide(p: *DragPicture) {
+    if p.window != 0 { destroy(p.display,p.window) }
+    p.window = 0
+    p.look = 0
+}
+// Paint draws into the square of the box, in pixels, and only when the look
+// changed. The point is that of the pointer on the root.
+fn drag_picture_show(p: *DragPicture, d: *const Display, t: *const Theme, percent: i64, x: i64, y: i64, look: DragLook,
+        paint: fn(*void,*const Canvas,Box), data: *void) -> bool {
+    let new = p.window == 0
+    if new {
+        p.display = d
+        p.size = drag_picture_px(percent,DRAG_PICTURE)
+        p.look = 0
+        p.window = window(d,d.screen.root,0,0,p.size as u16,p.size as u16,t.panel,EXPOSURE,true)
+        if p.window == 0 { return false }
+    }
+    let size = p.size
+    // Beside the pointer, so that it never lies between it and the target.
+    win.configure(d,p.window,win.POSITION | win.STACK,win.Changes { x:(x+size/4) as i16,y:(y-size-size/4) as i16 })
+    if new { map_window(d,p.window) }
+    if p.look == look { return true }
+    p.look = look
+    var c: Canvas
+    if !image(size as i32,size as i32,1.0,&c) { return true }
+    defer finish(&c)
+    let one = max_one(drag_picture_px(percent,1))
+    clear(&c,t.frame)
+    fill(&c,Box { x:one,y:one,w:size-2*one,h:size-2*one },0,t.panel)
+    let thing = drag_picture_px(percent,DRAG_THING)
+    if look == DragLook.Refused { cairo_push_group(c.cr) }
+    paint(data,&c,Box { x:(size-thing)/2,y:(size-thing)/2,w:thing,h:thing })
+    if look == DragLook.Refused { cairo_pop_group_to_source(c.cr); cairo_paint_with_alpha(c.cr,0.4) }
+    if look == DragLook.Copies {
+        let b = drag_picture_px(percent,16)
+        let at = size-b-drag_picture_px(percent,2)
+        fill(&c,Box { x:at,y:at,w:b,h:b },b/2,t.action)
+        let long = drag_picture_px(percent,8)
+        var thick = drag_picture_px(percent,2)
+        if thick < 2 { thick = 2 }
+        fill(&c,Box { x:at+(b-long)/2,y:at+(b-thick)/2,w:long,h:thick },0,t.on_action)
+        fill(&c,Box { x:at+(b-thick)/2,y:at+(b-long)/2,w:thick,h:long },0,t.on_action)
+    }
+    var screen: Canvas
+    if !render.target(d,p.window,size as i32,size as i32,1.0,&screen) { return true }
+    defer finish(&screen)
+    cairo_set_source_surface(screen.cr,c.surface,0.0,0.0)
+    cairo_paint(screen.cr)
+    render.present(d,&screen)
+    return true
+}
+fn max_one(n: i64) -> i64 { if n < 1 { return 1 } return n }
+// True when it must be shown again.
+fn drag_picture_event(p: *DragPicture, e: *const Event) -> bool {
+    if p.window == 0 || e.kind != 12 || e.window != p.window { return false }
+    p.look = 0
+    return true
+}

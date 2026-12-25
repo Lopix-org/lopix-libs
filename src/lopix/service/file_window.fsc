@@ -1,0 +1,173 @@
+// The window of the desktop that asks for a file or for the place of a new one.
+// It is a program of its own, reached through the desktop portal, so nothing here
+// waits for it: call file_window_service once per turn of the event loop, and
+// again within file_window_wait milliseconds.
+import lopix.service.bus as sd
+import lopix.service.client as svc
+import lopix.service.portal_client as portal
+import std.mem
+import std.os
+
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+extern "libglib-2.0.so.0" fn g_filename_from_uri(uri: *const u8, host: **u8, error: **void) -> *u8
+extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
+
+enum FileStep { Idle, Wait, Probe, Ask, Open }
+// Missing: this session has no such window, or it went away. TooMany: more files
+// than fit into one answer.
+enum FileAnswer { None, Picked, Cancelled, Missing, TooMany }
+
+const FILE_PATIENCE = 8000 // For a window that has to start first.
+const FILE_PATH = 4096
+struct FileWindow {
+    step: FileStep, link: portal.Adapter, request: portal.Request,
+    parent: [32]u8, title: [256]u8, name: [256]u8, folder: [FILE_PATH]u8,
+    save: bool, many: bool, started: bool, since: i64,
+}
+// Words are copied.
+struct FileWish {
+    // The window it belongs to.
+    window: u32, title: *const u8,
+    // A new file with this name, or null for one that is there.
+    name: *const u8,
+    // Where it begins, a whole path or null. More than one file can be chosen.
+    folder: *const u8, many: bool,
+}
+
+fn file_window_now() -> i64 { return os_clock_ns()/1000000 }
+fn file_window_asking(f: *const FileWindow) -> bool { return f.step != FileStep.Idle }
+
+// Its end closes an open window too: the portal drops requests of a client that
+// is gone.
+fn file_window_stop(f: *FileWindow) {
+    if f.step == FileStep.Idle { return }
+    f.step = FileStep.Idle
+    portal.close(&f.link)
+}
+
+// False when there is no session bus, or when a word cannot be shown.
+fn file_window_ask(f: *FileWindow, w: *const FileWish) -> bool {
+    file_window_stop(f)
+    f.name[0] = 0
+    f.folder[0] = 0
+    f.save = w.name != null
+    f.many = w.many
+    if !portal.valid_title(w.title) || (f.save && !portal.valid_name(w.name)) { return false }
+    mem_copy_bytes(&f.title,w.title,str_len(w.title)+1)
+    if f.save { mem_copy_bytes(&f.name,w.name,str_len(w.name)+1) }
+    if w.folder != null && str_len(w.folder) < FILE_PATH { mem_copy_bytes(&f.folder,w.folder,str_len(w.folder)+1) }
+    if !portal.open(&f.link) { return false }
+    f.step = FileStep.Wait
+    f.started = false
+    f.since = file_window_now()
+    let digits = "0123456789abcdef"
+    mem_copy_bytes(&f.parent,"x11:",4)
+    for i in 0..8 { f.parent[4+i] = digits[(w.window>>((7-i)*4) as u32)&15] }
+    f.parent[12] = 0
+    return true
+}
+
+// For poll. False when nothing is asked.
+fn file_window_interest(f: *FileWindow, out: *svc.Interest) -> bool {
+    return f.step != FileStep.Idle && portal.interest(&f.link,out)
+}
+// Milliseconds to the next service, -1 for none. Deadlines, and what the
+// connection still has to send.
+fn file_window_wait(f: *const FileWindow) -> i64 {
+    if f.step == FileStep.Idle { return -1 }
+    if f.step == FileStep.Open { return 1000 }
+    return 100
+}
+
+// The portal starts on its first use, which nothing in this session may have
+// made yet. No answer is needed: its name appears on the bus.
+fn file_window_wake(f: *FileWindow) {
+    f.started = true
+    let bus = f.link.client.bus
+    var m: *void
+    if sd.sd_bus_message_new_method_call(bus,&m,"org.freedesktop.DBus","/org/freedesktop/DBus",
+        "org.freedesktop.DBus","StartServiceByName") < 0 { return }
+    let flags = 0u32
+    if sd.sd_bus_message_append_basic(m,'s',portal.PORTAL_NAME) >= 0 && sd.sd_bus_message_append_basic(m,'u',&flags) >= 0 {
+        sd_bus_send(bus,m,null)
+    }
+    sd.sd_bus_message_unref(m)
+}
+
+// After an answer other than None it is over. After Picked, file_window_path has
+// the files until the next question.
+fn file_window_end(f: *FileWindow, a: FileAnswer) -> FileAnswer {
+    f.step = FileStep.Idle
+    // Closing clears everything, so keep what was chosen.
+    let r = heap_alloc(sizeof(portal.Result)) as *portal.Result
+    if r != null { *r = f.link.result }
+    portal.close(&f.link)
+    if r == null { return FileAnswer.Missing }
+    f.link.result = *r
+    heap_free(r as *u8)
+    return a
+}
+fn file_window_count(f: *const FileWindow) -> i64 { return f.link.result.count }
+// False when this address is no file that a program could open by its path.
+fn file_window_path(f: *const FileWindow, i: i64, out: []u8) -> bool {
+    if i < 0 || i >= f.link.result.count { return false }
+    let file = g_filename_from_uri(portal.result_uri(&f.link.result,i),null,null)
+    if file == null { return false }
+    defer g_free(file as *void)
+    let n = str_len(file)
+    if n == 0 || n >= out.len { return false }
+    mem_copy_bytes(out.ptr,file,n+1)
+    return true
+}
+
+fn file_window_waiting(f: *FileWindow) -> FileAnswer {
+    if !portal.available(&f.link) || file_window_now()-f.since > 2*FILE_PATIENCE { return file_window_end(f,FileAnswer.Missing) }
+    return FileAnswer.None
+}
+fn file_window_service(f: *FileWindow) -> FileAnswer {
+    if f.step == FileStep.Idle { return FileAnswer.None }
+    let link = &f.link
+    for i in 0..64 {
+        let more = portal.dispatch(link)
+        if more < 0 { return file_window_end(f,FileAnswer.Missing) }
+        // The answer can follow right behind the reply, and is only taken once
+        // the reply is.
+        if more == 0 || (f.step != FileStep.Open && link.client.state == svc.State.Complete) { break }
+    }
+    let done = link.client.state == svc.State.Complete
+    match f.step {
+        FileStep.Idle => {}
+        FileStep.Wait => {
+            if portal.available(link) {
+                if !portal.probe_fc(link) { return file_window_end(f,FileAnswer.Missing) }
+                f.step = FileStep.Probe
+            } else if link.client.state == svc.State.Absent && !f.started { file_window_wake(f) }
+            else if file_window_now()-f.since > FILE_PATIENCE { return file_window_end(f,FileAnswer.Missing) }
+        }
+        FileStep.Probe => {
+            if !done { return file_window_waiting(f) }
+            if !portal.finish_probe(link,true) || !link.caps.has_file_chooser { return file_window_end(f,FileAnswer.Missing) }
+            var sent: bool
+            if f.save { sent = portal.save_file_in(link,&f.parent,&f.title,&f.folder,&f.name,&f.request) }
+            else { sent = portal.open_file_in(link,&f.parent,&f.title,&f.folder,f.many,&f.request) }
+            if !sent { return file_window_end(f,FileAnswer.Missing) }
+            f.step = FileStep.Ask
+        }
+        FileStep.Ask => {
+            if !done { return file_window_waiting(f) }
+            if !portal.complete_issue(link,&f.request) { return file_window_end(f,FileAnswer.Missing) }
+            f.step = FileStep.Open
+        }
+        FileStep.Open => {
+            if !link.response_seen {
+                if !portal.available(link) { return file_window_end(f,FileAnswer.Missing) }
+                return FileAnswer.None
+            }
+            if link.result.status == portal.Status.Cancelled { return file_window_end(f,FileAnswer.Cancelled) }
+            if link.result.too_many { return file_window_end(f,FileAnswer.TooMany) }
+            if link.result.status != portal.Status.Ready || link.result.count < 1 { return file_window_end(f,FileAnswer.Missing) }
+            return file_window_end(f,FileAnswer.Picked)
+        }
+    }
+    return FileAnswer.None
+}
