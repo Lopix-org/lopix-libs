@@ -4,7 +4,7 @@
 include Makefile
 
 WM ?= ../lopix-desktop/build/lopix-wm
-NOTE := $(BUILD)/examples/note
+NOTE := $(BUILD)/examples/note $(BUILD)/examples/text
 DESKTOP := $(BUILD)/tests/app/desktop
 HELD := $(BUILD)/tests/app/held
 $(DESKTOP): COMPILE += -I tests

@@ -1,0 +1,168 @@
+// A long text for the screen reader. Nothing is copied but what it asks for.
+// Offsets count characters as store_char_of does. A line is a row on the screen.
+import std.mem
+import std.math
+import lopix.access.text as tx
+import lopix.access.wire
+import lopix.draw.canvas
+import lopix.service.bus
+import lopix.ui.state
+import lopix.ui.text_edit
+import lopix.ui.text_store
+import lopix.ui.text_view
+
+// Answers one call of Text or EditableText. Enabled is false when nothing may change.
+type AreaReply = fn(*void, ControlKey, *void, *void, bool) -> bool
+// What the bridge knows of the text, in characters. Without a reply it is no text.
+struct AreaText { reply: AreaReply, count: i64, caret: i64, anchor: i64, editable: bool }
+
+enum AreaWish { None, Refuse, Select, Replace, Copy, Cut, Paste }
+// What the reader wants to change, in bytes. Text lives as long as the call.
+struct AreaAsk { wish: AreaWish, lo: i64, hi: i64, text: []const u8 }
+
+fn area_text(s: *const TextState, reply: AreaReply, editable: bool) -> AreaText {
+    let t = &s.store
+    return AreaText { reply:reply,count:t.chars,caret:store_char_of(t,s.caret),anchor:store_char_of(t,s.anchor),editable:editable }
+}
+// Bytes from lo to hi as one string with its size in characters around it.
+fn area_string(m: *void, s: *const TextState, lo: i64, hi: i64) -> bool {
+    if hi <= lo { return string(m,"") }
+    let raw = store_memory(hi-lo)
+    let out = store_memory((hi-lo)*3+1)
+    var ok = false
+    if raw != null && out != null {
+        store_read(&s.store,lo,hi,raw)
+        out[utf8_clean(raw[..hi-lo],out)] = 0
+        ok = string(m,out)
+    }
+    if raw != null { heap_free(raw) }
+    if out != null { heap_free(out) }
+    return ok
+}
+// The unit around a character: letter, word from start or end, sentence from
+// start or end, row. Seven is the whole line, or its part when it is very long.
+fn area_span(s: *TextState, at: i64, kind: u32) -> TextRange {
+    let t = &s.store
+    let l = line_at(t,at)
+    if kind == 7 {
+        let g = segment_at(t,at)
+        if g.next < 0 { return TextRange { lo:g.start,hi:g.end } }
+        return TextRange { lo:g.start,hi:g.next }
+    }
+    if kind >= 5 {
+        let r = row_at(s,Place { at:at,tail:s.tail && at == s.caret })
+        if r.hard { return TextRange { lo:r.start,hi:l.next } }
+        return TextRange { lo:r.start,hi:r.end }
+    }
+    // The line's ending is a unit of its own.
+    if at >= l.end { return TextRange { lo:l.end,hi:l.next } }
+    let masks: [5]u32 = [16,32,64,256,512]
+    let mask = masks[kind as i64]
+    var p: Stops
+    read_stops(t,&l,at-STOP_REACH,at+STOP_REACH,&p)
+    var r = TextRange { lo:p.lo,hi:p.hi }
+    var index = 0
+    for i in p.lo..p.hi {
+        if (p.bytes[i-p.lo] & 0xc0) == 0x80 { continue }
+        let begins = (p.attrs[index] & mask) != 0 && is_stop(&p,i)
+        index += 1
+        if !begins { continue }
+        if i <= at { r.lo = i } else { r.hi = i; break }
+    }
+    return r
+}
+// False for a call that this text does not know. Ask says what is to be done
+// before the answer, which is then true or false.
+fn area_reply(s: *TextState, q: *void, m: *void, ask: *AreaAsk) -> bool {
+    let t = &s.store
+    let method = sd_bus_message_get_member(q)
+    let selected = s.anchor != s.caret
+    let count = t.chars
+    var a: i64
+    var b: i64
+    ask.wish = AreaWish.Refuse
+    if sd_bus_message_is_method_call(q,tx.TEXT,null) > 0 {
+        if str_equal(method,"SetCaretOffset") && tx.read_index(q,&a) { return wish(s,ask,AreaWish.Select,a,a) }
+        if str_equal(method,"RemoveSelection") && tx.read_index(q,&a) {
+            if a == 0 && selected { *ask = AreaAsk { wish:AreaWish.Select,lo:s.caret,hi:s.caret } }
+            return true
+        }
+        if str_equal(method,"AddSelection") {
+            if selected || !tx.read_index(q,&a) || !tx.read_index(q,&b) || a == b { return true }
+            return wish(s,ask,AreaWish.Select,a,b)
+        }
+        if str_equal(method,"SetSelection") {
+            if !selected || !tx.read_index(q,&a) || a != 0 || !tx.read_index(q,&a) || !tx.read_index(q,&b) { return true }
+            return wish(s,ask,AreaWish.Select,a,b)
+        }
+        ask.wish = AreaWish.None
+        if str_equal(method,"GetNSelections") { return integer(m,selected as i64) }
+        if !tx.read_index(q,&a) { return false }
+        if str_equal(method,"GetSelection") {
+            if a != 0 || !selected { return integer(m,-1) && integer(m,-1) }
+            return integer(m,store_char_of(t,selection_start(s))) && integer(m,store_char_of(t,selection_end(s)))
+        }
+        if str_equal(method,"GetText") {
+            if !tx.read_index(q,&b) { return false }
+            if b < 0 || b > count { b = count }
+            if a < 0 || a > b { return string(m,"") }
+            return area_string(m,s,store_from_char(t,a),store_from_char(t,b))
+        }
+        let at = store_from_char(t,a)
+        if str_equal(method,"GetCharacterAtOffset") {
+            if a < 0 || a >= count { return integer(m,-1) }
+            var raw: [4]u8
+            let n = min_i64(4,t.len-at)
+            store_read(t,at,at+n,&raw)
+            if utf8_size(raw[..n],0) == 0 { return integer(m,0xfffd) }
+            return integer(m,tx.g_utf8_get_char(&raw) as i64)
+        }
+        let whole = str_equal(method,"GetStringAtOffset")
+        if !whole && !str_equal(method,"GetTextAtOffset") { return false }
+        var kind: u32
+        if sd_bus_message_read_basic(q,'u',&kind) <= 0 || kind > 6 || (whole && kind > 4) { return false }
+        if whole {
+            let kinds: [5]u32 = [0,1,3,5,7]
+            kind = kinds[kind as i64]
+        }
+        if a < 0 || a > count { return string(m,"") && integer(m,-1) && integer(m,-1) }
+        let r = area_span(s,at,kind)
+        return area_string(m,s,r.lo,r.hi) && integer(m,store_char_of(t,r.lo)) && integer(m,store_char_of(t,r.hi))
+    }
+    var data = ""
+    var length = -1
+    if str_equal(method,"SetTextContents") {
+        if sd_bus_message_read_basic(q,'s',&data) <= 0 { return false }
+        *ask = AreaAsk { wish:AreaWish.Replace,hi:t.len,text:data[..str_len(data)] }
+        return true
+    }
+    if !tx.read_index(q,&a) { return false }
+    if str_equal(method,"InsertText") {
+        if sd_bus_message_read_basic(q,'s',&data) <= 0 || !tx.read_index(q,&length) { return false }
+        // Bytes, as the reader's library counts them. Never a part of a character.
+        var n = str_len(data)
+        if length >= 0 && length < n { n = length }
+        if n == 0 || (data[n] & 0xc0) == 0x80 { return true }
+        ask.text = data[..n]
+        return wish(s,ask,AreaWish.Replace,a,a)
+    }
+    if str_equal(method,"PasteText") { return wish(s,ask,AreaWish.Paste,a,a) }
+    if !tx.read_index(q,&b) { return false }
+    if b <= a { return true }
+    if str_equal(method,"DeleteText") { return wish(s,ask,AreaWish.Replace,a,b) }
+    if str_equal(method,"CopyText") { return wish(s,ask,AreaWish.Copy,a,b) }
+    if str_equal(method,"CutText") { return wish(s,ask,AreaWish.Cut,a,b) }
+    return false
+}
+// Only from one place for a cursor to another. Else the wish stays refused.
+fn wish(s: *const TextState, ask: *AreaAsk, what: AreaWish, a: i64, b: i64) -> bool {
+    let t = &s.store
+    if a < 0 || b < 0 || a > t.chars || b > t.chars { return true }
+    let lo = store_from_char(t,a)
+    let hi = store_from_char(t,b)
+    if text_stop(s,lo,false) != lo || text_stop(s,hi,false) != hi { return true }
+    ask.wish = what
+    ask.lo = lo
+    ask.hi = hi
+    return true
+}
