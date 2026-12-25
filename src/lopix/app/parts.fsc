@@ -5,18 +5,24 @@ import lopix.app.again as again
 import lopix.app.kit as kit
 import lopix.app.leaving as leaving
 import lopix.app.dragging as dragging
+import lopix.app.drops as drops
 import lopix.app.cells as cells
 import lopix.app.image as images
 import lopix.app.input as input
 import lopix.app.layouts as layouts
+import lopix.app.links as links
 import lopix.app.long_list as long_lists
 import lopix.app.menu as menus
+import lopix.app.panel_rows as rows
+import lopix.app.panels as panels
 import lopix.app.rules as rules
 import lopix.app.stage as stages
+import lopix.app.tab_list as tab_lists
 import lopix.app.text_area as text_areas
 import lopix.app.wrong as wrongs
 import lopix.access.bridge as at
 import lopix.draw.canvas
+import lopix.theme.index
 import lopix.draw.text as text_draw
 import lopix.files.looks as looks
 import lopix.theme.metrics
@@ -55,6 +61,11 @@ struct Part {
     // Tools and find bars, see layouts.fsc. Top lies above the rest of the window.
     // Raised is a panel with the look of a question.
     face: bool, find: bool, top: bool, raised: bool, path: *layouts.PathState,
+    // Which window of its own it lies in, see panels.fsc. A button that looks like a row
+    // of a panel, and the list below a field.
+    sheet: panels.Sheet, line: *const rows.PanelRow, drop: *drops.DropState,
+    // A list of tabs, and one link of a row.
+    tabs: *tab_lists.TabList, link: *links.Link,
 }
 
 fn add(w: *kit.Window, kind: Kind, key: ControlKey) -> *Part {
@@ -62,9 +73,15 @@ fn add(w: *kit.Window, kind: Kind, key: ControlKey) -> *Part {
     if k.count == kit.PART_LIMIT { k.full = true; return null }
     let p = &k.parts[k.count]
     k.count += 1
-    *p = Part { kind:kind,key:key,scope:w.scope,group:w.group,scroll:w.scroll,node:k.node_count }
+    *p = Part { kind:kind,key:key,scope:w.scope,group:w.group,scroll:w.scroll,node:k.node_count,sheet:w.panels.now }
+    p.face = on_face(w)
     return p
 }
+fn on_face(w: *const kit.Window) -> bool {
+    return w.panels.now == panels.Sheet.Side || (w.on_face && w.panels.now == panels.Sheet.None)
+}
+// The color below what is placed now.
+fn ground(w: *const kit.Window) -> u32 { if on_face(w) { return w.theme.face }; return w.theme.base }
 // Kinds with a view return it. The kind says which type is right.
 fn commands_of(p: *const Part) -> *strip.CommandView { return p.view as *strip.CommandView }
 fn field_of(p: *const Part) -> *fields.FieldFrame { return p.view as *fields.FieldFrame }
@@ -114,7 +131,7 @@ fn write_nodes(w: *kit.Window, p: *const Part) {
             let v = commands_of(p)
             for i in 0..p.count { out[i] = v.nodes[p.first+i] }
         }
-        Kind.Button => { out[0] = InputNode { key:p.key,scope:p.scope,disabled:p.reason != null,space:true,enter:true } }
+        Kind.Button => { out[0] = InputNode { key:p.key,scope:p.scope,disabled:p.reason != null,space:true,enter:true,skip_tab:p.link != null && !links.stops(p.link) } }
         Kind.Field => {
             let n = fields.field_nodes(field_of(p),p.scope)
             out[0] = n[0]
@@ -299,10 +316,11 @@ fn hit_part(p: *const Part, x: i64, y: i64) -> ControlKey {
 // then the last placed.
 fn hit(w: *kit.Window, x: i64, y: i64) -> ControlKey {
     let k = kit.picture(w)
+    let sheet = panels.under(w,x,y)
     for pass in 0..3 {
         for i in 0..k.count rev {
             let p = &k.parts[i]
-            if p.top != (pass == 0) || (pass > 0 && (p.kind == Kind.Split) != (pass == 1)) || p.scope != w.state.scope || !inside_scroll(w,p,x,y) { continue }
+            if p.sheet != sheet || p.top != (pass == 0) || (pass > 0 && (p.kind == Kind.Split) != (pass == 1)) || p.scope != w.state.scope || !inside_scroll(w,p,x,y) { continue }
             let key = hit_part(p,x,y)
             if valid_key(key) { return key }
         }
@@ -312,9 +330,10 @@ fn hit(w: *kit.Window, x: i64, y: i64) -> ControlKey {
 // What the wheel moves here: a list, an area, or the scrolled contents.
 fn under(w: *kit.Window, x: i64, y: i64) -> *Part {
     let k = kit.picture(w)
+    let sheet = panels.under(w,x,y)
     for i in 0..k.count rev {
         let p = &k.parts[i]
-        if p.scope != w.state.scope || !inside_scroll(w,p,x,y) { continue }
+        if p.sheet != sheet || p.scope != w.state.scope || !inside_scroll(w,p,x,y) { continue }
         if p.kind == Kind.List {
             let a = list_of(p)
             if a.scroll.enabled && contains(snapped(a.area,a.view.percent),x,y) { return p }
@@ -371,7 +390,7 @@ fn reveal(w: *kit.Window, key: ControlKey) {
 
 // ---- Drawing ----
 
-fn paint_area(w: *kit.Window, c: *const Canvas, p: *const Part) {
+fn paint_area(w: *kit.Window, c: *const Canvas, p: *const Part, t: *const Theme) {
     if p.area.draw == null { return }
     let v = w.view
     var dirty = p.box.device
@@ -385,7 +404,7 @@ fn paint_area(w: *kit.Window, c: *const Canvas, p: *const Part) {
     var part = Box { x:dirty.x*100/v.percent-b.x,y:dirty.y*100/v.percent-b.y }
     part.w = min_i64(b.w-part.x,((dirty.x+dirty.w)*100+v.percent-1)/v.percent-b.x-part.x)
     part.h = min_i64(b.h-part.y,((dirty.y+dirty.h)*100+v.percent-1)/v.percent-b.y-part.y)
-    let a = kit.AreaView { box:b,dirty:part,theme:&w.theme,percent:v.percent,active:w.native.active,data:p.area.data,
+    let a = kit.AreaView { box:b,dirty:part,theme:t,percent:v.percent,active:w.native.active,data:p.area.data,
         focused:p.kind == Kind.Area && same_key(w.state.focus,p.key) }
     p.area.draw(w.data,w,c,&a)
 }
@@ -395,11 +414,13 @@ fn open_key(w: *kit.Window) -> ControlKey {
     return ControlKey {}
 }
 fn paint_part(w: *kit.Window, c: *const Canvas, p: *const Part) {
-    let t = &w.theme
+    var own = w.theme
+    if p.face { own.base = own.face }
+    let t = &own
     let s = &w.state
     let nodes = kit.nodes(w)
     match p.kind {
-        Kind.Drawing,Kind.Area => { paint_area(w,c,p) }
+        Kind.Drawing,Kind.Area => { paint_area(w,c,p,t) }
         Kind.Words => {
             let style = text_style(t,p.style)
             text_draw.paint_text_centered(c,p.box.logical,p.box.logical.x,p.name,style,
@@ -430,7 +451,11 @@ fn paint_part(w: *kit.Window, c: *const Canvas, p: *const Part) {
             }
         }
         Kind.Bar => { bars.paint_bar(c,t,cells_of(p),s,nodes,open_key(w),cells.lifted(w,p)) }
-        Kind.Button => { push.paint_push_button(c,t,w.view,p.box,p.button,describe_input(s,nodes,p.key),t.base) }
+        Kind.Button => {
+            if p.line != null { rows.paint_row(w,c,p); return }
+            if p.link != null { links.paint_link(w,c,t,p,same_key(open_key(w),p.key)); return }
+            push.paint_push_button(c,t,w.view,p.box,p.button,describe_input(s,nodes,p.key),rows.ground(w,p,t.base))
+        }
         Kind.Field => { fields.paint_field(c,t,field_of(p),p.edit,s) }
         Kind.Spin => { paint_spin(c,t,spin_of(p),p.edit,s,nodes) }
         Kind.Combo => {
@@ -463,15 +488,27 @@ fn paint(w: *kit.Window, c: *const Canvas) {
     for above in 0..2 {
         for pass in 0..2 {
             for &p in k.parts[..k.count] {
-                if (p.kind == Kind.Split) != (pass == 1) || (p.scope != 0) != (above == 1) || p.top { continue }
+                if p.sheet != panels.Sheet.None || (p.kind == Kind.Split) != (pass == 1) || (p.scope != 0) != (above == 1) || p.top { continue }
                 if p.scroll > 0 { device_clip(c,k.parts[p.scroll-1].box.device,w.view.percent) }
                 paint_part(w,c,p)
                 if p.scroll > 0 { restore(c) }
             }
         }
-        for &p in k.parts[..k.count] { if p.top && (p.scope != 0) == (above == 1) { paint_part(w,c,p) } }
+        for &p in k.parts[..k.count] { if p.sheet == panels.Sheet.None && p.top && (p.scope != 0) == (above == 1) { paint_part(w,c,p) } }
     }
     dragging.paint_spot(w,c)
+}
+// What lies on one sheet, at its places in the window. The caller moves the origin.
+fn paint_sheet(w: *kit.Window, c: *const Canvas, s: panels.Sheet) {
+    let k = kit.picture(w)
+    for pass in 0..2 {
+        for &p in k.parts[..k.count] {
+            if p.sheet != s || (p.kind == Kind.Split || p.top) != (pass == 1) { continue }
+            if p.scroll > 0 { device_clip(c,k.parts[p.scroll-1].box.device,w.view.percent) }
+            paint_part(w,c,p)
+            if p.scroll > 0 { restore(c) }
+        }
+    }
 }
 fn touch(w: *kit.Window, id: i64, box: Box) {
     let k = kit.picture(w)
@@ -496,7 +533,7 @@ fn touch(w: *kit.Window, id: i64, box: Box) {
 // ---- What an input means ----
 
 fn act(w: *kit.Window, a: kit.Action) {
-    if long_lists.answers(w,&a) || layouts.answers(w,&a) { return }
+    if long_lists.answers(w,&a) || links.answers(w,&a) || layouts.answers(w,&a) || drops.answers(w,&a) { return }
     var out = a
     if out.id == 0 { out.id = a.key.name; out.row = a.key.object }
     w.quiet = false

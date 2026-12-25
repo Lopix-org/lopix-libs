@@ -1,0 +1,461 @@
+// A list of tabs at the side as a control of the kit: keys, pointer, dragging and the
+// screen reader. Rows, places, what a drag means and the pixels are in
+// lopix.ui.tab_rows.
+import std.math
+import std.mem
+import lopix.access.bridge as at
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.panels as panels
+import lopix.app.parts as parts
+import lopix.app.rounds as rounds
+import lopix.app.rules as rules
+import lopix.app.scrolling as scrolling
+import lopix.app.voice as voice
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.commands as strip
+import lopix.ui.control
+import lopix.ui.cue
+import lopix.ui.layout
+import lopix.ui.scroll as scrolls
+import lopix.ui.state
+import lopix.ui.tab_rows
+
+const APART = 5
+// Between two pictures of something that turns, or moves below a held tab.
+const TURN_MS = 50
+const SAY_TIMER = 4611686018427387911
+const SAY_MS = 150
+const PIECE = 124
+
+struct TabSpec {
+    // For the screen reader.
+    name: *const u8,
+    // They are copied. Their names and pictures must stay until the next picture.
+    rows: []const SideRow,
+    // The number of the tab that is shown, or zero.
+    chosen: i64,
+}
+enum TabDrag { None, Held, Carry, Bar }
+// The application's, begins with zeros and stays where it is.
+struct TabState {
+    offset: i64,
+    // The row with the keyboard, by its number.
+    now: i64,
+    chosen: i64, view: TabView, hover: i64, piece: TabPiece, mx: i64, my: i64,
+    drag: TabDrag, pressed: TabHit, row: i64, px: i64, py: i64, bar: ScrollView, spot: TabSpot,
+    // The row with the keyboard was moved, and the next picture shows it.
+    follow: bool,
+}
+// Lives as long as the picture.
+struct TabList { state: *TabState, spec: TabSpec, id: i64, theme: Theme, box: Box }
+
+fn place(w: *kit.Window, id: i64, box: Box, spec: *const TabSpec, s: *TabState) {
+    let h = kit.take[TabList](w)
+    if h == null { return }
+    let own = kit.many[SideRow](w,spec.rows.len)
+    let tops = kit.many[i64](w,spec.rows.len+1)
+    if tops.len <= own.len || own.len < spec.rows.len { return }
+    if own.len > 0 { mem_copy_bytes(own.ptr as *u8,spec.rows.ptr as *const u8,own.len*sizeof(SideRow)) }
+    *h = TabList { state:s,spec:*spec,id:id,theme:w.theme,box:box }
+    h.spec.rows = own
+    if !arrange_tabs(&s.view,&w.theme,w.view,box,own,tops,&s.offset,parts.ground(w)) { return }
+    if s.chosen != spec.chosen {
+        s.chosen = spec.chosen
+        let i = tab_index(own,spec.chosen)
+        if i >= 0 { s.now = spec.chosen; s.offset = tab_reveal(&s.view,i); scroll_tabs(&s.view,&s.offset) }
+    }
+    if s.follow { s.follow = false; s.offset = tab_reveal(&s.view,tab_index(own,s.now)); scroll_tabs(&s.view,&s.offset) }
+    if tab_index(own,s.now) < 0 { s.now = first(own,spec.chosen) }
+    let a = kit.Area { name:spec.name,draw:draw,input:use,keys:kit.Keys.Some,role:at.NativeRole.Tabs,data:h as *void,tick:tick,smooth:true }
+    let p = parts.add(w,parts.Kind.Area,kit.key(id,1))
+    if p == null { return }
+    p.area = a
+    p.box = place_box(w.view,box)
+    p.tabs = h
+    parts.ready(w,p)
+    if s.drag == TabDrag.Carry || s.drag == TabDrag.Held {
+        if tab_index(own,s.row) < 0 { stop(w,h) } else if s.drag == TabDrag.Carry { aim(w,h) }
+    }
+    if s.drag != TabDrag.Carry && busy_in_sight(s) { again(w,h) }
+}
+fn first(rows: []const SideRow, chosen: i64) -> i64 {
+    if tab_index(rows,chosen) >= 0 { return chosen }
+    for &r in rows { if stands(r) { return r.row } }
+    return 0
+}
+// The keyboard can stand there.
+fn stands(r: *const SideRow) -> bool { return r.kind != TabKind.Line || r.tail != null }
+fn find(w: *kit.Window, id: i64) -> *TabList {
+    let p = parts.of(w,kit.key(id,1))
+    if p == null { return null }
+    return p.tabs
+}
+// For tests: where a row is.
+fn row_box(w: *kit.Window, id: i64, row: i64) -> Box {
+    let h = find(w,id)
+    if h == null { return Box {} }
+    let b = tab_place(&h.state.view,tab_index(h.spec.rows,row))
+    return intersect_device(snapped(b,w.view.percent),snapped(h.box,w.view.percent))
+}
+
+// ---- Pixels ----
+
+fn draw(d: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) {
+    let h = a.data as *TabList
+    let s = h.state
+    if !same_key(w.state.hover,kit.key(h.id,1)) && s.drag != TabDrag.Bar { s.hover = 0; s.piece = TabPiece.None }
+    else if s.drag == TabDrag.None { point(w,h) }
+    var look = TabLook { chosen:h.spec.chosen,hover:s.hover,piece:s.piece,spot:s.spot }
+    if a.focused && a.active && focus_shown() { look.focus = s.now }
+    if s.drag == TabDrag.Carry { look.carried = s.row }
+    if a.theme.motion_ms > 0 { look.turn = (kit.now()%1000) as f64*6.283185307179586/1000.0 }
+    var dirty = snapped(a.box,a.percent)
+    if w.touched.w > 0 { dirty = intersect_device(dirty,w.touched) }
+    paint_tabs(c,a.theme,&s.view,&look,dirty)
+}
+// What the pointer is on, also when rows moved below it.
+fn point(w: *kit.Window, h: *const TabList) -> bool {
+    let s = h.state
+    let q = tab_hit(&s.view,w.canvas,&w.theme,s.mx,s.my)
+    var row: i64
+    if q.index >= 0 { row = h.spec.rows[q.index].row }
+    let same = s.hover == row && s.piece == q.piece
+    s.hover = row
+    s.piece = q.piece
+    return !same
+}
+fn touch_row(w: *kit.Window, h: *const TabList, row: i64) {
+    let b = tab_place(&h.state.view,tab_index(h.spec.rows,row))
+    if b.w > 0 { parts.touch(w,h.id,Box { x:b.x-h.box.x,y:b.y-h.box.y,w:b.w,h:b.h }) }
+}
+fn hover(w: *kit.Window, h: *const TabList) {
+    let old = h.state.hover
+    if point(w,h) { touch_row(w,h,old); touch_row(w,h,h.state.hover) }
+    kit.still(w)
+}
+fn busy_in_sight(s: *const TabState) -> bool {
+    let seen = tabs_seen(&s.view)
+    for i in seen.first..seen.end { if s.view.rows[i].busy { return true } }
+    return false
+}
+fn again(w: *kit.Window, h: *const TabList) {
+    if h.state.drag != TabDrag.Carry && w.theme.motion_ms == 0 { return }
+    let _ = kit.tick_after(w,h.id,TURN_MS)
+}
+fn tick(data: *void, w: *kit.Window) {
+    let h = *(data as *const TabList)
+    let s = h.state
+    if s.drag == TabDrag.Carry {
+        let by = rules.edge_step(s.my-h.box.y,h.box.h)
+        if by != 0 && scroll_by(w,&h,by) { aim(w,&h) }
+        again(w,&h)
+    }
+    if !w.native.mapped && w.app.native.open { return }
+    if !busy_in_sight(s) { return }
+    let seen = tabs_seen(&s.view)
+    for i in seen.first..seen.end { if s.view.rows[i].busy { touch_row(w,&h,s.view.rows[i].row) } }
+    if s.drag != TabDrag.Carry { again(w,&h) }
+}
+// View is not called for this.
+fn scroll_by(w: *kit.Window, h: *const TabList, by: i64) -> bool { return scroll_to(w,h,h.state.offset+by) }
+fn scroll_to(w: *kit.Window, h: *const TabList, to: i64) -> bool {
+    let s = h.state
+    let old = s.offset
+    s.offset = to
+    scroll_tabs(&s.view,&s.offset)
+    if s.offset == old { return false }
+    parts.touch(w,h.id,Box {})
+    rounds.soon(w,SAY_TIMER,SAY_MS)
+    if busy_in_sight(s) { again(w,h) }
+    return true
+}
+fn reveal(w: *kit.Window, h: *const TabList) { scroll_to(w,h,tab_reveal(&h.state.view,tab_index(h.spec.rows,h.state.now))) }
+// True when the timer was this one: a reader hears of the rows after they stopped.
+fn timer(w: *kit.Window, id: i64) -> bool {
+    if id != SAY_TIMER { return false }
+    w.repaint = true
+    return true
+}
+
+// ---- What the application hears ----
+
+fn act(w: *kit.Window, h: *const TabList, kind: kit.ActionKind, row: i64, value: i64) {
+    parts.act(w,kit.Action { kind:kind,id:h.id,row:row,key:kit.key(h.id,max_i64(1,row)),value:value })
+}
+fn press(w: *kit.Window, h: *const TabList, r: *const SideRow) {
+    if r.kind == TabKind.Folder { act(w,h,kit.ActionKind.Toggle,r.row,!r.open as i64) }
+    else { act(w,h,kit.ActionKind.Press,r.row,0) }
+}
+fn move(w: *kit.Window, h: *const TabList, m: TabMove) {
+    if m.ok { parts.act(w,kit.Action { kind:kit.ActionKind.Move,id:h.id,row:m.row,key:kit.key(h.id,m.row),move:m }) }
+}
+
+// ---- Pointer ----
+
+fn use(d: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    // The next picture frees the original.
+    let h = *(e.data as *const TabList)
+    let s = h.state
+    match e.kind {
+        kit.AreaKind.Down,kit.AreaKind.Move,kit.AreaKind.Up => { s.mx = e.x+h.box.x; s.my = e.y+h.box.y }
+        kit.AreaKind.Leave => { s.mx = -1; s.my = -1 }
+        _ => {}
+    }
+    match e.kind {
+        kit.AreaKind.Down => { down(w,&h,e) }
+        kit.AreaKind.Move => { drag(w,&h) }
+        kit.AreaKind.Up => { up(w,&h,e) }
+        kit.AreaKind.Leave => { hover(w,&h) }
+        kit.AreaKind.Wheel => {
+            if e.button > 5 { return false }
+            rolled(w,&h,e.wheel*2*(TAB_HIGH+s.view.extra))
+        }
+        kit.AreaKind.Scroll => { rolled(w,&h,scrolling.take(w,kit.key(h.id,1),e.scroll_y*(2*(TAB_HIGH+s.view.extra)) as f64,false)) }
+        kit.AreaKind.Key => { return key(w,&h,e) }
+        kit.AreaKind.Blur => { stop(w,&h) }
+        _ => { return false }
+    }
+    return true
+}
+fn rolled(w: *kit.Window, h: *const TabList, by: i64) {
+    if by != 0 && scroll_by(w,h,by) { if h.state.drag == TabDrag.Carry { aim(w,h) } else { hover(w,h) } }
+    kit.still(w)
+}
+fn px_of(w: *kit.Window, n: i64) -> i64 { return n*w.view.percent/100 }
+fn down(w: *kit.Window, h: *const TabList, e: *const kit.AreaEvent) {
+    let s = h.state
+    let v = &s.view
+    if s.drag == TabDrag.Carry { stop(w,h); return }
+    if e.button == 8 || e.button == 9 { input.side_button(w,e.button as u8); return }
+    s.px = s.mx
+    s.py = s.my
+    if e.button == 1 && v.bar.enabled && contains(v.bar.track.device,px_of(w,s.mx),px_of(w,s.my)) {
+        if contains(v.bar.thumb,px_of(w,s.mx),px_of(w,s.my)) { s.bar = v.bar; s.drag = TabDrag.Bar; return }
+        var by = v.bar.page
+        if px_of(w,s.my) < v.bar.thumb.y { by = -by }
+        scroll_by(w,h,by)
+        return
+    }
+    s.pressed = tab_hit(v,w.canvas,&w.theme,s.mx,s.my)
+    s.row = 0
+    if s.pressed.index >= 0 { s.row = h.spec.rows[s.pressed.index].row }
+    if s.row > 0 && stands(&h.spec.rows[s.pressed.index]) { s.now = s.row }
+    if e.button == 1 && s.row > 0 { s.drag = TabDrag.Held }
+    if e.button == 3 { act(w,h,kit.ActionKind.Context,s.row,0) }
+}
+fn up(w: *kit.Window, h: *const TabList, e: *const kit.AreaEvent) {
+    let s = h.state
+    let was = s.drag
+    let spot = s.spot
+    if e.button != 1 && e.button != 2 { return }
+    if e.button == 1 { stop(w,h) }
+    if was == TabDrag.Carry { if e.button == 1 { move(w,h,spot.move) }; return }
+    if was == TabDrag.Bar || (e.button == 1 && was != TabDrag.Held) { return }
+    let q = tab_hit(&s.view,w.canvas,&w.theme,s.mx,s.my)
+    if q.index < 0 || s.row == 0 || h.spec.rows[q.index].row != s.row { return }
+    let r = &h.spec.rows[q.index]
+    if e.button == 2 { if r.kind == TabKind.Tab { act(w,h,kit.ActionKind.Close,r.row,0) }; return }
+    if q.piece != s.pressed.piece { return }
+    match q.piece {
+        TabPiece.Close => { act(w,h,kit.ActionKind.Close,r.row,0) }
+        TabPiece.Sound => { act(w,h,kit.ActionKind.Toggle,r.row,(r.sound == TabSound.Playing) as i64) }
+        TabPiece.Row,TabPiece.Tail => { press(w,h,r) }
+        _ => {}
+    }
+}
+fn stop(w: *kit.Window, h: *const TabList) {
+    let s = h.state
+    if s.drag == TabDrag.Carry { w.panels.places[panels.Sheet.Carry as i64] = panels.Place {}; w.repaint = true }
+    s.drag = TabDrag.None
+    s.spot = TabSpot { into:-1,gap:-1 }
+}
+// Escape while the button is down.
+fn cancel(w: *kit.Window, from: *const TabList) {
+    let h = *from
+    let was = h.state.drag
+    stop(w,&h)
+    if was == TabDrag.Bar { scroll_to(w,&h,h.state.bar.offset) }
+}
+fn drag(w: *kit.Window, h: *const TabList) {
+    let s = h.state
+    if s.drag != TabDrag.None && !same_key(w.state.capture,kit.key(h.id,1)) { stop(w,h) }
+    match s.drag {
+        TabDrag.Bar => {
+            scroll_to(w,h,scrolls.scroll_drag(s.bar,px_of(w,s.px),px_of(w,s.py),px_of(w,s.my),false))
+            kit.still(w)
+        }
+        TabDrag.Held => {
+            let i = tab_index(h.spec.rows,s.row)
+            if i < 0 { stop(w,h); return }
+            let r = &h.spec.rows[i]
+            if max_i64(abs_i64(s.mx-s.px),abs_i64(s.my-s.py)) < APART || r.fixed || (r.kind != TabKind.Tab && r.kind != TabKind.Folder) { kit.still(w); return }
+            s.drag = TabDrag.Carry
+            s.hover = 0
+            w.drag.clicked = 0
+            aim(w,h)
+            again(w,h)
+        }
+        TabDrag.Carry => { aim(w,h); kit.still(w) }
+        _ => { hover(w,h) }
+    }
+}
+// Where it would fall, and the small picture at the pointer.
+fn aim(w: *kit.Window, h: *const TabList) {
+    let s = h.state
+    let v = &s.view
+    let from = tab_index(h.spec.rows,s.row)
+    if from < 0 { return }
+    let y = max_i64(v.box.y,min_i64(v.box.y+v.box.h-1,s.my))-v.box.y+v.offset
+    let i = tab_at(v,y)
+    var part: i64
+    if i < v.rows.len { part = (y-v.tops[i])*1000/max_i64(1,v.tops[i+1]-v.tops[i]) }
+    s.spot = tab_target(h.spec.rows,from,i,part)
+    // Far away from the list it falls nowhere.
+    if s.mx < v.box.x-80 || s.mx > v.box.x+v.box.w+80 { s.spot = TabSpot { into:-1,gap:-1 } }
+    var b = Box { x:s.mx+10,y:s.my+8,w:TAB_CARRIED,h:TAB_HIGH+v.extra }
+    if w.view.rtl { b.x = s.mx-10-b.w }
+    w.panels.places[panels.Sheet.Carry as i64] = panels.Place { on:true,id:h.id,box:Placement { logical:b,device:snapped(b,w.view.percent) } }
+    parts.touch(w,h.id,Box {})
+}
+// On its own sheet, see sheets.fsc.
+fn paint_sheet(w: *kit.Window, c: *const Canvas, composited: bool) {
+    let q = &w.panels.places[panels.Sheet.Carry as i64]
+    let h = find(w,q.id)
+    if h == null { return }
+    let i = tab_index(h.spec.rows,h.state.row)
+    if i >= 0 { paint_carried(c,&w.theme,w.view,&h.spec.rows[i],q.box.logical,composited) }
+}
+
+// ---- Keys ----
+
+fn key(w: *kit.Window, h: *const TabList, e: *const kit.AreaEvent) -> bool {
+    let s = h.state
+    let rows = h.spec.rows
+    var sym = e.sym
+    // The number block without Num Lock.
+    let pad = [0xff50u32,0xff51,0xff52,0xff53,0xff54,0xff55,0xff56,0xff57]
+    if sym >= 0xff95 && sym <= 0xff9c { sym = pad[sym as i64-0xff95] }
+    let i = tab_index(rows,s.now)
+    if e.mods == (strip.COMMAND_CTRL | strip.COMMAND_SHIFT) && (sym == 0xff52 || sym == 0xff54) {
+        if i >= 0 && !rows[i].fixed && (rows[i].kind == TabKind.Tab || rows[i].kind == TabKind.Folder) { s.follow = true; move(w,h,tab_step(rows,i,sym == 0xff54)) }
+        return true
+    }
+    if (e.mods == strip.COMMAND_SHIFT && sym == 0xffc7) || (e.mods == 0 && sym == 0xff67) {
+        if e.repeat { return true }
+        reveal(w,h)
+        var b = h.box
+        if i >= 0 { b = tab_place(&s.view,i) }
+        w.drag.spot = input.screen(w,snapped(b,w.view.percent))
+        act(w,h,kit.ActionKind.Context,s.now,0)
+        return true
+    }
+    if e.mods != 0 || i < 0 { return false }
+    let r = &rows[i]
+    var back = 0xff51u32
+    var on = 0xff53u32
+    if w.view.rtl { back = 0xff53; on = 0xff51 }
+    if sym == back || sym == on {
+        if r.kind == TabKind.Folder { if r.open == (sym == back) { press(w,h,r) } }
+        else if r.inside && sym == back { for j in 0..i rev { if rows[j].kind == TabKind.Folder { go(w,h,j); break } } }
+        return true
+    }
+    let page = max_i64(1,s.view.box.h/(TAB_HIGH+s.view.extra)-1)
+    match sym {
+        0xff52 => { step(w,h,i,-1) }
+        0xff54 => { step(w,h,i,1) }
+        0xff55 => { step(w,h,i,-page) }
+        0xff56 => { step(w,h,i,page) }
+        0xff50 => { step(w,h,i,-rows.len) }
+        0xff57 => { step(w,h,i,rows.len) }
+        0xff0d,0xff8d,0x20 => { if !e.repeat { press(w,h,r) } }
+        0xffff,0xff9f => { if r.kind == TabKind.Tab { act(w,h,kit.ActionKind.Close,r.row,0) } }
+        _ => { return false }
+    }
+    return true
+}
+fn step(w: *kit.Window, h: *const TabList, from: i64, by: i64) {
+    let rows = h.spec.rows
+    var one = 1
+    if by < 0 { one = -1 }
+    var left = abs_i64(by)
+    var best = from
+    var i = from+one
+    while i >= 0 && i < rows.len && left > 0 {
+        if stands(&rows[i]) { best = i }
+        left -= 1
+        // A line without a button does not count.
+        if left == 0 && best == from { left = 1 }
+        i += one
+    }
+    go(w,h,best)
+}
+fn go(w: *kit.Window, h: *const TabList, i: i64) {
+    h.state.now = h.spec.rows[i].row
+    reveal(w,h)
+    w.repaint = true
+}
+
+// ---- Screen reader ----
+
+fn piece_key(id: i64, row: i64) -> ControlKey { var k = kit.key(id,row); k.part = PIECE; return k }
+// Only the rows in sight, the one with the keyboard and the chosen one.
+fn describe(w: *kit.Window, q: *const parts.Part) {
+    let h = q.tabs
+    let s = h.state
+    let rows = h.spec.rows
+    let focused = voice.state_of(w,q.key).focused
+    var root = voice.seen(q.key,at.NativeRole.Tabs,h.spec.name,q.box.device)
+    let up = voice.push(w,-1,root)
+    if up < 0 { return }
+    let seen = tabs_seen(&s.view)
+    let now = tab_index(rows,s.now)
+    let chosen = tab_index(rows,h.spec.chosen)
+    var count: i64
+    for &r in rows { if r.kind == TabKind.Tab { count += 1 } }
+    var number: i64
+    for i, &r in rows {
+        if r.kind == TabKind.Tab { number += 1 }
+        if (i < seen.first || i >= seen.end) && i != now && i != chosen { continue }
+        if !stands(r) { continue }
+        var p = at.Publication { key:piece_key(h.id,r.row),role:at.NativeRole.Tab,name:r.name,
+            state:InputSemantics { visible:true,enabled:true,actionable:true,selected:i == chosen,focused:focused && i == now } }
+        p.device = intersect_device(snapped(tab_place(&s.view,i),w.view.percent),q.box.device)
+        if p.device.w <= 0 || p.device.h <= 0 { p.device = Box { x:q.box.device.x,y:q.box.device.y } }
+        match r.kind {
+            TabKind.Tab => { p.position = number; p.set_size = count; p.value = said(r) }
+            TabKind.Folder => { p.expandable = true; p.expanded = r.open; p.value = "Folder" }
+            TabKind.Line => { p.role = at.NativeRole.Command; p.name = r.tail; p.device = snapped(tab_tail(&s.view,w.canvas,&w.theme,i),w.view.percent) }
+            TabKind.New => { p.role = at.NativeRole.Command }
+        }
+        voice.push(w,up,p)
+    }
+}
+fn said(r: *const SideRow) -> *const u8 {
+    if r.calls { return "Wants attention" }
+    if r.busy { return "Loading" }
+    if r.sound == TabSound.Playing { return "Plays sound" }
+    if r.sound == TabSound.Muted { return "Muted" }
+    if r.asleep { return "Not loaded" }
+    return null
+}
+// False when it is another control.
+fn request(w: *kit.Window, k: ControlKey, r: at.Request) -> bool {
+    if k.part != PIECE { return false }
+    let from = find(w,k.name)
+    if from == null || valid_key(w.state.capture) { return false }
+    let h = *from
+    let i = tab_index(h.spec.rows,k.object)
+    if i < 0 || input_target(&w.state,kit.nodes(w),kit.key(h.id,1)) < 0 { return false }
+    match r {
+        at.Request.Activate => { press(w,&h,&h.spec.rows[i]) }
+        at.Request.Focus => {
+            if !focus_input(&w.state,kit.nodes(w),kit.key(h.id,1)) { return false }
+            go(w,&h,i)
+        }
+        at.Request.Reveal => { scroll_to(w,&h,tab_reveal(&h.state.view,i)); w.repaint = true }
+        _ => { return false }
+    }
+    return true
+}

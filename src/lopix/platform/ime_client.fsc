@@ -4,10 +4,11 @@ import lopix.platform.field_input as fi
 import lopix.ui.fields
 import std.mem
 
-// Watched-service IBus D-Bus client behind lopix.platform.field_input.
-// Connects without auto-start, scopes signals to the exact unique owner and
+// Watched-service IBus D-Bus client behind lopix.platform.field_input and the kit
+// (lopix.app.methods). Connects without auto-start, scopes signals to the exact owner and
 // InputContext path, deduplicates caret rectangles, and drops preedit safely
-// on FocusOut, Reset, or daemon restart.
+// on FocusOut, Reset, or daemon restart. Only CreateInputContext, FocusIn and
+// ProcessKeyEvent are answered; the others go out also while one of these waits.
 
 extern "libsystemd.so.0" fn sd_bus_message_skip(m: *void, types: *const u8) -> i32
 extern "libsystemd.so.0" fn sd_bus_message_peek_type(m: *void, typ: *u8, contents: **const u8) -> i32
@@ -18,26 +19,28 @@ const IBUS_PATH = "/org/freedesktop/IBus"
 const IBUS_IFACE = "org.freedesktop.IBus"
 const IBUS_IC_IFACE = "org.freedesktop.IBus.InputContext"
 
-const IME_TEXT_MAX = 255
+const IME_TEXT_MAX = 2047
 const IME_QUEUE_CAP = 16
 const IME_PATH_MAX = 127
 
 enum ImeOp { None = 0, CreateCtx = 1, SetCaret = 2, FocusIn = 3, FocusOut = 4, Reset = 5, ProcessKey = 6 }
-enum ImeEventKind { Stage = 0, Commit = 1, Cancel = 2 }
+// Forward is a key that the engine gives back: sym, code and state as in ime_process_key.
+enum ImeEventKind { Stage = 0, Commit = 1, Cancel = 2, Forward = 3 }
 
 struct CaretRect { x: i32, y: i32, w: i32, h: i32 }
 
 struct ImeEvent {
     kind: i64,
     epoch: i64,
-    bytes: [256]u8,
+    bytes: [2048]u8,
     len: i64,
     caret: i64,
+    sym: u32, code: u32, state: u32,
 }
 
 struct ImePreedit {
     visible: bool,
-    bytes: [256]u8,
+    bytes: [2048]u8,
     len: i64,
     caret: i64,
 }
@@ -58,6 +61,7 @@ struct ImeClient {
     commit_slot: *void,
     preedit_slot: *void,
     hide_slot: *void,
+    forward_slot: *void,
     events: [IME_QUEUE_CAP]ImeEvent,
     ev_head: i64,
     ev_count: i64,
@@ -120,6 +124,7 @@ fn clear_slots(ic: *ImeClient) {
     ic.commit_slot = sd_bus_slot_unref(ic.commit_slot)
     ic.preedit_slot = sd_bus_slot_unref(ic.preedit_slot)
     ic.hide_slot = sd_bus_slot_unref(ic.hide_slot)
+    ic.forward_slot = sd_bus_slot_unref(ic.forward_slot)
 }
 
 fn drop_context(ic: *ImeClient, emit_cancel: bool) {
@@ -138,44 +143,38 @@ fn drop_context(ic: *ImeClient, emit_cancel: bool) {
     }
 }
 
-// Reads either IBus variant "(sa{sv}sv)" (IBusText) or plain "s".
-fn read_ibus_text(m: *void, out: *u8, cap: i64) -> i64 {
-    if cap <= 1 { return -1 }
+// Reads either IBus variant "(sa{sv}sv)" (IBusText) or plain "s". Lives as long as m.
+fn ibus_text(m: *void) -> *const u8 {
     var typ: u8
     var contents: *const u8
-    if sd_bus_message_peek_type(m, &typ, &contents) <= 0 { return -1 }
+    if sd_bus_message_peek_type(m, &typ, &contents) <= 0 { return null }
     var txt: *const u8
     if typ == 's' {
-        if sd_bus_message_read_basic(m, 's', &txt) <= 0 || txt == null { return -1 }
-    } else if typ == 'v' {
-        if sd_bus_message_enter_container(m, 'v', "(sa{sv}sv)") > 0 {
-            if sd_bus_message_enter_container(m, 'r', "sa{sv}sv") <= 0 ||
-               sd_bus_message_skip(m, "s") < 0 ||
-               sd_bus_message_skip(m, "a{sv}") < 0 ||
-               sd_bus_message_read_basic(m, 's', &txt) <= 0 ||
-               sd_bus_message_skip(m, "v") < 0 ||
-               sd_bus_message_exit_container(m) < 0 ||
-               sd_bus_message_exit_container(m) < 0 || txt == null {
-                return -1
-            }
-        } else {
-            return -1
-        }
-    } else {
-        return -1
+        if sd_bus_message_read_basic(m, 's', &txt) <= 0 { return null }
+        return txt
     }
-    var n: i64 = 0
-    while n < cap - 1 && txt[n] != 0 {
-        out[n] = txt[n]
-        n += 1
-    }
-    if txt[n] != 0 { return -1 }
-    out[n] = 0
+    if typ != 'v' || sd_bus_message_enter_container(m, 'v', "(sa{sv}sv)") <= 0 { return null }
+    if sd_bus_message_enter_container(m, 'r', "sa{sv}sv") <= 0 ||
+       sd_bus_message_skip(m, "s") < 0 ||
+       sd_bus_message_skip(m, "a{sv}") < 0 ||
+       sd_bus_message_read_basic(m, 's', &txt) <= 0 ||
+       sd_bus_message_skip(m, "v") < 0 ||
+       sd_bus_message_exit_container(m) < 0 ||
+       sd_bus_message_exit_container(m) < 0 { return null }
+    return txt
+}
+fn read_ibus_text(m: *void, out: *u8, cap: i64) -> i64 {
+    let txt = ibus_text(m)
+    if cap <= 1 || txt == null { return -1 }
+    let n = str_len(txt)
+    if n >= cap { return -1 }
+    mem_copy_bytes(out, txt, n + 1)
     return n
 }
 
 fn signal_matches_context(ic: *const ImeClient, m: *void) -> bool {
-    if !ic.has_context || !svc.available(&ic.bus) { return false }
+    // What comes before the answer to FocusIn belongs to the place that had it before.
+    if !ic.has_context || !svc.available(&ic.bus) || ic.pending_op == ImeOp.FocusIn { return false }
     let sender = sd_bus_message_get_sender(m)
     let path = sd_bus_message_get_path(m)
     return sender != null && str_equal(sender, &ic.bus.owner[0]) &&
@@ -185,10 +184,23 @@ fn signal_matches_context(ic: *const ImeClient, m: *void) -> bool {
 fn on_commit(m: *void, data: *void, err: *void) -> i32 {
     let ic = data as *ImeClient
     if !signal_matches_context(ic, m) { return 0 }
-    var buf: [256]u8
-    if read_ibus_text(m, &buf[0], 256) < 0 { return 0 }
+    let text = ibus_text(m)
+    if text == null { return 0 }
     ic.preedit = ImePreedit {}
-    queue_event(ic, ImeEventKind.Commit, ic.stream_epoch, &buf[0], 0)
+    // A long one comes in pieces that end between two letters.
+    let all = str_len(text)
+    var at: i64 = 0
+    while at < all {
+        var n = all - at
+        if n > IME_TEXT_MAX {
+            n = IME_TEXT_MAX
+            while n > 1 && (text[at + n] & 0xc0u8) == 0x80u8 { n -= 1 }
+        }
+        var buf: [2048]u8
+        mem_copy_bytes(&buf[0], &text[at], n)
+        queue_event(ic, ImeEventKind.Commit, ic.stream_epoch, &buf[0], 0)
+        at += n
+    }
     return 0
 }
 
@@ -207,8 +219,8 @@ fn utf8_char_to_byte(buf: *const u8, len: i64, char_idx: i64) -> i64 {
 fn on_preedit(m: *void, data: *void, err: *void) -> i32 {
     let ic = data as *ImeClient
     if !signal_matches_context(ic, m) { return 0 }
-    var buf: [256]u8
-    let n = read_ibus_text(m, &buf[0], 256)
+    var buf: [2048]u8
+    let n = read_ibus_text(m, &buf[0], 2048)
     if n < 0 { return 0 }
     var cursor: u32
     var visible: i32
@@ -234,6 +246,17 @@ fn on_hide_preedit(m: *void, data: *void, err: *void) -> i32 {
     let was_visible = ic.preedit.visible
     ic.preedit = ImePreedit {}
     if was_visible { queue_event(ic, ImeEventKind.Cancel, ic.stream_epoch, null, 0) }
+    return 0
+}
+
+fn on_forward(m: *void, data: *void, err: *void) -> i32 {
+    let ic = data as *ImeClient
+    if !signal_matches_context(ic, m) { return 0 }
+    var ev = ImeEvent { kind: ImeEventKind.Forward, epoch: ic.stream_epoch }
+    if sd_bus_message_read_basic(m, 'u', &ev.sym) <= 0 || sd_bus_message_read_basic(m, 'u', &ev.code) <= 0 ||
+       sd_bus_message_read_basic(m, 'u', &ev.state) <= 0 || ic.ev_count >= IME_QUEUE_CAP { return 0 }
+    ic.events[(ic.ev_head + ic.ev_count) % IME_QUEUE_CAP] = ev
+    ic.ev_count += 1
     return 0
 }
 
@@ -275,6 +298,53 @@ fn ime_open(ic: *ImeClient, service_name: *const u8) -> svc.Error {
     if err == svc.Error.None { ic.owner_gen = ic.bus.generation }
     return err
 }
+// The bus of IBus itself, at the address that ime_address finds.
+fn ime_open_at(ic: *ImeClient, address: *const u8) -> svc.Error {
+    if ic == null { return svc.Error.Invalid }
+    *ic = ImeClient {}
+    let err = svc.open_at(&ic.bus, IBUS_DEFAULT_NAME, address)
+    if err == svc.Error.None { ic.owner_gen = ic.bus.generation }
+    return err
+}
+// The line IBUS_ADDRESS=... in the file that IBus writes for a display.
+fn ime_address(file: []const u8, out: []u8) -> bool {
+    let word = "IBUS_ADDRESS="
+    let size = str_len(word)
+    var at: i64 = 0
+    while at < file.len {
+        var end = at
+        while end < file.len && file[end] != 10 { end += 1 }
+        if end - at > size && mem_cmp_bytes(&file[at], word, size) == 0 {
+            let n = end - at - size
+            if n >= out.len { return false }
+            mem_copy_bytes(out.ptr, &file[at + size], n)
+            out[n] = 0
+            return true
+        }
+        at = end + 1
+    }
+    return false
+}
+// Its name in the folder ibus/bus: machine, computer and number of the display. A display
+// without a computer is that of "unix". False for a name that is no display.
+fn ime_address_name(machine: *const u8, display: *const u8, out: []u8) -> bool {
+    if machine == null || display == null || machine[0] == 0 || out.len < 1 { return false }
+    var colon: i64 = -1
+    var i: i64 = 0
+    while display[i] != 0 { if display[i] == ':' { colon = i }; if display[i] == '/' { return false }; i += 1 }
+    if colon < 0 || display[colon + 1] < '0' || display[colon + 1] > '9' { return false }
+    var pos: i64 = 0
+    if !append_str_buf(out, &pos, machine) || !append_str_buf(out, &pos, "-") { return false }
+    if colon == 0 { if !append_str_buf(out, &pos, "unix") { return false } }
+    for k in 0..colon { if pos + 1 >= out.len { return false }; out[pos] = display[k]; pos += 1 }
+    if pos + 2 >= out.len { return false }
+    out[pos] = '-'
+    pos += 1
+    i = colon + 1
+    while display[i] >= '0' && display[i] <= '9' { if pos + 1 >= out.len { return false }; out[pos] = display[i]; pos += 1; i += 1 }
+    out[pos] = 0
+    return true
+}
 
 fn ime_close(ic: *ImeClient) {
     if ic == null { return }
@@ -283,6 +353,12 @@ fn ime_close(ic: *ImeClient) {
     *ic = ImeClient {}
 }
 
+const IBUS_CAP_PREEDIT_TEXT = 1u32
+const IBUS_CAP_FOCUS = 8u32
+fn encode_abilities(m: *void, data: *void) -> bool {
+    var all = IBUS_CAP_PREEDIT_TEXT | IBUS_CAP_FOCUS
+    return sd_bus_message_append_basic(m, 'u', &all) >= 0
+}
 struct CreateArgs { name: *const u8 }
 fn encode_create(m: *void, data: *void) -> bool {
     let a = data as *const CreateArgs
@@ -316,14 +392,13 @@ fn ime_set_caret(ic: *ImeClient, rect: CaretRect) -> svc.Error {
         return svc.Error.None
     }
     var args = CaretArgs { rect: rect }
-    let err = svc.request(&ic.bus, svc.Method {
+    let err = svc.tell(&ic.bus, svc.Method {
         path: &ic.context_path[0], interface: IBUS_IC_IFACE, member: "SetCursorLocation",
         signature: "", encode: encode_caret, data: &args,
-    }, 1000)
+    })
     if err == svc.Error.None {
         ic.caret = rect
         ic.has_caret = true
-        ic.pending_op = ImeOp.SetCaret
     }
     return err
 }
@@ -349,11 +424,10 @@ fn ime_focus_out(ic: *ImeClient) -> svc.Error {
     ic.focused = false
     ic.preedit = ImePreedit {}
     if was_visible { queue_event(ic, ImeEventKind.Cancel, old_epoch, null, 0) }
-    let err = svc.request(&ic.bus, svc.Method {
+    let err = svc.tell(&ic.bus, svc.Method {
         path: &ic.context_path[0], interface: IBUS_IC_IFACE, member: "FocusOut",
         signature: "", encode: null, data: null,
-    }, 1000)
-    if err == svc.Error.None { ic.pending_op = ImeOp.FocusOut }
+    })
     return err
 }
 
@@ -363,11 +437,10 @@ fn ime_reset(ic: *ImeClient) -> svc.Error {
     let old_epoch = ic.stream_epoch
     ic.preedit = ImePreedit {}
     if was_visible { queue_event(ic, ImeEventKind.Cancel, old_epoch, null, 0) }
-    let err = svc.request(&ic.bus, svc.Method {
+    let err = svc.tell(&ic.bus, svc.Method {
         path: &ic.context_path[0], interface: IBUS_IC_IFACE, member: "Reset",
         signature: "", encode: null, data: null,
-    }, 1000)
-    if err == svc.Error.None { ic.pending_op = ImeOp.Reset }
+    })
     return err
 }
 
@@ -408,8 +481,15 @@ fn finish_pending(ic: *ImeClient) {
             clear_slots(ic)
             if !install_match(ic, "CommitText", on_commit, &ic.commit_slot) ||
                !install_match(ic, "UpdatePreeditText", on_preedit, &ic.preedit_slot) ||
-               !install_match(ic, "HidePreeditText", on_hide_preedit, &ic.hide_slot) {
+               !install_match(ic, "HidePreeditText", on_hide_preedit, &ic.hide_slot) ||
+               !install_match(ic, "ForwardKeyEvent", on_forward, &ic.forward_slot) {
                 drop_context(ic, false)
+            } else {
+                // The program draws the unfinished text itself, and says who has the keyboard.
+                let _ = svc.tell(&ic.bus, svc.Method {
+                    path: &ic.context_path[0], interface: IBUS_IC_IFACE, member: "SetCapabilities",
+                    signature: "", encode: encode_abilities, data: null,
+                })
             }
         }
     } else if op == ImeOp.ProcessKey {

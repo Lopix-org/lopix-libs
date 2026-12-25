@@ -1,0 +1,136 @@
+// The frame of a window with a list at its side: a ground in the color of the title bar,
+// a head and a foot that stay, and the same side as a sheet above the page while the
+// pointer is at the edge.
+import std.math
+import std.mem
+import lopix.app.kit as kit
+import lopix.app.input as input
+import lopix.app.menu as menu
+import lopix.app.panels as panels
+import lopix.app.parts as parts
+import lopix.app.rounds as rounds
+import lopix.app.surface as surface
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.state
+import lopix.ui.paint
+
+const PEEK_TIMER = 4611686018427387912
+// The pointer may leave it for a moment.
+const PEEK_MS = 300
+const AWAY = 8
+const TITLE = 32
+const FOOT = 42
+const EDGE = 3
+
+// ---- The ground ----
+
+// What follows stands on the color of the title bar, until end_ground.
+fn begin_ground(w: *kit.Window, box: Box) {
+    w.on_face = true
+    kit.drawing(w,box,fill_ground,null)
+}
+fn end_ground(w: *kit.Window) { w.on_face = false }
+fn fill_ground(d: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    device_fill(c,snapped(v.box,v.percent),v.percent,v.theme.base)
+}
+
+// ---- Head and foot ----
+
+struct SideTitle { icon: i64, name: *const u8 }
+// Cuts the title off the room. A button of 26 fits into its end, for which the box is returned.
+fn title(w: *kit.Window, id: i64, room: *Box, icon: i64, name: *const u8) -> Box {
+    let _ = kit.cut_top(w,room,2)
+    let b = kit.cut_top(w,room,TITLE)
+    let d = kit.take[SideTitle](w)
+    if d == null { return b }
+    *d = SideTitle { icon:icon,name:kit.text(w,name[..str_len(name)]) }
+    kit.drawing(w,b,draw_title,d as *void)
+    kit.describe(w,at.Publication { key:kit.key(id,1),role:at.NativeRole.Heading,name:d.name,device:place_box(w.view,b).device })
+    return leading_part(w.view,b,b.w-8-4-26,b.y+3,26,26).logical
+}
+fn draw_title(d: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    let s = v.data as *const SideTitle
+    let t = v.theme
+    var start = 18
+    if s.icon != 0 {
+        let m = leading_part(w.view,v.box,start,v.box.y+(v.box.h-17)/2,17,17).logical
+        icons.paint_icon(c,s.icon,icons.measure_icon(m.x,m.y,17,v.percent),indicator_ink(t.base,t.key),w.view.rtl)
+        start += 17+9
+    }
+    paint_row_text(c,w.view,text_style(t,TypeRole.Emphasis),v.box,start,v.box.w-start-8-4-26-4,s.name,TextAlign.Leading,readable_ink(t.base,t.ink))
+}
+// Cuts the foot off the room: a line, and below it the row for buttons of 34.
+fn foot(w: *kit.Window, room: *Box) -> Box {
+    var b = kit.cut_bottom(w,room,FOOT+8)
+    b = Box { x:b.x+8,y:b.y,w:b.w-16,h:FOOT }
+    kit.drawing(w,Box { x:b.x,y:b.y,w:b.w,h:1 },draw_line,null)
+    return Box { x:b.x,y:b.y+8,w:b.w,h:34 }
+}
+fn draw_line(d: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    var b = snapped(v.box,v.percent)
+    b.h = max_i64(1,snap_edge(1,v.percent))
+    device_fill(c,b,v.percent,wash(v.theme,v.theme.base,Wash.Line))
+}
+
+// ---- Above the page ----
+
+// A strip at the edge of the page. Press comes when the pointer touches it.
+fn edge(w: *kit.Window, id: i64, page: Box) {
+    let a = kit.Area { name:"",input:touched,keys:kit.Keys.None,data:id as *void }
+    kit.area(w,id,leading_part(w.view,page,0,page.y,EDGE,page.h).logical,&a)
+}
+fn touched(d: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    if e.kind != kit.AreaKind.Move { return false }
+    parts.act(w,kit.Action { kind:kit.ActionKind.Press,key:kit.key(e.data as i64,1) })
+    return true
+}
+// Between this and end_peek stands what lies on the sheet, within room. The keyboard
+// goes there as to everything else in the window.
+fn peek(w: *kit.Window, id: i64, name: *const u8, page: Box, width: i64, room: *Box) -> bool {
+    if id == 0 || w.panels.now != panels.Sheet.None { return false }
+    let b = leading_part(w.view,page,AWAY,page.y+AWAY,min_i64(width,page.w-2*AWAY),page.h-2*AWAY)
+    if b.device.w <= 0 || b.device.h <= 0 { return false }
+    panels.enter(w,panels.Sheet.Side,id,b,false)
+    kit.describe(w,at.Publication { key:panels.part_key(id),role:at.NativeRole.Group,name:name,device:b.device })
+    *room = inset(b.logical,1)
+    return true
+}
+fn end_peek(w: *kit.Window) { panels.leave(w) }
+// The pointer is on it, or on the way to it from the edge of the window.
+fn near(w: *kit.Window) -> bool {
+    let q = &w.panels.places[panels.Sheet.Side as i64]
+    let x = w.drag.rx-w.native.client.x
+    let y = w.drag.ry-w.native.client.y
+    let n = snap_edge(AWAY,w.view.percent)
+    if !contains(Box { w:w.native.client.w,h:w.native.client.h },x,y) { return false }
+    return contains(inset(q.box.device,-n),x,y)
+}
+// After each input.
+fn heard(w: *kit.Window) {
+    if panels.on(w,panels.Sheet.Side) && !near(w) { rounds.soon(w,PEEK_TIMER,PEEK_MS) }
+}
+// True when the timer was this one.
+fn timer(w: *kit.Window, id: i64) -> bool {
+    if id != PEEK_TIMER { return false }
+    if !panels.on(w,panels.Sheet.Side) || near(w) { return true }
+    if valid_key(w.state.capture) || menu.shown(w) || w.popup.kind != input.PopupKind.None || w.panel.id != 0 { rounds.soon(w,PEEK_TIMER,PEEK_MS); return true }
+    let k = w.panels.places[panels.Sheet.Side as i64].id
+    parts.act(w,kit.Action { kind:kit.ActionKind.Escape,id:k,row:1,key:kit.key(k,1) })
+    return true
+}
+
+// ---- Private windows ----
+
+fn private_window(w: *kit.Window, on: bool) {
+    if w.private == on { return }
+    w.private = on
+    if w.started { let _ = surface.fit(w) }
+}

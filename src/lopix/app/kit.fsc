@@ -7,11 +7,13 @@ import std.os
 import lopix.app.again as again_part
 import lopix.app.aside as aside
 import lopix.app.dragging as dragging
+import lopix.app.drops as drops
 import lopix.app.files as file_board
 import lopix.app.image as images
 import lopix.app.input as input
 import lopix.app.layouts as layouts
 import lopix.app.leaving as leaving
+import lopix.app.links as link_rows
 import lopix.app.long_list as long_lists
 import lopix.app.look as look
 import lopix.app.reel as reels
@@ -19,12 +21,16 @@ import lopix.app.rounds as rounds
 import lopix.app.memory as memory
 import lopix.app.menu as menu_part
 import lopix.app.notes as notes
+import lopix.app.panels as panels
 import lopix.app.parts as parts
 import lopix.app.rules as rules
 import lopix.app.scrolling as scrolling
+import lopix.app.sheets as sheets
+import lopix.app.side as sides
 import lopix.app.single as single
 import lopix.app.stage as stages
 import lopix.app.surface as surface
+import lopix.app.tab_list as tab_lists
 import lopix.app.text_area as text_areas
 import lopix.app.tip as tips
 import lopix.app.voice as voice
@@ -38,11 +44,13 @@ import lopix.files.looks as looks
 import lopix.theme.index
 import lopix.theme.metrics
 import lopix.theme.roles
+import lopix.ui.tab_rows as tab_rows
 import lopix.ui.choice
 import lopix.ui.collection
 import lopix.ui.combo
 import lopix.ui.commands as strip
 import lopix.ui.dialog as dialogs
+import lopix.ui.edit
 import lopix.ui.fields as fields
 import lopix.ui.layout
 import lopix.ui.long_rows
@@ -92,7 +100,9 @@ enum ActionKind { Start, Stop, Press, Context, Change, Toggle, Submit, Answer, O
     Image,
     // Again: read the notes with next_note. Window: one more
     // window was open. Stay: the session goes on, after closing had agreed to its end.
-    Again, Window, Stay }
+    Again, Window, Stay,
+    // The chosen row of the list below a field, and the one taken.
+    Choose, Pick }
 struct Action {
     kind: ActionKind, id: i64, row: i64, value: i64, text: []const u8, data: *void,
     // The whole key, for controls that the application arranged itself.
@@ -100,6 +110,10 @@ struct Action {
     // Whole paths of Drop, File and Paste, valid during the call. Where a drop fell,
     // logical, from the corner of the control with this id.
     files: []const *const u8, x: i64, y: i64,
+    // COMMAND_CTRL, COMMAND_ALT and COMMAND_SHIFT, of Pick and of Submit from such a field.
+    mods: u32,
+    // Of Move from a list of tabs.
+    move: tab_rows.TabMove,
 }
 // What a program may do with something that is dragged, and what it did.
 enum DropKind { None, Copy, Move }
@@ -207,14 +221,17 @@ struct Window {
     rebuild: bool, repaint: bool, reveal: bool, done: bool, started: bool,
     refocus: ControlKey, neighbour: ControlKey, touched: Box, area_focus: ControlKey, paste_id: i64, quiet: bool,
     title: [512]u8, native: surface.Native, voice: voice.Voice, guest: dragging.Guest,
-    rooms: wrong.Rooms, kept: again_part.Kept, rolling: scrolling.Rolling,
+    rooms: wrong.Rooms, kept: again_part.Kept, panels: panels.Panels, sheets: sheets.Sheets, rolling: scrolling.Rolling,
+    // See side.fsc: what is placed now stands on the color of the title bar, and the
+    // colors of a private window.
+    on_face: bool, private: bool,
 }
 const WINDOW_LIMIT = 16
 struct App {
     windows: [WINDOW_LIMIT]*Window, count: i64, style: Style, failed: bool,
     native: surface.Connection, rounds: rounds.Rounds, single: single.Copy, look: look.Look,
     menu: menu_part.Shown, aside: aside.Aside, dragging: dragging.Dragging, files: file_board.Files,
-    tip: tips.Tip, images: images.Images, stages: stages.Stages, again: again_part.Again, leaving: leaving.Leaving,
+    tip: tips.Tip, images: images.Images, stages: stages.Stages, again: again_part.Again, leaving: leaving.Leaving, glass: sheets.Glass,
 }
 
 fn now() -> i64 { return os_clock_ns()/1000000 }
@@ -529,8 +546,10 @@ fn commands_in(w: *Window, box: Box, items: []const strip.Command) -> Box {
     place_commands(w,v,0,v.count)
     return v.content.logical
 }
-fn button(w: *Window, id: i64, box: Box, b: push.PushButton, reason: *const u8) {
-    let p = parts.add(w,parts.Kind.Button,key(id,1))
+fn button(w: *Window, id: i64, box: Box, b: push.PushButton, reason: *const u8) { place_button(w,key(id,1),box,b,reason) }
+// One of several with the same id: key(id,row), and row is in the action.
+fn place_button(w: *Window, k: ControlKey, box: Box, b: push.PushButton, reason: *const u8) {
+    let p = parts.add(w,parts.Kind.Button,k)
     if p == null { return }
     p.button = b
     p.box = place_box(w.view,box)
@@ -720,6 +739,15 @@ fn long_list(w: *Window, id: i64, box: Box, spec: *const LongSpec, s: *LongState
 // A field over the name of the row with the cursor. The answer is Rename. Stem is
 // how many bytes are selected, for a file those before its ending. False without a row.
 fn rename(w: *Window, id: i64, name: *const u8, stem: i64) -> bool { return long_lists.rename(w,id,name,stem) }
+// Tabs, folders and lines below each other.
+fn tab_list(w: *Window, id: i64, box: Box, spec: *const tab_lists.TabSpec, s: *tab_lists.TabState) { tab_lists.place(w,id,box,spec,s) }
+// Links beside each other, with a menu at the end for what does not fit.
+fn link_row(w: *Window, id: i64, box: Box, spec: *const link_rows.LinkSpec) { link_rows.place(w,id,box,spec) }
+// What stands between these two is on the color of the title bar.
+fn begin_ground(w: *Window, box: Box) { sides.begin_ground(w,box) }
+fn end_ground(w: *Window) { sides.end_ground(w) }
+// The colors of a window that remembers nothing. In Start, not in view.
+fn private_window(w: *Window, on: bool) { sides.private_window(w,on) }
 // Undo to SelectAll of lopix.ui.edit_menu, for buttons of the application.
 fn text_command(w: *Window, id: i64, command: i64) {
     let h = text_areas.find(w,key(id,1))
@@ -787,7 +815,22 @@ fn panel_as(w: *Window, id: i64, box: Box, raised: bool) -> bool {
     if p != null { p.box = w.panel.box; p.raised = raised }
     return true
 }
-fn end_panel(w: *Window) { w.scope = 0; w.group += 1 }
+fn end_panel(w: *Window) { panels.leave(w); w.scope = 0; w.group += 1 }
+// The same panel, but it hangs from a control and has a window of its own, which lies
+// above everything in this one and may reach over its edge. Place that control first.
+// Out is the room for the contents.
+fn hanging_panel(w: *Window, at_control: *const panels.PanelAt, out: *Box) -> bool { return panels.open(w,at_control,false,out) }
+// A question that the rest of the window does not wait for. It is there while view
+// places it, and neither Escape nor a press elsewhere closes it. Call end_panel, too.
+fn asking_panel(w: *Window, at_control: *const panels.PanelAt, out: *Box) -> bool { return panels.open(w,at_control,true,out) }
+// The list below the field with this id, after that field. Up and Down choose, and the
+// field keeps the keyboard.
+fn drop_list(w: *Window, id: i64, spec: *const drops.DropSpec, s: *drops.DropState) { drops.place(w,id,spec,s) }
+// The parts of name that begin with one of the typed words, for DropRow.strong.
+fn matches(w: *Window, name: *const u8, typed: []const u8) -> []const text_draw.TextSpan { return drops.matches(w,name,typed) }
+// Puts all of s into the field. What is behind the first typed bytes is selected, so
+// that the next letter goes over it. False while a letter is being composed.
+fn complete(s: *fields.FieldState, all: []const u8, typed: i64) -> bool { return edit_complete(&s.edit,all,typed) }
 
 // ---- Controls that the application arranged with lopix.ui ----
 // The view must come from take, or be part of something that does.

@@ -1,0 +1,563 @@
+// The window of a web browser, without a web: everything in it is made up here. It
+// shows panels that hang from a control, a question of a website, and the list below
+// an address field. At the side is a list of tabs with folders, above
+// the page a row of bookmarks. With --private it is a private window.
+// With --surface the page is a picture in shared memory in one color.
+import std.math
+import std.mem
+import lopix.app.drops as drops
+import lopix.app.kit as kit
+import lopix.app.links
+import lopix.app.panel_rows as rows
+import lopix.app.panels as panels
+import lopix.app.side as side
+import lopix.app.stage
+import lopix.app.tab_list
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text as words
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.ui.commands
+import lopix.ui.drop_rows
+import lopix.ui.edit
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.menu
+import lopix.ui.paint
+import lopix.ui.push_button
+import lopix.ui.tab_rows
+
+enum Id { Back = 1, Onward, Again, Site, Address, Add, Down, More, Page, SitePanel, DownPanel, AddPanel, Camera,
+    Notify, Place, ZoomIn, ZoomOut, Forget, Folder, Load, LoadDo, AllLoads, Refuse, Once, Always, Find, Pin, Dots, Look, Manage,
+    Allowed, AskMe, Blocked, Side, Tabs, Links, Edge, Peek, Title, TitleMenu, Space, NewSpace, Trip,
+    TabPin, TabSound, TabClose }
+const PANEL = 348
+
+// ---- Small pictures, as a website has them ----
+
+enum Badge { Hut, Trail, Shop, Book, Blocker, Keys, Night, Notes, Chat, Issue, Weather, Paper }
+const SIDE = 48
+struct Badges { dots: [12][2304]u32, done: bool }
+var badges: Badges
+// Icons are drawn once. A browser gets such pictures from the page.
+fn badge(which: Badge) -> Dots {
+    if !badges.done { badges.done = true; for i in 0..12 { draw_badge(i) } }
+    return Dots { dots:&badges.dots[which as i64],wide:SIDE,high:SIDE }
+}
+fn draw_badge(i: i64) {
+    let colors: [12]u32 = [0x5a6e2f,0x2c7a55,0x7a4c33,0x2f4f7d,0xb8393b,0x2b6fb8,0x53478a,0x8a6a2f,0x7650c4,0x6a4fb8,0xd98a1e,0x4b5563]
+    let marks: [12]icons.Icon = [icons.Icon.Home,icons.Icon.Up,icons.Icon.Files,icons.Icon.Code,icons.Icon.Shield,icons.Icon.Key,icons.Icon.Moon,icons.Icon.Edit,icons.Icon.User,icons.Icon.List,icons.Icon.Sun,icons.Icon.File]
+    var c: Canvas
+    if !canvas.begin(paths_image(&badges.dots[i]),1.0,&c) { return }
+    fill(&c,Box { w:SIDE,h:SIDE },11,colors[i])
+    icons.paint_icon(&c,marks[i] as i64,icons.measure_icon(8,8,32,100),0xffffff,false)
+    finish(&c)
+}
+extern "libcairo.so.2" fn cairo_image_surface_create_for_data(data: *u32, format: i32, w: i32, h: i32, stride: i32) -> *void
+fn paths_image(dots: *u32) -> *void { return cairo_image_surface_create_for_data(dots,0,SIDE as i32,SIDE as i32,(4*SIDE) as i32) }
+
+// ---- What it knows ----
+
+struct Known { badge: Badge, name: *const u8, address: *const u8, late: *const u8, open: bool }
+fn known() -> [6]Known {
+    return [Known { badge:Badge.Hut,name:"Lookout hut bookings",address:"huts.example",late:"Trail map, Planning",open:true },
+        Known { badge:Badge.Trail,name:"North Ridge Trails",address:"northridge.example/trails",late:"Trail map",open:true },
+        Known { badge:Badge.Trail,name:"Forest hut",address:"northridge.example/huts/forest",late:"Yesterday" },
+        Known { badge:Badge.Shop,name:"Hut shoes and socks",address:"outpost.example/hut-shoes",late:"12 Dec" },
+        Known { badge:Badge.Book,name:"Splitting text",address:"ficshscript.example/manual/text",late:"3 Dec" },
+        Known { badge:Badge.Notes,name:"A shorter way to the lookout",address:"notes.example/lookout",late:"1 Dec" }]
+}
+struct Tab { row: i64, kind: TabKind, badge: Badge, name: *const u8, address: *const u8, inside: bool, open: bool, asleep: bool, busy: bool, calls: bool, sound: TabSound }
+const TABS = 64
+const LINE = 7
+const NEW = 8
+struct Example {
+    tabs: [TABS]Tab, tab_count: i64, next: i64, shown: i64, list_at: TabState, beside: bool, peek: bool, space: i64,
+    // The page is a picture of another program.
+    surface: bool, paper: Stage, paper_number: i64, kept_private: bool, about: i64,
+    address: FieldState, list: drops.DropState, typed: [128]u8, typed_len: i64,
+    // Which row of the list stands for what. The page that is shown.
+    targets: [16]*const u8, target_count: i64, page: [256]u8,
+    asks: bool, notify: i64, place: i64, zoom: i64, load: i64, pinned: [4]bool, offset: i64, news: *const u8,
+}
+var example: Example
+fn setup(s: *Example) {
+    *s = Example { zoom:100,load:62,place:1,pinned:[true,true,true,false],beside:true,next:20,shown:9 }
+    let all = [Tab { row:1,badge:Badge.Issue,name:"Tile cache is slow after sleep",address:"tracker.example/issues/812" },
+        Tab { row:2,badge:Badge.Book,name:"Functions – FicshScript manual",address:"ficshscript.example/manual/functions" },
+        Tab { row:3,kind:TabKind.Folder,name:"Planning",open:true },
+        Tab { row:4,badge:Badge.Hut,name:"Lookout hut bookings",address:"huts.example",inside:true },
+        Tab { row:5,badge:Badge.Weather,name:"Weather for the ridge",address:"weather.example/ridge",inside:true },
+        Tab { row:LINE,kind:TabKind.Line },
+        Tab { row:NEW,kind:TabKind.New,name:"New tab" },
+        Tab { row:9,badge:Badge.Trail,name:"North Ridge Trails",address:"northridge.example/trails/upper-path" },
+        Tab { row:10,badge:Badge.Paper,name:"Map tiles, zoom 14",address:"tiles.example/14",asleep:true },
+        Tab { row:11,badge:Badge.Shop,name:"Boots and packs",address:"outpost.example/boots",asleep:true }]
+    for i, t in all { s.tabs[i] = t }
+    s.tab_count = 10
+    go(s,"northridge.example/trails/upper-path")
+}
+fn go(s: *Example, address: *const u8) {
+    let n = min_i64(255,str_len(address))
+    mem_copy_bytes(&s.page,address,n)
+    s.page[n] = 0
+    let _ = edit_splice(&s.address.edit,0,s.address.edit.line.text.len,s.page[..n])
+    s.list = drops.DropState {}
+}
+
+// ---- Its tabs ----
+
+fn tab_of(s: *Example, row: i64) -> i64 {
+    for i in 0..s.tab_count { if s.tabs[i].row == row { return i } }
+    return -1
+}
+fn take_out(s: *Example, i: i64) -> Tab {
+    let t = s.tabs[i]
+    s.tab_count -= 1
+    for j in i..s.tab_count { s.tabs[j] = s.tabs[j+1] }
+    return t
+}
+fn put_in(s: *Example, i: i64, t: Tab) {
+    if s.tab_count == TABS { return }
+    for j in i..s.tab_count rev { s.tabs[j+1] = s.tabs[j] }
+    s.tabs[i] = t
+    s.tab_count += 1
+}
+fn block_end(s: *Example, i: i64) -> i64 {
+    var end = i+1
+    while end < s.tab_count && s.tabs[end].inside { end += 1 }
+    return end
+}
+// The list says where a row goes, and here it does. A folder takes its tabs along.
+fn move_tab(s: *Example, m: TabMove) {
+    let from = tab_of(s,m.row)
+    if from < 0 { return }
+    var held: [TABS]Tab
+    var n = 1
+    if s.tabs[from].kind == TabKind.Folder { n = block_end(s,from)-from }
+    for i in 0..n { held[i] = take_out(s,from) }
+    if n == 1 { held[0].inside = m.folder != 0 }
+    var at = s.tab_count
+    if m.before != 0 { at = tab_of(s,m.before) }
+    else if m.folder != 0 { at = block_end(s,tab_of(s,m.folder)) }
+    else {
+        at = tab_of(s,m.line)+1
+        while at < s.tab_count && s.tabs[at].kind != TabKind.Line { at += 1 }
+    }
+    if at < 0 { at = s.tab_count }
+    for i in 0..n { put_in(s,at+i,held[i]) }
+}
+fn show_tab(s: *Example, row: i64) {
+    let i = tab_of(s,row)
+    if i < 0 { return }
+    s.shown = row
+    s.tabs[i].asleep = false
+    s.tabs[i].calls = false
+    go(s,s.tabs[i].address)
+}
+fn close_tab(s: *Example, row: i64) {
+    let i = tab_of(s,row)
+    if i < 0 { return }
+    take_out(s,i)
+    if row != s.shown { return }
+    s.shown = 0
+    // The one that takes its place, or the one before.
+    for j in i..s.tab_count { if s.tabs[j].kind == TabKind.Tab { show_tab(s,s.tabs[j].row); return } }
+    for j in 0..i rev { if s.tabs[j].kind == TabKind.Tab { show_tab(s,s.tabs[j].row); return } }
+}
+fn side_list(s: *Example, w: *kit.Window, box: Box) {
+    var room = box
+    var name = "Trail map"
+    var icon = icons.Icon.Up
+    if w.private { name = "Private window"; icon = icons.Icon.EyeOff }
+    let more = side.title(w,Id.Title as i64,&room,icon as i64,name)
+    kit.button(w,Id.TitleMenu as i64,more,PushButton { name:"More for these tabs",icon:icons.Icon.Dots as i64,plain:true,symbol:true,quiet:true },null)
+    if !w.private {
+        var foot = side.foot(w,&room)
+        let icons_of = [icons.Icon.Up,icons.Icon.Home,icons.Icon.Files]
+        let names = ["Trail map","Home","Work"]
+        for i in 0..3 {
+            kit.place_button(w,kit.key(Id.Space as i64,i+1),kit.cut_start(w,&foot,34),PushButton { name:names[i],icon:icons_of[i] as i64,plain:true,symbol:true,quiet:true,on:s.space == i },null)
+            kit.cut_start(w,&foot,2)
+        }
+        kit.button(w,Id.NewSpace as i64,kit.cut_end(w,&foot,34),PushButton { name:"New space",icon:icons.Icon.Plus as i64,plain:true,symbol:true,quiet:true },null)
+    } else { kit.cut_bottom(w,&room,8) }
+    var rows_of: [TABS]SideRow
+    var n: i64
+    var shut = false
+    for &t in s.tabs[..s.tab_count] {
+        if t.inside && shut { continue }
+        shut = t.kind == TabKind.Folder && !t.open
+        rows_of[n] = SideRow { kind:t.kind,row:t.row,name:t.name,inside:t.inside,open:t.open,asleep:t.asleep,busy:t.busy,calls:t.calls,sound:t.sound }
+        if t.kind == TabKind.Tab { rows_of[n].picture = badge(t.badge) }
+        if t.kind == TabKind.Line { rows_of[n].tail = "Clear" }
+        n += 1
+    }
+    let spec = TabSpec { name:"Tabs",rows:rows_of[..n],chosen:s.shown }
+    kit.tab_list(w,Id.Tabs as i64,room,&spec,&s.list_at)
+}
+// What is in a folder of bookmarks.
+fn in_folder(data: *void, w: *kit.Window, row: i64) -> []const MenuItem {
+    let out = kit.many[MenuItem](w,2)
+    if row == 5 {
+        out[0] = MenuItem { target:kit.key(Id.Trip as i64,1),name:"Night train",dots:badge(Badge.Book) }
+        out[1] = MenuItem { target:kit.key(Id.Trip as i64,2),name:"Forest hut",dots:badge(Badge.Trail) }
+    } else {
+        out[0] = MenuItem { target:kit.key(Id.Trip as i64,3),name:"Soup for twelve",dots:badge(Badge.Notes) }
+        out[1] = MenuItem { target:kit.key(Id.Trip as i64,4),name:"Bread",dots:badge(Badge.Paper) }
+    }
+    return out
+}
+fn bookmarks(s: *Example, w: *kit.Window, box: Box) {
+    let all = [LinkRow { name:"Hut bookings",picture:badge(Badge.Hut) },LinkRow { name:"Ridge weather",picture:badge(Badge.Weather) },
+        LinkRow { name:"FicshScript",picture:badge(Badge.Book) },LinkRow { name:"Morning paper",picture:badge(Badge.Paper) },
+        LinkRow { name:"Trips",folder:true },LinkRow { name:"Kitchen",folder:true }]
+    let spec = LinkSpec { name:"More bookmarks",rows:all[..],inside:in_folder }
+    kit.link_row(w,Id.Links as i64,box,&spec)
+}
+
+// ---- The window ----
+
+fn symbol(w: *kit.Window, id: Id, room: *Box, name: *const u8, icon: icons.Icon, end: bool) {
+    var b: Box
+    if end { b = kit.cut_end(w,room,34); kit.cut_end(w,room,2) } else { b = kit.cut_start(w,room,34); kit.cut_start(w,room,2) }
+    kit.button(w,id as i64,Box { x:b.x,y:b.y+1,w:34,h:34 },PushButton { name:name,icon:icon as i64,plain:true,symbol:true },null)
+}
+fn view(data: *void, w: *kit.Window) {
+    let s = data as *Example
+    var room = w.area
+    kit.begin_ground(w,room)
+    kit.cut_top(w,&room,4)
+    var bar = kit.cut_top(w,&room,36)
+    kit.cut_start(w,&bar,8)
+    kit.cut_end(w,&bar,8)
+    kit.cut_top(w,&room,2)
+    symbol(w,Id.Side,&bar,"Tabs at the side",icons.Icon.SidePanel,false)
+    symbol(w,Id.Back,&bar,"Back",icons.Icon.Back,false)
+    symbol(w,Id.Onward,&bar,"Forward",icons.Icon.Forward,false)
+    symbol(w,Id.Again,&bar,"Load again",icons.Icon.Restart,false)
+    symbol(w,Id.Site,&bar,"About this site",icons.Icon.Lock,false)
+    symbol(w,Id.More,&bar,"More",icons.Icon.Dots,true)
+    symbol(w,Id.Down,&bar,"Downloads",icons.Icon.Download,true)
+    symbol(w,Id.Add,&bar,"Extensions",icons.Icon.Layers,true)
+    kit.cut_end(w,&bar,8)
+    for id in [Id.Site,Id.Down,Id.Add] { kit.opens(w,id as i64) }
+    kit.field_as(w,bar,FieldSpec { key:kit.key(Id.Address as i64,1),name:"Address",placeholder:"Search or type an address",icon:icons.Icon.Search as i64 },&s.address)
+    suggestions(s,w)
+    kit.shortcut(w,Id.Address as i64,'l',COMMAND_CTRL)
+    if !w.private && w.area.h > 440 {
+        let row = kit.cut_top(w,&room,LINK_ROW)
+        bookmarks(s,w,Box { x:row.x+10,y:row.y,w:row.w-14,h:row.h })
+    }
+    kit.cut_top(w,&room,3)
+    if s.beside {
+        // The page keeps some room.
+        side_list(s,w,kit.cut_start(w,&room,min_i64(268,room.w/2)))
+        kit.cut_end(w,&room,8)
+        kit.cut_bottom(w,&room,8)
+    }
+    kit.end_ground(w)
+    page(s,w,room)
+    if !s.beside { side.edge(w,Id.Edge as i64,room) }
+    var sheet: Box
+    if !s.beside && s.peek && side.peek(w,Id.Peek as i64,"Tabs",room,268,&sheet) {
+        side_list(s,w,sheet)
+        side.end_peek(w)
+    }
+    if s.asks { camera(w) }
+    site_panel(s,w)
+    down_panel(s,w)
+    add_panel(s,w)
+}
+fn page(s: *Example, w: *kit.Window, b: Box) {
+    if s.surface { kit.stage(w,Id.Page as i64,b,&s.paper); return }
+    kit.drawing(w,b,draw_page,s as *void)
+    if s.news != null { kit.label(w,Id.Page as i64,Box { x:b.x+24,y:b.y+b.h-44,w:max_i64(1,b.w-48),h:24 },s.news) }
+}
+fn draw_page(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    let s = data as *Example
+    edge_fill(c,v.box,v.percent,6,1,wash(v.theme,v.theme.deep,Wash.Line),v.theme.deep)
+    var big = text_style(v.theme,TypeRole.Title)
+    big.size += 8
+    let line = Box { x:v.box.x+24,y:v.box.y+v.box.h/2-20,w:max_i64(1,v.box.w-48),h:40 }
+    words.paint_text_centered(c,line,line.x,&s.page,big,words.TextOptions { width:line.w,align:words.TextAlign.Center },v.theme.ink)
+}
+
+// ---- The page as a picture ----
+
+const PAGE_COLOR = 0x2060c0u32
+fn open_paper(s: *Example, w: *kit.Window) {
+    let spec = StageSpec { name:"Page",background:PAGE_COLOR,hear:hear_paper,data:s as *void }
+    let _ = kit.open_stage(w,&s.paper,&spec)
+}
+fn hear_paper(data: *void, w: *kit.Window, e: *const StageEvent) -> bool {
+    let s = e.data as *Example
+    if e.kind != StageKind.Size || e.width < 1 || e.height < 1 { return e.kind != StageKind.KeyDown }
+    let file = @syscall(319,"page",1)
+    if file < 0 { return false }
+    defer @syscall(3,file)
+    var line: [4096]u32
+    for &d in line { *d = PAGE_COLOR }
+    let bytes = e.width*e.height*4
+    var done: i64
+    while done < bytes { let n = @syscall(1,file,&line,min_i64(16384,bytes-done)); if n <= 0 { return false }; done += n }
+    let old = s.paper_number
+    s.paper_number += 1
+    let b = StageBuffer { number:s.paper_number,file:file,width:e.width,height:e.height,stride:e.width*4 }
+    if kit.stage_buffer(&s.paper,&b) { let _ = kit.stage_present(&s.paper,b.number,b.width,b.height,(null as *const Box)[0..0]) }
+    if old > 0 { let _ = kit.stage_drop_buffer(&s.paper,old) }
+    return true
+}
+
+// ---- The list below the address ----
+
+fn suggestions(s: *Example, w: *kit.Window) {
+    let typed = s.typed[..s.typed_len]
+    var out: [16]DropRow
+    var n: i64
+    if s.typed_len > 0 {
+        s.targets[0] = null
+        let all = known()
+        // The first is where Enter goes: a whole address, when one begins like this.
+        let whole = begins(typed)
+        if whole >= 0 {
+            out[n] = DropRow { picture:badge(all[whole].badge),name:all[whole].address,note:all[whole].name,end:"Enter" }
+            s.targets[n] = all[whole].address
+            n += 1
+        }
+        out[n] = DropRow { icon:icons.Icon.Search as i64,name:kit.text(w,typed),note:"Search the web" }
+        s.targets[n] = null
+        n += 1
+        for pass in 0..2 {
+            var first = true
+            for i, k in all {
+                if k.open != (pass == 0) || i == whole && pass == 1 { continue }
+                let strong = kit.matches(w,k.name,typed)
+                if strong.len == 0 { continue }
+                if first {
+                    out[n] = DropRow { heading:true,name:"Open tabs" }
+                    if pass == 1 { out[n].name = "History and bookmarks" }
+                    s.targets[n] = null
+                    n += 1
+                    first = false
+                }
+                out[n] = DropRow { picture:badge(k.badge),name:k.name,strong:strong,note:k.address,end:k.late }
+                if pass == 0 { out[n].note = k.late; out[n].end = "Switch" }
+                s.targets[n] = k.address
+                n += 1
+            }
+        }
+        if whole >= 0 { out[0].strong = kit.matches(w,out[0].name,typed) }
+    }
+    s.target_count = n
+    let list = drops.DropSpec { name:"Suggestions",rows:out[..n] }
+    kit.drop_list(w,Id.Address as i64,&list,&s.list)
+}
+fn begins(typed: []const u8) -> i64 {
+    for i, k in known() { if str_len(k.address) > typed.len && mem_cmp_bytes(k.address,typed.ptr,typed.len) == 0 { return i } }
+    return -1
+}
+fn typed(s: *Example) {
+    let text = &s.address.edit.line.text
+    let longer = text.len > s.typed_len
+    s.typed_len = min_i64(128,text.len)
+    mem_copy_bytes(&s.typed,&text.bytes,s.typed_len)
+    if s.typed_len == 0 { s.list.open = false; return }
+    let i = begins(s.typed[..s.typed_len])
+    if i < 0 { return }
+    s.list.chosen = 1
+    // Not while somebody takes letters away.
+    if longer { let all = known(); let _ = kit.complete(&s.address,all[i].address[..str_len(all[i].address)],s.typed_len) }
+}
+
+// ---- The panels ----
+
+fn permission(n: i64) -> *const u8 {
+    let names = ["Allowed","Ask","Blocked"]
+    return names[n]
+}
+fn site_panel(s: *Example, w: *kit.Window) {
+    let zoom = 34+62+34
+    let all = [rows.PanelRow { kind:rows.PanelKind.Head,picture:badge(Badge.Trail),name:"northridge.example",note:"The connection is encrypted" },
+        rows.PanelRow { kind:rows.PanelKind.Title,name:"Allowed here" },
+        rows.PanelRow { id:Id.Notify as i64,icon:icons.Icon.Bell as i64,name:"Notifications",end:permission(s.notify),menu:true },
+        rows.PanelRow { id:Id.Place as i64,icon:icons.Icon.Network as i64,name:"Location",end:permission(s.place),menu:true },
+        rows.PanelRow { kind:rows.PanelKind.Title,name:"Extensions on this page" },
+        rows.PanelRow { picture:badge(Badge.Blocker),side:20,name:"Quiet Blocker",end:"12 blocked" },
+        rows.PanelRow { kind:rows.PanelKind.Line },
+        rows.PanelRow { icon:icons.Icon.Search as i64,name:"Zoom",tail:zoom },
+        rows.PanelRow { id:Id.Forget as i64,icon:icons.Icon.Trash as i64,name:"Delete the data of this site…",end:"1.2 MB" }]
+    let at = panels.PanelAt { id:Id.SitePanel as i64,name:"About this site",at:Id.Address as i64,width:PANEL,height:rows.height(w,PANEL,all[..]) }
+    var room: Box
+    if !kit.hanging_panel(w,&at,&room) { return }
+    let inner = kit.begin_scroll(w,Id.SitePanel as i64+100,room,"About this site",at.height,&s.offset)
+    rows.place(w,inner,all[..])
+    var b = rows.tail(w,inner,all[..],7)
+    b.y += (b.h-34)/2
+    b.h = 34
+    small_button(w,Id.ZoomOut,1,kit.cut_start(w,&b,34),"Smaller",icons.Icon.Minus)
+    small_button(w,Id.ZoomIn,1,kit.cut_end(w,&b,34),"Larger",icons.Icon.Plus)
+    kit.drawing(w,b,draw_zoom,s as *void)
+    kit.end_scroll(w)
+    kit.end_panel(w)
+}
+fn draw_zoom(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    var text: [8]u8
+    var n = (data as *Example).zoom
+    var at = 7
+    text[5] = ' '; text[6] = '%'
+    at = 5
+    while n > 0 { at -= 1; text[at] = (48+n%10) as u8; n = n/10 }
+    words.paint_text_centered(c,v.box,v.box.x,&text[at],text_style(v.theme,TypeRole.Numeric),
+        words.TextOptions { width:v.box.w,align:words.TextAlign.Center },v.theme.ink)
+}
+fn small_button(w: *kit.Window, id: Id, row: i64, b: Box, name: *const u8, icon: icons.Icon) {
+    kit.place_button(w,kit.key(id as i64,row),b,PushButton { name:name,icon:icon as i64,plain:true,symbol:true },null)
+}
+fn down_panel(s: *Example, w: *kit.Window) {
+    let all = [rows.PanelRow { kind:rows.PanelKind.Head,name:"Downloads",tail:34 },
+        rows.PanelRow { id:Id.Load as i64,row:1,icon:icons.Icon.File as i64,side:32,name:"ridge-map-2026.pdf",note:"14 of 23 MB, 8 seconds left",meter:s.load,tall:true,tail:34 },
+        rows.PanelRow { id:Id.Load as i64,row:2,picture:badge(Badge.Trail),side:32,name:"second-lookout.jpg",note:"6.8 MB, done",tall:true,tail:34 },
+        rows.PanelRow { id:Id.Load as i64,row:3,icon:icons.Icon.Music as i64,side:32,name:"morning-show.flac",note:"Stopped: the connection was lost",bad:true,tall:true,tail:34 },
+        rows.PanelRow { kind:rows.PanelKind.Line },
+        rows.PanelRow { id:Id.AllLoads as i64,icon:icons.Icon.Clock as i64,name:"All downloads",end:"Ctrl+J" }]
+    let at = panels.PanelAt { id:Id.DownPanel as i64,name:"Downloads",at:Id.Down as i64,width:PANEL,height:rows.height(w,PANEL,all[..]),end:true }
+    var room: Box
+    if !kit.hanging_panel(w,&at,&room) { return }
+    rows.place(w,room,all[..])
+    small_button(w,Id.Folder,1,middle(rows.tail(w,room,all[..],0),34),"Open the folder",icons.Icon.Files)
+    small_button(w,Id.LoadDo,1,middle(rows.tail(w,room,all[..],1),34),"Cancel",icons.Icon.Close)
+    small_button(w,Id.LoadDo,2,middle(rows.tail(w,room,all[..],2),34),"Show in Explorer",icons.Icon.Files)
+    small_button(w,Id.LoadDo,3,middle(rows.tail(w,room,all[..],3),34),"Try again",icons.Icon.Restart)
+    kit.end_panel(w)
+}
+fn middle(b: Box, h: i64) -> Box { return Box { x:b.x,y:b.y+(b.h-h)/2,w:b.w,h:h } }
+fn add_panel(s: *Example, w: *kit.Window) {
+    let names = ["Quiet Blocker","Keyring","Night Pages","Style Notebook"]
+    let pictures = [Badge.Blocker,Badge.Keys,Badge.Night,Badge.Notes]
+    var all: [9]rows.PanelRow
+    all[0] = rows.PanelRow { kind:rows.PanelKind.Head,name:"Extensions",tail:34 }
+    for i in 0..4 { all[1+i] = rows.PanelRow { picture:badge(pictures[i]),side:22,name:names[i],tail:68 } }
+    all[5] = rows.PanelRow { kind:rows.PanelKind.Line }
+    all[6] = rows.PanelRow { icon:icons.Icon.Warning as i64,name:"Style Notebook has a question",note:"The new version asks for more",tail:64 }
+    all[7] = rows.PanelRow { kind:rows.PanelKind.Line }
+    all[8] = rows.PanelRow { id:Id.Manage as i64,icon:icons.Icon.Settings as i64,name:"Manage" }
+    let at = panels.PanelAt { id:Id.AddPanel as i64,name:"Extensions",at:Id.Add as i64,width:PANEL,height:rows.height(w,PANEL,all[..]) }
+    var room: Box
+    if !kit.hanging_panel(w,&at,&room) { return }
+    rows.place(w,room,all[..])
+    small_button(w,Id.Find,1,middle(rows.tail(w,room,all[..],0),34),"Find extensions",icons.Icon.Plus)
+    for i in 0..4 {
+        var b = middle(rows.tail(w,room,all[..],1+i),34)
+        var name = "Show in the bar"
+        let icon = icons.Icon.Pin
+        if s.pinned[i] { name = "Take out of the bar" }
+        kit.place_button(w,kit.key(Id.Pin as i64,i+1),kit.cut_start(w,&b,34),PushButton { name:name,icon:icon as i64,plain:true,symbol:true,on:s.pinned[i] },null)
+        small_button(w,Id.Dots,i+1,b,"More",icons.Icon.Dots)
+    }
+    kit.button(w,Id.Look as i64,middle(rows.tail(w,room,all[..],6),34),PushButton { name:"Look" },null)
+    kit.end_panel(w)
+}
+fn camera(w: *kit.Window) {
+    let all = [rows.PanelRow { kind:rows.PanelKind.Ask,name:"chat.harbour.example wants to use your camera and microphone",note:"Camera: Front camera. Microphone: Headset." },
+        rows.PanelRow { kind:rows.PanelKind.Room,high:34,under:8 },rows.PanelRow { kind:rows.PanelKind.Room,high:34,under:16 }]
+    let at = panels.PanelAt { id:Id.Camera as i64,name:"A question of chat.harbour.example",at:Id.Address as i64,width:PANEL,height:rows.height(w,PANEL,all[..]),guard:true }
+    var room: Box
+    if !kit.asking_panel(w,&at,&room) { return }
+    rows.place(w,room,all[..])
+    var b = rows.tail(w,room,all[..],1)
+    kit.button(w,Id.Refuse as i64,kit.cut_start(w,&b,(b.w-8)/2),PushButton { name:"Do not allow" },null)
+    kit.cut_start(w,&b,8)
+    kit.button(w,Id.Once as i64,b,PushButton { name:"Allow this time" },null)
+    kit.button(w,Id.Always as i64,rows.tail(w,room,all[..],2),PushButton { name:"Always allow for this site",plain:true },null)
+    kit.end_panel(w)
+}
+
+// ---- What a person does ----
+
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let s = data as *Example
+    match a.kind {
+        kit.ActionKind.Change => { if a.id == Id.Address { typed(s) } }
+        // The field shows where the chosen row leads.
+        kit.ActionKind.Choose => {
+            if a.row > 0 && a.row <= s.target_count && s.targets[a.row-1] != null { let t = s.targets[a.row-1]; let _ = kit.complete(&s.address,t[..str_len(t)],str_len(t)) }
+            else if s.typed_len > 0 { let _ = kit.complete(&s.address,s.typed[..s.typed_len],s.typed_len) }
+        }
+        kit.ActionKind.Pick => {
+            if s.targets[a.row-1] != null { go(s,s.targets[a.row-1]) } else { s.typed[min_i64(127,s.typed_len)] = 0; go(s,&s.typed) }
+            s.news = "Opened here"
+            if (a.mods & COMMAND_CTRL) != 0 { s.news = "Opened in a new tab" }
+        }
+        kit.ActionKind.Submit => { go(s,kit.text(w,s.address.edit.line.text.bytes[..s.address.edit.line.text.len])); s.news = "Opened here" }
+        kit.ActionKind.Press => { press(s,w,a) }
+        kit.ActionKind.Close => { close_tab(s,a.row) }
+        kit.ActionKind.Move => { move_tab(s,a.move) }
+        kit.ActionKind.Toggle => {
+            let t = &s.tabs[max_i64(0,tab_of(s,a.row))]
+            if t.kind == TabKind.Folder { t.open = a.value == 1 }
+            else if a.value == 1 { t.sound = TabSound.Muted } else { t.sound = TabSound.Playing }
+        }
+        kit.ActionKind.Context => {
+            if a.id != Id.Tabs || a.row == 0 { return }
+            s.about = a.row
+            let i = tab_of(s,a.row)
+            if i < 0 || s.tabs[i].kind != TabKind.Tab { return }
+            let items = [MenuItem { target:kit.key(Id.TabSound as i64,1),name:"Mute",icon:icons.Icon.Volume as i64 },
+                MenuItem { target:kit.key(Id.TabClose as i64,1),name:"Close tab",icon:icons.Icon.Close as i64,shortcut:"Ctrl+W" }]
+            kit.menu(w,0,items[..])
+        }
+        kit.ActionKind.Escape => { if a.id == Id.Peek { s.peek = false } }
+        kit.ActionKind.Start => { kit.private_window(w,s.kept_private); if s.surface { open_paper(s,w) } }
+        _ => {}
+    }
+}
+fn press(s: *Example, w: *kit.Window, a: *const kit.Action) {
+    match a.id {
+        Id.Side => { s.beside = !s.beside; s.peek = false }
+        Id.Edge => { s.peek = true }
+        Id.Space => { s.space = a.row-1 }
+        Id.Tabs => {
+            if a.row == NEW {
+                s.next += 1
+                put_in(s,tab_of(s,NEW)+1,Tab { row:s.next,badge:Badge.Paper,name:"New page",address:"start" })
+                show_tab(s,s.next)
+            } else if a.row == LINE {
+                for i in tab_of(s,LINE)..s.tab_count rev { if s.tabs[i].kind == TabKind.Tab && s.tabs[i].row != s.shown { take_out(s,i) } }
+            } else { show_tab(s,a.row) }
+        }
+        Id.TabClose => { close_tab(s,s.about) }
+        Id.TabSound => { let i = tab_of(s,s.about); if i >= 0 { s.tabs[i].sound = TabSound.Muted } }
+        Id.Links,Id.Trip => { s.news = "Opened from a bookmark" }
+        Id.Address => { kit.focus(w,a.id) }
+        Id.Site => { kit.open_panel(w,Id.SitePanel as i64,a.id,Id.Notify as i64) }
+        Id.Down => { kit.open_panel(w,Id.DownPanel as i64,a.id,Id.Folder as i64) }
+        Id.Add => { kit.open_panel(w,Id.AddPanel as i64,a.id,Id.Find as i64) }
+        Id.More => { s.asks = !s.asks }
+        Id.Refuse => { s.asks = false; s.news = "The camera stays off" }
+        Id.Once,Id.Always => { s.asks = false; s.news = "The camera is on" }
+        Id.ZoomIn => { s.zoom = min_i64(300,s.zoom+10) }
+        Id.ZoomOut => { s.zoom = max_i64(30,s.zoom-10) }
+        Id.Pin => { s.pinned[a.row-1] = !s.pinned[a.row-1] }
+        Id.Notify,Id.Place => {
+            var now = s.notify
+            if a.id == Id.Place { now = s.place }
+            let items = [MenuItem { target:kit.key(Id.Allowed as i64,a.id),name:"Allowed",role:MenuRole.Radio,checked:now == 0 },
+                MenuItem { target:kit.key(Id.AskMe as i64,a.id),name:"Ask",role:MenuRole.Radio,checked:now == 1 },
+                MenuItem { target:kit.key(Id.Blocked as i64,a.id),name:"Blocked",role:MenuRole.Radio,checked:now == 2 }]
+            kit.menu(w,a.id,items[..])
+        }
+        Id.Allowed,Id.AskMe,Id.Blocked => { if a.row == Id.Place { s.place = a.id-Id.Allowed as i64 } else { s.notify = a.id-Id.Allowed as i64 } }
+        Id.Forget,Id.AllLoads,Id.Manage,Id.Look => { kit.close_panel(w) }
+        _ => {}
+    }
+}
+fn program() -> kit.Program { return kit.Program { id:"org.example.Browse",name:"Browse",width:1100,height:640,least_width:420,least_height:300,view:view,act:act } }
+fn main(argc: i64, argv: **u8) -> i64 {
+    setup(&example)
+    example.kept_private = argc > 1 && str_equal(argv[1],"--private")
+    example.surface = argc > 1 && str_equal(argv[1],"--surface")
+    let p = program()
+    return kit.run(&p,&example as *void,kit.files(argc,argv))
+}

@@ -1,0 +1,221 @@
+// The list below a text field while a person types there: an address, a command, a name.
+// The field keeps the keyboard. The rows are the application's.
+import std.math
+import std.mem
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.menu as menu
+import lopix.app.panels as panels
+import lopix.app.parts as parts
+import lopix.app.surface as surface
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.ui.commands as strip
+import lopix.ui.control
+import lopix.ui.drop_rows
+import lopix.ui.layout
+import lopix.ui.state
+
+const PART = 121
+const ROWS = 64
+// The model owns it. Open is set by typing. Chosen counts from one, and zero is what
+// was typed. Both may be changed at any time.
+struct DropState { open: bool, chosen: i64, first: i64, hot: i64, pressed: i64 }
+struct DropSpec { name: *const u8, rows: []const DropRow }
+
+fn place(w: *kit.Window, id: i64, s: *const DropSpec, state: *DropState) {
+    let p = layouts.last_part(w,kit.key(id,1))
+    if p == null || p.kind != parts.Kind.Field { return }
+    p.drop = state
+    let rows = s.rows[..min_i64(ROWS,s.rows.len)]
+    state.chosen = layout_clamp(state.chosen,0,rows.len)
+    if !state.open || rows.len == 0 || w.panels.now != panels.Sheet.None { return }
+    let field = p.box
+    let percent = w.view.percent
+    let work = surface.workarea(w)
+    let bottom = work.y+work.h-w.native.client.y-snap_edge(panels.MARGIN,percent)
+    let extra = drop_extra(&w.theme)
+    let room = (bottom-field.device.y-field.device.h)*100/percent
+    var high: i64
+    state.first = drop_first(rows,state.first,state.chosen,extra,room)
+    let shown = drop_shown(rows,state.first,extra,room,&high)
+    if shown == 0 { return }
+    // Below the field, and as wide.
+    let b = Box { x:field.logical.x,y:field.logical.y+field.logical.h,w:field.logical.w,h:high }
+    parts.field_of(p).spec.dropped = true
+    let own = kit.take[DropView](w)
+    let copy = kit.many[DropRow](w,rows.len)
+    for i, r in rows {
+        copy[i] = r
+        if r.strong.len > 0 {
+            let parts_of = kit.many[TextSpan](w,r.strong.len)
+            for j, one in r.strong { parts_of[j] = one }
+            copy[i].strong = parts_of
+        }
+    }
+    let group = w.group
+    panels.enter(w,panels.Sheet.Drop,id,Placement { logical:b,device:snapped(b,percent) },false)
+    *own = DropView { view:w.view,box:b,rows:copy,first:state.first,shown:shown,chosen:state.chosen,hot:state.hot,extra:extra }
+    kit.drawing(w,b,paint,own as *void)
+    let part = last_drawing(w)
+    if part != null { part.view = own as *void; part.drop = state }
+    describe(w,id,s.name,own)
+    panels.leave(w)
+    w.group = group
+}
+fn last_drawing(w: *kit.Window) -> *parts.Part {
+    let k = kit.picture(w)
+    if k.count == 0 || k.parts[k.count-1].sheet != panels.Sheet.Drop { return null }
+    return &k.parts[k.count-1]
+}
+fn paint(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) { paint_drop_rows(c,v.theme,v.data as *const DropView) }
+fn row_key(id: i64, row: i64) -> ControlKey { var k = kit.key(id,row+1); k.part = PART; return k }
+fn describe(w: *kit.Window, id: i64, name: *const u8, v: *const DropView) {
+    let root = row_key(id,0)
+    kit.describe(w,at.Publication { key:root,role:at.NativeRole.List,name:name,
+        device:snapped(v.box,w.view.percent),state:InputSemantics { visible:true,enabled:true } })
+    for i in v.first..v.first+v.shown {
+        let r = &v.rows[i]
+        var q = at.Publication { key:row_key(id,i+1),parent:root,role:at.NativeRole.Item,name:r.name,value:r.note,
+            device:drop_place(v,i+1).device,state:InputSemantics { visible:true,enabled:true,selected:i+1 == v.chosen } }
+        if r.heading { q.role = at.NativeRole.Heading } else if r.end != null && r.note != null { q.value = layouts.join(w,layouts.join(w,r.note,", "),r.end) }
+        kit.describe(w,q)
+    }
+}
+
+// ---- What a person does ----
+
+// The list that is open, with the id of its field.
+struct Open { view: *DropView, state: *DropState, id: i64 }
+fn find(w: *kit.Window) -> Open {
+    let p = &w.panels.places[panels.Sheet.Drop as i64]
+    if !p.on { return Open {} }
+    let k = kit.picture(w)
+    for &q in k.parts[..k.count] { if q.drop != null && q.kind == parts.Kind.Drawing { return Open { view:q.view as *DropView,state:q.drop,id:p.id } } }
+    return Open {}
+}
+fn tell(w: *kit.Window, id: i64, kind: kit.ActionKind, row: i64, mods: u32) { parts.act(w,kit.Action { kind:kind,id:id,row:row,mods:mods }) }
+// Without a choice.
+fn shut(w: *kit.Window) {
+    let o = find(w)
+    if o.state == null || !o.state.open { return }
+    close(o.state)
+    tell(w,o.id,kit.ActionKind.Escape,0,0)
+    w.rebuild = true
+}
+fn close(s: *DropState) { *s = DropState {} }
+fn pick(w: *kit.Window, id: i64, s: *DropState, row: i64, mods: u32) {
+    close(s)
+    tell(w,id,kit.ActionKind.Pick,row,mods)
+    w.rebuild = true
+}
+// True when the event was for the list.
+fn pointer(w: *kit.Window, e: *const input.Event, over: bool) -> bool {
+    let o = find(w)
+    if o.view == null { return false }
+    if !over {
+        if o.state.hot != 0 { o.state.hot = 0; o.view.hot = 0; w.repaint = true }
+        if e.kind != InputKind.Down { return false }
+        let k = parts.hit(w,e.x,e.y)
+        if k.name != o.id || k.object != 1 { shut(w) }
+        return false
+    }
+    let row = drop_hit(o.view,e.x,e.y)
+    if o.state.hot != row { o.state.hot = row; o.view.hot = row; w.repaint = true }
+    w.state.hover = ControlKey {}
+    if e.kind == InputKind.Down {
+        o.state.pressed = 0
+        if e.button <= 2 { o.state.pressed = row }
+    }
+    if e.kind == InputKind.Up && row != 0 && row == o.state.pressed {
+        var mods = e.mods
+        if e.button == 2 { mods |= strip.COMMAND_CTRL }
+        pick(w,o.id,o.state,row,mods)
+    }
+    return true
+}
+// Keys that the field does not know.
+fn key(w: *kit.Window, p: *const parts.Part, e: *const input.Event) -> bool {
+    if p == null || p.kind != parts.Kind.Field || p.drop == null { return false }
+    let s = p.drop
+    let id = p.key.name
+    let o = find(w)
+    let enter = e.sym == 0xff0d || e.sym == 0xff8d
+    if e.sym == 0xff1b && e.mods == 0 && o.state == s { if !e.repeat { shut(w) }; return true }
+    // The field takes Enter alone. This is Enter with Alt or Ctrl.
+    if enter && e.mods != 0 {
+        if e.repeat { return true }
+        if o.state == s && s.chosen > 0 { pick(w,id,s,s.chosen,e.mods) }
+        else { close(s); parts.act(w,kit.Action { kind:kit.ActionKind.Submit,key:p.key,value:(e.mods & strip.COMMAND_SHIFT) as i64,mods:e.mods }) }
+        return true
+    }
+    if e.mods != 0 || (e.sym != 0xff52 && e.sym != 0xff54) { return false }
+    if o.state != s { s.open = true; s.chosen = 0; tell(w,id,kit.ActionKind.Choose,0,0); return true }
+    var by = 1
+    if e.sym == 0xff52 { by = -1 }
+    s.chosen = drop_step(o.view.rows,s.chosen,by)
+    tell(w,id,kit.ActionKind.Choose,s.chosen,0)
+    w.rebuild = true
+    return true
+}
+// Before the application gets an action. True keeps it from there.
+fn answers(w: *kit.Window, a: *const kit.Action) -> bool {
+    if a.kind != kit.ActionKind.Submit || a.mods != 0 { return false }
+    let p = parts.of(w,a.key)
+    if p == null || p.drop == null || !p.drop.open { return false }
+    let s = p.drop
+    if s.chosen == 0 { close(s); return false }
+    pick(w,a.key.name,s,s.chosen,a.value as u32 & strip.COMMAND_SHIFT)
+    return true
+}
+// The text changed. What was chosen belonged to the old one.
+fn typed(p: *const parts.Part) {
+    if p == null || p.drop == null { return }
+    *p.drop = DropState { open:true }
+}
+// Only while the field has the keyboard.
+fn follow(w: *kit.Window) {
+    let o = find(w)
+    if o.state == null { return }
+    if w.state.focus.name == o.id && w.state.focus.object == 1 && w.native.active && !menu.shown(w) { return }
+    if valid_key(w.refocus) { return }
+    shut(w)
+}
+
+// ---- For the rows ----
+
+// Every place in name where one of the typed words begins a word, for strong. Letters
+// of ASCII are the same large and small.
+fn matches(w: *kit.Window, name: *const u8, typed_text: []const u8) -> []const TextSpan {
+    let out = kit.many[TextSpan](w,8)
+    if name == null || out.ptr == null { return out[..0] }
+    return out[..match_words(name[..str_len(name)],typed_text,out)]
+}
+fn match_words(name: []const u8, typed_text: []const u8, out: []TextSpan) -> i64 {
+    var n: i64
+    var i: i64
+    while i < name.len && n < out.len {
+        var best: i64
+        if i == 0 || !of_word(name[i-1]) {
+            var from: i64
+            while from < typed_text.len {
+                while from < typed_text.len && typed_text[from] == 32 { from += 1 }
+                var to = from
+                while to < typed_text.len && typed_text[to] != 32 { to += 1 }
+                if to > from && same_start(name[i..],typed_text[from..to]) { best = max_i64(best,to-from) }
+                from = to
+            }
+        }
+        if best > 0 { out[n] = TextSpan { from:i,to:i+best }; n += 1; i += best } else { i += 1 }
+    }
+    return n
+}
+fn of_word(ch: u8) -> bool { return ch >= 128 || (ch >= '0' && ch <= '9') || (lower(ch) >= 'a' && lower(ch) <= 'z') }
+fn lower(ch: u8) -> u8 { if ch >= 'A' && ch <= 'Z' { return ch+32 }; return ch }
+fn same_start(s: []const u8, part: []const u8) -> bool {
+    if part.len > s.len { return false }
+    for i, ch in part { if lower(ch) != lower(s[i]) { return false } }
+    return true
+}

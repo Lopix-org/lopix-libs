@@ -1,0 +1,362 @@
+// The rows of a list of tabs at the side: tabs, folders, lines between sections and the
+// row for a new one. Places, what a drag means, and pixels. Keys, pointer and actions
+// are in lopix.app.tab_list. Only what is in sight is painted.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.scroll
+
+enum TabKind { Tab, Folder, Line, New }
+enum TabSound { None, Playing, Muted }
+struct SideRow {
+    kind: TabKind,
+    // A number from one that stays with the thing, not its place.
+    row: i64, name: *const u8, picture: Dots, icon: i64,
+    // Within the folder above. That one is open, or its tabs would not be here.
+    inside: bool, open: bool,
+    asleep: bool, busy: bool, calls: bool, sound: TabSound,
+    // It cannot be dragged.
+    fixed: bool,
+    // The small button at the end of a line, such as "Clear".
+    tail: *const u8,
+}
+struct TabView {
+    view: Viewport, box: Box, rows: []const SideRow, tops: []i64, high: i64, offset: i64, bar: ScrollView, extra: i64, face: u32,
+}
+enum TabPiece { None, Row, Close, Sound, Tail }
+struct TabHit { index: i64, piece: TabPiece }
+
+const TAB_HIGH = 36
+const TAB_LINE = 26
+const TAB_SIDE = 8
+const TAB_START = 10
+const TAB_INSIDE = 32
+const TAB_END = 5
+const TAB_BUTTON = 26
+const TAB_ICON = 18
+const TAB_GAP = 10
+const TAB_CARRIED = 230
+
+// ---- Places ----
+
+// Tops has room for one more than there are rows.
+fn arrange_tabs(v: *TabView, t: *const Theme, view: Viewport, box: Box, rows: []const SideRow, tops: []i64, offset: *i64, face: u32) -> bool {
+    *v = TabView { view:view,box:box,rows:rows,tops:tops,extra:max_i64(0,t.text_size-14),face:face }
+    if tops.len <= rows.len || box.w < 2*TAB_SIDE+TAB_HIGH || box.h < 1 { return false }
+    var y: i64
+    for i, &r in rows {
+        tops[i] = y
+        y += TAB_HIGH+v.extra
+        if r.kind == TabKind.Line { y += TAB_LINE-TAB_HIGH }
+    }
+    tops[rows.len] = y
+    v.high = y
+    scroll_tabs(v,offset)
+    return true
+}
+// Also without a new arrangement.
+fn scroll_tabs(v: *TabView, offset: *i64) {
+    *offset = layout_clamp(*offset,0,max_i64(0,v.high-v.box.h))
+    let track = leading_part(v.view,v.box,v.box.w-TAB_SIDE,v.box.y,TAB_SIDE,v.box.h).logical
+    v.bar = arrange_scroll(v.view,track,v.high,*offset,24,false)
+    v.offset = *offset
+}
+fn tab_place(v: *const TabView, i: i64) -> Box {
+    if i < 0 || i >= v.rows.len { return Box {} }
+    return Box { x:v.box.x+TAB_SIDE,y:v.box.y+v.tops[i]-v.offset,w:v.box.w-2*TAB_SIDE,h:v.tops[i+1]-v.tops[i] }
+}
+// The row at this height of the whole list, also above and below all.
+fn tab_at(v: *const TabView, y: i64) -> i64 {
+    var lo: i64
+    var hi = v.rows.len
+    while lo < hi { let m = (lo+hi)/2; if v.tops[m+1] <= y { lo = m+1 } else { hi = m } }
+    return lo
+}
+struct TabRange { first: i64, end: i64 }
+fn tabs_seen(v: *const TabView) -> TabRange {
+    return TabRange { first:tab_at(v,v.offset),end:min_i64(v.rows.len,tab_at(v,v.offset+v.box.h-1)+1) }
+}
+fn tab_end(v: *const TabView, i: i64, from_end: i64) -> Box {
+    let b = tab_place(v,i)
+    return leading_part(v.view,b,b.w-TAB_END-TAB_BUTTON-from_end*TAB_BUTTON,b.y+(b.h-TAB_BUTTON)/2,TAB_BUTTON,TAB_BUTTON).logical
+}
+fn tab_tail(v: *const TabView, c: *const Canvas, t: *const Theme, i: i64) -> Box {
+    let b = tab_place(v,i)
+    if v.rows[i].tail == null { return Box {} }
+    let n = min_i64(b.w/2,measure_text(c,v.rows[i].tail,text_style(t,TypeRole.Auxiliary),TextOptions { rtl:v.view.rtl }).logical.w+1)
+    return leading_part(v.view,b,b.w-n-12,b.y,n+12,b.h).logical
+}
+fn in_box(b: Box, x: i64, y: i64) -> bool { return x >= b.x && y >= b.y && x < b.x+b.w && y < b.y+b.h }
+// Logical, from the corner of the window. Lit is the row under the pointer or the
+// chosen one, which alone show their cross.
+fn tab_hit(v: *const TabView, c: *const Canvas, t: *const Theme, x: i64, y: i64) -> TabHit {
+    if !in_box(v.box,x,y) { return TabHit { index:-1 } }
+    let i = tab_at(v,y-v.box.y+v.offset)
+    if i >= v.rows.len || !in_box(tab_place(v,i),x,y) { return TabHit { index:-1 } }
+    let r = &v.rows[i]
+    if r.kind == TabKind.Line {
+        if in_box(tab_tail(v,c,t,i),x,y) { return TabHit { index:i,piece:TabPiece.Tail } }
+        return TabHit { index:i }
+    }
+    if r.kind == TabKind.Tab {
+        if in_box(tab_end(v,i,0),x,y) { return TabHit { index:i,piece:TabPiece.Close } }
+        if r.sound != TabSound.None && in_box(tab_end(v,i,1),x,y) { return TabHit { index:i,piece:TabPiece.Sound } }
+    }
+    return TabHit { index:i,piece:TabPiece.Row }
+}
+fn tab_index(rows: []const SideRow, row: i64) -> i64 {
+    for i, &r in rows { if r.row == row && row != 0 { return i } }
+    return -1
+}
+// The offset with which this row is in sight.
+fn tab_reveal(v: *const TabView, i: i64) -> i64 {
+    if i < 0 || i >= v.rows.len { return v.offset }
+    if v.tops[i] < v.offset { return v.tops[i] }
+    return max_i64(v.offset,v.tops[i+1]-v.box.h)
+}
+
+// ---- Where a tab falls ----
+
+// Take the row out and put it before the row Before, or with zero at the end of Folder,
+// or, without a folder, at the end of the section below Line, zero for the first one.
+struct TabMove { ok: bool, row: i64, folder: i64, before: i64, line: i64 }
+// And where that shows: a frame around the folder at Into, or a line above Gap.
+struct TabSpot { move: TabMove, into: i64, gap: i64, inside: bool }
+
+// How many rows go with this one: a folder takes its own along.
+fn tab_block(rows: []const SideRow, from: i64) -> i64 {
+    var n = 1
+    if rows[from].kind == TabKind.Folder { while from+n < rows.len && rows[from+n].inside { n += 1 } }
+    return n
+}
+fn folder_of(rows: []const SideRow, gap: i64) -> i64 {
+    for i in 0..gap rev {
+        if rows[i].kind == TabKind.Folder { return rows[i].row }
+        if !rows[i].inside { return 0 }
+    }
+    return 0
+}
+// Whether something can stand in this gap, within or outside of a folder.
+fn gap_fits(rows: []const SideRow, gap: i64, inside: bool) -> bool {
+    let next_in = gap < rows.len && rows[gap].inside
+    if inside { return next_in || (gap > 0 && (rows[gap-1].inside || (rows[gap-1].kind == TabKind.Folder && rows[gap-1].open))) }
+    if next_in { return false }
+    // The row for a new tab keeps its place at the start or the end of its section.
+    if gap < rows.len && rows[gap].kind == TabKind.New && new_leads(rows,gap) { return false }
+    if gap > 0 && rows[gap-1].kind == TabKind.New && !new_leads(rows,gap-1) { return false }
+    return true
+}
+fn new_leads(rows: []const SideRow, i: i64) -> bool { return i == 0 || rows[i-1].kind == TabKind.Line }
+// Not ok when nothing would change.
+fn tab_move(rows: []const SideRow, from: i64, gap: i64, inside: bool) -> TabMove {
+    if from < 0 || from >= rows.len || !gap_fits(rows,gap,inside) { return TabMove {} }
+    let folder = rows[from].kind == TabKind.Folder
+    if folder && inside { return TabMove {} }
+    let n = tab_block(rows,from)
+    if gap >= from && gap <= from+n && inside == rows[from].inside { return TabMove {} }
+    var m = TabMove { ok:true,row:rows[from].row }
+    if inside {
+        m.folder = folder_of(rows,gap)
+        if gap < rows.len && rows[gap].inside { m.before = rows[gap].row }
+    } else if gap < rows.len && (rows[gap].kind == TabKind.Tab || rows[gap].kind == TabKind.Folder) { m.before = rows[gap].row }
+    // It cannot stand before itself, but before what follows it.
+    if m.before == m.row {
+        m.before = 0
+        let k = from+n
+        if k < rows.len && rows[k].inside == inside && (rows[k].kind == TabKind.Tab || rows[k].kind == TabKind.Folder) { m.before = rows[k].row }
+    }
+    for i in 0..gap { if rows[i].kind == TabKind.Line { m.line = rows[i].row } }
+    return m
+}
+// The pointer is Part thousandths down in row At, or behind the last one.
+fn tab_target(rows: []const SideRow, from: i64, at: i64, part: i64) -> TabSpot {
+    var s = TabSpot { into:-1,gap:-1 }
+    let folder = rows[from].kind == TabKind.Folder
+    if at < rows.len && rows[at].kind == TabKind.Folder && !folder && part >= 250 && part < 750 {
+        if at < from && rows[from].inside && folder_of(rows,from) == rows[at].row { return s }
+        s.into = at
+        s.move = TabMove { ok:true,row:rows[from].row,folder:rows[at].row }
+        for i in 0..at { if rows[i].kind == TabKind.Line { s.move.line = rows[i].row } }
+        return s
+    }
+    var gap = min_i64(at,rows.len)
+    var inside = at < rows.len && rows[at].inside && !folder
+    if at < rows.len && part >= 500 { gap += 1 }
+    // Right below the name of an open folder is its first place.
+    if !folder && gap < rows.len && gap > 0 && rows[gap].inside && at == gap-1 { inside = true }
+    // A folder goes around another one, and all around the row for a new tab.
+    var by = 1
+    if at < rows.len && rows[at].kind == TabKind.New && !new_leads(rows,at) { by = -1 }
+    while gap > 0 && gap < rows.len && !gap_fits(rows,gap,inside) { gap += by }
+    if !gap_fits(rows,gap,inside) && gap == rows.len && gap > 0 { gap -= 1 }
+    s.move = tab_move(rows,from,gap,inside)
+    if s.move.ok { s.gap = gap; s.inside = inside }
+    return s
+}
+// One place up or down, for the keyboard: within and out of folders, over lines.
+fn tab_step(rows: []const SideRow, from: i64, down: bool) -> TabMove {
+    if from < 0 || from >= rows.len { return TabMove {} }
+    // At the same gap, within the folder comes before outside of it.
+    if down {
+        let n = tab_block(rows,from)
+        for gap in from+n..rows.len+1 { for k in 0..2 {
+            if gap == from+n && k == 0 { continue }
+            let m = tab_move(rows,from,gap,k == 0)
+            if m.ok { return m }
+        } }
+        return TabMove {}
+    }
+    for gap in 0..from+1 rev { for k in 0..2 {
+        if gap == from && k == 0 { continue }
+        let m = tab_move(rows,from,gap,k == 1)
+        if m.ok { return m }
+    } }
+    return TabMove {}
+}
+
+// ---- Pixels ----
+
+// Rows are named by their number. Turn is the angle of what is loading.
+struct TabLook { chosen: i64, hover: i64, piece: TabPiece, focus: i64, carried: i64, spot: TabSpot, turn: f64 }
+
+fn paint_tabs(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const TabLook, dirty: Box) {
+    let area = intersect_device(intersect_device(snapped(v.box,v.view.percent),snapped(v.view.clip,v.view.percent)),dirty)
+    if area.w <= 0 || area.h <= 0 { return }
+    device_clip(c,area,v.view.percent)
+    defer restore(c)
+    let seen = tabs_seen(v)
+    var from = -1
+    if l.carried != 0 { from = tab_index(v.rows,l.carried) }
+    var n: i64
+    if from >= 0 { n = tab_block(v.rows,from) }
+    for i in seen.first..seen.end {
+        let b = snapped(tab_place(v,i),v.view.percent)
+        if b.y >= area.y+area.h || b.y+b.h <= area.y { continue }
+        paint_tab(c,t,v,l,i,from >= 0 && i >= from && i < from+n)
+    }
+    if l.spot.gap >= 0 && l.carried != 0 { drop_line(c,t,v,&l.spot) }
+    if v.bar.enabled { popup_thumb(c,t,v.bar.thumb,4,false,v.face) }
+}
+fn drop_line(c: *const Canvas, t: *const Theme, v: *const TabView, s: *const TabSpot) {
+    var start = TAB_START
+    if s.inside { start = TAB_INSIDE }
+    let w = v.box.w-2*TAB_SIDE
+    let y = layout_clamp(v.box.y+v.tops[s.gap]-v.offset-1,v.box.y,v.box.y+v.box.h-2)
+    let b = leading_part(v.view,Box { x:v.box.x+TAB_SIDE,y:y,w:w,h:2 },start,y,w-start-TAB_END,2).logical
+    device_round(c,snapped(b,v.view.percent),v.view.percent,1,indicator_ink(v.face,t.key))
+}
+fn faint(ink: u32, bg: u32, off: bool) -> u32 { if off { return tint(bg,ink,90) }; return ink }
+fn paint_tab(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const TabLook, i: i64, off: bool) {
+    let r = &v.rows[i]
+    let b = tab_place(v,i)
+    let p = v.view.percent
+    let hot = l.hover == r.row && !off && l.carried == 0
+    if r.kind == TabKind.Line { paint_line(c,t,v,l,i,hot); return }
+    var bg = v.face
+    let chosen = l.chosen == r.row && r.kind == TabKind.Tab
+    let target = l.spot.into == i && l.carried != 0
+    if chosen || target { bg = wash(t,v.face,Wash.Tint) } else if hot { bg = wash(t,v.face,Wash.Press) }
+    if target { edge_fill(c,b,p,t.radius,2,indicator_ink(v.face,t.key),bg) }
+    else if bg != v.face { device_round(c,snapped(b,p),p,t.radius,bg) }
+    if chosen { device_round(c,snapped(leading_part(v.view,b,0,b.y+9,3,b.h-18).logical,p),p,2,faint(indicator_ink(bg,t.key),bg,off)) }
+    if l.focus == r.row { focus_outline(c,t,inset(b,2),t.radius,bg) }
+    var start = TAB_START
+    if r.inside { start = TAB_INSIDE }
+    let sub = readable_ink(bg,t.sub)
+    start += paint_mark(c,t,v.view,r,b,start,bg,l.turn,off)+TAB_GAP
+    var stop = b.w-TAB_END
+    // Its place stays the same, so that no cross comes below a pointer on the sound.
+    if r.sound != TabSound.None {
+        var icon = icons.Icon.Volume
+        if r.sound == TabSound.Muted { icon = icons.Icon.VolumeMuted }
+        paint_piece(c,t,v,tab_end(v,i,1),icon as i64,15,hot && l.piece == TabPiece.Sound,bg,off)
+        stop -= 2*TAB_BUTTON
+    } else if r.kind == TabKind.Folder || (r.kind == TabKind.Tab && (hot || chosen)) { stop -= TAB_BUTTON }
+    if r.kind == TabKind.Tab && !off && (hot || chosen) { paint_piece(c,t,v,tab_end(v,i,0),icons.Icon.Close as i64,12,hot && l.piece == TabPiece.Close,bg,off) }
+    if r.kind == TabKind.Folder {
+        var icon = icons.Icon.Dropdown
+        if !r.open { icon = icons.Icon.Forward }
+        paint_piece(c,t,v,tab_end(v,i,0),icon as i64,13,false,bg,off)
+    }
+    var style = text_style(t,TypeRole.Body)
+    if chosen { style = text_style(t,TypeRole.Emphasis) }
+    var ink = readable_ink(bg,t.ink)
+    if r.asleep { ink = sub }
+    paint_row_text(c,v.view,style,b,start,stop-start,r.name,TextAlign.Leading,faint(ink,bg,off))
+}
+// The picture at the start. Returns how wide it is.
+fn paint_mark(c: *const Canvas, t: *const Theme, view: Viewport, r: *const SideRow, b: Box, start: i64, bg: u32, turn: f64, off: bool) -> i64 {
+    var side = TAB_ICON
+    if r.kind == TabKind.New { side = 16 }
+    let m = leading_part(view,b,start,b.y+(b.h-side)/2,side,side).logical
+    var alpha = 1.0
+    if off { alpha = 0.35 } else if r.asleep { alpha = 0.6 }
+    if r.busy {
+        // One unit wider than a line of an icon.
+        icons.paint_ring(c,m,2.0,wash(t,bg,Wash.Frame),indicator_ink(bg,t.key),turn)
+        return side
+    }
+    if r.picture.dots != null { paint_dots(c,r.picture,m,alpha) }
+    else {
+        var icon = r.icon
+        if icon == 0 && r.kind == TabKind.Folder { icon = icons.Icon.Files as i64 }
+        if icon == 0 && r.kind == TabKind.New { icon = icons.Icon.Plus as i64 }
+        if icon == 0 { icon = icons.Icon.File as i64 }
+        icons.paint_icon(c,icon,icons.measure_icon(m.x,m.y,side,view.percent),faint(indicator_ink(bg,t.sub),bg,off),view.rtl)
+    }
+    if r.calls && !off {
+        // A dot at the corner, with the ground around it.
+        let dot = leading_part(view,b,start+side-6,m.y-3,10,10).logical
+        device_round(c,snapped(dot,view.percent),view.percent,5,bg)
+        device_round(c,snapped(inset(dot,1),view.percent),view.percent,4,indicator_ink(bg,t.key))
+    }
+    return side
+}
+fn paint_piece(c: *const Canvas, t: *const Theme, v: *const TabView, b: Box, icon: i64, side: i64, hot: bool, bg: u32, off: bool) {
+    let p = v.view.percent
+    var under = bg
+    if hot { under = wash(t,bg,Wash.Press); device_round(c,snapped(b,p),p,t.radius,under) }
+    var ink = indicator_ink(under,t.sub)
+    if hot { ink = indicator_ink(under,t.ink) }
+    paint_arrow(c,v.view,Box { x:b.x+(b.w-side)/2,y:b.y+(b.h-side)/2,w:side,h:side },icon,faint(ink,under,off))
+}
+fn paint_line(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const TabLook, i: i64, hot: bool) {
+    let r = &v.rows[i]
+    let b = tab_place(v,i)
+    let p = v.view.percent
+    var stop = b.w-6
+    if r.tail != null {
+        let tail = tab_tail(v,c,t,i)
+        let lit = hot && l.piece == TabPiece.Tail
+        var bg = v.face
+        if lit { bg = wash(t,v.face,Wash.Press); device_round(c,snapped(inset(tail,2),p),p,t.radius,bg) }
+        if l.focus == r.row { focus_outline(c,t,inset(tail,3),t.radius,v.face) }
+        var ink = readable_ink(bg,t.sub)
+        if lit { ink = readable_ink(bg,t.ink) }
+        paint_row_text(c,v.view,text_style(t,TypeRole.Auxiliary),tail,6,tail.w-12,r.tail,TextAlign.Leading,ink)
+        stop = b.w-tail.w-4
+    }
+    var d = snapped(leading_part(v.view,b,TAB_START,b.y+b.h/2,stop-TAB_START,1).logical,p)
+    d.h = max_i64(1,snap_edge(1,p))
+    device_fill(c,d,p,wash(t,v.face,Wash.Line))
+}
+// What hangs at the pointer.
+fn paint_carried(c: *const Canvas, t: *const Theme, view: Viewport, r: *const SideRow, b: Box, composited: bool) {
+    let p = view.percent
+    var radius = t.radius
+    if composited {
+        if t.shadow_alpha > 0 { shadow_layer(c,t,b,t.radius,12,36,t.shadow_alpha) }
+        if t.contact_alpha > 0 { shadow_layer(c,t,b,t.radius,2,8,t.contact_alpha) }
+    } else { radius = 0 }
+    edge_fill(c,b,p,radius,1,indicator_ink(t.control,t.key),t.control)
+    let n = paint_mark(c,t,view,r,b,TAB_START,t.control,0.0,false)
+    let start = TAB_START+n+TAB_GAP
+    paint_row_text(c,view,text_style(t,TypeRole.Body),b,start,b.w-start-TAB_START,r.name,TextAlign.Leading,readable_ink(t.control,t.ink))
+}

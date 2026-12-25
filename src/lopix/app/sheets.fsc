@@ -1,0 +1,246 @@
+// The X windows of panels.fsc: one for each open panel, question and list of a field.
+// They lie above everything in the window, also above a child window that another
+// program fills. Not one of them takes the keyboard.
+import std.math
+import lopix.app.dragging as dragging
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.menu as menu
+import lopix.app.panels as panels
+import lopix.app.parts as parts
+import lopix.app.tab_list as tab_lists
+import lopix.draw.backing
+import lopix.draw.canvas
+import lopix.draw.paths as path
+import lopix.draw.xcb as render
+import lopix.platform.editor as ed
+import lopix.theme.index
+import lopix.ui.control
+import lopix.ui.drop_rows
+import lopix.ui.image_view as images
+import lopix.ui.layout
+import lopix.ui.paint as style
+import lopix.ui.popup
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.grabs
+import lopix.x11.pixmap
+import lopix.x11.pinch
+import lopix.x11.popups
+import lopix.x11.properties as prop
+import lopix.x11.shape
+import lopix.x11.windows as win
+import lopix.x11.wheels
+
+// Bounds are on the root, without the shadow.
+struct Shown { id: u32, bounds: Box, composited: bool }
+struct Sheets {
+    items: [panels.SHEETS]Shown, lease: ActiveGrabs,
+    // Another program has the keyboard. A question then waits out of sight.
+    away: bool,
+}
+// Once in the program.
+// On is whether a compositor runs now, watched whether the server
+// tells when that changes.
+struct Glass { asked: bool, visual: PopupVisual, shapes: bool, on: bool, watched: bool, news: u8 }
+
+// ---- Pixels ----
+
+// The surface is the window of the panel, with room for its shadow when composited.
+// Also for a picture without a display.
+fn draw(w: *kit.Window, c: *const Canvas, s: panels.Sheet, composited: bool) {
+    let b = w.panels.places[s as i64].box
+    let t = &w.theme
+    var m: i64
+    if composited { m = snap_edge(style.POPUP_MARGIN,w.view.percent) }
+    if s == panels.Sheet.Drop {
+        cairo_save(c.cr)
+        if composited {
+            style.cairo_set_operator(c.cr,0)
+            cairo_paint(c.cr)
+            style.cairo_set_operator(c.cr,2)
+        }
+        shift(c,m-b.device.x,m-b.device.y)
+        paint_drop_ground(c,t,b.logical,composited)
+        cairo_restore(c.cr)
+    } else if s == panels.Sheet.Carry {
+        cairo_save(c.cr)
+        style.cairo_set_operator(c.cr,0)
+        cairo_paint(c.cr)
+        style.cairo_set_operator(c.cr,2)
+        shift(c,m-b.device.x,m-b.device.y)
+        tab_lists.paint_sheet(w,c,composited)
+        cairo_restore(c.cr)
+        shift(c,0,0)
+        return
+    } else {
+        var under = t.base
+        if s == panels.Sheet.Side { under = t.face }
+        style.popup_begin(c,t,b.device,composited,under)
+        style.popup_end(c)
+        shift(c,m-b.device.x,m-b.device.y)
+    }
+    // Everything on it is new, whatever changed in the window.
+    let ink = w.touched
+    w.touched = Box {}
+    parts.paint_sheet(w,c,s)
+    w.touched = ink
+    shift(c,0,0)
+}
+fn shift(c: *const Canvas, dx: i64, dy: i64) { style.cairo_surface_set_device_offset(c.surface,dx as f64,dy as f64) }
+
+// ---- Windows ----
+
+// After the window itself. Whole is a new picture, else only the pixels in ink changed.
+fn show(w: *kit.Window, whole: bool, ink: Box) -> Submission {
+    let a = w.app
+    if !a.native.open { return Submission.Idle }
+    hold(w)
+    var out = Submission.Idle
+    var fresh = false
+    // The later ones lie above.
+    for s in [panels.Sheet.Side,panels.Sheet.Ask,panels.Sheet.Panel,panels.Sheet.Drop,panels.Sheet.Carry] {
+        let p = &w.panels.places[s as i64]
+        let q = &w.sheets.items[s as i64]
+        if !p.on || !w.native.mapped || (s == panels.Sheet.Ask && w.sheets.away) { drop(w,q); continue }
+        let b = input.screen(w,p.box.device)
+        // A compositor came or went: another kind of window, with a margin or without.
+        if fresh || (q.id != 0 && glass(a) && q.composited != a.glass.on) { drop(w,q) }
+        let new = q.id == 0
+        if new && !open(w,q,b) { drop(w,q); return Submission.Failed }
+        if new { fresh = true; panels.shown_again(w,s) }
+        let same = same_box(q.bounds,b)
+        if !same && !place(w,q,b) { drop(w,q); return Submission.Failed }
+        if !new && same && !whole && intersect_device(p.box.device,ink).w == 0 { continue }
+        if !paint(w,s,q) || (new && !x.map_window(&a.native.display,q.id)) { drop(w,q); return Submission.Failed }
+        if new && !paint(w,s,q) { return Submission.Failed }
+        out = Submission.Copied
+    }
+    return out
+}
+fn glass(a: *const kit.App) -> bool { return a.glass.asked && a.glass.watched }
+fn same_box(a: Box, b: Box) -> bool { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h }
+fn open(w: *kit.Window, q: *Shown, b: Box) -> bool {
+    let g = &w.app.glass
+    let d = &w.app.native.display
+    if !g.asked {
+        g.asked = true
+        popup_visual(d,&g.visual)
+        g.shapes = shape_supported(d)
+        g.watched = watch_compositor(d,&g.visual,&g.news)
+        g.on = g.shapes && popup_composited(d,&g.visual)
+    }
+    if !g.watched { g.on = g.shapes && popup_composited(d,&g.visual) }
+    q.composited = g.on
+    q.bounds = b
+    let r = popup_window(b,w.view.percent,q.composited)
+    q.id = create_popup(d,&g.visual,q.composited,r.x,r.y,r.w,r.h,w.theme.base,ev.EXPOSURE|ev.POINTER)
+    let c = &w.app.native
+    if q.id != 0 { let _ = pinch_select_with(&c.pinch,d,q.id,wheel_events(&c.wheels)) }
+    return q.id != 0 && region(w,q) && prop.put32(d,q.id,68,33,(&w.native.id)[..1])
+}
+// The shadow takes no clicks.
+fn region(w: *kit.Window, q: *const Shown) -> bool {
+    if !q.composited { return true }
+    let m = snap_edge(style.POPUP_MARGIN,w.view.percent)
+    let one = [Rectangle { x:m as i16,y:m as i16,w:q.bounds.w as u16,h:q.bounds.h as u16 }]
+    return input_region(&w.app.native.display,q.id,one[..]) == 0
+}
+fn place(w: *kit.Window, q: *Shown, b: Box) -> bool {
+    q.bounds = b
+    let r = popup_window(b,w.view.percent,q.composited)
+    return win.configure(&w.app.native.display,q.id,win.POSITION|win.SIZE,
+        win.Changes { x:r.x as i16,y:r.y as i16,width:r.w as u16,height:r.h as u16 }) == 0 && region(w,q)
+}
+// In one step, so that nothing flickers.
+fn paint(w: *kit.Window, s: panels.Sheet, q: *const Shown) -> bool {
+    let d = &w.app.native.display
+    let r = popup_window(q.bounds,w.view.percent,q.composited)
+    var visual = d.screen.visual
+    if q.composited { visual = w.app.glass.visual.visual }
+    var c: Canvas
+    if !render.visual_target(d,q.id,visual,r.w as i32,r.h as i32,1.0,&c) { return false }
+    defer finish(&c)
+    var under: Canvas
+    if !canvas.begin(ed.cairo_surface_create_similar(c.surface,0x3000,r.w as i32,r.h as i32),w.theme.scale,&under) { return false }
+    defer finish(&under)
+    draw(w,&under,s,q.composited)
+    let _ = flush(&under)
+    images.cairo_set_source_surface(c.cr,under.surface,0.0,0.0)
+    style.cairo_set_operator(c.cr,1)
+    cairo_paint(c.cr)
+    return render.present(d,&c)
+}
+fn drop(w: *kit.Window, q: *Shown) {
+    if q.id != 0 { x.destroy(&w.app.native.display,q.id) }
+    *q = Shown {}
+}
+fn close(w: *kit.Window) {
+    if !w.app.native.open { return }
+    for &q in w.sheets.items { drop(w,q) }
+    let _ = release_grabs(&w.app.native.display,&w.sheets.lease)
+}
+fn stop(a: *kit.App) {
+    if a.glass.asked { close_popup_visual(&a.native.display,&a.glass.visual) }
+    a.glass = Glass {}
+}
+
+// ---- The pointer ----
+
+// A press anywhere closes a panel, so it must come here. A menu or a dropdown that
+// opens over the panel takes the pointer itself and gives it back to nobody.
+fn hold(w: *kit.Window) {
+    let g = &w.sheets.lease
+    if !w.app.native.open { return }
+    if w.popup.kind != input.PopupKind.None || w.native.lease.pointer || dragging.active(w.app) || menu.shown(w) { *g = ActiveGrabs {}; return }
+    if panels.wants_pointer(w) && w.native.mapped && !w.done {
+        if !g.pointer { let _ = acquire_pointer(&w.app.native.display,g,w.native.id,0) }
+    } else if g.pointer { let _ = release_grabs(&w.app.native.display,g) }
+}
+
+// ---- Events ----
+
+// A window within this one, such as a page, may take the keyboard. Then the person is
+// still here.
+fn focused(w: *kit.Window, e: *const ev.Event) {
+    let away = e.kind == 10 && e.detail != 2
+    if away == w.sheets.away { return }
+    w.sheets.away = away
+    w.repaint = true
+}
+fn sheet_of(w: *const kit.Window, id: u32) -> panels.Sheet {
+    for s in [panels.Sheet.Panel,panels.Sheet.Ask,panels.Sheet.Drop,panels.Sheet.Side,panels.Sheet.Carry] { if id != 0 && w.sheets.items[s as i64].id == id { return s } }
+    return panels.Sheet.None
+}
+fn within(w: *kit.Window, e: *ev.Event) {
+    e.window = w.native.id
+    e.x = (e.root_x as i64-w.native.client.x) as i16
+    e.y = (e.root_y as i64-w.native.client.y) as i16
+}
+// True when nobody else needs it. A press or move becomes one of the window itself.
+fn event(a: *kit.App, e: *ev.Event) -> bool {
+    let g = &a.glass
+    if g.watched && e.kind == g.news && e.raw.words[3] == g.visual.manager && e.raw.words[1] == a.native.display.screen.root {
+        let on = g.shapes && g.visual.colormap != 0 && e.raw.words[2] != 0
+        if on != g.on { g.on = on; for w in a.windows[..a.count] { w.repaint = true } }
+        return true
+    }
+    // A press in another window of this program is one beside the panel, too.
+    if e.kind >= 4 && e.kind <= 6 {
+        for w in a.windows[..a.count] {
+            if !w.sheets.lease.pointer || e.window == w.native.id || sheet_of(w,e.window) != panels.Sheet.None { continue }
+            for q in a.windows[..a.count] { if q != w && (e.window == q.native.id || sheet_of(q,e.window) != panels.Sheet.None) { within(w,e); return false } }
+        }
+    }
+    for w in a.windows[..a.count] {
+        let s = sheet_of(w,e.window)
+        if s == panels.Sheet.None { continue }
+        if e.kind == 12 { let _ = paint(w,s,&w.sheets.items[s as i64]); return true }
+        // Out of the one at the side, and not into a menu: as if it moved there.
+        if e.kind == 8 && s == panels.Sheet.Side && e.raw.bytes[30] == 0 { e.kind = 6 }
+        if (e.kind < 4 || e.kind > 6) && e.kind != ev.SCROLLED { return true }
+        within(w,e)
+        return false
+    }
+    return false
+}

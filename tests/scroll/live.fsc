@@ -6,9 +6,12 @@ import std.mem
 import std.os
 import std.process
 import lopix.app.kit as kit
+import lopix.app.panels as panels
 import lopix.app.stage as stages
+import lopix.draw.canvas
 import lopix.ui.layout
 import lopix.ui.long_rows
+import lopix.ui.push_button
 import lopix.x11.wheels
 
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
@@ -17,8 +20,8 @@ extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i3
 extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
 extern "libc.so.6" fn alarm(seconds: u32) -> u32
 
-enum Id { Page = 1, List }
-struct Model { stage: stages.Stage, list: LongState, across: f64, down: f64, whole: i64, events: i64, ends: i64 }
+enum Id { Page = 1, List, Panel, Inner, Opener }
+struct Model { stage: stages.Stage, list: LongState, across: f64, down: f64, whole: i64, events: i64, ends: i64, inner: i64 }
 var m: Model
 var app: kit.App
 var other: *void
@@ -42,11 +45,19 @@ fn hear(data: *void, w: *kit.Window, e: *const stages.StageEvent) -> bool {
 fn ask(d: *void, i: i64, r: *LongRow) { r.name = "Row" }
 fn view(data: *void, w: *kit.Window) {
     var room = w.area
+    kit.button(w,Id.Opener,kit.cut_bottom(w,&room,30),PushButton { name:"More" },null)
     kit.stage(w,Id.Page,kit.cut_top(w,&room,200),&m.stage)
     let s = LongSpec { name:"Rows",count:1000,ask:ask }
     kit.long_list(w,Id.List,room,&s,&m.list)
+    let at = panels.PanelAt { id:Id.Panel,name:"More",at:Id.Opener,width:200,height:120 }
+    var inside: Box
+    if !kit.hanging_panel(w,&at,&inside) { return }
+    kit.begin_scroll(w,Id.Inner,inside,"Contents",3000,&m.inner)
+    kit.end_scroll(w)
+    kit.end_panel(w)
 }
 fn act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+fn nothing(data: *void, w: *kit.Window) {}
 fn turns(n: i64) { for i in 0..n { kit.turn(&app,false); os_sleep_ms(1) } }
 fn fail(name: *const u8) -> bool {
     io_eprint("FAIL scroll: "); io_eprintln(name)
@@ -81,6 +92,7 @@ fn plug() -> bool {
 }
 fn window() -> bool {
     let p = kit.Program { id:"org.example.Scroll",name:"Scroll",width:400,height:400,view:view,act:act,forget:true,many:true }
+    let second = kit.Program { id:"org.example.Scroll",name:"Second",width:700,height:80,view:nothing,act:act,forget:true,many:true }
     let spec = stages.StageSpec { name:"Page",hear:hear }
     if kit.start(&app,&p,&m,(null as **const u8)[0..0]) != 0 { return fail("start") }
     defer kit.stop(&app)
@@ -129,6 +141,37 @@ fn window() -> bool {
     m.down = 0.0
     slide(0.0,0.25)
     if !near(m.down,0.25) { return fail("and back to the pad") }
+
+    // A panel has a window of its own, and the kit holds the pointer meanwhile.
+    kit.open_panel(w,Id.Panel,Id.Opener,Id.Inner)
+    kit.refresh(w)
+    turns(50)
+    let b = w.panels.places[panels.Sheet.Panel as i64].box.device
+    if w.sheets.items[panels.Sheet.Panel as i64].id == 0 { return fail("a panel") }
+    point(w,b.x+b.w/2,b.y+b.h/2)
+    slide(0.0,0.1)
+    m.inner = 0
+    kit.refresh(w)
+    turns(10)
+    for i in 0..5 { slide(0.0,0.1) }
+    if m.inner < 25 || m.inner > 75 { io_print_i64(m.inner); io_println(""); return fail("half a step in a panel") }
+    // A press in another window of the program closes it, one in it does not.
+    XTestFakeButtonEvent(other,1,1,0)
+    XTestFakeButtonEvent(other,1,0,0)
+    XSync(other,0)
+    turns(30)
+    if !w.panels.places[panels.Sheet.Panel as i64].on { return fail("a press in the panel") }
+    let q = kit.open_window(&app,&second,&m)
+    if q == null { return fail("a second window") }
+    for i in 0..500 { turns(1); if q.native.mapped { break } }
+    turns(30)
+    if !w.panels.places[panels.Sheet.Panel as i64].on { return fail("the panel is still there") }
+    point(q,q.native.client.w-10,10)
+    XTestFakeButtonEvent(other,1,1,0)
+    XTestFakeButtonEvent(other,1,0,0)
+    XSync(other,0)
+    turns(30)
+    if w.panels.places[panels.Sheet.Panel as i64].on || w.sheets.lease.pointer { return fail("a press in the other window") }
     return !app.failed || fail("no complaint")
 }
 fn main() -> i64 {

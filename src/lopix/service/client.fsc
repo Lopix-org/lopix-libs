@@ -1,4 +1,5 @@
 import lopix.service.bus
+import lopix.service.dial as dial
 import lopix.service.patience as pt
 import std.mem
 
@@ -66,7 +67,8 @@ fn set_owner(c: *Client, unique: *const u8) {
         return
     }
     let n = str_len(unique)
-    if unique[0] != ':' || n > 255 { fail(c, Error.Protocol); return }
+    // A bus that belongs to one service, such as that of IBus, may name it as itself.
+    if (unique[0] != ':' && !str_equal(unique,c.name)) || n > 255 { fail(c, Error.Protocol); return }
     mem_copy_bytes(&c.owner, unique, n+1)
     c.state = State.Ready
     c.error = Error.None
@@ -113,7 +115,13 @@ fn installed(m: *void, data: *void, err: *void) -> i32 {
     return 1
 }
 
-fn open(c: *Client, name: *const u8, system: bool) -> Error {
+fn open(c: *Client, name: *const u8, system: bool) -> Error { return open_bus(c,name,system,null) }
+// A bus at an address of D-Bus. Never waits, as with open.
+fn open_at(c: *Client, name: *const u8, address: *const u8) -> Error {
+    if address == null || address[0] == 0 { return Error.Invalid }
+    return open_bus(c,name,false,address)
+}
+fn open_bus(c: *Client, name: *const u8, system: bool, address: *const u8) -> Error {
     if c.bus != null { return Error.Busy }
     if name == null || name[0] == ':' || str_equal(name, DRIVER) || sd_bus_service_name_is_valid(name) <= 0 { return Error.Invalid }
     // A validated name is at most 255 bytes and cannot contain match syntax.
@@ -124,7 +132,12 @@ fn open(c: *Client, name: *const u8, system: bool) -> Error {
     mem_copy_bytes(&rule[prefix], name, n)
     rule[prefix+n] = 39
     var rc: i32
-    if system { rc = sd_bus_open_system(&c.bus) } else { rc = sd_bus_open_user(&c.bus) }
+    if address != null {
+        rc = dial.sd_bus_new(&c.bus)
+        if rc >= 0 { rc = dial.sd_bus_set_address(c.bus,address) }
+        if rc >= 0 { rc = dial.sd_bus_set_bus_client(c.bus,1) }
+        if rc >= 0 { rc = dial.sd_bus_start(c.bus) }
+    } else if system { rc = sd_bus_open_system(&c.bus) } else { rc = sd_bus_open_user(&c.bus) }
     if rc < 0 || sd_bus_set_method_call_timeout(c.bus, pt.NEVER_US) < 0 ||
        sd_bus_add_match_async(c.bus, &c.watch, &rule, changed, installed, c) < 0 {
         close(c); return Error.Transport
@@ -173,6 +186,18 @@ fn request(c: *Client, method: Method, timeout_ms: i64) -> Error {
     c.error = Error.None
     c.state = State.Pending
     pt.wait_for(&c.patience, timeout_ms as u64 * 1000)
+    return Error.None
+}
+// A call whose answer nobody needs. It may go out while a request is on its way, and the
+// service gets both in this order.
+fn tell(c: *Client, method: Method) -> Error {
+    if !available(c) { return Error.Unavailable }
+    if method.path == null || method.interface == null || method.member == null { return Error.Invalid }
+    var m: *void
+    if sd_bus_message_new_method_call(c.bus, &m, &c.owner, method.path, method.interface, method.member) < 0 { return Error.Invalid }
+    defer sd_bus_message_unref(m)
+    if method.encode != null && !method.encode(m, method.data) { return Error.Invalid }
+    if dial.sd_bus_message_set_expect_reply(m, 0) < 0 || dial.sd_bus_send(c.bus, m, null) < 0 { return Error.Transport }
     return Error.None
 }
 fn cancel(c: *Client) -> bool {

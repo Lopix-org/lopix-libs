@@ -1,0 +1,152 @@
+// The rows of a list that hangs from a text field while a person types there. Only
+// places, steps and pixels: the field keeps the keyboard.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.paths as paths
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.paint
+
+// A heading has only a name. A row has a picture or an icon, the name with its strong
+// parts, a quiet note behind it, and a few quiet words at the end.
+struct DropRow {
+    heading: bool, icon: i64, picture: Dots, name: *const u8, strong: []const TextSpan,
+    note: *const u8, end: *const u8,
+}
+// Box is the whole list. Chosen and hot count from one, zero is none. First is the
+// first row that is shown, from zero.
+struct DropView { view: Viewport, box: Box, rows: []const DropRow, first: i64, shown: i64, chosen: i64, hot: i64, extra: i64 }
+
+const DROP_PAD = 6
+const DROP_ROW = 42
+const DROP_HEADING = 30
+const DROP_INSET = 12
+const DROP_ICON = 18
+const DROP_GAP = 13
+
+// Larger letters need more room.
+fn drop_extra(t: *const Theme) -> i64 { return max_i64(0,t.text_size-14)*3/2 }
+fn drop_row_height(r: *const DropRow, extra: i64) -> i64 {
+    if r.heading { return DROP_HEADING+extra }
+    return DROP_ROW+extra
+}
+fn drop_height(rows: []const DropRow, extra: i64) -> i64 {
+    if rows.len == 0 { return 0 }
+    var sum = 2*DROP_PAD
+    for &r in rows { sum += drop_row_height(r,extra) }
+    return sum
+}
+// How many rows from first on have room, and the height of the list with them.
+fn drop_shown(rows: []const DropRow, first: i64, extra: i64, room: i64, high: *i64) -> i64 {
+    var sum = 2*DROP_PAD
+    var n: i64
+    for i in first..rows.len {
+        let h = drop_row_height(&rows[i],extra)
+        if sum+h > room { break }
+        sum += h
+        n += 1
+    }
+    *high = sum
+    return n
+}
+// The first row, so that the chosen one is among those with room. Moves no more than
+// it must. The heading above the first rows comes along.
+fn drop_first(rows: []const DropRow, first: i64, chosen: i64, extra: i64, room: i64) -> i64 {
+    var high: i64
+    var from = layout_clamp(first,0,max_i64(0,rows.len-1))
+    while from > 0 && from-1+drop_shown(rows,from-1,extra,room,&high) >= rows.len { from -= 1 }
+    if chosen < 1 || chosen > rows.len { return from }
+    let i = chosen-1
+    if i < from { from = i }
+    if from > 0 && rows[from-1].heading && i-from+1 < drop_shown(rows,from-1,extra,room,&high) { from -= 1 }
+    while from < i && from+drop_shown(rows,from,extra,room,&high) <= i { from += 1 }
+    return from
+}
+// The next row that can be chosen. Behind the last one comes what was typed, zero.
+fn drop_step(rows: []const DropRow, chosen: i64, by: i64) -> i64 {
+    let n = rows.len+1
+    var at = layout_clamp(chosen,0,rows.len)
+    for i in 0..n {
+        at = (at+by+n)%n
+        if at == 0 || !rows[at-1].heading { return at }
+    }
+    return 0
+}
+fn drop_place(v: *const DropView, row: i64) -> Placement {
+    if row < v.first+1 || row > v.first+v.shown { return Placement {} }
+    var y = v.box.y+DROP_PAD
+    for i in v.first..row-1 { y += drop_row_height(&v.rows[i],v.extra) }
+    return place_box(v.view,Box { x:v.box.x+DROP_PAD,y:y,w:v.box.w-2*DROP_PAD,h:drop_row_height(&v.rows[row-1],v.extra) })
+}
+// The row at these pixels, or zero.
+fn drop_hit(v: *const DropView, x: i64, y: i64) -> i64 {
+    for row in v.first+1..v.first+v.shown+1 {
+        if !v.rows[row-1].heading && contains(drop_place(v,row).device,x,y) { return row }
+    }
+    return 0
+}
+
+// The ground of the list, open at the top, where the field is. Without a compositor it
+// is square and has no shadow.
+fn paint_drop_ground(c: *const Canvas, t: *const Theme, b: Box, composited: bool) {
+    let p = theme_percent(t)
+    var width = max_i64(1,t.border)
+    if t.key == t.ink { width = max_i64(width,t.ring) }
+    var r = t.popup_radius
+    if !composited { r = 0 }
+    // It begins above, and what is above does not show.
+    let tall = Box { x:b.x,y:b.y-r-width,w:b.w,h:b.h+r+width }
+    let m = POPUP_MARGIN
+    clip(c,Box { x:b.x-m,y:b.y,w:b.w+2*m,h:b.h+m })
+    if composited && t.shadow_alpha > 0 { shadow_layer(c,t,tall,r,12,36,t.shadow_alpha) }
+    if composited && t.contact_alpha > 0 { shadow_layer(c,t,tall,r,2,8,t.contact_alpha) }
+    edge_fill(c,tall,p,r,width,indicator_ink(t.base,t.key),t.base)
+    restore(c)
+}
+fn paint_drop_rows(c: *const Canvas, t: *const Theme, v: *const DropView) {
+    for i in v.first..v.first+v.shown {
+        let r = &v.rows[i]
+        let b = drop_place(v,i+1)
+        if b.device.w <= 0 { continue }
+        let inner = b.logical.w-2*DROP_INSET
+        if r.heading {
+            let line = Box { x:b.logical.x,y:b.logical.y+4,w:b.logical.w,h:b.logical.h-4 }
+            paint_row_text(c,v.view,text_style(t,TypeRole.Heading),line,DROP_INSET,inner,r.name,TextAlign.Leading,readable_ink(t.base,t.sub))
+            continue
+        }
+        var bg = t.base
+        let chosen = i+1 == v.chosen
+        if chosen { bg = wash(t,t.base,Wash.Tint) } else if i+1 == v.hot { bg = wash(t,t.base,Wash.Hover) }
+        if bg != t.base { device_round(c,b.device,v.view.percent,t.radius,bg) }
+        let mark = leading_part(v.view,b.logical,DROP_INSET,b.logical.y+(b.logical.h-DROP_ICON)/2,DROP_ICON,DROP_ICON).logical
+        if r.picture.dots != null { paint_dots(c,r.picture,mark,1.0) }
+        else if r.icon != 0 {
+            var ink = t.sub
+            if chosen { ink = t.key }
+            icons.paint_icon(c,r.icon,icons.measure_icon(mark.x,mark.y,DROP_ICON,v.view.percent),indicator_ink(bg,ink),v.view.rtl)
+        }
+        let style = text_style(t,TypeRole.Body)
+        let small = text_style(t,TypeRole.Auxiliary)
+        let sub = readable_ink(bg,t.sub)
+        var start = DROP_INSET+DROP_ICON+DROP_GAP
+        var stop = b.logical.w-DROP_INSET
+        if r.end != null && r.end[0] != 0 {
+            let n = min_i64((stop-start)/2,measure_text(c,r.end,small,TextOptions { rtl:v.view.rtl }).logical.w+1)
+            stop -= n
+            paint_row_text(c,v.view,small,b.logical,stop,n,r.end,TextAlign.Trailing,sub)
+            stop -= DROP_GAP
+        }
+        var o = TextOptions { rtl:v.view.rtl,strong:r.strong }
+        let wide = min_i64(max_i64(1,stop-start),measure_text(c,r.name,style,o).logical.w+1)
+        o.width = wide
+        let place = leading_part(v.view,b.logical,start,b.logical.y,wide,b.logical.h).logical
+        paint_text_centered(c,place,place.x,r.name,style,o,readable_ink(bg,t.ink))
+        start += wide+DROP_GAP-1
+        if stop-start > 24 { paint_row_text(c,v.view,small,b.logical,start,stop-start,r.note,TextAlign.Leading,sub) }
+    }
+}

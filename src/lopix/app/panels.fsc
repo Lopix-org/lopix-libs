@@ -1,0 +1,197 @@
+// Panels that hang from a control, and the list below a field. Each has a window of its
+// own, see sheets.fsc, so it lies above everything in this window and may be larger.
+// Their controls are controls of this window, at places counted from its corner. Here
+// is what needs no display: places, who gets the pointer, and when they go.
+import std.math
+import lopix.app.drops as drops
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.menu as menu
+import lopix.app.parts as parts
+import lopix.app.surface as surface
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.popup
+import lopix.ui.state
+
+// A panel that closes by itself, one that asks and stays, and the list of a field.
+// Side is the one of side.fsc, Carry what hangs at the pointer in a list of tabs.
+enum Sheet { None, Panel, Ask, Drop, Side, Carry }
+const SHEETS = 6
+const GAP = 6
+const MARGIN = 8
+// The desktop often moves a window just when a person clicks. A question that came a
+// moment ago does not take that click for an answer.
+const GUARD_MS = 500
+
+// At is the control that it hangs from, with row for one of several. It begins where
+// the control begins, or ends where it ends. Height is what the contents need: with
+// less room the panel is lower, so scroll them.
+struct PanelAt { id: i64, name: *const u8, at: i64, row: i64, width: i64, height: i64, end: bool, guard: bool }
+
+struct Place { on: bool, id: i64, box: Placement, guard: bool, since: i64 }
+struct Panels {
+    now: Sheet, clip: Box, places: [SHEETS]Place, before: [SHEETS]Place,
+    // The keyboard outside of the question, and where it goes after a button there.
+    last: ControlKey, back: ControlKey,
+    // The control of the open panel has gone.
+    lost: bool,
+}
+
+// ---- Places ----
+
+// Bounds are pixels of the window. A screen has its own corner, so they may be negative.
+fn hang(w: *kit.Window, anchor: Box, width: i64, height: i64, end: bool) -> Placement {
+    let p = w.view.percent
+    let m = PopupMeasure { monitor:1,topology:1,work:surface.workarea(w),anchor:input.screen(w,anchor),rtl:w.view.rtl,
+        width:snap_edge(width,p),height:snap_edge(height,p),gap:snap_edge(GAP,p),margin:snap_edge(MARGIN,p),end:end }
+    let r = place_popup(m)
+    if !r.ok { return Placement {} }
+    var b = Box { x:logical(r.bounds.x-w.native.client.x,p),y:logical(r.bounds.y-w.native.client.y,p),w:width,h:height }
+    if r.scroll_x { b.w = popup_extent(r.bounds.w,p) }
+    if r.scroll_y { b.h = popup_extent(r.bounds.h,p) }
+    return Placement { logical:b,device:snapped(b,p) }
+}
+// The logical unit nearest to this pixel.
+fn logical(n: i64, percent: i64) -> i64 {
+    if n < 0 { return -((-n*100+percent/2)/percent) }
+    return (n*100+percent/2)/percent
+}
+
+// Before view, and after it.
+fn begin(w: *kit.Window) {
+    let q = &w.panels
+    q.now = Sheet.None
+    q.lost = false
+    w.on_face = false
+    for &p in q.places { p.on = false }
+}
+fn end(w: *kit.Window) {
+    let q = &w.panels
+    for i in 0..SHEETS {
+        let p = &q.places[i]
+        let old = q.before[i]
+        if !p.on { *p = Place {} }
+        else if !old.on || old.id != p.id { p.since = kit.now() }
+        else { p.since = old.since }
+        q.before[i] = *p
+    }
+}
+// What follows lies on this sheet, and its room is the only limit.
+fn enter(w: *kit.Window, s: Sheet, id: i64, box: Placement, guard: bool) {
+    let q = &w.panels
+    q.now = s
+    q.clip = w.view.clip
+    w.view.clip = box.logical
+    q.places[s as i64] = Place { on:true,id:id,box:box,guard:guard }
+    w.group += 1
+}
+fn leave(w: *kit.Window) {
+    let q = &w.panels
+    if q.now == Sheet.None { return }
+    w.view.clip = q.clip
+    q.now = Sheet.None
+}
+
+fn open(w: *kit.Window, s: *const PanelAt, asks: bool, out: *Box) -> bool {
+    let q = &w.panels
+    if s.id == 0 || q.now != Sheet.None || (!asks && w.panel.id != s.id) { return false }
+    let k = kit.key(s.at,max_i64(1,s.row))
+    let p = parts.of(w,k)
+    var anchor = Box { w:w.native.client.w,h:1 }
+    if p != null { anchor = input.part_box(w,p,k) }
+    // A question must be seen, also without its control.
+    if anchor.w <= 0 || p == null {
+        if !asks { q.lost = true; return false }
+        anchor = Box { w:w.native.client.w,h:1 }
+    }
+    let box = hang(w,anchor,s.width,s.height,s.end)
+    if box.device.w <= 0 { return false }
+    var sheet = Sheet.Ask
+    var role = at.NativeRole.Alert
+    if !asks {
+        sheet = Sheet.Panel
+        role = at.NativeRole.Group
+        w.scope = w.panel.token
+        w.panel.box = box
+    }
+    enter(w,sheet,s.id,box,s.guard)
+    if s.name != null { kit.describe(w,at.Publication { key:part_key(s.id),role:role,name:s.name,device:box.device }) }
+    *out = box.logical
+    return true
+}
+const PART = 120
+fn part_key(id: i64) -> ControlKey { var k = kit.key(id,1); k.part = PART; return k }
+
+// ---- The pointer and the keyboard ----
+
+fn on(w: *const kit.Window, s: Sheet) -> bool { return w.panels.places[s as i64].on }
+// The topmost sheet at these pixels of the window.
+fn under(w: *const kit.Window, x: i64, y: i64) -> Sheet {
+    for s in [Sheet.Drop,Sheet.Panel,Sheet.Ask,Sheet.Side] {
+        let p = &w.panels.places[s as i64]
+        if p.on && seen(w,s) && contains(p.box.device,x,y) { return s }
+    }
+    return Sheet.None
+}
+// It is there but not on the screen yet, or not any more.
+fn seen(w: *const kit.Window, s: Sheet) -> bool { return !w.app.native.open || w.sheets.items[s as i64].id != 0 }
+fn guarded(w: *const kit.Window, s: Sheet) -> bool {
+    let p = &w.panels.places[s as i64]
+    return p.on && p.guard && kit.now()-p.since < GUARD_MS
+}
+// It has just come back into sight.
+fn shown_again(w: *kit.Window, s: Sheet) {
+    let now = kit.now()
+    w.panels.places[s as i64].since = now
+    w.panels.before[s as i64].since = now
+}
+// Before anything else gets an event. True when it ends here.
+fn holds(w: *kit.Window, e: *const input.Event) -> bool {
+    if w.popup.kind != input.PopupKind.None { return false }
+    if e.kind == InputKind.KeyDown {
+        let p = parts.of(w,w.state.focus)
+        return p != null && guarded(w,p.sheet) && (e.sym == 0x20 || e.sym == 0xff0d || e.sym == 0xff8d)
+    }
+    if e.kind > InputKind.Up { return false }
+    let s = under(w,e.x,e.y)
+    if !valid_key(w.state.capture) && drops.pointer(w,e,s == Sheet.Drop) { return true }
+    return e.kind == InputKind.Down && guarded(w,s)
+}
+// After it. A button of a question leaves the keyboard where it was.
+fn heard(w: *kit.Window, e: *const input.Event) {
+    let q = &w.panels
+    if e.kind != InputKind.Up || !valid_key(q.back) || valid_key(w.refocus) || valid_key(w.state.capture) { return }
+    let p = parts.of(w,w.state.focus)
+    if p == null || p.sheet != Sheet.Ask { return }
+    match p.kind {
+        parts.Kind.Field,parts.Kind.Spin,parts.Kind.Area,parts.Kind.Combo,parts.Kind.List => {}
+        _ => { w.refocus = q.back }
+    }
+}
+// Once after each event, when the picture is up to date.
+fn follow(w: *kit.Window) {
+    let q = &w.panels
+    if q.lost && w.panel.id != 0 { q.lost = false; input.dismiss(w) }
+    // Its height may have changed, and a press beside it closes it.
+    if on(w,Sheet.Panel) {
+        for i in 0..w.stack.count {
+            if w.stack.entries[i].request.token == w.panel.token { w.stack.entries[i].placement.bounds = input.screen(w,w.panel.box.device) }
+        }
+    }
+    let p = parts.of(w,w.state.focus)
+    if p != null && p.sheet == Sheet.Ask { q.back = q.last }
+    else if p != null && w.state.scope == 0 { q.last = w.state.focus; q.back = ControlKey {} }
+    drops.follow(w)
+}
+// The window is somewhere else, so they are, too.
+fn moved(w: *kit.Window) {
+    drops.shut(w)
+    for p in w.panels.places { if p.on { w.rebuild = true } }
+}
+// While one of these is open, a press anywhere on the screen is heard here.
+fn wants_pointer(w: *kit.Window) -> bool {
+    return (on(w,Sheet.Panel) || on(w,Sheet.Drop)) && w.popup.kind == input.PopupKind.None && !menu.shown(w)
+}
