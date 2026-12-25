@@ -65,7 +65,7 @@ struct LongSpec {
     shape: LongShape,
     // With at least one there is a header. Tiles have none.
     columns: []const LongColumn,
-    // Side of the picture. Zero is 18 in rows and 48 in tiles.
+    // Side of the picture. Zero is 20 in rows and 48 in tiles.
     picture: i64,
     // Only one row can be selected.
     single: bool,
@@ -88,6 +88,8 @@ struct LongView {
     // From the start of the body.
     shown: i64, at: [LONG_COLUMNS]i64, wide: [LONG_COLUMNS]i64, trailing: [LONG_COLUMNS]bool,
     follow: bool, hover: i64, head_hover: i64, head_now: i64,
+    // The column whose edge the pointer can drag, or 0.
+    head_edge: i64,
     drag: LongDrag, px: i64, py: i64, held: scrolls.ScrollView, late: bool, pressed: i64, was: i64, column: i64,
     // The band around tiles, counted from the top of all rows, and what was selected before.
     band: Box, bx: i64, by: i64, base: Pick, mods: u32, moved: bool,
@@ -222,7 +224,7 @@ fn long_arrange(s: *LongState, c: *const Canvas, t: *const Theme, view: Viewport
         v.tile = v.body.w/v.across
         v.pitch = v.picture+2*line+4*m.mark_gap+m.inline_gap
     } else {
-        if v.picture == 0 { v.picture = m.category_icon }
+        if v.picture == 0 { v.picture = m.category_icon+2 }
         v.across = 1
         v.tile = v.body.w
         v.pitch = max_i64(m.list_pitch,v.picture+2*m.mark_gap)
@@ -265,6 +267,17 @@ fn long_place(s: *const LongState, row: i64) -> Box {
     return intersect_device(snapped(long_box(s,row),v.view.percent),long_body(s))
 }
 fn long_body(s: *const LongState) -> Box { return intersect_device(snapped(s.view.body,s.view.view.percent),snapped(s.view.view.clip,s.view.view.percent)) }
+// A row reaches under the scrollbar, a tile does not.
+fn long_wide(s: *const LongState, row: i64) -> Box {
+    let v = &s.view
+    var b = long_box(s,row)
+    if v.shape == LongShape.Rows { b.x = v.outer.x; b.w = v.outer.w }
+    return b
+}
+// Room before the first name, behind its picture and behind a number.
+fn long_lead(m: *const NativeMetrics) -> i64 { return m.field_pad }
+fn long_beside(m: *const NativeMetrics) -> i64 { return m.search_gap+2 }
+fn long_after(m: *const NativeMetrics) -> i64 { return 2*m.search_gap }
 struct LongRange { first: i64, end: i64 }
 // The rows of which something is in sight.
 fn long_range(s: *const LongState) -> LongRange {
@@ -313,7 +326,8 @@ fn long_name_box(s: *const LongState, row: i64) -> Box {
         let y = b.y+m.mark_gap+v.picture+m.mark_gap
         return Box { x:b.x,y:y-(m.field_height-v.line)/2,w:b.w,h:m.field_height }
     }
-    let from = m.inline_gap+v.picture
+    // The letters stay where they are.
+    let from = long_lead(m)+v.picture+long_beside(m)-m.field_pad
     return leading_part(v.view,b,from,b.y+(b.h-m.field_height)/2,min_i64(v.wide[0]-from,420),m.field_height).logical
 }
 
@@ -450,8 +464,8 @@ fn long_picture(c: *const Canvas, v: *const LongView, r: *const LongRow, b: Box,
 }
 fn long_ink(t: *const Theme, bg: u32, r: *const LongRow, state: InputSemantics, second: bool) -> u32 {
     var ink = t.ink
+    if state.selected { ink = t.on_tint }
     if second || r.faint { ink = t.sub }
-    if state.selected && !r.faint { ink = t.on_tint }
     return readable_ink(bg,ink)
 }
 fn paint_long_row(c: *const Canvas, t: *const Theme, s: *const LongState, r: *const LongRow, row: i64, focused: bool) {
@@ -460,25 +474,32 @@ fn paint_long_row(c: *const Canvas, t: *const Theme, s: *const LongState, r: *co
     let p = v.view.percent
     let b = long_box(s,row)
     let now = focused && row == s.pick.now
-    let state = InputSemantics { visible:true,enabled:true,selected:pick_has(&s.pick,row),focused:now,ring:now && focus_shown(),
+    let chosen = pick_has(&s.pick,row)
+    let tile = v.shape == LongShape.Tiles
+    let state = InputSemantics { visible:true,enabled:true,selected:chosen,focused:now,ring:now && (focus_shown() || chosen && !tile),
         hovered:row == v.hover-1 && v.drag == LongDrag.None }
-    device_clip(c,snapped(b,p),p)
+    let wide = long_wide(s,row)
+    device_clip(c,snapped(wide,p),p)
     defer restore(c)
     if v.shape == LongShape.Tiles {
         paint_long_tile(c,t,v,r,b,state,v.renaming && v.rename_row == row)
         return
     }
-    let bg = collection_chrome(c,t,v.view,*m,b,state,t.face)
+    let bg = list_chrome(c,t,v.view,*m,wide,state,t.deep)
     let body = text_style(t,TypeRole.Body)
-    var from = m.inline_gap
+    var from = long_lead(m)
     if r.picture != null || r.icon != 0 {
         long_picture(c,v,r,leading_part(v.view,b,from,b.y+(b.h-v.picture)/2,v.picture,v.picture).logical,indicator_ink(bg,t.sub))
-        from += v.picture+m.inline_gap
+        from += v.picture+long_beside(m)
     }
     style.paint_row_text(c,v.view,body,b,from,v.wide[0]-from-m.inline_gap,r.name,TextAlign.Leading,long_ink(t,bg,r,state,false))
     for i in 1..v.shown {
-        style.paint_row_text(c,v.view,body,b,v.at[i]+m.inline_gap,v.wide[i]-2*m.inline_gap,r.cells[i-1],long_align(v,i),long_ink(t,bg,r,state,true))
+        style.paint_row_text(c,v.view,body,b,v.at[i]+m.inline_gap,v.wide[i]-m.inline_gap-long_end(v,i),r.cells[i-1],long_align(v,i),long_ink(t,bg,r,state,true))
     }
+}
+fn long_end(v: *const LongView, i: i64) -> i64 {
+    if v.trailing[i] { return long_after(&v.metrics) }
+    return v.metrics.inline_gap
 }
 fn long_align(v: *const LongView, i: i64) -> i64 {
     if v.trailing[i] { return TextAlign.Trailing }
@@ -487,11 +508,11 @@ fn long_align(v: *const LongView, i: i64) -> i64 {
 fn paint_long_tile(c: *const Canvas, t: *const Theme, v: *const LongView, r: *const LongRow, b: Box, state: InputSemantics, bare: bool) {
     let m = &v.metrics
     let inner = inset(b,2)
-    var bg = t.face
+    var bg = t.deep
     if state.selected { bg = wash(t,bg,Wash.Tint) }
     bg = state_fill(t,bg,state.hovered && !state.selected,false)
-    if state.ring { edge_fill(c,inner,v.view.percent,m.field_radius,m.focus,indicator_ink(t.face,t.key),bg) }
-    else if state.selected { edge_fill(c,inner,v.view.percent,m.field_radius,1,indicator_ink(bg,t.action),bg) }
+    if state.ring { edge_fill(c,inner,v.view.percent,m.field_radius,m.focus,indicator_ink(t.deep,t.key),bg) }
+    else if state.selected { edge_fill(c,inner,v.view.percent,m.field_radius,1,indicator_ink(bg,t.key),bg) }
     else if state.hovered { fill(c,inner,m.field_radius,bg) }
     let y = b.y+2*m.mark_gap
     long_picture(c,v,r,Box { x:b.x+(b.w-v.picture)/2,y:y,w:v.picture,h:v.picture },indicator_ink(bg,t.sub))
@@ -507,60 +528,83 @@ fn paint_long_tile(c: *const Canvas, t: *const Theme, v: *const LongView, r: *co
 fn paint_long(s: *const LongState, c: *const Canvas, t: *const Theme, spec: *const LongSpec, focused: bool, dirty: Box) {
     let v = &s.view
     let p = v.view.percent
-    device_fill(c,Box { x:snapped(v.outer,p).x,y:snapped(v.body,p).y,w:snapped(v.outer,p).w,h:snapped(v.body,p).h },p,t.face)
+    let ground = Box { x:snapped(v.outer,p).x,y:snapped(v.body,p).y,w:snapped(v.outer,p).w,h:snapped(v.body,p).h }
+    let port = intersect_device(ground,snapped(v.view.clip,p))
+    device_fill(c,ground,p,t.deep)
     let seen = long_range(s)
-    device_clip(c,long_body(s),p)
+    device_clip(c,port,p)
     for i in seen.first..seen.end {
-        let q = intersect_device(long_place(s,i),dirty)
+        let q = intersect_device(intersect_device(snapped(long_wide(s,i),p),port),dirty)
         if q.w <= 0 || q.h <= 0 { continue }
         var r: LongRow
         spec.ask(spec.data,i,&r)
         paint_long_row(c,t,s,&r,i,focused)
     }
     if s.pick.rows == 0 && spec.empty != null {
-        style.paint_row_text(c,v.view,text_style(t,TypeRole.Body),v.body,v.metrics.page_inset,v.body.w-2*v.metrics.page_inset,spec.empty,TextAlign.Center,readable_ink(t.face,t.sub))
+        style.paint_row_text(c,v.view,text_style(t,TypeRole.Body),v.body,v.metrics.page_inset,v.body.w-2*v.metrics.page_inset,spec.empty,TextAlign.Center,readable_ink(t.deep,t.sub))
     }
     if v.drag == LongDrag.Band && v.moved {
         let b = Box { x:v.body.x+v.band.x,y:v.body.y+v.band.y-s.offset,w:v.band.w,h:v.band.h }
         let d = snapped(b,p)
-        let ink = indicator_ink(t.face,t.action)
+        let ink = indicator_ink(t.deep,t.action)
         for edge in [Box { x:d.x,y:d.y,w:d.w,h:1 },Box { x:d.x,y:d.y+d.h-1,w:d.w,h:1 },Box { x:d.x,y:d.y,w:1,h:d.h },Box { x:d.x+d.w-1,y:d.y,w:1,h:d.h }] {
             device_fill(c,edge,p,ink)
         }
     }
     restore(c)
     // An empty list with the keyboard shows it, too.
-    if focused && focus_shown() && s.pick.rows == 0 { let _ = collection_chrome(c,t,v.view,v.metrics,v.body,InputSemantics { visible:true,ring:true },t.face) }
-    if v.bar.enabled { scrolls.paint_scroll(c,t,v.bar,false) }
+    if focused && focus_shown() && s.pick.rows == 0 { let _ = collection_chrome(c,t,v.view,v.metrics,v.body,InputSemantics { visible:true,ring:true },t.deep) }
+    if v.bar.enabled { style.popup_thumb(c,t,v.bar.thumb,6,v.drag == LongDrag.Bar,t.deep) }
 }
-// Focused: the header has the keyboard.
+// Focused: the header has the keyboard. Between the columns there is no line until
+// the pointer is over the header. The edge that it can drag stands out.
 fn paint_long_head(s: *const LongState, c: *const Canvas, t: *const Theme, spec: *const LongSpec, focused: bool) {
     let v = &s.view
     let m = &v.metrics
     let p = v.view.percent
-    device_fill(c,snapped(v.head,p),p,t.base)
+    let all = snapped(v.head,p)
+    let thin = max_i64(1,snap_edge(1,p))
+    let rule = wash(t,t.deep,Wash.Line)
+    var edge = v.head_edge
+    if v.drag == LongDrag.Edge { edge = v.column }
+    var style_of = text_style(t,TypeRole.Auxiliary)
+    style_of.weight = 600
+    device_fill(c,all,p,t.deep)
+    device_fill(c,Box { x:all.x,y:all.y+all.h-thin,w:all.w,h:thin },p,rule)
     for i in 0..v.shown {
         let col = &spec.columns[i]
         let b = long_head_box(s,i)
         device_clip(c,snapped(b,p),p)
-        let bg = collection_chrome(c,t,v.view,*m,b,InputSemantics { visible:true,enabled:true,
-            ring:focused && focus_shown() && v.head_now == i,hovered:v.head_hover == i+1 && !col.plain && v.drag == LongDrag.None },t.base)
-        if i > 0 {
-            device_fill(c,leading_part(v.view,b,0,b.y+m.mark_gap,m.divider,b.h-2*m.mark_gap).device,p,indicator_ink(bg,t.field_edge))
-        }
+        let bg = collection_chrome(c,t,v.view,*m,Box { x:b.x,y:b.y,w:b.w,h:b.h-1 },InputSemantics { visible:true,enabled:true,
+            ring:focused && focus_shown() && v.head_now == i,hovered:v.head_hover == i+1 && edge == 0 && !col.plain && v.drag == LongDrag.None },t.deep)
         var from = m.inline_gap
-        var end = m.inline_gap
-        let ink = readable_ink(bg,t.ink)
+        if i == 0 { from = long_lead(m) }
+        let end = long_end(v,i)
+        var room = b.w-from-end
+        var ink = t.sub
         if col.sort != LongSort.None {
+            // The arrow stands beside the name. A number keeps its name at the end.
+            ink = t.ink
+            let gap = m.mark_gap+2
+            room -= m.mark+gap
+            let size = min_i64(room,measure_text(c,col.name,style_of,TextOptions { rtl:v.view.rtl }).logical.w)
+            var at = from+size+gap
+            if v.trailing[i] { at = b.w-end-size-gap-m.mark }
             var arrow = "↑"
             if col.sort == LongSort.Down { arrow = "↓" }
-            // Beside numbers it stands before the name, so that they stay in line.
-            var at = b.w-end-m.mark
-            if col.trailing { at = from; from += m.mark } else { end += m.mark }
-            style.paint_row_text(c,v.view,text_style(t,TypeRole.Emphasis),b,at,m.mark,arrow,TextAlign.Center,readable_ink(bg,t.action))
+            if size > 0 { style.paint_row_text(c,v.view,text_style(t,TypeRole.Emphasis),b,at,m.mark,arrow,TextAlign.Center,readable_ink(bg,t.key)) }
         }
-        style.paint_row_text(c,v.view,text_style(t,TypeRole.Emphasis),b,from,b.w-from-end,col.name,long_align(v,i),ink)
+        var start = from
+        if v.trailing[i] { start = b.w-end-room }
+        style.paint_row_text(c,v.view,style_of,b,start,room,col.name,long_align(v,i),readable_ink(bg,ink))
         restore(c)
     }
-    device_fill(c,Box { x:snapped(v.head,p).x,y:snapped(v.head,p).y+snapped(v.head,p).h-1,w:snapped(v.head,p).w,h:1 },p,t.field_edge)
+    if v.head_hover == 0 && edge == 0 && t.frame != t.ink { return }
+    for i in 1..v.shown {
+        let at = snapped(leading_part(v.view,Box { x:v.body.x,y:v.head.y,w:v.body.w,h:v.head.h },v.at[i],v.head.y,1,v.head.h).logical,p)
+        var line = Box { x:at.x,y:at.y+snap_edge(m.inline_gap,p),w:thin,h:at.h-2*snap_edge(m.inline_gap,p) }
+        var ink = wash(t,t.deep,Wash.Frame)
+        if i == edge { line = Box { x:at.x-thin/2,y:at.y,w:2*thin,h:at.h }; ink = indicator_ink(t.deep,t.key) }
+        device_fill(c,line,p,ink)
+    }
 }
