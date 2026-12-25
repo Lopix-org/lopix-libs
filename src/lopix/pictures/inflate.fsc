@@ -1,0 +1,250 @@
+// Unpacks deflate (RFC 1951) from the IDAT parts of a PNG, as they come. What is
+// unpacked goes to take in pieces, so a large picture needs little memory. Broken or
+// cut off bytes end it, and what came before stays.
+import std.mem
+import lopix.pictures.room
+
+const WINDOW = 32768
+const PIECE = 262144
+const FAST = 11
+// Low byte: how many bits. Above it the letter. Zero: longer than FAST, or none.
+struct Codes { fast: [2048]u32, count: [16]i64, letters: [320]u16 }
+struct Flow {
+    data: []const u8, at: i64, end: i64, bits: u64, count: i64, dry: bool,
+    out: *u8, have: i64, sent: i64, take: fn(*void, *const u8, i64) -> bool, to: *void,
+    letters: Codes, ways: Codes, stopped: bool,
+}
+const FLOW_ROOM = WINDOW+PIECE+512
+
+// At is where the first IDAT part begins, with its length.
+fn unpack(f: *Flow) -> bool {
+    f.out = room_take(FLOW_ROOM)
+    if f.out == null { return false }
+    f.end = f.at-4
+    f.at = f.end
+    let ok = next_part(f) && blocks(f)
+    hand_on(f)
+    room_give(f.out,FLOW_ROOM)
+    f.out = null
+    return ok
+}
+// After the check sum of one part comes the next. Only IDAT goes on.
+fn next_part(f: *Flow) -> bool {
+    let d = f.data
+    loop {
+        let at = f.end+4
+        if at < 0 || at+8 > d.len { return false }
+        if d[at+4] != 'I' || d[at+5] != 'D' || d[at+6] != 'A' || d[at+7] != 'T' { return false }
+        var n = (d[at] as i64) << 24 | (d[at+1] as i64) << 16 | (d[at+2] as i64) << 8 | d[at+3] as i64
+        f.at = at+8
+        if n > d.len-f.at { n = d.len-f.at }
+        f.end = f.at+n
+        if n > 0 { return true }
+    }
+}
+@no_bounds_check
+fn fill(f: *Flow) {
+    if f.at+8 <= f.end {
+        let p = f.data.ptr+f.at
+        f.bits = f.bits | *(p as *const u64) << f.count
+        f.at += (63-f.count) >> 3
+        f.count = f.count | 56
+        return
+    }
+    while f.count <= 55 {
+        if f.at >= f.end && !next_part(f) {
+            // Zeros, so that the last letters can be read. Eight of them are too many.
+            f.dry = true
+            if f.count <= 0 { f.stopped = true }
+            return
+        }
+        f.bits = f.bits | (f.data.ptr[f.at] as u64) << f.count
+        f.at += 1
+        f.count += 8
+    }
+}
+fn bits(f: *Flow, n: i64) -> i64 {
+    if f.count < n { fill(f) }
+    let v = (f.bits & ((1u64 << n)-1)) as i64
+    f.bits = f.bits >> n
+    f.count -= n
+    if f.count < 0 { f.stopped = true; f.count = 0 }
+    return v
+}
+fn build(c: *Codes, sizes: []const u8) -> bool {
+    *c = Codes {}
+    for s in sizes { c.count[s as i64] += 1 }
+    c.count[0] = 0
+    var room = 1
+    var from: [17]i64
+    var first: [17]i64
+    var code = 0
+    for n in 1..16 {
+        room = room*2-c.count[n]
+        if room < 0 { return false }
+        from[n+1] = from[n]+c.count[n]
+        first[n] = code
+        code = (code+c.count[n]) << 1
+    }
+    for i, s in sizes {
+        let n = s as i64
+        if n == 0 { continue }
+        c.letters[from[n]] = i as u16
+        from[n] += 1
+        if n <= FAST {
+            // The bits of a code come the other way around.
+            var turned = 0
+            for b in 0..n { if (first[n] >> b & 1) != 0 { turned = turned | 1 << (n-1-b) } }
+            while turned < 1 << FAST {
+                c.fast[turned] = (i << 8 | n) as u32
+                turned += 1 << n
+            }
+        }
+        first[n] += 1
+    }
+    return true
+}
+// A letter longer than FAST bits, or -1.
+fn long_letter(f: *Flow, c: *const Codes) -> i64 {
+    var code = 0
+    var first = 0
+    var index = 0
+    for n in 1..16 {
+        code = code | (f.bits >> (n-1) & 1) as i64
+        let many = c.count[n]
+        if code-many < first {
+            f.bits = f.bits >> n
+            f.count -= n
+            return c.letters[index+code-first] as i64
+        }
+        index += many
+        first = (first+many) << 1
+        code = code << 1
+    }
+    return -1
+}
+fn letter(f: *Flow, c: *const Codes) -> i64 {
+    if f.count < 15 { fill(f) }
+    let q = c.fast[(f.bits & 2047) as i64] as i64
+    var v = q >> 8
+    if q == 0 { v = long_letter(f,c) }
+    else { f.bits = f.bits >> (q & 255); f.count -= q & 255 }
+    if f.count < 0 { f.stopped = true; f.count = 0; return -1 }
+    return v
+}
+fn hand_on(f: *Flow) -> bool {
+    if f.have > f.sent {
+        if !f.take(f.to,f.out+f.sent,f.have-f.sent) { f.sent = f.have; return false }
+    }
+    if f.have > WINDOW {
+        mem_move_bytes(f.out,f.out+f.have-WINDOW,WINDOW)
+        f.have = WINDOW
+    }
+    f.sent = f.have
+    return true
+}
+fn blocks(f: *Flow) -> bool {
+    // Two bytes of zlib before it.
+    let kind = bits(f,8)
+    let more = bits(f,8)
+    if (kind & 15) != 8 || (more & 32) != 0 { return false }
+    loop {
+        let last = bits(f,1) == 1
+        match bits(f,2) {
+            0 => { if !plain_block(f) { return false } }
+            1 => {
+                var sizes: [320]u8
+                for i in 0..288 {
+                    sizes[i] = 8
+                    if i > 143 && i < 256 { sizes[i] = 9 }
+                    if i > 255 && i < 280 { sizes[i] = 7 }
+                }
+                for i in 288..320 { sizes[i] = 5 }
+                if !build(&f.letters,sizes[..288]) || !build(&f.ways,sizes[288..]) || !packed_block(f) { return false }
+            }
+            2 => { if !read_codes(f) || !packed_block(f) { return false } }
+            _ => { return false }
+        }
+        if last { return true }
+        if f.stopped { return false }
+    }
+}
+fn plain_block(f: *Flow) -> bool {
+    bits(f,f.count & 7)
+    var n = bits(f,16)
+    if (n ^ bits(f,16)) != 0xffff || f.stopped { return false }
+    while n > 0 {
+        if f.have >= WINDOW+PIECE && !hand_on(f) { return false }
+        f.out[f.have] = bits(f,8) as u8
+        if f.stopped { return false }
+        f.have += 1
+        n -= 1
+    }
+    return true
+}
+fn read_codes(f: *Flow) -> bool {
+    let many = bits(f,5)+257
+    let ways = bits(f,5)+1
+    let n = bits(f,4)+4
+    if many > 286 || ways > 30 { return false }
+    let order = [16u8,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
+    var sizes: [320]u8
+    for i in 0..n { sizes[order[i] as i64] = bits(f,3) as u8 }
+    if !build(&f.letters,sizes[..19]) { return false }
+    mem_set_bytes(&sizes,0,320)
+    var i = 0
+    while i < many+ways {
+        let v = letter(f,&f.letters)
+        if v < 0 { return false }
+        if v < 16 { sizes[i] = v as u8; i += 1; continue }
+        var again = 0u8
+        var times = 0
+        if v == 16 {
+            if i == 0 { return false }
+            again = sizes[i-1]
+            times = 3+bits(f,2)
+        } else if v == 17 { times = 3+bits(f,3) } else { times = 11+bits(f,7) }
+        if i+times > many+ways { return false }
+        for k in 0..times { sizes[i] = again; i += 1 }
+    }
+    return build(&f.letters,sizes[..many]) && build(&f.ways,sizes[many..many+ways])
+}
+const LONG_BASE: [32]u16 = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258,0,0,0]
+const LONG_MORE: [32]u8 = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0,0,0,0]
+const FAR_BASE: [32]u16 = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577,0,0]
+const FAR_MORE: [32]u8 = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13,0,0]
+@no_bounds_check
+fn packed_block(f: *Flow) -> bool {
+    let out = f.out
+    let table = &f.letters.fast
+    loop {
+        // Single letters first, as long as the bits last.
+        while f.count >= FAST {
+            let q = table[(f.bits & 2047) as i64] as i64
+            if q == 0 || q >= 256 << 8 || f.have >= WINDOW+PIECE { break }
+            out[f.have] = (q >> 8) as u8
+            f.have += 1
+            f.bits = f.bits >> (q & 255)
+            f.count -= q & 255
+        }
+        if f.have >= WINDOW+PIECE && !hand_on(f) { return false }
+        let v = letter(f,&f.letters)
+        if v < 0 { return false }
+        if v < 256 { out[f.have] = v as u8; f.have += 1; continue }
+        if v == 256 { return true }
+        if v > 285 { return false }
+        let n = LONG_BASE[v-257] as i64+bits(f,LONG_MORE[v-257] as i64)
+        let w = letter(f,&f.ways)
+        if w < 0 || w > 29 { return false }
+        let far = FAR_BASE[w] as i64+bits(f,FAR_MORE[w] as i64)
+        if far > f.have || f.stopped { return false }
+        var to = out+f.have
+        let from = to-far
+        if far >= 8 {
+            // Up to seven bytes too many, which the next ones overwrite.
+            var i = 0
+            while i < n { *((to+i) as *u64) = *((from+i) as *const u64); i += 8 }
+        } else { for i in 0..n { to[i] = from[i] } }
+        f.have += n
+    }
+}

@@ -1,0 +1,218 @@
+// GIF 87a and 89a with all its pictures. Each is laid over the ones before, and only
+// the place that it changes is unpacked, so a long animation needs no more memory
+// than one picture. The ground is clear, as in every browser.
+import std.math
+import std.mem
+import lopix.pictures.kinds
+import lopix.pictures.room
+import lopix.pictures.sheet
+
+struct Gif {
+    data: []const u8, first: i64, at: i64, wide: i64, high: i64, common: [256]u32,
+    // Pictures, as far as they can be found without unpacking. Loops zero never ends.
+    many: i64, loops: i64, canvas: *u32, under: *u32,
+    // What the last picture leaves behind, and where it is.
+    after: i64, x: i64, y: i64, w: i64, h: i64,
+    delay: i64, see_through: i64, next_after: i64,
+    before: [4096]u16, last: [4096]u8, stack: [4097]u8,
+}
+fn gif_read(g: *Gif, d: []const u8) -> bool {
+    g.data = d
+    if d.len < 14 { return false }
+    g.wide = little2(d,6)
+    g.high = little2(d,8)
+    g.loops = 1
+    var at = 13
+    if (d[10] & 128) != 0 { at = palette(d,at,d[10] as i64 & 7,&g.common) }
+    g.first = at
+    g.at = at
+    // Once through the parts, nothing is unpacked.
+    while at < d.len {
+        if d[at] == 0x21 {
+            if has_word(d,at+3,"NETSCAPE2.0") && at+18 < d.len && d[at+14] == 3 && d[at+15] == 1 {
+                g.loops = little2(d,at+16)
+                if g.loops > 0 { g.loops += 1 }
+            }
+            at = behind(d,at+2)
+        } else if d[at] == 0x2c && at+10 < d.len {
+            // Some programs leave the size of the whole out.
+            if g.many == 0 && (g.wide == 0 || g.high == 0) { g.wide = little2(d,at+5); g.high = little2(d,at+7) }
+            g.many += 1
+            let k = d[at+9] as i64
+            at += 10
+            if (k & 128) != 0 { at += 3*(2 << (k & 7)) }
+            at = behind(d,at+1)
+        } else { break }
+    }
+    return g.many > 0 && g.wide > 0 && g.high > 0
+}
+fn palette(d: []const u8, at: i64, size: i64, out: *u32) -> i64 {
+    let n = 2 << size
+    for i in 0..256 { out[i] = 0xff000000u32 }
+    for i in 0..n {
+        let p = at+3*i
+        if p+3 <= d.len { out[i] = 0xff000000u32 | (d[p] as u32) << 16 | (d[p+1] as u32) << 8 | d[p+2] as u32 }
+    }
+    return at+3*n
+}
+// The place after a row of parts, each with its length before it.
+fn behind(d: []const u8, from: i64) -> i64 {
+    var at = from
+    while at < d.len && d[at] != 0 { at += d[at] as i64+1 }
+    return at+1
+}
+fn gif_needs(g: *const Gif) -> i64 { return 2*(room_size(g.wide*g.high*4)+PAGE) }
+fn gif_open(g: *Gif) -> bool {
+    g.canvas = room_take(g.wide*g.high*4) as *u32
+    return g.canvas != null
+}
+fn gif_again(g: *Gif) {
+    g.at = g.first
+    g.after = 0
+    mem_set_bytes(g.canvas as *u8,0,g.wide*g.high*4)
+}
+// Lays the next picture over the canvas. False at the end, and when none came.
+fn gif_next(g: *Gif, cut_off: *bool) -> bool {
+    let d = g.data
+    clean_up(g)
+    g.delay = 0
+    g.see_through = -1
+    g.next_after = 0
+    while g.at < d.len {
+        if d[g.at] == 0x21 {
+            if g.at+7 < d.len && d[g.at+1] == 0xf9 && d[g.at+2] == 4 {
+                let k = d[g.at+3] as i64
+                g.next_after = k >> 2 & 7
+                g.see_through = -1
+                if (k & 1) != 0 { g.see_through = d[g.at+6] as i64 }
+                g.delay = little2(d,g.at+4)*10
+            }
+            g.at = behind(d,g.at+2)
+            continue
+        }
+        if d[g.at] != 0x2c || g.at+10 >= d.len { return false }
+        // Nobody can see less than 20 ms, and what says so means "soon".
+        if g.delay < 20 { g.delay = 100 }
+        return lay(g,cut_off)
+    }
+    return false
+}
+fn clean_up(g: *Gif) {
+    if g.after == 2 || (g.after == 3 && g.under != null) {
+        for y in g.y..g.y+g.h {
+            let to = g.canvas+y*g.wide+g.x
+            if g.after == 2 { mem_set_bytes(to as *u8,0,g.w*4) }
+            else { mem_copy_bytes(to as *u8,(g.under+y*g.wide+g.x) as *const u8,g.w*4) }
+        }
+    }
+    g.after = 0
+}
+@no_bounds_check
+fn lay(g: *Gif, cut_off: *bool) -> bool {
+    let d = g.data
+    let x0 = little2(d,g.at+1)
+    let y0 = little2(d,g.at+3)
+    let wide = little2(d,g.at+5)
+    let high = little2(d,g.at+7)
+    let k = d[g.at+9] as i64
+    g.at += 10
+    var own: [256]u32
+    var colors = &g.common as *u32
+    if (k & 128) != 0 { g.at = palette(d,g.at,k & 7,&own); colors = &own }
+    // The part that is on the canvas.
+    g.x = min_i64(x0,g.wide)
+    g.y = min_i64(y0,g.high)
+    g.w = min_i64(wide,g.wide-g.x)
+    g.h = min_i64(high,g.high-g.y)
+    g.after = g.next_after
+    if g.after == 3 {
+        if g.under == null { g.under = room_take(g.wide*g.high*4) as *u32 }
+        if g.under == null { g.after = 1 }
+        else {
+            for y in g.y..g.y+g.h {
+                let at = y*g.wide+g.x
+                mem_copy_bytes((g.under+at) as *u8,(g.canvas+at) as *const u8,g.w*4)
+            }
+        }
+    }
+    if g.at >= d.len { *cut_off = true; return false }
+    let least = d[g.at] as i64
+    g.at += 1
+    let from = g.at
+    g.at = behind(d,g.at)
+    if least < 1 || least > 11 { *cut_off = true; return true }
+    // The letters, each up to 12 bits, from parts of up to 255 bytes.
+    let clear = 1 << least
+    var next = clear+2
+    var size = least+1
+    var old = -1
+    var head = 0
+    var bits = 0
+    var count = 0
+    var at = from
+    var part = 0
+    var x = 0
+    var y = 0
+    var pass = 0
+    let laced = (k & 64) != 0
+    var left = wide*high
+    for i in 0..clear { g.last[i] = i as u8 }
+    while left > 0 {
+        while count < size {
+            if part == 0 {
+                if at >= d.len || d[at] == 0 { *cut_off = true; return true }
+                part = d[at] as i64
+                at += 1
+            }
+            if at >= d.len { *cut_off = true; return true }
+            bits = bits | (d[at] as i64) << count
+            count += 8
+            at += 1
+            part -= 1
+        }
+        let code = bits & ((1 << size)-1)
+        bits = bits >> size
+        count -= size
+        if code == clear { next = clear+2; size = least+1; old = -1; continue }
+        if code == clear+1 { *cut_off = true; return true }
+        if code > next || (code == next && old < 0) { *cut_off = true; return true }
+        var n = 0
+        var c = code
+        if code == next { g.stack[0] = head as u8; n = 1; c = old }
+        while c >= clear { g.stack[n] = g.last[c]; n += 1; c = g.before[c] as i64 }
+        head = c
+        g.stack[n] = c as u8
+        n += 1
+        if old >= 0 && next < 4096 {
+            g.before[next] = old as u16
+            g.last[next] = head as u8
+            next += 1
+            if next == 1 << size && size < 12 { size += 1 }
+        }
+        old = code
+        while n > 0 && left > 0 {
+            n -= 1
+            left -= 1
+            let v = g.stack[n] as i64
+            if v != g.see_through && x < g.w && y < g.h { g.canvas[(g.y+y)*g.wide+g.x+x] = colors[v] }
+            x += 1
+            if x == wide {
+                x = 0
+                if laced { next_line(&y,&pass,high) } else { y += 1 }
+            }
+        }
+    }
+    return true
+}
+fn next_line(y: *i64, pass: *i64, high: i64) {
+    let by = [8,8,4,2,1]
+    let from = [0,4,2,1,0]
+    *y += by[*pass]
+    while *y >= high && *pass < 3 { *pass += 1; *y = from[*pass] }
+}
+fn gif_close(g: *Gif) {
+    room_give(g.canvas as *u8,g.wide*g.high*4)
+    room_give(g.under as *u8,g.wide*g.high*4)
+    g.canvas = null
+    g.under = null
+}

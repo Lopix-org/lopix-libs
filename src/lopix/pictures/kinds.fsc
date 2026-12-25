@@ -1,0 +1,142 @@
+// What the program and its helper say to each other, and small things that all
+// decoders use. Both run the same file, so the structs are the same.
+enum Format { Unknown, Png, Jpeg, Webp, Gif, Svg, Dots }
+enum Why {
+    None, Missing, Denied, NotAFile,
+    // The bytes are no picture that this can read; or they are broken before the first row.
+    Unknown, Broken, TooLarge, TooLong, NoWebp, NoHelper,
+}
+enum Task { Show, Png, Next }
+// Zoom is how many dots of the screen one dot of the picture gets. Zero: as large as
+// fits into wide and high, but not larger than it is. From a drawing (SVG) only the
+// part at x and y is made, in dots of the screen.
+struct Order {
+    task: Task, zoom: f64, wide: i64, high: i64, x: i64, y: i64, room: i64, size: i64,
+    // For Task.Next: where the picture goes, 0 or 1.
+    slot: i64,
+    // Format.Dots: the bytes are premultiplied ARGB, so many in a row.
+    dots_wide: i64, dots_high: i64,
+}
+const FACTS = 1
+const READY = 2
+const FAILED = 3
+// Only numbers. Who asks believes none of them before heard looked at them.
+struct Told {
+    news: i64, why: i64, format: i64,
+    // The whole picture, turned as it is shown.
+    whole_wide: i64, whole_high: i64, turn: i64,
+    // The largest copy, and where it is in the memory. Each dot stands for step dots.
+    // Bytes is all that is used there, with the smaller copies.
+    wide: i64, high: i64, step: i64, at: i64, bytes: i64,
+    // Finer was asked for, but the memory of this computer is not enough.
+    limited: i64, clear: i64, cut_off: i64,
+    // An animation goes on when it gets Task.Next. Loops zero never ends.
+    moving: i64, delay: i64, last: i64, loops: i64,
+    // Of a drawing: its scale, and the corner of the part that this is.
+    zoom: f64, x: i64, y: i64,
+}
+const NUMBER_MOST = 1000000000000
+fn within(v: i64, least: i64, most: i64) -> bool { return v >= least && v <= most }
+// Whether what a helper says can be true at all, with so much memory for its answer.
+fn heard(t: *const Told, size: i64) -> bool {
+    if !within(t.news,FACTS,FAILED) || !within(t.why,0,9) || !within(t.format,0,6) { return false }
+    if t.news == FAILED { return t.why > 0 }
+    if !within(t.whole_wide,1,NUMBER_MOST) || !within(t.whole_high,1,NUMBER_MOST) || !within(t.loops,0,100000) { return false }
+    if t.news == FACTS { return true }
+    if !within(t.wide,0,NUMBER_MOST) || !within(t.high,0,NUMBER_MOST) || !within(t.step,1,1 << 40) || !within(t.delay,0,1 << 40) { return false }
+    if !within(t.at,0,size) || !within(t.bytes,1,size-t.at) || t.at%4096 != 0 || !within(t.x,0,NUMBER_MOST) || !within(t.y,0,NUMBER_MOST) { return false }
+    if !(t.zoom >= 0.0) || !(t.zoom < 1000000000.0) { return false }
+    // A finished file has no dots.
+    if t.wide == 0 || t.high == 0 { return t.wide == 0 && t.high == 0 }
+    return t.wide <= t.bytes/4/t.high
+}
+fn why_of(v: i64) -> Why {
+    let all = [Why.None,Why.Missing,Why.Denied,Why.NotAFile,Why.Unknown,Why.Broken,Why.TooLarge,Why.TooLong,Why.NoWebp,Why.NoHelper]
+    if v < 0 || v >= 10 { return Why.Broken }
+    return all[v]
+}
+fn format_at(v: i64) -> Format {
+    let all = [Format.Unknown,Format.Png,Format.Jpeg,Format.Webp,Format.Gif,Format.Svg,Format.Dots]
+    if v < 0 || v >= 7 { return Format.Unknown }
+    return all[v]
+}
+
+fn big2(d: []const u8, at: i64) -> i64 {
+    if at < 0 || at+2 > d.len { return 0 }
+    return (d[at] as i64) << 8 | d[at+1] as i64
+}
+fn big4(d: []const u8, at: i64) -> i64 { return big2(d,at) << 16 | big2(d,at+2) }
+fn little2(d: []const u8, at: i64) -> i64 {
+    if at < 0 || at+2 > d.len { return 0 }
+    return (d[at+1] as i64) << 8 | d[at] as i64
+}
+fn little4(d: []const u8, at: i64) -> i64 { return little2(d,at+2) << 16 | little2(d,at) }
+fn has_word(d: []const u8, at: i64, name: *const u8) -> bool {
+    var i = 0
+    while name[i] != 0 {
+        if at < 0 || at+i >= d.len || d[at+i] != name[i] { return false }
+        i += 1
+    }
+    return true
+}
+// By what the bytes are, not by what the file is called.
+fn format_of(d: []const u8) -> Format {
+    if d.len > 24 && d[0] == 137 && has_word(d,1,"PNG\r\n") { return Format.Png }
+    if d.len > 3 && d[0] == 0xff && d[1] == 0xd8 && d[2] == 0xff { return Format.Jpeg }
+    if has_word(d,0,"RIFF") && has_word(d,8,"WEBP") { return Format.Webp }
+    if has_word(d,0,"GIF87a") || has_word(d,0,"GIF89a") { return Format.Gif }
+    // Packed SVG, or text that names it near its beginning.
+    if d.len > 18 && d[0] == 0x1f && d[1] == 0x8b { return Format.Svg }
+    var i = 0
+    if d.len > 3 && d[0] == 0xef && d[1] == 0xbb { i = 3 }
+    while i < d.len && d[i] <= 32 { i += 1 }
+    if i >= d.len || d[i] != '<' { return Format.Unknown }
+    while i < d.len && i < 65536 {
+        if d[i] == '<' && (has_word(d,i+1,"svg") || named_svg(d,i+1)) { return Format.Svg }
+        i += 1
+    }
+    return Format.Unknown
+}
+// As in <svg:svg>.
+fn named_svg(d: []const u8, from: i64) -> bool {
+    for i in from..from+32 {
+        if i >= d.len { return false }
+        if d[i] == ':' { return has_word(d,i+1,"svg") }
+        if d[i] <= 32 || d[i] == '>' || d[i] == '<' || d[i] == '!' || d[i] == '?' { return false }
+    }
+    return false
+}
+fn mime_of(f: Format) -> *const u8 {
+    match f {
+        Format.Png => { return "image/png" }
+        Format.Jpeg => { return "image/jpeg" }
+        Format.Webp => { return "image/webp" }
+        Format.Gif => { return "image/gif" }
+        Format.Svg => { return "image/svg+xml" }
+        _ => { return null }
+    }
+}
+// How the camera was held, 1 to 8, from an Exif block (TIFF). 1 when it does not say.
+fn turn_of(t: []const u8) -> i64 {
+    if t.len < 14 || (t[0] != 'I' && t[0] != 'M') { return 1 }
+    let small_end = t[0] == 'I'
+    var at = big4(t,4)
+    if small_end { at = little4(t,4) }
+    if at < 8 || at+2 > t.len { return 1 }
+    var n = big2(t,at)
+    if small_end { n = little2(t,at) }
+    for i in 0..n {
+        let e = at+2+12*i
+        if e+12 > t.len { return 1 }
+        var name = big2(t,e)
+        var turn = big2(t,e+8)
+        if small_end { name = little2(t,e); turn = little2(t,e+8) }
+        if name == 0x112 { if turn >= 1 && turn <= 8 { return turn }; return 1 }
+    }
+    return 1
+}
+// Not yet multiplied with its opacity.
+fn mixed(r: u32, g: u32, b: u32, a: u32) -> u32 {
+    if a == 255 { return 0xff000000u32 | r << 16 | g << 8 | b }
+    return a << 24 | (r*a+127)/255 << 16 | (g*a+127)/255 << 8 | (b*a+127)/255
+}

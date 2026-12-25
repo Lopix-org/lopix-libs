@@ -1,0 +1,249 @@
+// PNG (third edition): every color kind and depth, also in Adam7 order, turned by
+// its eXIf part. Rows go on as they are unpacked. Colors of 16 bits keep the upper 8.
+import std.math
+import std.mem
+import lopix.pictures.inflate as inflate
+import lopix.pictures.kinds
+import lopix.pictures.room
+import lopix.pictures.sheet
+
+const SIDE_MOST = 2147483647
+struct Png {
+    data: []const u8, wide: i64, high: i64, depth: i64, kind: i64, laced: bool, turn: i64,
+    body: i64, palette: [256]u32, colors: i64, clear: bool, key: [3]i64, keyed: bool,
+    // Bytes of a row, and of one dot at least.
+    row: i64, dot: i64, line: *u8, before: *u8, filled: i64,
+    sheet: *Sheet, whole: *u32, pass: i64, y: i64, pass_wide: i64, pass_high: i64,
+}
+
+// What stands before the dots. False when it is no picture.
+fn png_read(p: *Png, d: []const u8) -> bool {
+    *p = Png { data:d,turn:1 }
+    if big4(d,8) != 13 || !has_word(d,12,"IHDR") || d.len < 33 { return false }
+    p.wide = big4(d,16)
+    p.high = big4(d,20)
+    p.depth = d[24] as i64
+    p.kind = d[25] as i64
+    p.laced = d[28] == 1
+    if p.wide < 1 || p.high < 1 || p.wide > SIDE_MOST || p.high > SIDE_MOST || d[26] != 0 || d[27] != 0 || d[28] > 1 { return false }
+    var parts = 0
+    match p.kind {
+        0 => { parts = 1 }
+        2 => { parts = 3 }
+        3 => { parts = 1 }
+        4 => { parts = 2 }
+        6 => { parts = 4 }
+        _ => { return false }
+    }
+    match p.depth {
+        1,2,4 => { if p.kind != 0 && p.kind != 3 { return false } }
+        8 => {}
+        16 => { if p.kind == 3 { return false } }
+        _ => { return false }
+    }
+    p.clear = p.kind >= 4
+    p.row = parts*p.depth
+    p.dot = max_i64(1,p.row/8)
+    for &c in p.palette { *c = 0xff000000u32 }
+    var at = 33
+    while at+8 <= d.len {
+        let n = big4(d,at)
+        let s = at+8
+        let end = min_i64(d.len,s+n)
+        if has_word(d,at+4,"IDAT") { if p.body == 0 { p.body = at } }
+        else if has_word(d,at+4,"PLTE") {
+            p.colors = min_i64(256,(end-s)/3)
+            for i in 0..p.colors { p.palette[i] = 0xff000000u32 | (d[s+3*i] as u32) << 16 | (d[s+3*i+1] as u32) << 8 | d[s+3*i+2] as u32 }
+        } else if has_word(d,at+4,"tRNS") { transparent(p,d[s..end]) }
+        else if has_word(d,at+4,"eXIf") { p.turn = turn_of(d[s..end]) }
+        else if has_word(d,at+4,"IEND") { break }
+        if n > d.len { break }
+        at = s+n+4
+    }
+    return p.body > 0 && (p.kind != 3 || p.colors > 0)
+}
+fn transparent(p: *Png, s: []const u8) {
+    if p.kind == 3 {
+        for i, a in s {
+            if i > 255 { break }
+            let c = p.palette[i]
+            p.palette[i] = mixed(c >> 16 & 255,c >> 8 & 255,c & 255,a as u32)
+            if a != 255 { p.clear = true }
+        }
+    } else if p.kind == 0 && s.len >= 2 { p.key[0] = big2(s,0); p.keyed = true; p.clear = true }
+    else if p.kind == 2 && s.len >= 6 { for i in 0..3 { p.key[i] = big2(s,2*i) }; p.keyed = true; p.clear = true }
+}
+fn bytes_of(p: *const Png, wide: i64) -> i64 { return (wide*p.row+7)/8 }
+fn png_needs(p: *const Png) -> i64 {
+    var n = 2*(room_size(bytes_of(p,p.wide)+16)+PAGE)+room_size(inflate.FLOW_ROOM)+PAGE
+    if p.laced { n += room_size(p.wide*p.high*4)+PAGE }
+    return n
+}
+// False when not one row came. A picture that ends too soon is clear below.
+fn png_draw(p: *Png, sheet: *Sheet, cut_off: *bool) -> bool {
+    let size = bytes_of(p,p.wide)+16
+    p.line = room_take(size)
+    p.before = room_take(size)
+    p.sheet = sheet
+    var ok = p.line != null && p.before != null
+    if ok && p.laced { p.whole = room_take(p.wide*p.high*4) as *u32; ok = p.whole != null }
+    if ok {
+        p.pass = -1
+        if p.laced { next_pass(p) } else { p.pass = 7; p.pass_wide = p.wide; p.pass_high = p.high }
+        var f = inflate.Flow { data:p.data,at:p.body,take:take,to:p as *void }
+        inflate.unpack(&f)
+        *cut_off = p.pass < 7 || (!p.laced && p.y < p.high)
+        ok = p.y > 0 || (p.laced && p.pass > 0)
+    }
+    if ok && p.laced {
+        // The first time around every eighth row comes.
+        var come = p.high
+        if p.pass == 0 { come = min_i64(p.high,8*p.y) }
+        for y in 0..come {
+            mem_copy_bytes(sheet_line(sheet) as *u8,(p.whole+y*p.wide) as *const u8,p.wide*4)
+            sheet_next(sheet)
+        }
+    }
+    sheet.clear = sheet.clear || p.clear
+    if ok { sheet_end(sheet) }
+    room_give(p.line,size)
+    room_give(p.before,size)
+    room_give(p.whole as *u8,p.wide*p.high*4)
+    p.line = null
+    p.before = null
+    p.whole = null
+    return ok
+}
+const LACE_X: [8]i64 = [0,4,0,2,0,1,0,0]
+const LACE_Y: [8]i64 = [0,0,4,0,2,0,1,0]
+const LACE_WIDE: [8]i64 = [8,8,4,4,2,2,1,1]
+const LACE_HIGH: [8]i64 = [8,8,8,4,4,2,2,1]
+fn next_pass(p: *Png) {
+    loop {
+        p.pass += 1
+        if p.pass > 6 { return }
+        p.pass_wide = (p.wide-LACE_X[p.pass]+LACE_WIDE[p.pass]-1)/LACE_WIDE[p.pass]
+        p.pass_high = (p.high-LACE_Y[p.pass]+LACE_HIGH[p.pass]-1)/LACE_HIGH[p.pass]
+        if p.pass_wide > 0 && p.pass_high > 0 { break }
+    }
+    p.y = 0
+    mem_set_bytes(p.before,0,bytes_of(p,p.wide)+16)
+}
+// Bytes behind the picture are of no use.
+fn take(data: *void, s: *const u8, n: i64) -> bool {
+    let p = data as *Png
+    var at = 0
+    while at < n {
+        if p.pass > 6 && (p.laced || p.y >= p.high) { return false }
+        // One byte says how the row is filtered.
+        let size = bytes_of(p,p.pass_wide)+1
+        let k = min_i64(size-p.filled,n-at)
+        mem_copy_bytes(p.line+15+p.filled,s+at,k)
+        p.filled += k
+        at += k
+        if p.filled < size { break }
+        p.filled = 0
+        if !unfilter(p.line+16,p.before+16,p.line[15] as i64,size-1,p.dot) { return false }
+        put_row(p)
+        let old = p.before
+        p.before = p.line
+        p.line = old
+        p.y += 1
+        if p.laced && p.y == p.pass_high { next_pass(p) }
+    }
+    return true
+}
+@no_bounds_check
+fn unfilter(line: *u8, up: *const u8, how: i64, n: i64, dot: i64) -> bool {
+    let first = min_i64(dot,n)
+    match how {
+        0 => {}
+        1 => { for i in first..n { line[i] = line[i]+line[i-dot] } }
+        2 => {
+            var i = 0
+            while i+16 <= n { u8x16.store(line+i,u8x16.load(line+i)+u8x16.load(up+i)); i += 16 }
+            while i < n { line[i] = line[i]+up[i]; i += 1 }
+        }
+        3 => {
+            for i in 0..first { line[i] = line[i]+up[i]/2 }
+            for i in first..n { line[i] = line[i]+((line[i-dot] as i64+up[i] as i64) >> 1) as u8 }
+        }
+        4 => {
+            for i in 0..first { line[i] = line[i]+up[i] }
+            for i in first..n {
+                let a = line[i-dot] as i64
+                let b = up[i] as i64
+                let c = up[i-dot] as i64
+                let pa = abs_i64(b-c)
+                let pb = abs_i64(a-c)
+                let pc = abs_i64(a+b-2*c)
+                var best = c
+                if pa <= pb && pa <= pc { best = a } else if pb <= pc { best = b }
+                line[i] = line[i]+best as u8
+            }
+        }
+        _ => { return false }
+    }
+    return true
+}
+fn put_row(p: *Png) {
+    if p.laced {
+        let wide = p.wide
+        colors_of(p,p.whole+(LACE_Y[p.pass]+p.y*LACE_HIGH[p.pass])*wide+LACE_X[p.pass],LACE_WIDE[p.pass],p.pass_wide)
+        return
+    }
+    let to = sheet_line(p.sheet)
+    if to == null { return }
+    colors_of(p,to,1,p.wide)
+    sheet_next(p.sheet)
+}
+@no_bounds_check
+fn colors_of(p: *const Png, to: *u32, by: i64, n: i64) {
+    let s = p.line+16
+    // The upper half of a color of 16 bits is the first byte.
+    let wide = p.depth == 16
+    var step = p.dot
+    var one = 1
+    if wide { one = 2 }
+    match p.kind {
+        2 => {
+            for i in 0..n {
+                let q = s+i*step
+                to[i*by] = 0xff000000u32 | (q[0] as u32) << 16 | (q[one] as u32) << 8 | q[2*one] as u32
+            }
+            if p.keyed {
+                for i in 0..n {
+                    let q = s+i*step
+                    var same = true
+                    for k in 0..3 {
+                        var v = q[k*one] as i64
+                        if wide { v = v << 8 | q[k*2+1] as i64 }
+                        if v != p.key[k] { same = false }
+                    }
+                    if same { to[i*by] = 0 }
+                }
+            }
+        }
+        6 => { for i in 0..n { let q = s+i*step; to[i*by] = mixed(q[0] as u32,q[one] as u32,q[2*one] as u32,q[3*one] as u32) } }
+        4 => { for i in 0..n { let q = s+i*step; let g = q[0] as u32; to[i*by] = mixed(g,g,g,q[one] as u32) } }
+        3 => {
+            if p.depth == 8 { for i in 0..n { to[i*by] = p.palette[s[i] as i64] } }
+            else { for i in 0..n { to[i*by] = p.palette[small(s,i,p.depth)] } }
+        }
+        _ => {
+            for i in 0..n {
+                var v = 0
+                var g = 0
+                if wide { g = s[2*i] as i64; v = g << 8 | s[2*i+1] as i64 }
+                else if p.depth == 8 { g = s[i] as i64; v = g }
+                else { v = small(s,i,p.depth); g = v*255/((1 << p.depth)-1) }
+                to[i*by] = 0xff000000u32 | (g << 16 | g << 8 | g) as u32
+                if p.keyed && v == p.key[0] { to[i*by] = 0 }
+            }
+        }
+    }
+}
+fn small(s: *const u8, i: i64, depth: i64) -> i64 {
+    let bit = i*depth
+    return s[bit >> 3] as i64 >> (8-depth-(bit & 7)) & ((1 << depth)-1)
+}

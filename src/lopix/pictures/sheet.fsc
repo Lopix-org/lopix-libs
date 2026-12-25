@@ -1,0 +1,208 @@
+// Where the rows of a picture go. A decoder writes one row after the other, and the
+// sheet makes several dots to one, turns the picture the way the camera was held, and
+// adds the smaller copies that a zoomed view draws from. Dots are premultiplied ARGB.
+import std.math
+import std.mem
+import lopix.pictures.room
+
+const BAND = 16
+// One more would not fit the sums.
+const STEP_MOST = 4096
+const LEVELS = 24
+const LEAST_SIDE = 32
+struct Level { at: i64, wide: i64, high: i64 }
+struct Sheet {
+    // As the decoder gives them. Step of its dots become one, in each direction.
+    wide: i64, high: i64, step: i64, turn: i64,
+    small_wide: i64, small_high: i64,
+    // The result, after turning.
+    out: *u32, out_wide: i64, out_high: i64,
+    line: *u32, sums: *u64, band: *u32, taken: i64, row: i64,
+    // Some dots let the ground through.
+    clear: bool,
+}
+
+fn parts_of(n: i64, step: i64) -> i64 { return (n+step-1)/step }
+// The dots of all copies in a row, each half as large as the one before.
+fn levels_of(wide: i64, high: i64, out: []Level, count: *i64) -> i64 {
+    var w = wide
+    var h = high
+    var at = 0
+    var n = 0
+    while n < out.len {
+        out[n] = Level { at:at,wide:w,high:h }
+        n += 1
+        at += (w*h+15)/16*16
+        if (w <= LEAST_SIDE && h <= LEAST_SIDE) || w == 1 || h == 1 { break }
+        w = parts_of(w,2)
+        h = parts_of(h,2)
+    }
+    *count = n
+    return at
+}
+// What sheet_open takes besides the result.
+fn sheet_needs(wide: i64, step: i64) -> i64 {
+    let small = parts_of(wide,step)
+    return room_size(wide*4)+room_size(small*16)+room_size(small*4*BAND)+4*PAGE
+}
+// Out has room for the result. False without memory for a few rows.
+fn sheet_open(s: *Sheet, wide: i64, high: i64, step: i64, turn: i64, out: *u32) -> bool {
+    *s = Sheet { wide:wide,high:high,step:step,turn:turn,small_wide:parts_of(wide,step),small_high:parts_of(high,step),out:out }
+    s.out_wide = s.small_wide
+    s.out_high = s.small_high
+    if turn >= 5 { s.out_wide = s.small_high; s.out_high = s.small_wide }
+    if step > 1 || turn != 1 { s.line = room_take(wide*4) as *u32; if s.line == null { return false } }
+    if step > 1 { s.sums = room_take(s.small_wide*16) as *u64; if s.sums == null { return false } }
+    if turn != 1 { s.band = room_take(s.small_wide*4*BAND) as *u32; if s.band == null { return false } }
+    return true
+}
+fn sheet_close(s: *Sheet) {
+    room_give(s.line as *u8,s.wide*4)
+    room_give(s.sums as *u8,s.small_wide*16)
+    room_give(s.band as *u8,s.small_wide*4*BAND)
+    *s = Sheet {}
+}
+// From the top again, for the next picture of an animation.
+fn sheet_again(s: *Sheet, out: *u32) { s.out = out; s.taken = 0; s.row = 0 }
+// The decoder writes its next row here, then calls sheet_next. Null at the end.
+fn sheet_line(s: *Sheet) -> *u32 {
+    if s.taken >= s.high { return null }
+    if s.line != null { return s.line }
+    return s.out+s.taken*s.wide
+}
+@no_bounds_check
+fn sheet_next(s: *Sheet) {
+    if s.taken >= s.high { return }
+    s.taken += 1
+    if s.step == 1 {
+        if s.turn != 1 { mem_copy_bytes((s.band+(s.row%BAND)*s.wide) as *u8,s.line as *const u8,s.wide*4) }
+        small_row(s)
+        return
+    }
+    let line = s.line
+    let sums = s.sums
+    var x = 0
+    for i in 0..s.small_wide {
+        let end = min_i64(s.wide,x+s.step)
+        var a = 0u64
+        var b = 0u64
+        while x < end {
+            let p = line[x] as u64
+            a += (p & 255) | (p & 0xff0000) << 16
+            b += (p >> 8 & 255) | (p & 0xff000000u64) << 8
+            x += 1
+        }
+        sums[2*i] += a
+        sums[2*i+1] += b
+    }
+    if s.taken%s.step != 0 && s.taken < s.high { return }
+    let rows = (s.taken-1)%s.step+1
+    var to = s.out+s.row*s.small_wide
+    if s.turn != 1 { to = s.band+(s.row%BAND)*s.small_wide }
+    let whole = (rows*s.step) as u64
+    // By multiplying, a division for each dot takes too long.
+    let by = ((1u64 << 40)+whole-1)/whole
+    for i in 0..s.small_wide {
+        let a = sums[2*i]
+        let b = sums[2*i+1]
+        sums[2*i] = 0
+        sums[2*i+1] = 0
+        var n = whole
+        var f = by
+        if i == s.small_wide-1 {
+            n = (rows*(s.wide-i*s.step)) as u64
+            f = ((1u64 << 40)+n-1)/n
+        }
+        to[i] = (share(a & 0xffffffffu64,n,f) | share(b & 0xffffffffu64,n,f) << 8 | share(a >> 32,n,f) << 16 | share(b >> 32,n,f) << 24) as u32
+    }
+    small_row(s)
+}
+// Sum over n, rounded. A color times 40 bits stays below 64 for every step.
+fn share(sum: u64, n: u64, by: u64) -> u64 { return ((sum+n/2)*by) >> 40 }
+fn small_row(s: *Sheet) {
+    s.row += 1
+    if s.turn != 1 && (s.row%BAND == 0 || s.row == s.small_high) {
+        turn_band(s,(s.row-1)/BAND*BAND,s.row)
+    }
+}
+// A few rows at once, as each of them can become a column.
+@no_bounds_check
+fn turn_band(s: *Sheet, from: i64, to: i64) {
+    let w = s.small_wide
+    let h = s.small_high
+    let ow = s.out_wide
+    var x0 = 0
+    while x0 < w {
+        let x1 = min_i64(w,x0+64)
+        for y in from..to {
+            let line = s.band+(y-from)*w
+            // The place of x = 0, and how far the next x is from it.
+            var at = 0
+            var by = 0
+            match s.turn {
+                2 => { at = y*ow+w-1; by = -1 }
+                3 => { at = (h-1-y)*ow+w-1; by = -1 }
+                4 => { at = (h-1-y)*ow; by = 1 }
+                5 => { at = y; by = ow }
+                6 => { at = h-1-y; by = ow }
+                7 => { at = (w-1)*ow+h-1-y; by = -ow }
+                8 => { at = (w-1)*ow+y; by = -ow }
+                _ => { at = y*ow; by = 1 }
+            }
+            let out = s.out+at
+            for x in x0..x1 { out[x*by] = line[x] }
+        }
+        x0 = x1
+    }
+}
+// Rows that never came are clear, as the memory was. A few bytes may promise a
+// picture of any size, so nobody goes through them all.
+fn sheet_end(s: *Sheet) {
+    if s.taken == s.high { return }
+    s.clear = true
+    while s.taken < s.high && (s.taken%s.step != 0 || (s.turn != 1 && s.row%BAND != 0)) {
+        mem_set_bytes(sheet_line(s) as *u8,0,s.wide*4)
+        sheet_next(s)
+    }
+    s.taken = s.high
+}
+// How far down there is something in the result.
+fn sheet_filled(s: *const Sheet) -> i64 { if s.turn != 1 { return s.out_high }; return s.row }
+
+// Every dot is the mean of four.
+@no_bounds_check
+fn halve(from: *const u32, wide: i64, high: i64, to: *u32) {
+    let w = parts_of(wide,2)
+    let h = parts_of(high,2)
+    for y in 0..h {
+        let a = from+2*y*wide
+        var b = a
+        if 2*y+1 < high { b = a+wide }
+        let out = to+y*w
+        for x in 0..wide/2 {
+            let p = a[2*x] as u64
+            let q = a[2*x+1] as u64
+            let r = b[2*x] as u64
+            let s = b[2*x+1] as u64
+            let low = 0xff00ffu64
+            let even = (p & low)+(q & low)+(r & low)+(s & low)+0x20002
+            let odd = (p >> 8 & low)+(q >> 8 & low)+(r >> 8 & low)+(s >> 8 & low)+0x20002
+            out[x] = ((even >> 2 & low) | (odd >> 2 & low) << 8) as u32
+        }
+        if wide%2 == 1 {
+            let p = a[wide-1] as u64
+            let r = b[wide-1] as u64
+            let low = 0xff00ffu64
+            out[w-1] = (((p & low)+(r & low)+0x10001) >> 1 & low | ((p >> 8 & low)+(r >> 8 & low)+0x10001 >> 1 & low) << 8) as u32
+        }
+    }
+}
+// Only the first rows of the largest one have come.
+fn add_levels(all: *u32, levels: []const Level, rows: i64) {
+    var high = rows
+    for i in 1..levels.len {
+        let a = levels[i-1]
+        halve(all+a.at,a.wide,high,all+levels[i].at)
+        high = parts_of(high,2)
+    }
+}

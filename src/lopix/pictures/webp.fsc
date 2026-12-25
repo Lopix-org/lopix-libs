@@ -1,0 +1,127 @@
+// WebP, still and moving, with the libwebp of the system. The program does not need
+// it to start: without it only these pictures are not shown.
+import std.math
+import std.mem
+import lopix.pictures.kinds
+import lopix.pictures.room
+import lopix.pictures.sheet
+
+@link_name("dlopen")
+extern "libc.so.6" fn webp_dlopen(name: *const u8, flags: i32) -> *void
+@link_name("dlsym")
+extern "libc.so.6" fn webp_dlsym(library: *void, name: *const u8) -> *void
+
+struct Bytes { at: *const u8, size: i64 }
+struct Options { mode: i32, threads: i32, rest: [7]u32 }
+struct Info { wide: u32, high: u32, loops: u32, ground: u32, many: u32, rest: [4]u32 }
+struct Webp {
+    data: []const u8, wide: i64, high: i64, turn: i64, moving: bool, loops: i64,
+    bytes: Bytes, film: *void, shown: *u32, time: i64, delay: i64,
+}
+const ABI = 0x0107i32
+var get_info: extern fn(*const u8, i64, *i32, *i32) -> i32
+var decode_into: extern fn(*const u8, i64, *u8, i64, i32) -> *u8
+var film_options: extern fn(*Options, i32) -> i32
+var film_new: extern fn(*const Bytes, *const Options, i32) -> *void
+var film_info: extern fn(*const void, *Info) -> i32
+var film_next: extern fn(*void, **u32, *i32) -> i32
+var film_more: extern fn(*const void) -> i32
+var film_again: extern fn(*void)
+var loaded: bool
+
+// Before the files of the system are out of reach.
+fn webp_load() -> bool {
+    let still = webp_dlopen("libwebp.so.7",2)
+    let film = webp_dlopen("libwebpdemux.so.2",2)
+    if still == null || film == null { return false }
+    get_info = webp_dlsym(still,"WebPGetInfo") as extern fn(*const u8, i64, *i32, *i32) -> i32
+    decode_into = webp_dlsym(still,"WebPDecodeBGRAInto") as extern fn(*const u8, i64, *u8, i64, i32) -> *u8
+    film_options = webp_dlsym(film,"WebPAnimDecoderOptionsInitInternal") as extern fn(*Options, i32) -> i32
+    film_new = webp_dlsym(film,"WebPAnimDecoderNewInternal") as extern fn(*const Bytes, *const Options, i32) -> *void
+    film_info = webp_dlsym(film,"WebPAnimDecoderGetInfo") as extern fn(*const void, *Info) -> i32
+    film_next = webp_dlsym(film,"WebPAnimDecoderGetNext") as extern fn(*void, **u32, *i32) -> i32
+    film_again = webp_dlsym(film,"WebPAnimDecoderReset") as extern fn(*void)
+    film_more = webp_dlsym(film,"WebPAnimDecoderHasMoreFrames") as extern fn(*const void) -> i32
+    loaded = film_more != null && get_info != null && decode_into != null && film_options != null && film_new != null && film_info != null && film_next != null && film_again != null
+    return loaded
+}
+fn webp_read(w: *Webp, d: []const u8) -> bool {
+    w.data = d
+    w.turn = 1
+    var wide: i32
+    var high: i32
+    if !loaded || get_info(d.ptr,d.len,&wide,&high) == 0 { return false }
+    w.wide = wide as i64
+    w.high = high as i64
+    if has_word(d,12,"VP8X") && d.len > 20 { w.moving = (d[20] & 2) != 0 }
+    var at = 12
+    while at+8 <= d.len {
+        let n = little4(d,at+4)
+        if has_word(d,at,"EXIF") {
+            var from = at+8
+            if has_word(d,from,"Exif") { from += 6 }
+            let to = min_i64(d.len,at+8+n)
+            if from < to { w.turn = turn_of(d[from..to]) }
+        }
+        at += 8+n+(n & 1)
+    }
+    return w.wide > 0 && w.high > 0
+}
+fn dots_size(w: *const Webp) -> i64 { return w.wide*w.high*4 }
+// The library takes memory of its own, which the limit of the process holds.
+fn webp_needs(w: *const Webp, step: i64) -> i64 {
+    if w.moving { return 3*dots_size(w) }
+    if step == 1 && w.turn == 1 { return dots_size(w) }
+    return 2*dots_size(w)+PAGE
+}
+@no_bounds_check
+fn multiply(to: *u32, from: *const u32, n: i64) -> bool {
+    var clear = false
+    for i in 0..n {
+        let c = from[i]
+        if c >= 0xff000000u32 { to[i] = c; continue }
+        to[i] = mixed(c >> 16 & 255,c >> 8 & 255,c & 255,c >> 24)
+        clear = true
+    }
+    return clear
+}
+fn webp_draw(w: *Webp, s: *Sheet) -> bool {
+    // A plain picture needs no second place.
+    let direct = s.step == 1 && s.turn == 1
+    var to = s.out
+    if !direct { to = room_take(dots_size(w)) as *u32 }
+    if to == null { return false }
+    let ok = decode_into(w.data.ptr,w.data.len,to as *u8,dots_size(w),(w.wide*4) as i32) != null
+    if ok {
+        for y in 0..w.high {
+            if multiply(sheet_line(s),to+y*w.wide,w.wide) { s.clear = true }
+            sheet_next(s)
+        }
+    }
+    if !direct { room_give(to as *u8,dots_size(w)) }
+    return ok
+}
+fn webp_open(w: *Webp) -> bool {
+    var o: Options
+    if film_options(&o,ABI) == 0 { return false }
+    // Premultiplied, blue first.
+    o.mode = 8
+    w.bytes = Bytes { at:w.data.ptr,size:w.data.len }
+    w.film = film_new(&w.bytes,&o,ABI)
+    if w.film == null { return false }
+    var i: Info
+    if film_info(w.film,&i) == 0 { return false }
+    if i.wide as i64 != w.wide || i.high as i64 != w.high { return false }
+    w.loops = i.loops as i64
+    return true
+}
+fn webp_again(w: *Webp) { film_again(w.film); w.time = 0 }
+fn webp_next(w: *Webp) -> bool {
+    var time: i32
+    if film_next(w.film,&w.shown,&time) == 0 || w.shown == null { return false }
+    w.delay = time as i64-w.time
+    if w.delay < 20 { w.delay = 100 }
+    w.time = time as i64
+    return true
+}
+fn webp_more(w: *const Webp) -> bool { return film_more(w.film) != 0 }

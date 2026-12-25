@@ -1,0 +1,108 @@
+// What a helper gives up before it looks at the first byte: files, network, other
+// programs and new rights. It keeps memory, a clock and what it was started with. A
+// drawing may still read the fonts of the system, and those of the person, because
+// its text needs them. Nothing here comes back.
+import std.env
+import std.mem
+
+struct Rule { code: u16, yes: u8, no: u8, value: u32 }
+struct Program { count: u16, rules: *const Rule }
+struct Rights { files: u64, ports: u64 }
+struct Limit { soft: i64, hard: i64 }
+const MOST = 96
+struct List { rules: [MOST]Rule, n: i64 }
+
+// Bytes that this process may have, for all that it does.
+fn fence_memory(bytes: i64) -> bool {
+    let all = Limit { soft:bytes,hard:bytes }
+    let none = Limit {}
+    // Memory, files that it makes, and no picture of it when it breaks.
+    return @syscall(160,9,&all) == 0 && @syscall(160,1,&none) == 0 && @syscall(160,4,&none) == 0
+}
+// Fonts: may read them.
+fn fence(fonts: bool) -> bool {
+    // It ends with the program that asks.
+    @syscall(157,1,9,0,0,0)
+    if @syscall(157,38,1,0,0,0) != 0 { return false }
+    let version = @syscall(444,0,0,1)
+    var reads = fonts
+    if version >= 1 { if !lock_files(version,fonts) { return false } }
+    // Without Landlock nothing could hold it to the fonts.
+    else { reads = false }
+    return lock_calls(fonts,reads)
+}
+fn lock_files(version: i64, fonts: bool) -> bool {
+    var all = Rights { files:0x1fff }
+    if version >= 2 { all.files = all.files | 0x2000 }
+    if version >= 3 { all.files = all.files | 0x4000 }
+    if version >= 5 { all.files = all.files | 0x8000 }
+    var size = 8
+    if version >= 4 { all.ports = 3; size = 16 }
+    let set = @syscall(444,&all,size,0)
+    if set < 0 { return false }
+    if fonts {
+        for name in ["/usr" as *const u8,"/etc/fonts" as *const u8,"/var/cache/fontconfig" as *const u8,"/nix/store" as *const u8] { may_read(set,name) }
+        var home: [4000]u8
+        let n = env_get("HOME",home[..])
+        if n > 0 && n < 4000 {
+            for name in ["/.fonts" as *const u8,"/.local/share/fonts" as *const u8,"/.cache/fontconfig" as *const u8,"/.config/fontconfig" as *const u8] {
+                var path: [4096]u8
+                let m = str_len(name)
+                if n+m+1 > 4096 { continue }
+                mem_copy_bytes(&path,&home,n)
+                mem_copy_bytes(&path[n],name,m)
+                may_read(set,&path)
+            }
+        }
+    }
+    let ok = @syscall(446,set,0) == 0
+    @syscall(3,set)
+    return ok
+}
+// Reading files and lists of files below it.
+fn may_read(set: i64, path: *const u8) {
+    // O_PATH, close on exec.
+    let fd = @syscall(2,path,0x280000,0)
+    if fd < 0 { return }
+    // Rights and the folder, without a gap between them.
+    var below: [2]u64
+    below[0] = 12
+    below[1] = fd as u64
+    @syscall(445,set,1,&below,0)
+    @syscall(3,fd)
+}
+fn add(l: *List, code: i64, yes: i64, no: i64, value: i64) {
+    if l.n < MOST { l.rules[l.n] = Rule { code:code as u16,yes:yes as u8,no:no as u8,value:value as u32 }; l.n += 1 }
+}
+fn allow(l: *List, call: i64) { add(l,0x15,0,1,call); add(l,6,0,0,0x7fff0000) }
+// Any other call fails as not permitted, or as unknown where a library has another way.
+fn lock_calls(threads: bool, files: bool) -> bool {
+    var l: List
+    add(&l,0x20,0,0,4) // The kind of processor
+    add(&l,0x15,1,0,0xc000003e)
+    add(&l,6,0,0,0x80000000) // Ends it
+    add(&l,0x20,0,0,0) // The number of the call
+    // read, write, close, mmap, mprotect, munmap, brk, signals, mremap, madvise,
+    // getpid, exit, futex, clock_gettime, exit_group, getrandom, tgkill.
+    for call in [0,1,3,9,10,11,12,13,14,25,28,39,60,202,228,231,318,234] { allow(&l,call) }
+    if threads {
+        // sched_yield, set_robust_list, rseq, gettid.
+        for call in [24,273,334,186] { allow(&l,call) }
+        // clone3 hides what it is asked for. The C library then takes clone, and that
+        // only for a thread, not for a process.
+        add(&l,0x15,0,1,435)
+        add(&l,6,0,0,0x50026)
+        add(&l,0x15,0,3,56)
+        add(&l,0x20,0,0,16)
+        add(&l,0x45,0,1,0x10000)
+        add(&l,6,0,0,0x7fff0000)
+        add(&l,0x20,0,0,0)
+    }
+    // open, stat, fstat, lstat, lseek, pread, access, fcntl, readlink, statfs, fstatfs,
+    // getdents64, openat, newfstatat, readlinkat, faccessat, statx, faccessat2.
+    if files { for call in [2,4,5,6,8,17,21,72,89,137,138,217,257,262,267,269,332,439] { allow(&l,call) } }
+    // The C library looks at an open file with it, also without fonts.
+    add(&l,6,0,0,0x50001) // Not permitted
+    let program = Program { count:l.n as u16,rules:&l.rules }
+    return l.n < MOST && @syscall(157,22,2,&program,0,0) == 0
+}

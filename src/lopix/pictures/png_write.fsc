@@ -1,0 +1,139 @@
+// A PNG out of dots, for the clipboard and for programs that draw. Three colors, or
+// four when something is clear. For each row the filter that leaves the least.
+import std.math
+import std.mem
+import lopix.pictures.deflate
+import lopix.pictures.room
+
+// What it can need at the most, also when nothing gets smaller.
+fn png_most(wide: i64, high: i64) -> i64 {
+    let raw = (wide*4+1)*high
+    return raw+raw/8+4096
+}
+fn row_room(wide: i64) -> i64 { return room_size(wide*4+64) }
+fn png_write_needs(wide: i64) -> i64 { return room_size(PACK_ROOM)+6*(row_room(wide)+PAGE) }
+fn all_there(dots: *const u32, n: i64) -> bool {
+    var all = 0xffffffffu32
+    for i in 0..n { all = all & dots[i] }
+    return all >= 0xff000000u32
+}
+// The bytes that were written, or 0 when it did not fit.
+fn png_write(dots: *const u32, wide: i64, high: i64, out: *u8, most: i64) -> i64 {
+    if wide < 1 || high < 1 || wide > 2147483647 || high > 2147483647 { return 0 }
+    var each = 4
+    if all_there(dots,wide*high) { each = 3 }
+    let size = row_room(wide)
+    var rows: [5]*u8
+    for &r in rows { *r = room_take(size); if *r == null { return 0 } }
+    let k = room_take(sizeof(Pack)) as *Pack
+    if k == null { return 0 }
+    pack_tables()
+    k.out = out
+    k.most = most
+    put4(k,0x89504e47)
+    put4(k,0x0d0a1a0a)
+    part_begin(k,"IHDR")
+    put4(k,wide)
+    put4(k,high)
+    put(k,8)
+    if each == 3 { put(k,2) } else { put(k,6) }
+    put(k,0)
+    put(k,0)
+    put(k,0)
+    part_end(k)
+    let ok = pack_open(k)
+    if ok {
+        let n = wide*each
+        for y in 0..high {
+            // Sixteen clear bytes before each row.
+            let line = rows[y & 1]+16
+            let up = rows[1-(y & 1)]+16
+            if each == 3 { plain_row(dots+y*wide,wide,line) } else { clear_row(dots+y*wide,wide,line) }
+            let how = filter(line,up,n,each,&rows)
+            var from = line as *const u8
+            if how > 0 { from = rows[1+how]+16 }
+            let to = pack_room(k,1)
+            to[0] = how as u8
+            // Paeth has the number 4.
+            if how == 3 { to[0] = 4 }
+            pack_filled(k,1)
+            pack(k,from,n)
+            if k.full { break }
+        }
+        pack_close(k)
+        part_begin(k,"IEND")
+        part_end(k)
+    }
+    let done = k.have
+    let good = ok && !k.full
+    room_give(k as *u8,sizeof(Pack))
+    for r in rows { room_give(r,size) }
+    if !good { return 0 }
+    return done
+}
+@no_bounds_check
+fn plain_row(from: *const u32, n: i64, to: *u8) {
+    for i in 0..n {
+        let c = from[i]
+        to[3*i] = (c >> 16) as u8
+        to[3*i+1] = (c >> 8) as u8
+        to[3*i+2] = c as u8
+    }
+}
+// A PNG has its colors as they were before the opacity.
+@no_bounds_check
+fn clear_row(from: *const u32, n: i64, to: *u8) {
+    for i in 0..n {
+        let c = from[i] as i64
+        let a = c >> 24
+        var r = c >> 16 & 255
+        var g = c >> 8 & 255
+        var b = c & 255
+        if a > 0 && a < 255 {
+            r = min_i64(255,(r*255+a/2)/a)
+            g = min_i64(255,(g*255+a/2)/a)
+            b = min_i64(255,(b*255+a/2)/a)
+        }
+        to[4*i] = r as u8
+        to[4*i+1] = g as u8
+        to[4*i+2] = b as u8
+        to[4*i+3] = a as u8
+    }
+}
+// 0 none, 1 left, 2 above, 3 Paeth. Rows 2 to 4 hold the last three.
+@no_bounds_check
+fn filter(line: *const u8, up: *const u8, n: i64, each: i64, rows: *const *u8) -> i64 {
+    let left = rows[2]+16
+    let above = rows[3]+16
+    let both = rows[4]+16
+    var sum1 = 0
+    var sum2 = 0
+    var sum3 = 0
+    var sum0 = 0
+    for i in 0..n {
+        let v = line[i] as i64
+        let a = line[i-each] as i64
+        let b = up[i] as i64
+        let c = up[i-each] as i64
+        let pa = abs_i64(b-c)
+        let pb = abs_i64(a-c)
+        let pc = abs_i64(a+b-2*c)
+        var best = c
+        if pa <= pb && pa <= pc { best = a } else if pb <= pc { best = b }
+        let x1 = (v-a) as u8
+        let x2 = (v-b) as u8
+        let x3 = (v-best) as u8
+        left[i] = x1
+        above[i] = x2
+        both[i] = x3
+        sum0 += min_i64(v,256-v)
+        sum1 += min_i64(x1 as i64,256-x1 as i64)
+        sum2 += min_i64(x2 as i64,256-x2 as i64)
+        sum3 += min_i64(x3 as i64,256-x3 as i64)
+    }
+    let least = min_i64(min_i64(sum0,sum1),min_i64(sum2,sum3))
+    if least == sum0 { return 0 }
+    if least == sum1 { return 1 }
+    if least == sum2 { return 2 }
+    return 3
+}

@@ -1,0 +1,189 @@
+// The process that decodes one picture. Whoever made the picture may want to take
+// over the program that shows it, so the bytes are read here, behind lopix.pictures.
+// fence. It is the program itself, started again with an option of its own: see
+// lopix.pictures.decoder for the other side.
+//
+// 0 is the picture, 1 a socket for Order and Told, 2 the memory for the result.
+import lopix.pictures.fence as fence
+import lopix.pictures.kinds
+import lopix.pictures.png_write as writer
+import lopix.pictures.room
+import lopix.pictures.sheet
+import lopix.pictures.webp as webp
+import lopix.pictures.work as work
+import std.math
+import std.mem
+
+const OPTION = "--lopix-picture-helper"
+// For the libraries, their stacks and what they waste.
+const SPARE = 536870912
+
+// The first thing that a program asks: is it here to decode? Then it has to call
+// helper_serve and end with what that returns. Everything of its own comes later.
+fn helper_asked() -> bool {
+    var text: [512]u8
+    let fd = @syscall(2,"/proc/self/cmdline",0x80000,0)
+    if fd < 0 { return false }
+    let n = @syscall(0,fd,&text,511)
+    @syscall(3,fd)
+    var at = 0
+    while at < n && text[at] != 0 { at += 1 }
+    return at+1 < n && same(&text[at+1])
+}
+fn same(p: *const u8) -> bool {
+    let name = OPTION
+    for i in 0..str_len(name)+1 { if p[i] != name[i] { return false } }
+    return true
+}
+fn say(t: *const Told) -> bool { return @syscall(1,1,t,sizeof(Told)) == sizeof(Told) }
+fn fail(t: *Told, why: Why) -> i64 { t.news = FAILED; t.why = why as i64; let _ = say(t); return 1 }
+fn map(size: i64, fd: i64, write: bool) -> *u8 {
+    var how = 1
+    if write { how = 3 }
+    var flags = 2
+    if write { flags = 1 }
+    let p = @syscall(9,0,size,how,flags,fd,0)
+    if p < 0 && p > -4096 { return null }
+    return p as *u8
+}
+// Pages that are in use already, with the libraries.
+fn used() -> i64 {
+    var text: [64]u8
+    let fd = @syscall(2,"/proc/self/statm",0x80000,0)
+    if fd < 0 { return 268435456 }
+    let n = @syscall(0,fd,&text,63)
+    @syscall(3,fd)
+    var out = 0
+    for i in 0..n { if text[i] < '0' { break }; out = out*10+(text[i]-'0') as i64 }
+    return out*4096
+}
+// When the memory of the computer runs out, this goes first.
+fn go_first() {
+    let fd = @syscall(2,"/proc/self/oom_score_adj",0x80001,0)
+    if fd < 0 { return }
+    @syscall(1,fd,"1000",4)
+    @syscall(3,fd)
+}
+var all: work.Work
+
+fn helper_serve() -> i64 {
+    @syscall(33,2,3)
+    let nothing = @syscall(2,"/dev/null",0x80002,0)
+    if nothing >= 0 { @syscall(33,nothing,2) }
+    @syscall(436,4,0xffffffff,0)
+    var o: Order
+    var t: Told
+    if @syscall(0,1,&o,sizeof(Order)) != sizeof(Order) { return 1 }
+    var st: [18]i64
+    if @syscall(5,0,&st) != 0 || st[6] < 1 { return fail(&t,Why.Broken) }
+    let size = st[6]
+    let p = map(size,0,false)
+    if p == null { return fail(&t,Why.TooLarge) }
+    let d = p[0..size]
+    let raw = o.dots_wide > 0
+    var kind = Format.Dots
+    if !raw { kind = format_of(d) }
+    // Libraries can be loaded only while there are files.
+    if kind == Format.Webp { let _ = webp.webp_load() }
+    go_first()
+    if !fence.fence_memory(used()+o.room+SPARE) || !fence.fence(kind == Format.Svg) { return fail(&t,Why.NoHelper) }
+    room_set(o.room)
+    t.format = kind as i64
+    if raw {
+        if o.dots_high < 1 || o.dots_wide > size/4/o.dots_high { return fail(&t,Why.Broken) }
+        t.whole_wide = o.dots_wide
+        t.whole_high = o.dots_high
+        return pack(&o,&t,p as *const u32,o.dots_wide,o.dots_high)
+    }
+    let w = &all
+    let why = work.work_read(w,d)
+    if why != Why.None { return fail(&t,why) }
+    t.news = FACTS
+    t.whole_wide = work.whole_wide(w)
+    t.whole_high = work.whole_high(w)
+    t.turn = w.turn
+    if w.moving { t.moving = 1; t.loops = w.loops }
+    if !say(&t) { return 1 }
+    if o.task == Task.Png { return convert(w,&o,&t) }
+    if kind == Format.Svg {
+        // As much as the part takes.
+        let most = min_i64(o.size,room_size(max_i64(1,o.wide)*max_i64(1,o.high)*4))
+        let out = map(most,3,true)
+        if out == null || most > room_left { return fail(&t,Why.TooLarge) }
+        room_left -= most
+        let bad = work.work_svg(w,&o,out as *u32,most,&t)
+        if bad != Why.None { return fail(&t,bad) }
+        t.news = READY
+        if !say(&t) { return 1 }
+        return 0
+    }
+    var zoom = o.zoom
+    if !(zoom > 0.0) { zoom = work.fit(w,o.wide,o.high) }
+    if !work.choose(w,zoom,o.size) { return fail(&t,Why.TooLarge) }
+    var levels: [LEVELS]Level
+    var count = 0
+    let slot = work.turned(w,w.step,levels[..],&count)
+    var bytes = slot
+    if w.moving { bytes = 2*slot }
+    let out = map(bytes,3,true)
+    if out == null { return fail(&t,Why.TooLarge) }
+    room_left -= bytes
+    let bad = work.work_draw(w,out as *u32,&t)
+    if bad != Why.None { return fail(&t,bad) }
+    t.news = READY
+    t.at = 0
+    if !say(&t) { return 1 }
+    if !w.moving { return 0 }
+    loop {
+        if @syscall(0,1,&o,sizeof(Order)) != sizeof(Order) { return 0 }
+        if o.task != Task.Next { return 1 }
+        t.at = (o.slot & 1)*slot
+        let next = work.work_next(w,(out+t.at) as *u32,&t)
+        if next != Why.None { return fail(&t,next) }
+        t.news = READY
+        if !say(&t) { return 1 }
+    }
+}
+// The whole picture as a PNG.
+fn convert(w: *work.Work, o: *const Order, t: *Told) -> i64 {
+    if w.format == Format.Svg {
+        var one = *o
+        if !(one.zoom > 0.0) { one.zoom = 1.0 }
+        one.wide = svg_side(w.svg.wide*one.zoom)
+        one.high = svg_side(w.svg.high*one.zoom)
+        let size = room_size(one.wide*one.high*4)
+        let dots = room_take(size) as *u32
+        if dots == null { return fail(t,Why.TooLarge) }
+        let bad = work.work_svg(w,&one,dots,size,t)
+        if bad != Why.None { return fail(t,bad) }
+        return pack(o,t,dots,t.wide,t.high)
+    }
+    // Only the first picture of an animation, and all its dots or nothing.
+    if !work.choose(w,1.0,o.size) || w.step != 1 { return fail(t,Why.TooLarge) }
+    var levels: [LEVELS]Level
+    var count = 0
+    let dots = room_take(work.turned(w,1,levels[..],&count)) as *u32
+    if dots == null { return fail(t,Why.TooLarge) }
+    let bad = work.work_draw(w,dots,t)
+    if bad != Why.None { return fail(t,bad) }
+    return pack(o,t,dots,t.wide,t.high)
+}
+fn svg_side(v: f64) -> i64 { if v > 32767.0 { return 32767 }; return work.up(v) }
+fn pack(o: *const Order, t: *Told, dots: *const u32, wide: i64, high: i64) -> i64 {
+    if wide > (1 << 50)/high { return fail(t,Why.TooLarge) }
+    // Nothing is used of it that is not written.
+    let most = min_i64(o.size,writer.png_most(wide,high))
+    let out = map(most,3,true)
+    if out == null { return fail(t,Why.TooLarge) }
+    let n = writer.png_write(dots,wide,high,out,most)
+    if n == 0 { return fail(t,Why.TooLarge) }
+    t.news = READY
+    t.at = 0
+    t.bytes = n
+    t.moving = 0
+    t.wide = 0
+    t.high = 0
+    t.step = 1
+    if !say(t) { return 1 }
+    return 0
+}

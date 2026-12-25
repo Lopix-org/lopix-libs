@@ -1,0 +1,675 @@
+// JPEG with Huffman codes: baseline, extended and progressive, 8 bits, gray, YCbCr,
+// RGB and CMYK. Grown from the one that Explorer has for its small views. A picture
+// whose colors come together goes through in stripes. Otherwise its numbers wait in
+// memory until the last scan. Steps of 2, 4 and 8 leave out work, not only dots.
+import std.math
+import std.mem
+import lopix.pictures.kinds
+import lopix.pictures.room
+import lopix.pictures.sheet
+
+const NO = -1
+const FAST = 10
+// A small file may ask for work without end.
+const SCANS_MOST = 500
+struct Codes { fast: [1024]u16, most: [18]i64, least: [18]i64, first: [18]i64, letters: [256]u8 }
+struct Part {
+    id: i64, h: i64, v: i64, table: i64,
+    // Blocks of the whole picture, and of a scan with this part alone.
+    across: i64, down: i64, own_across: i64, own_down: i64,
+    // Three rows of units of dots, used in turn. The row of its dots that is wanted.
+    dots: *u8, wide: i64, rows: i64, high: i64, line: *u8, sums: *u16,
+    numbers: *i16, before: i64, dc: i64, ac: i64,
+}
+struct Way { from: i64, to: i64, high: i64, low: i64 }
+struct Jpeg {
+    data: []const u8, at: i64, bits: u64, count: i64, spare: i64,
+    wide: i64, high: i64, many: i64, parts: [4]Part, hmax: i64, vmax: i64, across: i64, down: i64,
+    // Dots of a block side in the result: 1, 2, 4 or 8.
+    side: i64, progressive: bool, together: bool, tables: [4][64]i64, dc: [4]Codes, ac: [4]Codes, every: i64,
+    adobe: i64, turn: i64, run: i64, bad: bool, waves: [64]i64, sheet: *Sheet, given: i64, cut_off: bool,
+}
+const ORDER: [80]u8 = [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63,
+    63,63,63,63,63,63,63,63,63,63,63,63,63,63,63,63]
+
+// Up to the first scan. False when it is broken, or of a kind that nobody uses.
+fn jpeg_read(r: *Jpeg, d: []const u8) -> bool {
+    r.data = d
+    r.at = 2
+    r.turn = 1
+    r.adobe = NO
+    let from = r.at
+    if next_mark(r) != 0xda || r.many == 0 { return false }
+    r.together = !r.progressive && big2(d,r.at) >= 3 && d[r.at+2] as i64 == r.many
+    r.at = from
+    return true
+}
+// Reads all that is before the next scan and stands behind its name. 0 at the end,
+// -1 when it cannot go on.
+fn next_mark(r: *Jpeg) -> i64 {
+    let d = r.data
+    loop {
+        while r.at < d.len && d[r.at] != 0xff { r.at += 1 }
+        while r.at < d.len && d[r.at] == 0xff { r.at += 1 }
+        if r.at >= d.len { return 0 }
+        let k = d[r.at]
+        r.at += 1
+        if k == 0xd9 { return 0 }
+        if k == 0 || k == 1 || (k >= 0xd0 && k <= 0xd8) { continue }
+        let n = big2(d,r.at)
+        if n < 2 || r.at+n > d.len { return 0 }
+        if k == 0xda { return 0xda }
+        let s = d[r.at+2..r.at+n]
+        r.at += n
+        match k {
+            // Again when the scans are read: only the first one counts.
+            0xc0,0xc1,0xc2 => { if r.many == 0 && !frame(r,s,k == 0xc2) { return -1 } }
+            0xc3,0xc5,0xc6,0xc7,0xc9,0xca,0xcb,0xcd,0xce,0xcf => { return -1 }
+            0xc4 => { if !codes(r,s) { return -1 } }
+            0xdb => { if !tables(r,s) { return -1 } }
+            0xdd => { r.every = big2(s,0) }
+            0xe1 => { if s.len > 14 && has_word(s,0,"Exif") { r.turn = turn_of(s[6..s.len]) } }
+            0xee => { if s.len >= 12 && has_word(s,0,"Adobe") { r.adobe = s[11] as i64 } }
+            _ => {}
+        }
+    }
+}
+fn tables(r: *Jpeg, s: []const u8) -> bool {
+    var i = 0
+    while i < s.len {
+        let k = s[i] as i64
+        i += 1
+        let large = k >> 4
+        if large > 1 || (k & 15) > 3 || i+64*(large+1) > s.len { return false }
+        for q in 0..64 {
+            if large == 1 { r.tables[k & 15][ORDER[q] as i64] = big2(s,i); i += 2 } else { r.tables[k & 15][ORDER[q] as i64] = s[i] as i64; i += 1 }
+        }
+    }
+    return true
+}
+fn codes(r: *Jpeg, s: []const u8) -> bool {
+    var i = 0
+    while i+17 <= s.len {
+        let k = s[i] as i64
+        if (k & 15) > 3 || (k >> 4) > 1 { return false }
+        var c = &r.dc[k & 15]
+        if (k >> 4) == 1 { c = &r.ac[k & 15] }
+        *c = Codes {}
+        var total = 0
+        for q in 1..17 { total += s[i+q] as i64 }
+        if total > 256 || i+17+total > s.len { return false }
+        for q in 0..total { c.letters[q] = s[i+17+q] }
+        var code = 0
+        var n = 0
+        for bits in 1..17 {
+            let many = s[i+bits] as i64
+            c.first[bits] = n
+            c.least[bits] = code
+            c.most[bits] = code+many-1
+            if many == 0 { c.most[bits] = -1 }
+            if code+many > (1 << bits) { return false }
+            if bits <= FAST {
+                for q in 0..many {
+                    let from = (code+q) << (FAST-bits)
+                    for x in from..from+(1 << (FAST-bits)) { c.fast[x] = (bits << 8 | c.letters[n+q] as i64) as u16 }
+                }
+            }
+            n += many
+            code = (code+many) << 1
+        }
+        i += 17+total
+    }
+    return true
+}
+fn frame(r: *Jpeg, s: []const u8, progressive: bool) -> bool {
+    if s.len < 6 || s[0] != 8 { return false }
+    r.high = big2(s,1)
+    r.wide = big2(s,3)
+    let many = s[5] as i64
+    if r.high < 1 || r.wide < 1 || (many != 1 && many != 3 && many != 4) || s.len < 6+3*many { return false }
+    r.progressive = progressive
+    r.hmax = 1
+    r.vmax = 1
+    for i in 0..many {
+        let p = &r.parts[i]
+        p.id = s[6+3*i] as i64
+        p.h = s[7+3*i] as i64 >> 4
+        p.v = s[7+3*i] as i64 & 15
+        p.table = s[8+3*i] as i64 & 3
+        if p.h < 1 || p.h > 4 || p.v < 1 || p.v > 4 { return false }
+        // Alone there is nothing to share out.
+        if many == 1 { p.h = 1; p.v = 1 }
+        r.hmax = max_i64(r.hmax,p.h)
+        r.vmax = max_i64(r.vmax,p.v)
+    }
+    r.across = parts_of(r.wide,8*r.hmax)
+    r.down = parts_of(r.high,8*r.vmax)
+    for i in 0..many {
+        let p = &r.parts[i]
+        p.across = r.across*p.h
+        p.down = r.down*p.v
+        p.own_across = parts_of(parts_of(r.wide*p.h,r.hmax),8)
+        p.own_down = parts_of(parts_of(r.high*p.v,r.vmax),8)
+    }
+    r.many = many
+    return true
+}
+// Dots of a block side for a step, and what the sheet still has to do.
+fn side_of(step: i64) -> i64 { if step >= 8 { return 1 }; return 8/step }
+fn left_step(step: i64) -> i64 { return max_i64(1,step/8) }
+fn numbers_of(r: *const Jpeg, p: *const Part, side: i64) -> i64 {
+    if side == 1 { return p.across*p.down*2 }
+    return p.across*p.down*128
+}
+fn jpeg_needs(r: *const Jpeg, step: i64) -> i64 {
+    let n = side_of(step)
+    var all = 0
+    for i in 0..r.many {
+        let p = &r.parts[i]
+        all += room_size(p.across*n*3*p.v*n+16)+room_size(line_size(r))+room_size(p.across*n*2+16)+3*PAGE
+        if !r.together { all += room_size(numbers_of(r,p,n))+PAGE }
+    }
+    return all
+}
+fn line_size(r: *const Jpeg) -> i64 { return r.across*r.hmax*8+64 }
+
+// The sheet takes the dots of the scaled picture. False when not one row came.
+fn jpeg_draw(r: *Jpeg, sheet: *Sheet, step: i64, cut_off: *bool) -> bool {
+    let n = side_of(step)
+    r.side = n
+    r.sheet = sheet
+    r.given = 0
+    var ok = true
+    for i in 0..r.many {
+        let p = &r.parts[i]
+        p.wide = p.across*n
+        p.rows = 3*p.v*n
+        p.high = p.down*n
+        p.dots = room_take(p.wide*p.rows+16)
+        p.line = room_take(line_size(r))
+        p.sums = room_take(p.wide*2+16) as *u16
+        if p.dots == null || p.line == null || p.sums == null { ok = false; break }
+        if !r.together {
+            p.numbers = room_take(numbers_of(r,p,n)) as *i16
+            if p.numbers == null { ok = false; break }
+        }
+    }
+    if ok { waves(r); ok = all_scans(r) }
+    if ok { sheet_end(sheet) }
+    for i in 0..r.many {
+        let p = &r.parts[i]
+        room_give(p.dots,p.wide*p.rows+16)
+        room_give(p.line,line_size(r))
+        room_give(p.sums as *u8,p.wide*2+16)
+        room_give(p.numbers as *u8,numbers_of(r,p,n))
+        p.dots = null
+        p.line = null
+        p.sums = null
+        p.numbers = null
+    }
+    *cut_off = r.cut_off
+    return ok
+}
+fn all_scans(r: *Jpeg) -> bool {
+    var scans = 0
+    while scans < SCANS_MOST {
+        let k = next_mark(r)
+        if k == 0 && scans == 0 { return false }
+        if k == 0 { break }
+        if k < 0 { r.cut_off = true; break }
+        let n = big2(r.data,r.at)
+        let s = r.data[r.at+2..r.at+n]
+        r.at += n
+        scans += 1
+        if !scan(r,s) { if scans == 1 { return false }; r.cut_off = true; break }
+        if r.together { return r.given > 0 }
+    }
+    if r.together { return false }
+    // Everything is there.
+    let n = r.side
+    for y in 0..r.down {
+        for i in 0..r.many {
+            let p = &r.parts[i]
+            for v in 0..p.v {
+                let row = y*p.v+v
+                let to = p.dots+(row*n%p.rows)*p.wide
+                if n == 1 { for x in 0..p.across { flat(r,p,p.numbers[row*p.across+x] as i64,to+x) } }
+                else { for x in 0..p.across { dots_of(r,p,p.numbers+(row*p.across+x)*64,to+x*n) } }
+            }
+        }
+        give(r,y+1)
+    }
+    return true
+}
+
+// ---- Bits ----
+
+@no_bounds_check
+fn fill(r: *Jpeg) {
+    let d = r.data.ptr
+    let len = r.data.len
+    if r.at+4 <= len {
+        let p = d+r.at
+        if p[0] != 0xff && p[1] != 0xff && p[2] != 0xff && p[3] != 0xff {
+            r.bits = r.bits << 32 | (p[0] as u64) << 24 | (p[1] as u64) << 16 | (p[2] as u64) << 8 | p[3] as u64
+            r.count += 32
+            r.at += 4
+            return
+        }
+    }
+    while r.count <= 48 {
+        var b = 0u8
+        if r.at < len && d[r.at] != 0xff { b = d[r.at]; r.at += 1 }
+        else if r.at+1 < len && d[r.at] == 0xff && d[r.at+1] == 0 { b = 0xff; r.at += 2 }
+        // The scan is over: zeros that nobody wrote.
+        else { r.spare += 8 }
+        r.bits = r.bits << 8 | b as u64
+        r.count += 8
+    }
+}
+fn over(r: *const Jpeg) -> bool { return r.count < r.spare }
+fn bits(r: *Jpeg, n: i64) -> i64 {
+    if n == 0 { return 0 }
+    if r.count < n { fill(r) }
+    r.count -= n
+    return (r.bits >> r.count) as i64 & ((1 << n)-1)
+}
+@no_bounds_check
+fn letter(r: *Jpeg, c: *const Codes) -> i64 {
+    if r.count < 16 { fill(r) }
+    let q = c.fast[(r.bits >> (r.count-FAST)) as i64 & 1023] as i64
+    if q != 0 { r.count -= q >> 8; return q & 255 }
+    for n in FAST+1..17 {
+        let code = (r.bits >> (r.count-n)) as i64 & ((1 << n)-1)
+        if code <= c.most[n] && code >= c.least[n] { r.count -= n; return c.letters[(c.first[n]+code-c.least[n]) & 255] as i64 }
+    }
+    r.bad = true
+    r.count -= 1
+    return 0
+}
+fn signed(r: *Jpeg, n: i64) -> i64 {
+    if n == 0 { return 0 }
+    let v = bits(r,n)
+    if v < (1 << (n-1)) { return v-(1 << n)+1 }
+    return v
+}
+
+// ---- Scans ----
+
+fn scan(r: *Jpeg, s: []const u8) -> bool {
+    if s.len < 1 { return false }
+    let n = s[0] as i64
+    if n < 1 || n > r.many || s.len < 4+2*n { return false }
+    var which: [4]i64
+    for i in 0..n {
+        which[i] = -1
+        for k in 0..r.many { if r.parts[k].id == s[1+2*i] as i64 { which[i] = k } }
+        if which[i] < 0 { return false }
+        for k in 0..i { if which[k] == which[i] { return false } }
+        r.parts[which[i]].dc = s[2+2*i] as i64 >> 4 & 3
+        r.parts[which[i]].ac = s[2+2*i] as i64 & 3
+    }
+    let w = Way { from:s[1+2*n] as i64,to:s[2+2*n] as i64,high:s[3+2*n] as i64 >> 4,low:s[3+2*n] as i64 & 15 }
+    if r.progressive && (w.from > 63 || w.to > 63 || w.from > w.to || w.low > 13 || (w.from > 0 && n > 1)) { return false }
+    if r.together && n != r.many { return false }
+    // One dot for a block needs nothing but its mean.
+    if r.side == 1 && w.from > 0 { return true }
+    fresh(r)
+    var across = r.across
+    var down = r.down
+    let alone = n == 1
+    if alone { across = r.parts[which[0]].own_across; down = r.parts[which[0]].own_down }
+    var left = r.every
+    // A mistake lasts until the next place to begin anew, or to the end.
+    var lost = false
+    var ended = false
+    for y in 0..down {
+        for x in 0..across {
+            if r.every > 0 {
+                if left == 0 { left = r.every; lost = false; if !ended && !restart(r) { ended = true; r.cut_off = true } }
+                left -= 1
+            }
+            if lost || ended { if r.together { gray(r,x,y) }; continue }
+            if alone { block(r,&r.parts[which[0]],x,y,&w) }
+            else {
+                for i in 0..n {
+                    let p = &r.parts[which[i]]
+                    for by in 0..p.v { for bx in 0..p.h { block(r,p,x*p.h+bx,y*p.v+by,&w) } }
+                }
+            }
+            if r.bad || over(r) {
+                r.cut_off = true
+                if r.every > 0 { lost = true } else { ended = true }
+            }
+        }
+        if r.together { give(r,y+1) }
+        if ended { return true }
+    }
+    return true
+}
+fn fresh(r: *Jpeg) {
+    r.bits = 0
+    r.count = 0
+    r.spare = 0
+    r.run = 0
+    r.bad = false
+    for i in 0..4 { r.parts[i].before = 0 }
+}
+fn restart(r: *Jpeg) -> bool {
+    fresh(r)
+    let d = r.data
+    while r.at+1 < d.len {
+        if d[r.at] == 0xff && d[r.at+1] >= 0xd0 && d[r.at+1] <= 0xd7 { r.at += 2; return true }
+        if d[r.at] == 0xff && d[r.at+1] != 0 && d[r.at+1] != 0xff { return false }
+        r.at += 1
+    }
+    return false
+}
+fn place(r: *const Jpeg, p: *const Part, x: i64, y: i64) -> *u8 {
+    return p.dots+(y*r.side%p.rows)*p.wide+x*r.side
+}
+// A unit that never came.
+fn gray(r: *Jpeg, x: i64, y: i64) {
+    for i in 0..r.many {
+        let p = &r.parts[i]
+        for by in 0..p.v {
+            for bx in 0..p.h { fill_side(place(r,p,x*p.h+bx,y*p.v+by),p.wide,r.side,128) }
+        }
+    }
+}
+@no_bounds_check
+fn block(r: *Jpeg, p: *Part, x: i64, y: i64, w: *const Way) {
+    if x >= p.across || y >= p.down { return }
+    if r.progressive {
+        var each = 64
+        if r.side == 1 { each = 1 }
+        some(r,p,p.numbers+(y*p.across+x)*each,w)
+        return
+    }
+    p.before += signed(r,letter(r,&r.dc[p.dc]) & 15)
+    let ac = &r.ac[p.ac]
+    var k = 1
+    if r.side == 1 {
+        while k < 64 {
+            let q = letter(r,ac)
+            let size = q & 15
+            if size == 0 { if q != 0xf0 { break }; k += 16; continue }
+            if r.count < size { fill(r) }
+            r.count -= size
+            k += (q >> 4)+1
+        }
+        if r.together { flat(r,p,p.before,place(r,p,x,y)) } else { p.numbers[y*p.across+x] = p.before as i16 }
+        return
+    }
+    var own: [64]i16
+    var c = &own[0] as *i16
+    if !r.together { c = p.numbers+(y*p.across+x)*64 }
+    c[0] = p.before as i16
+    while k < 64 {
+        let q = letter(r,ac)
+        let size = q & 15
+        if size == 0 { if q != 0xf0 { break }; k += 16; continue }
+        k += q >> 4
+        if k > 63 { r.bad = true; break }
+        c[ORDER[k] as i64] = signed(r,size) as i16
+        k += 1
+    }
+    if r.together { dots_of(r,p,c,place(r,p,x,y)) }
+}
+// One of the scans of a progressive picture.
+@no_bounds_check
+fn some(r: *Jpeg, p: *Part, c: *i16, w: *const Way) {
+    if w.from == 0 {
+        if w.high == 0 {
+            p.before += signed(r,letter(r,&r.dc[p.dc]) & 15)
+            c[0] = (p.before << w.low) as i16
+        } else if bits(r,1) != 0 { c[0] = (c[0] as i64 | (1 << w.low)) as i16 }
+        return
+    }
+    let ac = &r.ac[p.ac]
+    var k = w.from
+    if w.high == 0 {
+        if r.run > 0 { r.run -= 1; return }
+        while k <= w.to {
+            let q = letter(r,ac)
+            let zeros = q >> 4
+            let size = q & 15
+            if size == 0 {
+                if zeros < 15 { r.run = (1 << zeros)-1+bits(r,zeros); break }
+                k += 16
+                continue
+            }
+            k += zeros
+            if k > 63 { r.bad = true; return }
+            c[ORDER[k] as i64] = (signed(r,size) << w.low) as i16
+            k += 1
+        }
+        return
+    }
+    let more = 1 << w.low
+    if r.run == 0 {
+        while k <= w.to {
+            let q = letter(r,ac)
+            var zeros = q >> 4
+            var new = 0
+            if (q & 15) == 0 { if zeros < 15 { r.run = (1 << zeros)+bits(r,zeros); break } }
+            else if bits(r,1) != 0 { new = more } else { new = -more }
+            while k <= w.to {
+                let one = c+ORDER[k] as i64
+                if *one != 0 { finer(r,one,more) }
+                else {
+                    if zeros == 0 { if new != 0 { *one = new as i16 }; k += 1; break }
+                    zeros -= 1
+                }
+                k += 1
+            }
+            if r.bad { return }
+        }
+    }
+    if r.run > 0 {
+        while k <= w.to { let one = c+ORDER[k] as i64; if *one != 0 { finer(r,one,more) }; k += 1 }
+        r.run -= 1
+    }
+}
+fn finer(r: *Jpeg, one: *i16, more: i64) {
+    if bits(r,1) == 0 { return }
+    let v = *one as i64
+    if (v & more) != 0 { return }
+    if v > 0 { *one = (v+more) as i16 } else { *one = (v-more) as i16 }
+}
+
+// ---- Dots ----
+
+fn between(v: i64, least: i64, most: i64) -> i64 { return max_i64(least,min_i64(v,most)) }
+fn clamp(v: i64) -> i64 { if v < 0 { return 0 }; if v > 255 { return 255 }; return v }
+@no_bounds_check
+fn fill_side(to: *u8, wide: i64, n: i64, v: i64) {
+    for y in 0..n { for x in 0..n { to[y*wide+x] = v as u8 } }
+}
+// A block that is one color.
+fn flat(r: *const Jpeg, p: *const Part, dc: i64, to: *u8) {
+    fill_side(to,p.wide,r.side,clamp((dc*r.tables[p.table][0]+4 >> 3)+128))
+}
+// The waves of a block, 4096 is one. Fewer dots leave out the quick ones.
+fn waves(r: *Jpeg) {
+    let n = r.side
+    for x in 0..n {
+        for k in 0..n {
+            var f = cos_f64((2*x+1) as f64*k as f64*3.14159265358979/(2*n) as f64)*0.5
+            if k == 0 { f = 0.35355339059327 }
+            r.waves[x*8+k] = floor_f64(f*4096.0+0.5) as i64
+        }
+    }
+}
+@no_bounds_check
+fn dots_of(r: *const Jpeg, p: *const Part, c: *const i16, to: *u8) {
+    let t = &r.tables[p.table]
+    let q = c as *const u64
+    var rest = q[0] >> 16
+    for i in 1..16 { rest = rest | q[i] }
+    if rest == 0 { flat(r,p,c[0] as i64,to); return }
+    if r.side == 8 { whole_block(c,&t[0],to,p.wide); return }
+    let n = r.side
+    var half: [64]i64
+    for v in 0..n {
+        for i in 0..n {
+            var sum = 0
+            for u in 0..n { sum += c[v*8+u] as i64*t[v*8+u]*r.waves[i*8+u] }
+            half[v*8+i] = sum
+        }
+    }
+    for i in 0..n {
+        for j in 0..n {
+            var sum = 0
+            for v in 0..n { sum += half[v*8+i]*r.waves[j*8+v] }
+            to[j*p.wide+i] = clamp(((sum+(1 << 23)) >> 24)+128) as u8
+        }
+    }
+}
+// The transform of Loeffler, Ligtenberg and Moschytz, 4096 is one: columns, then rows.
+@no_bounds_check
+fn whole_block(c: *const i16, t: *const i64, to: *u8, wide: i64) {
+    var m: [64]i64
+    for i in 0..8 {
+        let s0 = c[i] as i64*t[i]
+        if (c[8+i] | c[16+i] | c[24+i] | c[32+i] | c[40+i] | c[48+i] | c[56+i]) == 0 {
+            for k in 0..8 { m[8*k+i] = s0 << 2 }
+            continue
+        }
+        wave(s0,c[8+i] as i64*t[8+i],c[16+i] as i64*t[16+i],c[24+i] as i64*t[24+i],
+            c[32+i] as i64*t[32+i],c[40+i] as i64*t[40+i],c[48+i] as i64*t[48+i],c[56+i] as i64*t[56+i],&m[i],8,512,10)
+    }
+    var row: [8]i64
+    for y in 0..8 {
+        let s = &m[8*y] as *const i64
+        wave(s[0],s[1],s[2],s[3],s[4],s[5],s[6],s[7],&row[0],1,65536+(128 << 17),17)
+        let line = to+y*wide
+        for x in 0..8 { line[x] = clamp(row[x]) as u8 }
+    }
+}
+@no_bounds_check
+fn wave(s0: i64, s1: i64, s2: i64, s3: i64, s4: i64, s5: i64, s6: i64, s7: i64, to: *i64, by: i64, round: i64, down: i64) {
+    let p = (s2+s6)*2217
+    let t2 = p-s6*7567
+    let t3 = p+s2*3135
+    let t0 = (s0+s4 << 12)+round
+    let t1 = (s0-s4 << 12)+round
+    let x0 = t0+t3
+    let x3 = t0-t3
+    let x1 = t1+t2
+    let x2 = t1-t2
+    let q = (s7+s3+s5+s1)*4816
+    let q1 = q-(s7+s1)*3685
+    let q2 = q-(s5+s3)*10497
+    let q3 = -(s7+s3)*8035
+    let q4 = -(s5+s1)*1597
+    let a = s1*6149+q1+q4
+    let b = s3*12586+q2+q3
+    let d = s5*8410+q2+q4
+    let e = s7*1223+q1+q3
+    to[0] = x0+a >> down
+    to[7*by] = x0-a >> down
+    to[by] = x1+b >> down
+    to[6*by] = x1-b >> down
+    to[2*by] = x2+d >> down
+    to[5*by] = x2-d >> down
+    to[3*by] = x3+e >> down
+    to[4*by] = x3-e >> down
+}
+
+// ---- Rows ----
+
+// Hands on what is ready after so many rows of units. The last lines wait for the
+// next row, their colors reach into it.
+fn give(r: *Jpeg, units: i64) {
+    let s = r.sheet
+    var to = units*r.vmax*r.side-r.vmax
+    if units >= r.down { to = s.high }
+    to = min_i64(to,s.high)
+    while r.given < to {
+        for i in 0..r.many { stretch(r,&r.parts[i],r.given) }
+        colors(r,sheet_line(s),s.wide)
+        sheet_next(s)
+        r.given += 1
+    }
+}
+fn line_of(p: *const Part, y: i64) -> *u8 { return p.dots+(between(y,0,p.high-1)%p.rows)*p.wide }
+// Colors often have half as many dots. Between two of them they flow.
+@no_bounds_check
+fn stretch(r: *Jpeg, p: *Part, y: i64) {
+    let n = r.sheet.wide
+    if p.h == r.hmax && p.v == r.vmax { mem_copy_bytes(p.line,line_of(p,y),n); return }
+    if r.hmax%p.h != 0 || r.vmax%p.v != 0 {
+        let from = line_of(p,y*p.v/r.vmax)
+        for x in 0..n { p.line[x] = from[x*p.h/r.hmax] }
+        return
+    }
+    let fx = r.hmax/p.h
+    let fy = r.vmax/p.v
+    // How far below the middle of a dot, in halves of a line.
+    let t = 2*y+1-fy+2*fy
+    let part = t%(2*fy)
+    let a = line_of(p,t/(2*fy)-1)
+    let b = line_of(p,t/(2*fy))
+    let wide = min_i64(p.wide,n/fx+2)
+    let sums = p.sums
+    for x in 0..wide { sums[x] = (a[x] as i64*(2*fy-part)+b[x] as i64*part) as u16 }
+    let out = p.line
+    if fx == 1 { for x in 0..n { out[x] = ((sums[x] as i64+fy)/(2*fy)) as u8 }; return }
+    if fx == 2 && fy <= 2 {
+        // Two or four lines in a sum, and four dots.
+        let down = 2+fy
+        let round = 4*fy
+        var before = sums[0] as i64
+        var here = before
+        for x in 0..(n+1)/2 {
+            var next = here
+            if x+1 < wide { next = sums[x+1] as i64 }
+            out[2*x] = (3*here+before+round >> down) as u8
+            out[2*x+1] = (3*here+next+round-1 >> down) as u8
+            before = here
+            here = next
+        }
+        return
+    }
+    for x in 0..n {
+        let u = 2*x+1+fx
+        let near = between(u/(2*fx)-1,0,wide-1)
+        let next = between(u/(2*fx),0,wide-1)
+        let some = u%(2*fx)
+        out[x] = ((sums[near] as i64*(2*fx-some)+sums[next] as i64*some+2*fx*fy)/(4*fx*fy)) as u8
+    }
+}
+@no_bounds_check
+fn colors(r: *const Jpeg, to: *u32, n: i64) {
+    let a = r.parts[0].line
+    if r.many == 1 { for x in 0..n { to[x] = 0xff000000u32 | a[x] as u32*0x10101 }; return }
+    let b = r.parts[1].line
+    let c = r.parts[2].line
+    // RGB is rare: Adobe says so, or the parts are named R, G and B.
+    let plain = (r.many == 3 && (r.adobe == 0 || (r.adobe == NO && r.parts[0].id == 'R' as i64 && r.parts[1].id == 'G' as i64))) || (r.many == 4 && r.adobe != 2)
+    if plain { for x in 0..n { to[x] = 0xff000000u32 | (a[x] as u32) << 16 | (b[x] as u32) << 8 | c[x] as u32 } }
+    else {
+        for x in 0..n {
+            let l = (a[x] as i64 << 16)+32768
+            let cb = b[x] as i64-128
+            let cr = c[x] as i64-128
+            var red = l+91881*cr >> 16
+            var green = l-22554*cb-46802*cr >> 16
+            var blue = l+116130*cb >> 16
+            // Mostly nothing is outside.
+            if ((red | green | blue) & -256) != 0 { red = clamp(red); green = clamp(green); blue = clamp(blue) }
+            to[x] = (0xff000000 | red << 16 | green << 8 | blue) as u32
+        }
+    }
+    if r.many < 4 { return }
+    // Adobe writes the ink the other way around. YCCK stands for what is left of it.
+    let k = r.parts[3].line
+    for x in 0..n {
+        var v = to[x]
+        var ink = k[x] as u32
+        if r.adobe != 0 { v = v ^ 0xffffff }
+        if r.adobe == NO { ink = 255-ink }
+        to[x] = 0xff000000u32 | ((v >> 16 & 255)*ink/255) << 16 | ((v >> 8 & 255)*ink/255) << 8 | (v & 255)*ink/255
+    }
+}

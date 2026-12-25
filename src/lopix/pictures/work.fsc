@@ -1,0 +1,198 @@
+// One picture on its way through a decoder, whatever kind it is. Chooses how many
+// dots become one, so that it is as fine as wanted and still fits. Runs in the helper,
+// and in tests. Needs neither the screen nor the program that asks.
+import lopix.pictures.gif as gif
+import lopix.pictures.jpeg as jpeg
+import lopix.pictures.kinds
+import lopix.pictures.png as png
+import lopix.pictures.png_write as writer
+import lopix.pictures.room
+import lopix.pictures.sheet
+import lopix.pictures.svg as svg
+import lopix.pictures.webp as webp
+import std.math
+import std.mem
+
+struct Work {
+    data: []const u8, format: Format, wide: i64, high: i64, turn: i64, moving: bool, loops: i64,
+    png: png.Png, jpeg: jpeg.Jpeg, gif: gif.Gif, webp: webp.Webp, svg: svg.Svg,
+    sheet: Sheet, step: i64, limited: bool, shown: i64, first_delay: i64,
+}
+fn less(a: f64, b: f64) -> f64 { if a < b { return a }; return b }
+// A hair above a whole number is that number.
+fn up(v: f64) -> i64 { return floor_f64(v+0.99) as i64 }
+// Looks at what stands before the dots.
+fn work_read(w: *Work, d: []const u8) -> Why {
+    w.data = d
+    w.format = format_of(d)
+    w.turn = 1
+    var ok = false
+    match w.format {
+        Format.Png => { ok = png.png_read(&w.png,d); w.wide = w.png.wide; w.high = w.png.high; w.turn = w.png.turn }
+        Format.Jpeg => { ok = jpeg.jpeg_read(&w.jpeg,d); w.wide = w.jpeg.wide; w.high = w.jpeg.high; w.turn = w.jpeg.turn }
+        Format.Gif => { ok = gif.gif_read(&w.gif,d); w.wide = w.gif.wide; w.high = w.gif.high; w.moving = w.gif.many > 1; w.loops = w.gif.loops }
+        Format.Webp => {
+            if !webp.loaded { return Why.NoWebp }
+            ok = webp.webp_read(&w.webp,d)
+            w.wide = w.webp.wide
+            w.high = w.webp.high
+            w.turn = w.webp.turn
+            w.moving = w.webp.moving
+        }
+        Format.Svg => { ok = svg.svg_read(&w.svg,d); w.wide = up(w.svg.wide); w.high = up(w.svg.high) }
+        _ => { return Why.Unknown }
+    }
+    if !ok { return Why.Broken }
+    return Why.None
+}
+fn whole_wide(w: *const Work) -> i64 { if w.turn >= 5 { return w.high }; return w.wide }
+fn whole_high(w: *const Work) -> i64 { if w.turn >= 5 { return w.wide }; return w.high }
+fn fit(w: *const Work, wide: i64, high: i64) -> f64 {
+    return less(1.0,less(wide as f64/whole_wide(w) as f64,high as f64/whole_high(w) as f64))
+}
+fn needs(w: *const Work, step: i64) -> i64 {
+    var n = sheet_needs(w.wide,step)
+    match w.format {
+        Format.Png => { n += png.png_needs(&w.png) }
+        Format.Jpeg => { n += jpeg.jpeg_needs(&w.jpeg,step) }
+        Format.Gif => { n += gif.gif_needs(&w.gif) }
+        Format.Webp => { n += webp.webp_needs(&w.webp,step) }
+        _ => {}
+    }
+    return n
+}
+fn turned(w: *const Work, step: i64, levels: []Level, count: *i64) -> i64 {
+    return room_size(levels_of(parts_of(whole_wide(w),step),parts_of(whole_high(w),step),levels,count)*4)
+}
+// The step that is as fine as the zoom asks for, or the finest that fits into size
+// bytes. Out takes it, a moving picture twice. False when nothing fits.
+fn choose(w: *Work, zoom: f64, size: i64) -> bool {
+    var step = 1
+    while (step*2) as f64*zoom <= 1.000001 && step < STEP_MOST { step *= 2 }
+    var levels: [LEVELS]Level
+    var count = 0
+    var slots = 1
+    if w.moving { slots = 2 }
+    w.limited = false
+    // Dots that even a number cannot hold.
+    if w.wide > (1 << 60)/w.high { return false }
+    while step <= STEP_MOST {
+        let bytes = slots*turned(w,step,levels[..],&count)
+        if bytes <= size && room_for(bytes+needs(w,step)) { w.step = step; return true }
+        w.limited = true
+        step *= 2
+    }
+    return false
+}
+fn open_sheet(w: *Work, out: *u32) -> bool {
+    if w.format == Format.Jpeg {
+        let inside = min_i64(w.step,8)
+        return sheet_open(&w.sheet,parts_of(w.wide,inside),parts_of(w.high,inside),jpeg.left_step(w.step),w.turn,out)
+    }
+    return sheet_open(&w.sheet,w.wide,w.high,w.step,w.turn,out)
+}
+// The dots and all their smaller copies go to out, which has room for them.
+fn work_draw(w: *Work, out: *u32, t: *Told) -> Why {
+    t.turn = w.turn
+    if !open_sheet(w,out) { return Why.TooLarge }
+    let s = &w.sheet
+    var cut_off = false
+    var ok = false
+    match w.format {
+        Format.Png => { ok = png.png_draw(&w.png,s,&cut_off) }
+        Format.Jpeg => { ok = jpeg.jpeg_draw(&w.jpeg,s,w.step,&cut_off) }
+        Format.Gif => { if !gif.gif_open(&w.gif) { return Why.TooLarge }; gif.gif_again(&w.gif); ok = move_on(w,t,&cut_off) }
+        Format.Webp => {
+            if w.moving {
+                if !webp.webp_open(&w.webp) { return Why.Broken }
+                w.loops = w.webp.loops
+                ok = move_on(w,t,&cut_off)
+            } else { ok = webp.webp_draw(&w.webp,s) }
+        }
+        _ => {}
+    }
+    if !ok { if room_over { return Why.TooLarge }; return Why.Broken }
+    finish(w,out,t)
+    if cut_off { t.cut_off = 1 }
+    if !w.moving { sheet_close(s) }
+    return Why.None
+}
+fn finish(w: *Work, out: *u32, t: *Told) {
+    var levels: [LEVELS]Level
+    var count = 0
+    t.bytes = turned(w,w.step,levels[..],&count)
+    t.wide = levels[0].wide
+    t.high = levels[0].high
+    t.step = w.step
+    t.clear = 0
+    if w.sheet.clear { t.clear = 1 }
+    t.limited = 0
+    if w.limited { t.limited = 1 }
+    add_levels(out,levels[..count],sheet_filled(&w.sheet))
+}
+// One picture of an animation to the sheet. At the end it begins again.
+fn move_on(w: *Work, t: *Told, cut_off: *bool) -> bool {
+    var ok = false
+    t.last = 0
+    for _ in 0..2 {
+        if w.format == Format.Gif { ok = gif.gif_next(&w.gif,cut_off) } else { ok = webp.webp_next(&w.webp) }
+        if ok { break }
+        // Not one picture came, and it will not be another time.
+        if w.shown == 0 { return false }
+        w.shown = 0
+        if w.format == Format.Gif { gif.gif_again(&w.gif) } else { webp.webp_again(&w.webp) }
+    }
+    if !ok { return false }
+    w.shown += 1
+    var from = w.gif.canvas
+    if w.format == Format.Gif {
+        t.delay = w.gif.delay
+        if w.shown >= w.gif.many { t.last = 1 }
+    } else {
+        from = w.webp.shown
+        t.delay = w.webp.delay
+        if !webp.webp_more(&w.webp) { t.last = 1 }
+    }
+    let s = &w.sheet
+    s.clear = false
+    for y in 0..w.high {
+        let to = sheet_line(s)
+        mem_copy_bytes(to as *u8,(from+y*w.wide) as *const u8,w.wide*4)
+        if !s.clear && !writer.all_there(to,w.wide) { s.clear = true }
+        sheet_next(s)
+    }
+    return true
+}
+// The next picture of an animation, to another place.
+fn work_next(w: *Work, out: *u32, t: *Told) -> Why {
+    sheet_again(&w.sheet,out)
+    var cut_off = false
+    if !move_on(w,t,&cut_off) { return Why.Broken }
+    finish(w,out,t)
+    return Why.None
+}
+// A part of a drawing.
+fn work_svg(w: *Work, o: *const Order, out: *u32, size: i64, t: *Told) -> Why {
+    var zoom = o.zoom
+    var wide = o.wide
+    var high = o.high
+    if !(zoom > 0.0) { zoom = less(1.0,less(o.wide as f64/w.svg.wide,o.high as f64/w.svg.high)) }
+    let all_wide = max_i64(1,up(w.svg.wide*zoom))
+    let all_high = max_i64(1,up(w.svg.high*zoom))
+    let x = max_i64(0,min_i64(o.x,all_wide-1))
+    let y = max_i64(0,min_i64(o.y,all_high-1))
+    wide = max_i64(1,min_i64(min_i64(wide,all_wide-x),svg.SIDE_MOST))
+    high = max_i64(1,min_i64(min_i64(high,all_high-y),svg.SIDE_MOST))
+    if room_size(wide*high*4) > size || !room_for(wide*high*4) { return Why.TooLarge }
+    if !svg.svg_draw(&w.svg,zoom,x,y,out,wide,high) { return Why.Broken }
+    t.turn = 1
+    t.wide = wide
+    t.high = high
+    t.step = 1
+    t.bytes = room_size(wide*high*4)
+    t.clear = 1
+    t.zoom = zoom
+    t.x = x
+    t.y = y
+    return Why.None
+}
