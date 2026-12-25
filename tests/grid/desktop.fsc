@@ -1,0 +1,392 @@
+// examples/grid.fsc on a private server, seen from outside: pixels, keys and
+// mouse through XTEST, 5 MB of text to and from another program (Xlib, not the
+// library), one that stops halfway, and a screen reader. Pictures go to /output.
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import keyed_access.reader as at
+
+struct Request { header: [4]u64, owner: u64, win: u64, name: u64, target: u64, key: u64, time: u64 }
+struct Notice { header: [4]u64, win: u64, name: u64, target: u64, key: u64, time: u64 }
+struct Property { header: [4]u64, win: u64, key: u64, time: u64, state: i32 }
+union XEvent { words: [24]u64, request: Request, notice: Notice, property: Property }
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XConnectionNumber(d: *void) -> i32
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, fg: u64, bg: u64) -> u64
+extern "libX11.so.6" fn XQueryTree(d: *void, w: u64, root: *u64, parent: *u64, children: **u64, n: *u32) -> i32
+extern "libX11.so.6" fn XGetClassHint(d: *void, w: u64, out: **u8) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d: *void, w: u64, revert: i32, time: u64) -> i32
+extern "libX11.so.6" fn XSelectInput(d: *void, w: u64, mask: i64) -> i32
+extern "libX11.so.6" fn XInternAtom(d: *void, name: *const u8, only: i32) -> u64
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XPending(d: *void) -> i32
+extern "libX11.so.6" fn XNextEvent(d: *void, e: *XEvent) -> i32
+extern "libX11.so.6" fn XSetSelectionOwner(d: *void, name: u64, win: u64, time: u64) -> i32
+extern "libX11.so.6" fn XConvertSelection(d: *void, name: u64, target: u64, key: u64, w: u64, time: u64) -> i32
+extern "libX11.so.6" fn XSendEvent(d: *void, w: u64, propagate: i32, mask: i64, e: *XEvent) -> i32
+extern "libX11.so.6" fn XChangeProperty(d: *void, w: u64, key: u64, kind: u64, format: i32, mode: i32, src: *const void, count: i32) -> i32
+extern "libX11.so.6" fn XGetWindowProperty(d: *void, w: u64, key: u64, offset: i64, len: i64, remove: i32,
+    want: u64, kind: *u64, format: *i32, count: *u64, remaining: *u64, data: **u8) -> i32
+extern "libX11.so.6" fn XFree(p: *void) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libatspi.so.0" fn atspi_accessible_get_text_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_text_get_text(o: *void, start: i32, end: i32, e: *void) -> *u8
+extern "libatspi.so.0" fn atspi_text_get_caret_offset(o: *void, e: *void) -> i32
+
+const TERMINAL = 60
+const LINE = 80
+const LINES = 65536
+const SIZE = 5242880
+const PRIMARY = 1u64
+const SHIFT = 0xffe1u64
+const CTRL = 0xffe3u64
+var d: *void
+var grid: u64
+var clipboard: u64
+var utf8: u64
+var incr: u64
+var targets: u64
+// What the test wrote, and what it got.
+var mine: [SIZE]u8
+var got: [16777216]u8
+
+fn fail(name: *const u8) -> bool { io_eprint("FAIL "); io_eprintln(name); return false }
+fn timed(name: *const u8, start: i64) {
+    let ns = os_clock_ns()-start
+    io_print(name); io_print(" "); io_print_i64(ns/1000000); io_println(" ms")
+}
+// Numbered lines, so nothing can be lost or doubled unseen.
+fn write_lines(seed: u8) {
+    for i in 0..LINES {
+        let p = &mine[i*LINE]
+        for j in 0..LINE-1 { p[j] = ('a' as i64+(i+j) as i64%26) as u8 }
+        p[0] = seed
+        var n = i
+        for j in 1..7 rev { p[j] = ('0' as i64+n%10) as u8; n /= 10 }
+        p[LINE-1] = 10
+    }
+}
+
+// ---- Another program with a clipboard ----
+
+struct Peer { d: *void, win: u64, key: u64, served: i64, requestor: u64, dest: u64 }
+struct PollFd { fd: i32, events: i16, returned: i16 }
+fn join(p: *Peer) -> bool {
+    p.d = XOpenDisplay(null)
+    if p.d == null { return false }
+    p.win = XCreateSimpleWindow(p.d,XDefaultRootWindow(p.d),0,0,1,1,0,0,0)
+    p.key = XInternAtom(p.d,"_PEER",0)
+    // PropertyChangeMask
+    XSelectInput(p.d,p.win,1 << 22)
+    XSync(p.d,0)
+    return true
+}
+fn next(p: *Peer, e: *XEvent, ms: i64) -> bool {
+    if XPending(p.d) == 0 {
+        var fd = PollFd { fd:XConnectionNumber(p.d),events:1 }
+        @syscall(7,&fd,1,ms)
+        if XPending(p.d) == 0 { return false }
+    }
+    XNextEvent(p.d,e)
+    return true
+}
+// The property, which it deletes. The type comes back, 0 for nothing.
+fn grab(p: *Peer, at_byte: *i64) -> u64 {
+    var kind: u64
+    var format: i32
+    var n: u64
+    var left: u64
+    var data: *u8
+    if XGetWindowProperty(p.d,p.win,p.key,0,1 << 22,1,0,&kind,&format,&n,&left,&data) != 0 { return 0 }
+    if data == null { return kind }
+    if kind == utf8 && *at_byte+n as i64 <= 16777216 { mem_copy_bytes(&got[*at_byte],data,n as i64); *at_byte += n as i64 }
+    XFree(data as *void)
+    return kind
+}
+// The bytes that arrived, or -1. Parts ends it early, 0 takes all.
+fn fetch(p: *Peer, name: u64, parts: i64) -> i64 {
+    XConvertSelection(p.d,name,utf8,p.key,p.win,0)
+    var e: XEvent
+    var size: i64
+    loop {
+        if !next(p,&e,3000) { return -1 }
+        if e.words[0] as i32 == 31 { break }
+    }
+    if e.notice.key == 0 { return -1 }
+    let kind = grab(p,&size)
+    if kind == utf8 { return size }
+    if kind != incr { return -1 }
+    var n = 0
+    loop {
+        if !next(p,&e,3000) { return -1 }
+        if e.words[0] as i32 != 28 || e.property.key != p.key || e.property.state != 0 { continue }
+        n += 1
+        if n == parts { return size }
+        let before = size
+        if grab(p,&size) == 0 { return -1 }
+        if size == before { return size }
+    }
+}
+// Owns the clipboard and gives the text in parts. Stop ends after that many
+// bytes without a word. True when all is gone.
+fn give(p: *Peer, stop: i64) -> bool {
+    var e: XEvent
+    p.requestor = 0
+    loop {
+        if !next(p,&e,5000) { return false }
+        let kind = e.words[0] as i32
+        if kind == 30 {
+            let q = e.request
+            var a: XEvent
+            a.notice = Notice { win:q.win,name:q.name,target:q.target,key:q.key,time:q.time }
+            a.words[0] = 31
+            if q.target == targets {
+                let list = [targets,utf8]
+                XChangeProperty(p.d,q.win,q.key,4,32,0,&list,2)
+            } else if q.target == utf8 {
+                let size = [SIZE as u64]
+                XSelectInput(p.d,q.win,1 << 22)
+                XChangeProperty(p.d,q.win,q.key,incr,32,0,&size,1)
+                p.requestor = q.win
+                p.dest = q.key
+                p.served = 0
+            } else { a.notice.key = 0 }
+            XSendEvent(p.d,q.win,0,0,&a)
+            XSync(p.d,0)
+        }
+        if kind == 28 && e.property.win == p.requestor && e.property.key == p.dest && e.property.state == 1 {
+            if p.served >= stop { return true }
+            var n = SIZE-p.served
+            if n > 65536 { n = 65536 }
+            XChangeProperty(p.d,p.requestor,p.dest,utf8,8,0,&mine[0]+p.served,n as i32)
+            XSync(p.d,0)
+            p.served += n
+            if n == 0 { return true }
+        }
+    }
+}
+
+// ---- A person ----
+
+fn key(sym: u64, down: i32) { XTestFakeKeyEvent(d,XKeysymToKeycode(d,sym) as u32,down,0) }
+fn press(ctrl: bool, shift: bool, sym: u64) {
+    if ctrl { key(CTRL,1) }
+    if shift { key(SHIFT,1) }
+    key(sym,1)
+    key(sym,0)
+    if shift { key(SHIFT,0) }
+    if ctrl { key(CTRL,0) }
+    XSync(d,0)
+}
+fn click(x: i32, y: i32, button: u32, times: i64) {
+    XTestFakeMotionEvent(d,-1,x,y,0)
+    for i in 0..times { XTestFakeButtonEvent(d,button,1,0); XTestFakeButtonEvent(d,button,0,0) }
+    XSync(d,0)
+}
+fn shot(name: *const u8) {
+    os_sleep_ms(200)
+    let args = ["/usr/bin/magick","import","-window","root",name]
+    let p = proc_spawn(args[..],null)
+    if p == null { return }
+    let _ = proc_wait(p,null)
+}
+fn find() -> u64 {
+    for i in 0..500 {
+        var root: u64
+        var parent: u64
+        var list: *u64
+        var n: u32
+        var found: u64
+        if XQueryTree(d,XDefaultRootWindow(d),&root,&parent,&list,&n) != 0 && list != null {
+            for j in 0..n as i64 {
+                var class: [2]*u8
+                if XGetClassHint(d,list[j],&class) == 0 { continue }
+                if str_equal(class[1],"org.example.Pad") { found = list[j] }
+                XFree(class[0] as *void)
+                XFree(class[1] as *void)
+            }
+            XFree(list as *void)
+        }
+        if found != 0 { return found }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+
+// ---- A screen reader ----
+
+struct Said { kind: *const u8, source: *void, at: i32, count: i32, form: u64, text: *const u8 }
+var spoken: [4096]u8
+var length: i64
+fn hear(e: *at.Event, data: *void) {
+    let s = e as *void as *Said
+    if s.text != null && s.count > 0 {
+        let n = str_len(s.text)
+        if length+n < 4095 { mem_copy_bytes(&spoken[length],s.text,n+1); length += n }
+    }
+    at.g_boxed_free(at.atspi_event_get_type(),e as *void)
+}
+fn forget() { while length > 0 { length -= 1; spoken[length] = 0 }; for i in 0..20 { at.tick() }; length = 0; spoken[0] = 0 }
+fn heard(text: *const u8) -> bool {
+    for i in 0..400 { at.tick(); if str_contains(&spoken,text) { return true } }
+    io_eprint("heard only: "); io_eprintln(&spoken)
+    return false
+}
+fn str_contains(s: *const u8, part: *const u8) -> bool {
+    let n = str_len(part)
+    let m = str_len(s)
+    for i in 0..m-n+1 { if mem_cmp_bytes(s+i,part,n) == 0 { return true } }
+    return false
+}
+fn terminal(o: *void, depth: i64) -> *void {
+    if o == null || depth == 0 { return null }
+    if at.atspi_accessible_get_role(o,null) == TERMINAL && at.named(o,"Pad") { return o }
+    for i in 0..at.atspi_accessible_get_child_count(o,null) as i64 {
+        let child = at.atspi_accessible_get_child_at_index(o,i as i32,null)
+        let r = terminal(child,depth-1)
+        if r != null { return r }
+        if child != null { at.g_object_unref(child) }
+    }
+    return null
+}
+
+// ---- All of it ----
+
+fn run() -> bool {
+    var a: Peer
+    var b: Peer
+    if !join(&a) || !join(&b) { return fail("peers") }
+    write_lines('A')
+    let fd = @syscall(2,"/tmp/home/big",0x241,0x180)
+    var n = 0
+    while n < SIZE { let k = @syscall(1,fd,&mine[n],SIZE-n); if k <= 0 { return fail("file") }; n += k }
+    @syscall(3,fd)
+    let args = ["/suite/examples/grid","/tmp/home/big"]
+    let p = proc_spawn(args[..],null)
+    if p == null { return fail("start") }
+    defer { proc_kill(p); proc_close(p) }
+    grid = find()
+    if grid == 0 { return fail("window") }
+    os_sleep_ms(300)
+    XSetInputFocus(d,grid,1,0)
+    XSync(d,0)
+    var o: *void
+    for i in 0..300 { at.tick(); o = terminal(at.atspi_get_desktop(0),8); if o != null && at.state(o,12) { break } }
+    if o == null || !at.state(o,12) { return fail("the reader finds a terminal with the focus") }
+    let text = atspi_accessible_get_text_iface(o)
+    if text == null { return fail("text for the reader") }
+    let now = atspi_text_get_text(text,0,-1,null)
+    // The last lines, not the whole past.
+    if now == null || !str_contains(now,"A065535") || str_contains(now,"A060000") { return fail("the visible lines") }
+    at.g_free(now)
+    shot("/output/pad.png")
+    let listener = at.atspi_event_listener_new(hear,null,null)
+    if at.atspi_event_listener_register(listener,"object:text-changed:insert",null) == 0 { return fail("listener") }
+
+    // Out.
+    press(true,true,'a')
+    press(true,true,'c')
+    os_sleep_ms(300)
+    var start = os_clock_ns()
+    let whole = SIZE+10
+    var size = fetch(&a,clipboard,0)
+    timed("5 MB to another program:",start)
+    if size != whole || mem_cmp_bytes(&got,"Hello grid\n",11) != 0 || mem_cmp_bytes(&got[11],&mine,SIZE-1) != 0 { return fail("5 MB to another program") }
+    // One stops after two parts. The other one and the person do not wait.
+    if fetch(&a,clipboard,2) < 0 { return fail("the first part") }
+    start = os_clock_ns()
+    if fetch(&b,clipboard,0) != whole { return fail("a second program meanwhile") }
+    timed("the same beside one that stopped:",start)
+    forget()
+    press(false,false,'h')
+    press(false,false,'i')
+    if !heard("h") || !heard("i") { return fail("typing is heard meanwhile") }
+    if atspi_text_get_caret_offset(text,null) < 80 { return fail("the place of the cursor") }
+
+    // In.
+    write_lines('B')
+    press(false,false,0xff0d)
+    XSetSelectionOwner(a.d,clipboard,a.win,0)
+    XSync(a.d,0)
+    forget()
+    start = os_clock_ns()
+    press(true,true,'v')
+    if !give(&a,SIZE+1) { return fail("5 MB from another program") }
+    timed("5 MB from another program:",start)
+    if !heard("B065535") { return fail("the end of the new text is heard") }
+    timed("until it is drawn and heard:",start)
+    press(true,true,'a')
+    press(true,true,'c')
+    os_sleep_ms(500)
+    size = fetch(&b,clipboard,0)
+    // The last line end is not part of the selection.
+    if size < SIZE || mem_cmp_bytes(&got[size-SIZE+1],&mine,SIZE-1) != 0 { return fail("the pasted text is whole") }
+    // One that stops halfway. The next paste works after the time for it.
+    XSetSelectionOwner(a.d,clipboard,a.win,0)
+    XSync(a.d,0)
+    press(true,true,'v')
+    if !give(&a,1000000) { return fail("half of a text") }
+    forget()
+    press(false,false,'x')
+    if !heard("x") { return fail("typing while a paste waits") }
+    os_sleep_ms(5500)
+    write_lines('C')
+    forget()
+    press(true,true,'v')
+    if !give(&a,SIZE+1) || !heard("C065535") { return fail("a paste after one that stopped") }
+
+    // Select, then middle click.
+    press(false,false,'o')
+    press(false,false,'k')
+    os_sleep_ms(200)
+    click(300,200,1,2)
+    os_sleep_ms(200)
+    size = fetch(&b,PRIMARY,0)
+    if size != LINE-1 || got[0] != 'C' { return fail("a double click selects for the middle button") }
+    shot("/output/selected.png")
+    forget()
+    got[7] = 0
+    click(300,300,2,1)
+    if !heard(&got) { return fail("the middle button pastes") }
+    if proc_try_wait(p,null) != 0 { return fail("still running") }
+    shot("/output/pasted.png")
+    return true
+}
+fn start(args: []const *const u8) -> *Process { return proc_spawn(args,null) }
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") || env_has("DISPLAY") { return 1 }
+    let server_args = ["/server",":77","--headless","--software","--width","1024","--height","768","--no-reset","--auth-out","/tmp/home/auth"]
+    let server = start(server_args[..])
+    if server == null { return 2 }
+    defer { proc_kill(server); proc_close(server) }
+    let _ = env_set("DISPLAY",":77")
+    let _ = env_set("XAUTHORITY","/tmp/home/auth")
+    let bus_args = ["/usr/bin/dbus-daemon","--session","--nofork","--address=unix:path=/tmp/home/accessible"]
+    let bus = start(bus_args[..])
+    if bus == null { return 3 }
+    defer { proc_kill(bus); proc_close(bus) }
+    for i in 0..300 { if fs_exists("/tmp/home/accessible") && fs_exists("/tmp/home/auth") { break }; os_sleep_ms(10) }
+    let _ = env_set("AT_SPI_BUS_ADDRESS","unix:path=/tmp/home/accessible")
+    let registry_args = ["/usr/lib/at-spi2-registryd"]
+    let registry = start(registry_args[..])
+    if registry == null { return 3 }
+    defer { proc_kill(registry); proc_close(registry) }
+    os_sleep_ms(300)
+    d = XOpenDisplay(null)
+    if d == null { return 2 }
+    clipboard = XInternAtom(d,"CLIPBOARD",0)
+    utf8 = XInternAtom(d,"UTF8_STRING",0)
+    incr = XInternAtom(d,"INCR",0)
+    targets = XInternAtom(d,"TARGETS",0)
+    if at.atspi_init() > 1 { return 6 }
+    if !run() { shot("/output/failed.png"); return 7 }
+    io_println("Grid passed on a private server")
+    return 0
+}
