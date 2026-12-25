@@ -1,0 +1,261 @@
+// The finished look that a desktop session publishes for application windows, as
+// text. The root property THEME_PROPERTY of type UTF8_STRING holds it.
+//
+//     lopix-theme 1 1
+//     ink=#f5f5f6
+//     text=14
+//
+// The first line has the version of the writer and the oldest reader that can
+// use the text. New entries need no new version: a reader skips what it does not
+// know and has a value of its own for what is missing.
+import lopix.theme.index
+import std.mem
+
+const THEME_PROPERTY = "_LOPIX_APP_THEME"
+const THEME_VERSION = 1
+// Room for entries that later sessions add.
+const THEME_BYTES = 16384
+// With the zero. The text cache takes no longer list of names.
+const FAMILY = 64
+
+// Theme.font stays the usual one. The reader points it at a copy of family that
+// lives long enough.
+struct Published { theme: Theme, compact: bool, rtl: bool, family: [FAMILY]u8 }
+
+enum EntryKind { Color, Byte, Number }
+struct Entry { name: *const u8, kind: EntryKind, color: *u32, number: *i64, low: i64, high: i64 }
+const ENTRIES = 35
+fn color_entry(name: *const u8, to: *u32) -> Entry { return Entry { name:name,kind:EntryKind.Color,color:to } }
+fn byte_entry(name: *const u8, to: *u32) -> Entry { return Entry { name:name,kind:EntryKind.Byte,color:to } }
+fn number_entry(name: *const u8, to: *i64, low: i64, high: i64) -> Entry {
+    return Entry { name:name,kind:EntryKind.Number,number:to,low:low,high:high }
+}
+// One list for both directions. A number outside its limits becomes the nearest
+// one inside, so that a bolder theme of the future still works.
+fn theme_entries(t: *Theme) -> [ENTRIES]Entry {
+    return [
+        color_entry("ink",&t.ink),color_entry("sub",&t.sub),color_entry("disabled-ink",&t.disabled_ink),
+        color_entry("base",&t.base),color_entry("face",&t.face),color_entry("deep",&t.deep),
+        color_entry("control",&t.control),color_entry("panel",&t.panel),
+        color_entry("line",&t.line),color_entry("frame",&t.frame),color_entry("field-edge",&t.field_edge),
+        color_entry("hover",&t.hover),color_entry("press",&t.press),
+        color_entry("tint",&t.tint),color_entry("on-tint",&t.on_tint),
+        color_entry("key",&t.key),color_entry("action",&t.action),color_entry("on-action",&t.on_action),
+        color_entry("error",&t.error),color_entry("warning",&t.warning),color_entry("ok",&t.ok),
+        color_entry("danger",&t.danger),color_entry("danger-press",&t.danger_press),color_entry("on-danger",&t.on_danger),
+        color_entry("thumb",&t.thumb),color_entry("shadow",&t.shadow),color_entry("scrim",&t.scrim),
+        byte_entry("shadow-alpha",&t.shadow_alpha),byte_entry("contact-alpha",&t.contact_alpha),byte_entry("scrim-alpha",&t.scrim_alpha),
+        number_entry("text",&t.text_size,10,24),number_entry("motion",&t.motion_ms,0,1000),number_entry("ring",&t.ring,1,6),
+        number_entry("radius",&t.radius,0,16),number_entry("popup-radius",&t.popup_radius,0,24),
+    ]
+}
+
+// ---- Writing ----
+
+fn put_text(out: []u8, n: *i64, s: []const u8) {
+    if *n < 0 || *n+s.len > out.len { *n = -1; return }
+    for i, c in s { out[*n+i] = c }
+    *n += s.len
+}
+fn put_number(out: []u8, n: *i64, name: *const u8, value: i64) {
+    var digits: [24]u8
+    var at = 24
+    var left = value
+    if left < 0 { left = 0 }
+    loop {
+        at -= 1
+        digits[at] = (48+left%10) as u8
+        left /= 10
+        if left == 0 { break }
+    }
+    put_name(out,n,name)
+    put_text(out,n,digits[at..])
+    put_text(out,n,"\n"[..])
+}
+fn put_name(out: []u8, n: *i64, name: *const u8) {
+    put_text(out,n,name[..str_len(name)])
+    put_text(out,n,"="[..])
+}
+fn put_color(out: []u8, n: *i64, name: *const u8, rgb: u32) {
+    let hex = "0123456789abcdef"
+    var s: [8]u8
+    s[0] = '#'
+    for i in 0..6 { s[1+i] = hex[(rgb >> (20-4*i) as u32) & 15] }
+    s[7] = 10
+    put_name(out,n,name)
+    put_text(out,n,s[..])
+}
+// The length, or -1 when it does not fit.
+fn theme_write(theme: *const Theme, compact: bool, rtl: bool, out: []u8) -> i64 {
+    var t = *theme
+    var n = 0
+    put_text(out,&n,"lopix-theme 1 1\n"[..])
+    put_number(out,&n,"light",light_theme(&t) as i64)
+    put_number(out,&n,"contrast",(t.disabled_ink == t.ink) as i64)
+    put_number(out,&n,"scale",(t.scale*100.0+0.5) as i64)
+    put_number(out,&n,"compact",compact as i64)
+    put_number(out,&n,"rtl",rtl as i64)
+    put_name(out,&n,"font")
+    put_text(out,&n,t.font[..str_len(t.font)])
+    put_text(out,&n,"\n"[..])
+    for e in theme_entries(&t) {
+        match e.kind {
+            EntryKind.Color => { put_color(out,&n,e.name,*e.color) }
+            EntryKind.Byte => { put_number(out,&n,e.name,*e.color as i64) }
+            EntryKind.Number => { put_number(out,&n,e.name,*e.number) }
+        }
+    }
+    // Without it each control has its own width.
+    if t.override_border { put_number(out,&n,"border",t.border) }
+    return n
+}
+
+// ---- Reading ----
+
+// Digits only. A longer number counts as a very large one.
+fn read_number(s: []const u8, out: *i64) -> bool {
+    if s.len == 0 { return false }
+    var n = 0
+    for c in s {
+        if c < '0' || c > '9' { return false }
+        if n < 1000000000 { n = n*10+(c-'0') as i64 }
+    }
+    *out = n
+    return true
+}
+fn read_color(s: []const u8, out: *u32) -> bool {
+    if s.len != 7 || s[0] != '#' { return false }
+    var rgb: u32
+    for c in s[1..] {
+        var v = 16u32
+        if c >= '0' && c <= '9' { v = (c-'0') as u32 }
+        if c >= 'a' && c <= 'f' { v = (c-'a') as u32+10 }
+        if c >= 'A' && c <= 'F' { v = (c-'A') as u32+10 }
+        if v == 16 { return false }
+        rgb = rgb << 4 | v
+    }
+    *out = rgb
+    return true
+}
+// Too long a list of names ends at a comma that fits.
+fn read_family(s: []const u8, out: *u8) -> bool {
+    var n = s.len
+    if n >= FAMILY {
+        n = FAMILY-1
+        while n > 0 && s[n] != ',' { n -= 1 }
+    }
+    if n == 0 { return false }
+    for c in s[..n] { if c < 32 || c == 127 { return false } }
+    if !valid_utf8(s[..n]) { return false }
+    mem_copy_bytes(out,s.ptr,n)
+    out[n] = 0
+    return true
+}
+fn valid_utf8(s: []const u8) -> bool {
+    var i = 0
+    while i < s.len {
+        let c = s[i]
+        i += 1
+        if c < 0x80 { continue }
+        var more = 1
+        if c >= 0xe0 { more = 2 }
+        if c >= 0xf0 { more = 3 }
+        if c < 0xc2 || c > 0xf4 || i+more > s.len { return false }
+        let first = s[i]
+        if (c == 0xe0 && first < 0xa0) || (c == 0xed && first > 0x9f) || (c == 0xf0 && first < 0x90) || (c == 0xf4 && first > 0x8f) { return false }
+        for q in s[i..i+more] { if (q & 0xc0) != 0x80 { return false } }
+        i += more
+    }
+    return true
+}
+fn bytes_are(s: []const u8, name: *const u8) -> bool { return s.len == str_len(name) && mem_cmp_bytes(s.ptr,name,s.len) == 0 }
+fn clamped(n: i64, low: i64, high: i64) -> i64 {
+    if n < low { return low }
+    if n > high { return high }
+    return n
+}
+
+struct Line { name: []const u8, value: []const u8 }
+// The next line from at. A line without "=" has no name.
+fn next_line(s: []const u8, at: *i64, out: *Line) -> bool {
+    if *at >= s.len { return false }
+    let start = *at
+    var end = start
+    while end < s.len && s[end] != 10 { end += 1 }
+    *at = end+1
+    var cut = start
+    while cut < end && s[cut] != '=' { cut += 1 }
+    *out = Line { value:s[start..end] }
+    if cut < end { *out = Line { name:s[start..cut],value:s[cut+1..end] } }
+    return true
+}
+fn first_line(s: []const u8) -> bool {
+    let tag = "lopix-theme "[..]
+    if s.len < tag.len || mem_cmp_bytes(s.ptr,tag.ptr,tag.len) != 0 { return false }
+    let rest = s[tag.len..]
+    var gap = 0
+    while gap < rest.len && rest[gap] != ' ' { gap += 1 }
+    var version = 0
+    var oldest = 0
+    return gap < rest.len && read_number(rest[..gap],&version) && read_number(rest[gap+1..],&oldest) &&
+        version >= 1 && oldest <= THEME_VERSION
+}
+// Out stays as it is unless everything that this version knows is sound: half a
+// set of colors could not be read.
+fn theme_read(s: []const u8, out: *Published) -> bool {
+    if s.len == 0 || s.len > THEME_BYTES || s[s.len-1] != 10 { return false }
+    var at = 0
+    var l: Line
+    if !next_line(s,&at,&l) || !first_line(l.value) { return false }
+    let body = at
+    // What is missing comes from the own look of the same kind.
+    var light = 0
+    var strong = 0
+    var scale = 100
+    var compact = 0
+    var rtl = 0
+    var known = 0
+    var r: Published
+    while next_line(s,&at,&l) {
+        var to: *i64
+        if bytes_are(l.name,"light") { to = &light }
+        else if bytes_are(l.name,"contrast") { to = &strong }
+        else if bytes_are(l.name,"scale") { to = &scale }
+        else if bytes_are(l.name,"compact") { to = &compact }
+        else if bytes_are(l.name,"rtl") { to = &rtl }
+        else { continue }
+        if !read_number(l.value,to) { return false }
+        known += 1
+    }
+    if !resolve(Appearance { light:light != 0,high_contrast:strong != 0,scale:clamped(scale,75,400) },&r.theme) { return false }
+    r.compact = compact != 0
+    r.rtl = rtl != 0
+    mem_copy_bytes(&r.family,r.theme.font,str_len(r.theme.font)+1)
+    let entries = theme_entries(&r.theme)
+    at = body
+    while next_line(s,&at,&l) {
+        for e in entries {
+            if !bytes_are(l.name,e.name) { continue }
+            var n = 0
+            known += 1
+            if e.kind == EntryKind.Color { if !read_color(l.value,e.color) { return false }; break }
+            if !read_number(l.value,&n) { return false }
+            if e.kind == EntryKind.Byte { *e.color = clamped(n,0,255) as u32 }
+            else { *e.number = clamped(n,e.low,e.high) }
+            break
+        }
+        if bytes_are(l.name,"font") {
+            if !read_family(l.value,&r.family) { return false }
+            known += 1
+        }
+        if bytes_are(l.name,"border") {
+            known += 1
+            if !read_number(l.value,&r.theme.border) { return false }
+            r.theme.border = clamped(r.theme.border,0,4)
+            r.theme.override_border = true
+        }
+    }
+    if known == 0 { return false }
+    *out = r
+    return true
+}

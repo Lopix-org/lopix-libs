@@ -1,0 +1,70 @@
+// The two places on an X11 display where a desktop tells programs how to look:
+// one property of the root window, and XSETTINGS.
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.properties
+import lopix.x11.windows
+
+struct SettingsWatch {
+    on: bool, key: u32, utf8: u32, manager: u32, selection: u32, settings: u32,
+    // The window of the XSETTINGS manager, or zero.
+    owner: u32,
+}
+// Gone is a deleted property, Seen an event without news.
+enum SettingsNews { None, Seen, Published, Gone, Settings }
+
+// Property is the name of the text on the root window. Reads nothing yet.
+fn settings_watch(w: *SettingsWatch, d: *const Display, property: []const u8) -> bool {
+    var name: [32]u8
+    let prefix = "_XSETTINGS_S"[..]
+    for i, c in prefix { name[i] = c }
+    var n = prefix.len
+    if d.number >= 10 { name[n] = (48+d.number/10%10) as u8; n += 1 }
+    name[n] = (48+d.number%10) as u8
+    *w = SettingsWatch { on:true,key:atom(d,property),utf8:atom(d,"UTF8_STRING"[..]),manager:atom(d,"MANAGER"[..]),
+        selection:atom(d,name[..n+1]),settings:atom(d,"_XSETTINGS_SETTINGS"[..]) }
+    // A manager that starts later says so to the root window.
+    var a: Attributes
+    if attributes(d,d.screen.root,&a) != 0 || select_events(d,d.screen.root,a.your_events | PROPERTY | STRUCTURE) != 0 { return false }
+    settings_owner(w,d)
+    return true
+}
+// Listen before reading, so that nothing gets lost in between.
+fn settings_owner(w: *SettingsWatch, d: *const Display) {
+    var id: u32
+    w.owner = 0
+    if owner(d,w.selection,&id) && id != 0 && select_events(d,id,PROPERTY | STRUCTURE) == 0 { w.owner = id }
+}
+// The number of bytes, or below zero when there is nothing or more than fits.
+fn settings_published(w: *const SettingsWatch, d: *const Display, out: []u8) -> i64 {
+    return get8(d,d.screen.root,w.key,w.utf8,out)
+}
+fn settings_shared(w: *const SettingsWatch, d: *const Display, out: []u8) -> i64 {
+    if w.owner == 0 { return -1 }
+    return get8(d,w.owner,w.settings,w.settings,out)
+}
+// None is an event for somebody else.
+fn settings_event(w: *SettingsWatch, d: *const Display, e: *const Event) -> SettingsNews {
+    if !w.on { return SettingsNews.None }
+    if e.window == d.screen.root {
+        if e.kind == 28 && e.atom == w.key {
+            if e.state == 1 { return SettingsNews.Gone }
+            return SettingsNews.Published
+        }
+        var m: Message
+        if message32(e,&m) && m.atom == w.manager && m.data[1] == w.selection {
+            settings_owner(w,d)
+            return SettingsNews.Settings
+        }
+        if e.kind == 28 || (e.kind >= 16 && e.kind <= 27) || e.kind == 33 { return SettingsNews.Seen }
+        return SettingsNews.None
+    }
+    if w.owner == 0 || e.window != w.owner { return SettingsNews.None }
+    if e.kind == 28 && e.atom == w.settings { return SettingsNews.Settings }
+    if e.kind == 17 {
+        // Another one may have taken over. Until then the last words count.
+        settings_owner(w,d)
+        if w.owner != 0 { return SettingsNews.Settings }
+    }
+    return SettingsNews.Seen
+}

@@ -6,18 +6,21 @@ import std.mem
 import std.sync
 import lopix.app.input as input
 import lopix.app.kit as kit
+import lopix.app.look as look
 import lopix.app.parts as parts
 import lopix.app.rules as rules
 import lopix.app.single as single
 import lopix.app.surface as surface
 import lopix.app.voice as voice
 import lopix.access.bridge as at
+import lopix.service.client as svc
 import lopix.theme.index
 
 const TIMER_LIMIT = 64
 const WATCH_LIMIT = 32
 const MESSAGE_LIMIT = 1024
-struct Timer { window: *kit.Window, id: i64, due: i64 }
+// Inner ones are for the tick of an area.
+struct Timer { window: *kit.Window, id: i64, due: i64, inner: bool }
 struct Watch { window: *kit.Window, id: i64, fd: i64 }
 struct Envelope { to: *kit.Window, message: kit.Message }
 struct Rounds {
@@ -42,6 +45,8 @@ fn start(a: *kit.App, p: *const kit.Program, data: *void, names: []const *const 
     if a.rounds.wake < 0 { return 2 }
     a.rounds.open = true
     if !surface.connect(a) { return 3 }
+    a.look.on = p.style == null
+    if a.look.on && !surface.follow_look(a) { return 3 }
     let w = surface.open(a,p,data)
     if w == null { return 4 }
     var path: [4096]u8
@@ -65,22 +70,24 @@ fn stop(a: *kit.App) {
     if l.wake >= 0 { @syscall(3,l.wake) }
     l.wake = -1
     single.release(&a.single)
+    look.stop(a)
     surface.disconnect(a)
 }
 
-fn after(w: *kit.Window, id: i64, ms: i64) -> bool {
+fn after(w: *kit.Window, id: i64, ms: i64) -> bool { return after_as(w,id,ms,false) }
+fn after_as(w: *kit.Window, id: i64, ms: i64, inner: bool) -> bool {
     let l = &w.app.rounds
     var free = -1
     for i, &t in l.timers {
-        if t.window == w && t.id == id { free = i; break }
+        if t.window == w && t.id == id && t.inner == inner { free = i; break }
         if t.window == null && free < 0 { free = i }
     }
     if free < 0 { return false }
-    l.timers[free] = Timer { window:w,id:id,due:kit.now()+max_i64(0,ms) }
+    l.timers[free] = Timer { window:w,id:id,due:kit.now()+max_i64(0,ms),inner:inner }
     return true
 }
 fn cancel(w: *kit.Window, id: i64) {
-    for &t in w.app.rounds.timers { if t.window == w && t.id == id { *t = Timer {} } }
+    for &t in w.app.rounds.timers { if t.window == w && t.id == id && !t.inner { *t = Timer {} } }
 }
 fn watch(w: *kit.Window, id: i64, fd: i64) -> bool {
     if fd < 0 { return false }
@@ -151,23 +158,28 @@ fn timers(a: *kit.App) -> bool {
         if t.window == null || t.due > now { continue }
         a.rounds.timers[i] = Timer {}
         busy = true
-        if !t.window.done { parts.act(t.window,kit.Action { kind:kit.ActionKind.Timer,id:t.id }) }
+        if t.window.done { continue }
+        if t.inner { parts.tick(t.window,t.id) }
+        else { parts.act(t.window,kit.Action { kind:kit.ActionKind.Timer,id:t.id }) }
     }
     return busy
 }
-fn settle(a: *kit.App) {
+// True when something was painted.
+fn settle(a: *kit.App) -> bool {
+    let ready = surface.ready(a)
     // Act may open or close windows, so the list can change meanwhile.
     for i in 0..kit.WINDOW_LIMIT {
         if i >= a.count { break }
         let w = a.windows[i]
         if w.done { continue }
         input.follow(w)
-        if !w.done && !surface.paint(w) { a.failed = true }
+        if ready && !w.done && !surface.paint(w) { a.failed = true }
     }
     var i = 0
     while i < a.count {
         if a.windows[i].done { surface.close(a.windows[i],true) } else { i += 1 }
     }
+    return surface.mark(a)
 }
 fn earliest(old: i64, due: i64) -> i64 {
     if due > 0 && (old == 0 || due < old) { return due }
@@ -181,15 +193,18 @@ fn turn(a: *kit.App, block: bool) -> bool {
     if !surface.pump(a,&busy) { a.failed = true; return false }
     for w in a.windows[..a.count] { if !w.done && surface.complete(w) { busy = true } }
     if timers(a) { busy = true }
-    settle(a)
+    if look.pump(a) { surface.restyle_all(a); busy = true }
+    if settle(a) { busy = true }
     for w in a.windows[..a.count] { if voice.pump(w) { busy = true } }
-    settle(a)
+    if settle(a) { busy = true }
     if a.failed || a.count == 0 { return false }
+    // Painting reads events of the display, so look at them before waiting.
+    if surface.due(a) { busy = true }
     return wait(a,block && !busy)
 }
 fn wait(a: *kit.App, block: bool) -> bool {
     let l = &a.rounds
-    var fds: [WATCH_LIMIT+kit.WINDOW_LIMIT+4]PollFd
+    var fds: [WATCH_LIMIT+kit.WINDOW_LIMIT+5]PollFd
     var asked: [WATCH_LIMIT]Watch
     var n = 0
     for i, t in l.watches {
@@ -213,6 +228,13 @@ fn wait(a: *kit.App, block: bool) -> bool {
         fds[n] = PollFd { fd:q.fd,events:q.events }
         n += 1
         if q.deadline_us != 0xffffffffffffffffu64 { due = earliest(due,max_i64(1,(q.deadline_us as i64+999)/1000)) }
+    }
+    due = earliest(due,look.deadline(a))
+    var desktop: svc.Interest
+    if look.interest(a,&desktop) {
+        fds[n] = PollFd { fd:desktop.fd,events:desktop.events }
+        n += 1
+        if desktop.deadline_us != 0xffffffffffffffffu64 { due = earliest(due,max_i64(1,(desktop.deadline_us as i64+999)/1000)) }
     }
     var timeout = 0
     if block {

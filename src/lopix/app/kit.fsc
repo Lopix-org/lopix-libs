@@ -5,6 +5,7 @@ import std.mem
 import std.math
 import std.os
 import lopix.app.input as input
+import lopix.app.look as look
 import lopix.app.rounds as rounds
 import lopix.app.memory as memory
 import lopix.app.parts as parts
@@ -13,6 +14,7 @@ import lopix.app.single as single
 import lopix.app.surface as surface
 import lopix.app.voice as voice
 import lopix.access.bridge as at
+import lopix.access.page as pages
 import lopix.draw.canvas
 import lopix.draw.text as text_draw
 import lopix.theme.index
@@ -47,7 +49,7 @@ struct Program {
     view: View, act: Act,
     // Optional. True lets the window close. Replaces the question of the kit.
     closing: fn(*void, *Window) -> bool,
-    // Graphite at 100 percent without a style.
+    // Without a style the window follows the desktop.
     style: *const Style,
     // Several copies may run. Do not remember size and place.
     many: bool, forget: bool,
@@ -85,6 +87,10 @@ struct Area {
     role: at.NativeRole, value: *const u8, reason: *const u8,
     // For draw. It may come from take.
     data: *void,
+    // For the role Terminal: the lines that a screen reader reads. Gets data.
+    read: fn(*void, *Window, *pages.Page),
+    // After tick_after. Gets data.
+    tick: fn(*void, *Window),
 }
 
 struct Question {
@@ -115,13 +121,13 @@ struct Window {
     popup: input.Popup, want: input.Want, panel: input.Panel, drag: input.Drag,
     closing: rules.Closing, normal: rules.Place,
     rebuild: bool, repaint: bool, reveal: bool, done: bool, started: bool,
-    refocus: ControlKey, touched: Box, area_focus: ControlKey, paste_id: i64,
+    refocus: ControlKey, touched: Box, area_focus: ControlKey, paste_id: i64, quiet: bool,
     title: [512]u8, native: surface.Native, voice: voice.Voice,
 }
 const WINDOW_LIMIT = 16
 struct App {
     windows: [WINDOW_LIMIT]*Window, count: i64, style: Style, failed: bool,
-    native: surface.Connection, rounds: rounds.Rounds, single: single.Copy,
+    native: surface.Connection, rounds: rounds.Rounds, single: single.Copy, look: look.Look,
 }
 
 fn now() -> i64 { return os_clock_ns()/1000000 }
@@ -173,6 +179,11 @@ fn refresh(w: *Window) { w.rebuild = true }
 // Only pixels of this area changed. Logical, from the area's corner. An empty
 // box is the whole area. Does not call view.
 fn redraw(w: *Window, id: i64, box: Box) { parts.touch(w,id,box) }
+// Within act or the input of an area: nothing else in the window changes, so
+// what redraw named is enough. View is not called.
+fn still(w: *Window) { w.quiet = true }
+// The lines of this area changed. Only a screen reader hears it.
+fn say(w: *Window, id: i64) { voice.say(w,key(id,1)) }
 // Works from the next picture on, so the control may be new.
 fn focus(w: *Window, id: i64) { focus_key(w,key(id,1)) }
 fn focus_key(w: *Window, k: ControlKey) { w.refocus = k }
@@ -190,8 +201,9 @@ fn is_unsaved(w: *const Window) -> bool { return w.closing.unsaved }
 // Used for every window from the next picture on. The theme's scale is the
 // wanted one. A small window takes less.
 fn set_theme(a: *App, s: *const Style) {
+    look.stop(a)
     a.style = *s
-    for w in a.windows[..a.count] { surface.restyle(w) }
+    surface.restyle_all(a)
 }
 
 // ---- Questions, menus, panels ----
@@ -209,15 +221,20 @@ fn panel_open(w: *const Window, id: i64) -> bool { return w.panel.id == id && id
 
 // ---- Clipboard ----
 
-// False when the text is not UTF-8 or longer than 65536 bytes.
-fn copy(w: *Window, s: []const u8) -> bool { return surface.copy(w,s) }
+// False when the text is not UTF-8 or longer than 16 MiB.
+fn copy(w: *Window, s: []const u8) -> bool { return surface.copy(w,s,false) }
 // The text arrives as Paste with this id.
-fn paste(w: *Window, id: i64) { surface.paste(w,id) }
+fn paste(w: *Window, id: i64) { surface.paste(w,id,false) }
+// The same with what was selected last, which the middle button pastes.
+fn copy_selected(w: *Window, s: []const u8) -> bool { return surface.copy(w,s,true) }
+fn paste_selected(w: *Window, id: i64) { surface.paste(w,id,true) }
 
 // ---- Timers, descriptors, threads ----
 
 // One time, after ms milliseconds. The same id starts again.
 fn after(w: *Window, id: i64, ms: i64) -> bool { return rounds.after(w,id,ms) }
+// Calls tick of this area once. View is not called.
+fn tick_after(w: *Window, id: i64, ms: i64) -> bool { return rounds.after_as(w,id,ms,true) }
 fn cancel(w: *Window, id: i64) { rounds.cancel(w,id) }
 // Ready comes each time fd has input or is at its end. Unwatch before closing it.
 fn watch(w: *Window, id: i64, fd: i64) -> bool { return rounds.watch(w,id,fd) }

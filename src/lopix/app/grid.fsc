@@ -1,0 +1,447 @@
+// A grid of characters as a control: what a terminal needs, without its
+// protocol. The model is lopix.ui.cells, the pixels are
+// lopix.ui.cell_paint. Here are size, keys, mouse, clipboard and the reader.
+import std.math
+import std.mem
+import lopix.access.bridge as at
+import lopix.access.page as pages
+import lopix.app.kit as kit
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.theme.terminal
+import lopix.ui.cells as cl
+import lopix.ui.cell_paint as ink
+import lopix.ui.commands as strip
+import lopix.ui.layout
+import lopix.ui.scroll as scrolls
+import lopix.ui.state
+
+enum Drag { None, Text, Bar }
+struct Grid {
+    cells: cl.Cells, pen: ink.Pen, open: bool,
+    id: i64, box: Placement, rail: scrolls.ScrollView,
+    drag: Drag, pick: cl.Pick, anchor: cl.Spot, x: i64, y: i64, start: i64, held: scrolls.ScrollView,
+    // Marking with the keyboard.
+    marking: bool, spot: cl.Spot,
+    // The bar as it was drawn last.
+    offset: i64, kept: i64, rows: i64,
+    due: i64, unread: bool,
+}
+
+// Limit is the number of lines to look back at, 0 for the usual 10000.
+fn open(g: *Grid, limit: i64) -> bool {
+    if g.open { return false }
+    var n = limit
+    if n == 0 { n = cl.PAST_USUAL }
+    g.open = cl.open_cells(&g.cells,80,24,n)
+    return g.open
+}
+fn close(g: *Grid) {
+    if !g.open { return }
+    cl.close_cells(&g.cells)
+    ink.close_pen(&g.pen)
+    *g = Grid {}
+}
+
+// ---- Place ----
+
+// Call it in view. True when the grid got another number of columns or rows:
+// then tell the shell. The text already has the new size.
+fn place(w: *kit.Window, id: i64, box: Box, g: *Grid, name: *const u8, input: kit.Input) -> bool {
+    if !g.open || !ink.prepare_pen(&g.pen,w.canvas,&w.theme,w.view.percent,w.compact) { return false }
+    let c = &g.cells
+    let p = &g.pen
+    g.id = id
+    g.box = place_box(w.view,box)
+    let d = g.box.device
+    let cols = (d.w-2*p.side)/p.w
+    let rows = (d.h-2*p.edge)/p.h
+    var other = false
+    if d.w > 0 && d.h > 0 {
+        let x = min_i64(cl.SIDE_LIMIT,max_i64(1,cols))
+        let y = min_i64(cl.SIDE_LIMIT,max_i64(1,rows))
+        if x != c.cols || y != c.rows {
+            other = cl.resize_cells(c,x,y)
+            g.drag = Drag.None
+            g.marking = false
+        }
+    }
+    measure_bar(w,g)
+    // The whole window is painted after view.
+    var none: cl.Area
+    cl.take_changes(c,&none)
+    let a = kit.Area { name:name,draw:draw,input:input,keys:kit.Keys.All,role:at.NativeRole.Terminal,data:g as *void,
+        read:read,tick:tick }
+    kit.area(w,id,box,&a)
+    return other
+}
+fn bar_width(w: *kit.Window) -> i64 { return native_metrics(&w.theme,0,w.compact).inline_gap }
+// The bar of the kit counts pixels, this one lines.
+fn measure_bar(w: *kit.Window, g: *Grid) {
+    let c = &g.cells
+    let b = g.box.logical
+    let size = bar_width(w)
+    let track = leading_part(w.view,b,b.w-size,b.y,size,b.h)
+    let limit = c.pushed-cl.oldest(c)
+    g.offset = c.offset
+    g.kept = limit
+    g.rows = c.rows
+    let v = track.device
+    var s = scrolls.ScrollView { ok:true,percent:w.view.percent,limit:limit,page:c.rows,offset:limit-c.offset,
+        preferred:limit-c.offset,track:track,enabled:limit > 0 && v.h > 1 }
+    if s.enabled {
+        let least = max_i64(1,snap_edge(native_metrics(&w.theme,0,w.compact).min_target,w.view.percent))
+        let length = min_i64(v.h-1,max_i64(least,v.h*c.rows/(limit+c.rows)))
+        s.travel = max_i64(0,v.h-length)
+        s.position = (s.travel*s.offset+limit/2)/limit
+        s.thumb = Box { x:v.x,y:v.y+s.position,w:v.w,h:length }
+    }
+    g.rail = s
+}
+
+// ---- Pixels ----
+
+fn draw(ctx: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    let g = v.data as *Grid
+    let t = v.theme
+    var dirty = g.box.device
+    if w.touched.w > 0 { dirty = intersect_device(dirty,w.touched) }
+    let live = v.focused && v.active
+    var back = t.field_edge
+    if live { back = t.action }
+    let select = indicator_ink(grid_colors(t).back,back)
+    let look = ink.Look { box:g.box.device,dirty:dirty,focused:live && !g.marking,select:select,on_select:readable_ink(select,t.on_tint) }
+    ink.paint_cells(&g.pen,c,t,&g.cells,&look)
+    if g.marking { mark_place(g,c,t,v.percent) }
+    if g.rail.enabled { device_fill(c,g.rail.thumb,v.percent,t.field_edge) }
+}
+// A thin line before the place where marking goes on.
+fn mark_place(g: *const Grid, c: *const Canvas, t: *const Theme, percent: i64) {
+    let row = g.spot.line-cl.view_line(&g.cells,0)
+    if row < 0 || row >= g.cells.rows { return }
+    let p = &g.pen
+    let d = g.box.device
+    device_fill(c,Box { x:d.x+p.side+g.spot.col*p.w-p.thick,y:d.y+p.edge+row*p.h,w:2*p.thick,h:p.h },percent,t.key)
+}
+fn down(n: i64, percent: i64) -> i64 { return max_i64(0,n)*100/percent }
+fn up(n: i64, percent: i64) -> i64 { return (n*100+percent-1)/percent }
+// After any change to the cells: draws only what is different. When nothing
+// else in the window changed, call kit.still as well.
+fn show(w: *kit.Window, g: *Grid) {
+    var a: cl.Area
+    let c = &g.cells
+    if !g.open || g.id == 0 { return }
+    let s = w.view.percent
+    if cl.take_changes(c,&a) {
+        let p = &g.pen
+        // Slanted and wide letters may reach over their own cell.
+        let x = p.side+(a.col-1)*p.w
+        let y = p.edge+a.row*p.h-p.thick
+        let b = Box { x:down(x,s),y:down(y,s) }
+        kit.redraw(w,g.id,Box { x:b.x,y:b.y,w:up(x+(a.cols+2)*p.w,s)-b.x,h:up(y+a.rows*p.h+2*p.thick,s)-b.y })
+        if w.voice.online { g.unread = true; wake(w,g,100) }
+    }
+    if g.offset != c.offset || g.kept != c.pushed-cl.oldest(c) || g.rows != c.rows {
+        let before = g.rail
+        measure_bar(w,g)
+        let now = g.rail
+        // Thousands of new lines may not move the thumb by a pixel.
+        if before.enabled != now.enabled || before.thumb.y != now.thumb.y || before.thumb.h != now.thumb.h {
+            let r = now.track.logical
+            kit.redraw(w,g.id,Box { x:r.x-g.box.logical.x,w:r.w,h:r.h })
+        }
+    }
+}
+
+// ---- Screen reader ----
+
+fn read(ctx: *void, w: *kit.Window, p: *pages.Page) {
+    let g = ctx as *Grid
+    let c = &g.cells
+    p.cell = Box { x:g.pen.side,y:g.pen.edge,w:g.pen.w,h:g.pen.h }
+    var at_row = c.row+c.offset
+    var at_col = c.col
+    if g.marking { at_row = g.spot.line-cl.view_line(c,0); at_col = g.spot.col }
+    var last = min_i64(c.rows-1,at_row)
+    for row in 0..c.rows {
+        let l = cl.line_at(c,cl.view_line(c,row))
+        if l != null && cl.text_end(l) > 0 { last = max_i64(last,row) }
+    }
+    p.caret = -1
+    for row in 0..last+1 {
+        let l = cl.line_at(c,cl.view_line(c,row))
+        var n = 0
+        if l != null { n = min_i64(c.cols,cl.text_end(l)) }
+        for col in 0..n {
+            if row == at_row && col == at_col { p.caret = p.count }
+            let q = l.cells[col]
+            if (q.look & cl.TAIL) != 0 { continue }
+            var s: [32]u8
+            let size = cl.letter_text(q.letter,&s)
+            var i = 0
+            while i < size {
+                let from = i
+                let code = cl.decode(s[..size],&i)
+                pages.page_add(p,code,s[from..i],row,col)
+            }
+        }
+        if row == at_row && p.caret < 0 { p.caret = p.count }
+        if row < last && !(l != null && l.wrapped) { pages.page_add(p,10,"\n"[..],row,n) }
+    }
+    if p.caret < 0 { p.caret = p.count }
+}
+fn wake(w: *kit.Window, g: *Grid, ms: i64) {
+    let now = kit.now()
+    if g.due > now-50 && g.due <= now+ms { return }
+    if kit.tick_after(w,g.id,ms) { g.due = now+ms }
+}
+fn tick(ctx: *void, w: *kit.Window) {
+    let g = ctx as *Grid
+    g.due = 0
+    if g.unread { g.unread = false; kit.say(w,g.id) }
+    if g.drag != Drag.Text || !valid_key(w.state.capture) { return }
+    let step = outside(g)
+    if step == 0 { return }
+    cl.look_back(&g.cells,g.cells.offset-step)
+    follow(g)
+    show(w,g)
+    wake(w,g,40)
+}
+
+// ---- Selection ----
+
+// The cell at a place of an event, counted from 0 in the visible rows. It may
+// lie outside. For programs that want the mouse themselves.
+fn hit(g: *const Grid, e: *const kit.AreaEvent) -> cl.Spot { return spot_at(g,e.x,e.y,0) }
+fn part(a: i64, b: i64) -> i64 {
+    if a >= 0 { return a/b }
+    return -((b-1-a)/b)
+}
+fn spot_at(g: *const Grid, x: i64, y: i64, more: i64) -> cl.Spot {
+    let s = g.rail.percent
+    return cl.Spot { line:part(y*s/100-g.pen.edge,g.pen.h),col:part(x*s/100-g.pen.side+more,g.pen.w) }
+}
+// Lines that the pointer is above or below, at most a few.
+fn outside(g: *const Grid) -> i64 {
+    let row = spot_at(g,g.x,g.y,0).line
+    if row < 0 { return max_i64(-10,row) }
+    return min_i64(10,max_i64(0,row-g.cells.rows+1))
+}
+// Edges between letters, but cells for words and lines.
+fn pointed(g: *const Grid) -> cl.Spot {
+    var more = 0
+    if g.pick == cl.Pick.Letter || g.pick == cl.Pick.Block { more = g.pen.w/2 }
+    let c = &g.cells
+    var r = spot_at(g,g.x,g.y,more)
+    r.line = cl.view_line(c,min_i64(c.rows-1,max_i64(0,r.line)))
+    r.col = min_i64(c.cols,max_i64(0,r.col))
+    return r
+}
+fn follow(g: *Grid) {
+    let to = pointed(g)
+    if g.cells.mark.on || to.line != g.anchor.line || to.col != g.anchor.col { cl.select(&g.cells,g.pick,g.anchor,to) }
+}
+// The selected text, or nothing. Free it with heap_free.
+fn chosen(g: *const Grid) -> []u8 {
+    let n = cl.selection_text(&g.cells,""[..] as []u8)
+    if n < 1 || n > 16777216 { return (null as *u8)[..0] }
+    let s = heap_alloc(n)
+    if s == null { return s[..0] }
+    cl.selection_text(&g.cells,s[..n])
+    return s[..n]
+}
+fn copy(w: *kit.Window, g: *Grid) -> bool { return put_out(w,g,false) }
+fn put_out(w: *kit.Window, g: *Grid, selected: bool) -> bool {
+    let s = chosen(g)
+    if s.ptr == null { return false }
+    defer heap_free(s.ptr)
+    if selected { return kit.copy_selected(w,s) }
+    return kit.copy(w,s)
+}
+
+// ---- Keys and mouse ----
+
+// Call it first in the input of the area. True when the grid used the event.
+// Otherwise it is for the program in the grid: keys, text, and the wheel on the
+// second screen. Middle button, Ctrl+Shift+V and Shift+Insert arrive as Paste
+// with the id of the grid.
+fn input(w: *kit.Window, g: *Grid, e: *const kit.AreaEvent) -> bool {
+    let c = &g.cells
+    if !g.open { return false }
+    var used = true
+    match e.kind {
+        kit.AreaKind.Down => { used = press(w,g,e) }
+        kit.AreaKind.Move => { used = moved(w,g,e) }
+        kit.AreaKind.Up => { used = release(w,g,e) }
+        kit.AreaKind.Wheel => {
+            if c.alternate || e.button > 5 { return false }
+            cl.look_back(c,c.offset-3*e.wheel)
+            if g.drag == Drag.Text { follow(g) }
+        }
+        kit.AreaKind.Key,kit.AreaKind.Text => {
+            used = key(w,g,e)
+            if !used && !modifier(e.sym) { cl.look_back(c,0); cl.unselect(c); show(w,g) }
+        }
+        _ => { return false }
+    }
+    if used { show(w,g); kit.still(w) }
+    return used
+}
+fn modifier(sym: u32) -> bool { return (sym >= 0xffe1 && sym <= 0xffee) || (sym >= 0xfe01 && sym <= 0xfe13) || sym == 0xff7f }
+fn press(w: *kit.Window, g: *Grid, e: *const kit.AreaEvent) -> bool {
+    let c = &g.cells
+    let b = g.box.logical
+    let r = g.rail.track.logical
+    g.x = e.x
+    g.y = e.y
+    if g.rail.enabled && e.button == 1 && e.x >= r.x-b.x && e.x < r.x-b.x+r.w {
+        let y = pixel(g,e.y)
+        if y < g.rail.thumb.y { cl.look_back(c,c.offset+c.rows); return true }
+        if y >= g.rail.thumb.y+g.rail.thumb.h { cl.look_back(c,c.offset-c.rows); return true }
+        g.drag = Drag.Bar
+        g.held = g.rail
+        g.start = y
+        return true
+    }
+    if e.button == 2 { kit.paste_selected(w,g.id); return true }
+    if e.button != 1 { return false }
+    g.marking = false
+    g.drag = Drag.Text
+    if (e.mods & strip.COMMAND_SHIFT) != 0 && c.mark.on {
+        // The other end stays.
+        g.pick = c.mark.pick
+        g.anchor = c.mark.anchor
+        follow(g)
+        return true
+    }
+    let kinds = [cl.Pick.Line,cl.Pick.Letter,cl.Pick.Word]
+    g.pick = kinds[max_i64(1,e.count)%3]
+    if g.pick == cl.Pick.Letter && (e.mods & (strip.COMMAND_CTRL | strip.COMMAND_ALT)) != 0 { g.pick = cl.Pick.Block }
+    cl.unselect(c)
+    g.anchor = pointed(g)
+    if g.pick == cl.Pick.Word || g.pick == cl.Pick.Line { cl.select(c,g.pick,g.anchor,g.anchor) }
+    return true
+}
+fn pixel(g: *const Grid, y: i64) -> i64 { return g.box.device.y+y*g.rail.percent/100 }
+fn moved(w: *kit.Window, g: *Grid, e: *const kit.AreaEvent) -> bool {
+    if g.drag != Drag.None && !valid_key(w.state.capture) { g.drag = Drag.None }
+    if g.drag == Drag.None { return false }
+    g.x = e.x
+    g.y = e.y
+    if g.drag == Drag.Bar {
+        let h = &g.held
+        // New lines may have come meanwhile, so count from the newest one.
+        let to = scrolls.scroll_drag(*h,h.thumb.x,g.start,pixel(g,e.y),false)
+        cl.look_back(&g.cells,h.limit-to)
+        return true
+    }
+    follow(g)
+    if outside(g) != 0 { wake(w,g,40) }
+    return true
+}
+fn release(w: *kit.Window, g: *Grid, e: *const kit.AreaEvent) -> bool {
+    if e.button == 2 { return true }
+    if e.button != 1 || g.drag == Drag.None { return false }
+    let was = g.drag
+    g.drag = Drag.None
+    if was == Drag.Text && cl.has_selection(&g.cells) { put_out(w,g,true) }
+    return true
+}
+fn key(w: *kit.Window, g: *Grid, e: *const kit.AreaEvent) -> bool {
+    let c = &g.cells
+    let sym = e.sym
+    if g.marking { return modifier(sym) || mark_key(w,g,e) }
+    let shift = e.mods == strip.COMMAND_SHIFT
+    let both = e.mods == (strip.COMMAND_SHIFT | strip.COMMAND_CTRL)
+    if both {
+        if sym == ' ' {
+            g.marking = true
+            cl.unselect(c)
+            g.spot = cl.Spot { line:cl.screen_line(c)+c.row,col:min_i64(c.col,c.cols) }
+            cl.reveal_line(c,g.spot.line)
+            cl.touch_all(c)
+            return true
+        }
+        let letter = sym | 32
+        if letter == 'c' { copy(w,g); return true }
+        if letter == 'v' { kit.paste(w,g.id); return true }
+        if letter == 'a' { cl.select_all(c); put_out(w,g,true); return true }
+    }
+    if shift && sym == 0xff63 { kit.paste_selected(w,g.id); return true }
+    if e.mods == strip.COMMAND_CTRL && sym == 0xff63 { copy(w,g); return true }
+    if c.alternate { return false }
+    if both && sym == 0xff52 { cl.look_back(c,c.offset+1); return true }
+    if both && sym == 0xff54 { cl.look_back(c,c.offset-1); return true }
+    if !shift { return false }
+    if sym == 0xff55 { cl.look_back(c,c.offset+max_i64(1,c.rows-1)); return true }
+    if sym == 0xff56 { cl.look_back(c,c.offset-max_i64(1,c.rows-1)); return true }
+    if sym == 0xff50 { cl.look_back(c,cl.PAST_LIMIT); return true }
+    if sym == 0xff57 { cl.look_back(c,0); return true }
+    return false
+}
+// Arrows move, with Shift they select. Enter copies, Escape ends.
+fn mark_key(w: *kit.Window, g: *Grid, e: *const kit.AreaEvent) -> bool {
+    let c = &g.cells
+    let extend = (e.mods & strip.COMMAND_SHIFT) != 0
+    let ctrl = (e.mods & strip.COMMAND_CTRL) != 0
+    let old = g.spot
+    var to = old
+    match e.sym as i64 {
+        0xff1b => { g.marking = false; cl.unselect(c); cl.touch_all(c); return true }
+        0xff0d,0xff8d => {
+            if cl.has_selection(c) { copy(w,g); put_out(w,g,true) }
+            g.marking = false
+            cl.unselect(c)
+            cl.touch_all(c)
+            return true
+        }
+        0xff51 => { if ctrl { to = word_back(c,to) } else { step_back(c,&to) } }
+        0xff53 => { if ctrl { to = word_on(c,to) } else { step_on(c,&to) } }
+        0xff52 => { to.line -= 1 }
+        0xff54 => { to.line += 1 }
+        0xff55 => { to.line -= c.rows }
+        0xff56 => { to.line += c.rows }
+        0xff50 => { to.col = 0; if ctrl { to.line = cl.oldest(c) } }
+        0xff57 => { to.col = c.cols; if ctrl { to.line = c.pushed+c.rows } else { to.col = cl.text_end(cl.line_at(c,to.line)) } }
+        _ => {
+            if ctrl && extend && (e.sym | 32) == 'c' { copy(w,g) }
+            return true
+        }
+    }
+    to.line = max_i64(cl.oldest(c),min_i64(c.pushed+c.rows-1,to.line))
+    // Never between the halves of a wide letter.
+    if (cl.cell_at(c,to).look & cl.TAIL) != 0 { if e.sym == 0xff53 { to.col += 1 } else { to.col -= 1 } }
+    if extend {
+        if !c.mark.on { g.anchor = old }
+        cl.select(c,cl.Pick.Letter,g.anchor,to)
+    } else { cl.unselect(c) }
+    g.spot = to
+    cl.reveal_line(c,to.line)
+    let first = cl.view_line(c,0)
+    cl.touch(c,old.line-first,0,1,c.cols)
+    cl.touch(c,to.line-first,0,1,c.cols)
+    return true
+}
+fn step_back(c: *const cl.Cells, s: *cl.Spot) {
+    if s.col > 0 { s.col -= 1 }
+    else if s.line > cl.oldest(c) { *s = cl.Spot { line:s.line-1,col:c.cols } }
+}
+fn step_on(c: *const cl.Cells, s: *cl.Spot) {
+    if s.col < c.cols { s.col += 1 }
+    else if s.line < c.pushed+c.rows-1 { *s = cl.Spot { line:s.line+1 } }
+}
+fn word_back(c: *const cl.Cells, s: cl.Spot) -> cl.Spot {
+    var a = s
+    step_back(c,&a)
+    while a.col > 0 && cl.kind_at(c,a) == 0 { a.col -= 1 }
+    return cl.word_edge(c,a,true)
+}
+fn word_on(c: *const cl.Cells, s: cl.Spot) -> cl.Spot {
+    var a = s
+    if a.col >= c.cols { step_on(c,&a) }
+    a = cl.word_edge(c,a,false)
+    while a.col < c.cols && cl.kind_at(c,a) == 0 { a.col += 1 }
+    return a
+}

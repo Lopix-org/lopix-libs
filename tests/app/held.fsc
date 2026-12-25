@@ -1,0 +1,68 @@
+// The kit against a server that is behind. Another program holds the server, so
+// a frame stays on the way: moves wait and nothing is painted, a key works.
+// Runs inside tests/app/desktop.fsc, which starts the desktop.
+import std.io
+import std.os
+import lopix.app.kit as kit
+import lopix.ui.push_button
+import lopix.x11.pace as pace
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XGrabServer(d: *void) -> i32
+extern "libX11.so.6" fn XUngrabServer(d: *void) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libc.so.6" fn alarm(seconds: u32) -> u32
+
+struct Model { bold: bool }
+var model: Model
+var app: kit.App
+fn view(data: *void, w: *kit.Window) {
+    var room = kit.page(w,w.area)
+    kit.check(w,1,kit.cut_top(w,&room,kit.line(w)),"Bold",model.bold)
+    for i in 2..6 { kit.button(w,i,kit.cut_top(w,&room,kit.line(w)),PushButton { name:"Button" },null) }
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) { if a.kind == kit.ActionKind.Change { model.bold = a.value != 0 } }
+fn turns(n: i64) { for i in 0..n { kit.turn(&app,false); os_sleep_ms(2) } }
+fn fail(name: *const u8) -> i64 { io_eprint("FAIL held server: "); io_eprintln(name); return 1 }
+fn main(argc: i64, argv: **u8) -> i64 {
+    // Waiting for the server that is held would never end.
+    alarm(20)
+    let p = kit.Program { id:"org.example.Held",name:"Held",width:300,height:260,view:view,act:act,forget:true,many:true }
+    if kit.start(&app,&p,null,kit.files(argc,argv)) != 0 { return fail("start") }
+    defer kit.stop(&app)
+    let w = app.windows[0]
+    for i in 0..1000 { turns(1); if w.native.active && w.native.client.x > 0 { break } }
+    if !w.native.active { return fail("keyboard") }
+    let other = XOpenDisplay(null)
+    if other == null { return fail("second connection") }
+    let c = w.native.client
+    XTestFakeMotionEvent(other,-1,(c.x+c.w-4) as i32,(c.y+c.h-4) as i32,0)
+    XSync(other,0)
+    turns(100)
+    kit.focus(w,1)
+    turns(20)
+    XGrabServer(other)
+    XSync(other,0)
+    pace.pace_mark(&app.native.pace,&app.native.display)
+    let before = w.state.hover
+    for i in 0..200 { XTestFakeMotionEvent(other,-1,(c.x+30) as i32,(c.y+16+i%180) as i32,0) }
+    XSync(other,0)
+    turns(10)
+    if w.state.hover.name != before.name || !app.native.pace.holding { return fail("moves wait") }
+    let space = XKeysymToKeycode(other,' ') as u32
+    XTestFakeKeyEvent(other,space,1,0)
+    XTestFakeKeyEvent(other,space,0,0)
+    XSync(other,0)
+    turns(10)
+    if !model.bold { return fail("a key does not wait") }
+    if !w.repaint { return fail("no second frame") }
+    XUngrabServer(other)
+    XSync(other,0)
+    for i in 0..500 { turns(1); if !w.repaint && w.state.hover.name != 0 { break } }
+    // The place of the last move counts.
+    if w.repaint || w.state.hover.name == 0 { return fail("goes on") }
+    return 0
+}

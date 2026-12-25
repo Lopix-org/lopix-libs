@@ -1,0 +1,261 @@
+// The grid as a control in a window without a display: keys, mouse, what it
+// draws, another size, other colors, and the lines for a screen reader.
+import std.io
+import std.mem
+import grid.show as show
+import lopix.access.page as pages
+import lopix.app.grid as grid
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.theme.terminal
+import lopix.ui.cells
+import lopix.ui.cells as cl
+import lopix.ui.commands as strip
+import lopix.ui.state
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u8
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+var g: grid.Grid
+var views: i64
+var sizes: i64
+fn view(data: *void, w: *kit.Window) {
+    views += 1
+    if grid.place(w,1,w.area,&g,"Terminal",keys) { sizes += 1 }
+}
+fn keys(data: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    if grid.input(w,&g,e) { return true }
+    if e.kind != kit.AreaKind.Text { return false }
+    print(&g.cells,e.text,cl.Style {})
+    grid.show(w,&g)
+    kit.still(w)
+    return true
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+
+fn pixels(w: *kit.Window) -> []u8 {
+    let c = &w.native.backing.canvas
+    flush(c)
+    return cairo_image_surface_get_data(c.surface)[..cairo_image_surface_get_stride(c.surface) as i64*w.native.client.h]
+}
+var old: [1920000]u8
+// The parts that were drawn one by one look like the whole drawn at once.
+fn whole(w: *kit.Window, name: *const u8) {
+    trial.settle(w)
+    let now = pixels(w)
+    mem_copy_bytes(&old,now.ptr,now.len)
+    w.repaint = true
+    trial.settle(w)
+    check(mem_cmp_bytes(&old,pixels(w).ptr,now.len) == 0,name)
+}
+fn mouse(w: *kit.Window, kind: InputKind, button: u8, row: i64, col: i64, mods: u32, time: u32) {
+    let p = &g.pen
+    var e = input.Event { kind:kind,button:button,mods:mods,time:time,x:g.box.device.x+p.side+col*p.w+2,y:g.box.device.y+p.edge+row*p.h+p.h/2 }
+    e.rx = e.x
+    e.ry = e.y
+    input.event(w,&e)
+    trial.settle(w)
+}
+fn chosen(want: *const u8) -> bool {
+    var b: [256]u8
+    let n = selection_text(&g.cells,b[..])
+    if n == str_len(want) && mem_cmp_bytes(&b,want,n) == 0 { return true }
+    io_eprint("  has '"); if n < 256 { b[n] = 0; io_eprint(&b) }; io_eprintln("'")
+    return false
+}
+fn typed(w: *kit.Window) {
+    // Tab and Escape belong to the program in the grid. F6 leaves it.
+    check(w.state.focus.name == 1,"the focus starts in the grid")
+    let before = views
+    trial.key(w,'h',0)
+    trial.key(w,'i',0)
+    check(views == before,"typing does not arrange the window again")
+    var b: [16]u8
+    check(line_text(&g.cells,view_line(&g.cells,0),0,9,b[..]) == 2 && b[1] == 'i',"typing arrives")
+    grid.show(w,&g)
+    check(w.touched.w == 0 && !w.repaint,"nothing new, nothing drawn")
+    print(&g.cells,"x"[..],cl.Style {})
+    grid.show(w,&g)
+    check(w.touched.w > 0 && w.touched.h < 2*g.pen.h && w.touched.w < 8*g.pen.w,"one letter touches a few cells")
+    whole(w,"one letter")
+}
+fn changes(w: *kit.Window) {
+    let c = &g.cells
+    show.show_all(c)
+    grid.show(w,&g)
+    whole(w,"a full screen")
+    for i in 0..60 {
+        let row = i*7%c.rows
+        match i%6 {
+            0 => { put(c,row,i,0x6f22,cl.Style { look:BOLD,back:palette(4) }) }
+            1 => { insert_cells(c,row,3,2,cl.Style {}) }
+            2 => { scroll(c,2,9,1,cl.Style { back:palette(2) }) }
+            3 => { print(c,"fW/é"[..],cl.Style { look:ITALIC|UNDERLINE }) }
+            4 => { erase(c,row,i%20,5,cl.Style {}) }
+            _ => { place_cursor(c,row,i) }
+        }
+        grid.show(w,&g)
+        trial.settle(w)
+    }
+    whole(w,"many small changes")
+    look_back(c,5)
+    grid.show(w,&g)
+    whole(w,"looking back")
+    look_back(c,0)
+    for shape in [Shape.Bar,Shape.Underline,Shape.Block] { c.shape = shape; grid.show(w,&g); whole(w,"shape of the cursor") }
+}
+fn selection(w: *kit.Window) {
+    let c = &g.cells
+    erase_rows(c,0,c.rows,cl.Style {})
+    place_cursor(c,0,0)
+    print(c,"first line\nsecond a/path.c line\nthird"[..],cl.Style {})
+    grid.show(w,&g)
+    mouse(w,InputKind.Down,1,0,6,0,5000)
+    mouse(w,InputKind.Move,0,1,6,0,5010)
+    mouse(w,InputKind.Up,1,1,6,0,5020)
+    check(chosen("line\nsecond"),"dragging")
+    whole(w,"a selection")
+    mouse(w,InputKind.Down,1,1,16,strip.COMMAND_SHIFT,7000)
+    mouse(w,InputKind.Up,1,1,16,strip.COMMAND_SHIFT,7010)
+    check(chosen("line\nsecond a/path.c "),"Shift and a click")
+    for i in 0..2 {
+        mouse(w,InputKind.Down,1,1,9,0,(9000+i*100) as u32)
+        mouse(w,InputKind.Up,1,1,9,0,(9010+i*100) as u32)
+    }
+    check(chosen("a/path.c"),"a double click takes a path")
+    mouse(w,InputKind.Down,1,1,9,0,9200)
+    mouse(w,InputKind.Up,1,1,9,0,9210)
+    check(chosen("second a/path.c line"),"three clicks take a line")
+    mouse(w,InputKind.Down,1,0,1,strip.COMMAND_CTRL,12000)
+    mouse(w,InputKind.Move,0,2,3,strip.COMMAND_CTRL,12010)
+    mouse(w,InputKind.Up,1,2,3,strip.COMMAND_CTRL,12020)
+    check(chosen("ir\nec\nhi"),"a block")
+    mouse(w,InputKind.Down,1,0,1,0,15000)
+    mouse(w,InputKind.Up,1,0,1,0,15010)
+    check(!has_selection(c),"a click ends it")
+    let both = strip.COMMAND_CTRL|strip.COMMAND_SHIFT
+    place_cursor(c,1,0)
+    trial.key(w,' ',both)
+    check(g.marking,"marking with the keyboard")
+    trial.key(w,0xff53,strip.COMMAND_SHIFT|strip.COMMAND_CTRL)
+    check(chosen("second "),"a word")
+    trial.key(w,0xff54,strip.COMMAND_SHIFT)
+    check(chosen("second a/path.c line\nthird"),"a line down")
+    whole(w,"marking")
+    trial.key(w,0xff1b,0)
+    check(!g.marking && !has_selection(c),"Escape ends it")
+}
+fn past(w: *kit.Window) {
+    let c = &g.cells
+    let before = views
+    mouse(w,InputKind.Down,4,2,2,0,20000)
+    check(c.offset == 3 && views == before,"the wheel looks back three lines")
+    whole(w,"the wheel")
+    trial.key(w,0xff55,strip.COMMAND_SHIFT)
+    check(c.offset == 3+c.rows-1,"Shift and Page Up")
+    trial.key(w,0xff50,strip.COMMAND_SHIFT)
+    check(c.offset == c.kept && g.rail.offset == 0,"the oldest line")
+    // The thumb follows the pointer to the end.
+    var e = input.Event { kind:InputKind.Down,button:1,time:30000,x:g.rail.thumb.x+2,y:g.rail.thumb.y+2 }
+    input.event(w,&e)
+    e.kind = InputKind.Move
+    e.y = w.native.client.h-1
+    input.event(w,&e)
+    trial.settle(w)
+    check(c.offset == 0,"dragging the bar")
+    whole(w,"the bar")
+    e.kind = InputKind.Up
+    input.event(w,&e)
+    trial.settle(w)
+    trial.key(w,0xff55,strip.COMMAND_SHIFT)
+    trial.key(w,'q',0)
+    check(c.offset == 0,"typing returns to the end")
+    use_alternate(c,true)
+    trial.key(w,0xff55,strip.COMMAND_SHIFT)
+    check(c.offset == 0,"no past on the second screen")
+    use_alternate(c,false)
+    grid.show(w,&g)
+}
+fn corner(w: *kit.Window) -> u32 {
+    let p = pixels(w)
+    return p[0] as u32 | (p[1] as u32) << 8 | (p[2] as u32) << 16
+}
+fn other(w: *kit.Window) {
+    let c = &g.cells
+    let n = sizes
+    let cols = c.cols
+    trial.resize(w,400,300)
+    check(sizes == n+1 && c.cols < cols && c.cols == (400-2*g.pen.side)/g.pen.w,"another size")
+    whole(w,"another size")
+    var s = kit.Style {}
+    check(resolve(Appearance { light:true,scale:200 },&s.theme),"Silver")
+    let before = corner(w)
+    kit.set_theme(w.app,&s)
+    trial.resize(w,800,600)
+    check(corner(w) != before && corner(w) == grid_colors(&w.theme).back,"other colors follow at once")
+    check(c.cols == (800-2*g.pen.side)/g.pen.w && g.pen.percent == w.view.percent,"another scale")
+    whole(w,"Silver at 200 percent")
+}
+
+// ---- Screen reader ----
+
+fn page(w: *kit.Window) -> *pages.Page {
+    let p = pages.new_page()
+    if p == null { return p }
+    grid.read(&g as *void,w,p)
+    check(!p.bad,"a page")
+    return p
+}
+fn reader(w: *kit.Window) {
+    let c = &g.cells
+    erase_rows(c,0,c.rows,cl.Style {})
+    look_back(c,0)
+    place_cursor(c,0,0)
+    print(c,"one\ntwo e\xcc\x81漢\n$ "[..],cl.Style {})
+    var a = page(w)
+    if a == null { return }
+    check(str_equal(a.text,"one\ntwo e\xcc\x81漢\n$ ") && a.caret == a.count && a.count == 14,"visible lines")
+    // More of a line, and new lines.
+    print(c,"ls\nfile\n$ "[..],cl.Style {})
+    var b = page(w)
+    if b == null { pages.free_page(a); return }
+    var d = pages.page_change(a,b)
+    check(d.gone == 0 && d.start == 14 && d.removed == 0 && d.added == 10,"only the new text")
+    pages.free_page(a)
+    a = b
+    for i in 0..c.rows-3 { print(c,"next\n"[..],cl.Style {}) }
+    b = page(w)
+    if b == null { pages.free_page(a); return }
+    d = pages.page_change(a,b)
+    check(d.gone > 0 && d.removed == 0 && d.added >= 5*(c.rows-3),"lines that went out at the top are not read again")
+    pages.free_page(a)
+    pages.free_page(b)
+}
+fn main() -> i64 {
+    var a: kit.App
+    var style: kit.Style
+    if !resolve(Appearance { scale:100 },&style.theme) || !grid.open(&g,500) { return 2 }
+    let p = kit.Program { id:"org.example.Grid",name:"Grid",least_width:200,least_height:100,style:&style,view:view,act:act }
+    let w = trial.open(&a,&p,null,760,440)
+    if w == null { return 2 }
+    check(sizes == 1 && g.cells.cols == (760-2*g.pen.side)/g.pen.w,"first size")
+    typed(w)
+    changes(w)
+    selection(w)
+    past(w)
+    other(w)
+    reader(w)
+    trial.close(w)
+    grid.close(&g)
+    if failures != 0 { return 1 }
+    return 0
+}
