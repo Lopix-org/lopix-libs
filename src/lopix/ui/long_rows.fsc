@@ -38,6 +38,8 @@ const TILE_ABOVE = 11
 const TILE_BETWEEN = 7
 const TILE_BELOW = 2
 const TILE_BESIDE = 6
+// So far around a picture and a name they still take the pointer, with LongSpec.snug.
+const LONG_NEAR = 4
 
 enum LongShape { Rows, Tiles }
 enum LongSort { None, Up, Down }
@@ -81,6 +83,9 @@ struct LongSpec {
     single: bool,
     // Stands in the middle when there are no rows.
     empty: *const u8,
+    // Only the picture and the name of a row take the pointer, and all of a selected
+    // one. The rest is empty room: a click there selects nothing, a frame can begin.
+    snug: bool,
 }
 enum LongDrag { None, Row, Bar, Band, Edge }
 // The model of the application owns it. A cleared one is ready. Free it with
@@ -105,6 +110,10 @@ struct LongView {
     drag: LongDrag, px: i64, py: i64, held: scrolls.ScrollView, late: bool, pressed: i64, was: i64, column: i64,
     // The band around tiles, counted from the top of all rows, and what was selected before.
     band: Box, bx: i64, by: i64, base: Pick, mods: u32, moved: bool,
+    // Where the pointer is, or -1.
+    mx: i64, my: i64,
+    // What a frame has measured: width and height of names, 0 for not yet.
+    sizes: *u32, sizes_rows: i64, sizes_tile: i64, sizes_line: i64,
     typed: [LONG_FIND]u8, typed_size: i64, typed_at: i64,
     renaming: bool, rename_row: i64, rename: FieldState,
 }
@@ -112,6 +121,7 @@ struct LongView {
 fn long_close(s: *LongState) {
     pick_close(&s.pick)
     pick_close(&s.view.base)
+    long_forget(s)
     s.offset = 0
     s.view = LongView {}
 }
@@ -328,6 +338,59 @@ fn long_hit(s: *const LongState, x: i64, y: i64) -> i64 {
     if row >= s.pick.rows { return -1 }
     return row
 }
+// What a picture and a name cover, with a little room around them. In rows the second
+// has the picture in it and is as high as the row. Empty is no such thing.
+struct LongSpots { picture: Box, name: Box }
+fn long_near(a: Box, b: Box) -> bool { return a.w > 0 && a.h > 0 && a.x < b.x+b.w && b.x < a.x+a.w && a.y < b.y+b.h && b.y < a.y+a.h }
+fn long_cut(a: Box, b: Box) -> Box {
+    let x = max_i64(a.x,b.x)
+    let y = max_i64(a.y,b.y)
+    return Box { x:x,y:y,w:max_i64(0,min_i64(a.x+a.w,b.x+b.w)-x),h:max_i64(0,min_i64(a.y+a.h,b.y+b.h)-y) }
+}
+fn long_name_from(v: *const LongView) -> i64 { return long_lead(&v.metrics)+v.picture+long_beside(&v.metrics) }
+fn long_name_options(v: *const LongView) -> TextOptions {
+    if v.shape == LongShape.Tiles { return TextOptions { width:v.tile-2*TILE_BESIDE,wrap:true,most:2,rtl:v.view.rtl,align:TextAlign.Center } }
+    return TextOptions { rtl:v.view.rtl }
+}
+// Width and height of a name as it is painted.
+fn long_name_size(s: *const LongState, c: *const Canvas, t: *const Theme, name: *const u8) -> Box {
+    let v = &s.view
+    if name == null || name[0] == 0 { return Box {} }
+    let b = measure_text(c,name,text_style(t,TypeRole.Body),long_name_options(v)).logical
+    if v.shape == LongShape.Tiles { return Box { w:b.w+1,h:max_i64(v.line,b.h) } }
+    return Box { w:max_i64(0,min_i64(b.w+1,v.wide[0]-long_name_from(v)-v.metrics.inline_gap)),h:v.line }
+}
+fn long_spots(s: *const LongState, row: i64, size: Box) -> LongSpots {
+    let v = &s.view
+    let b = long_box(s,row)
+    if v.shape == LongShape.Rows {
+        let from = max_i64(0,long_lead(&v.metrics)-LONG_NEAR)
+        let picture = v.picture+2*LONG_NEAR
+        var wide = picture
+        if size.w > 0 { wide = long_name_from(v)+size.w+LONG_NEAR-from }
+        return LongSpots { picture:leading_part(v.view,b,from,b.y,picture,b.h).logical,name:leading_part(v.view,b,from,b.y,wide,b.h).logical }
+    }
+    let y = b.y+TILE_ABOVE-LONG_NEAR
+    let w = v.picture+2*LONG_NEAR
+    let high = v.picture+TILE_BETWEEN
+    var r = LongSpots { picture:long_cut(Box { x:b.x+(b.w-w)/2,y:y,w:w,h:high },b) }
+    let wide = size.w+2*LONG_NEAR
+    if size.w > 0 { r.name = long_cut(Box { x:b.x+(b.w-wide)/2,y:y+high,w:wide,h:size.h+2*LONG_NEAR },b) }
+    return r
+}
+// The row that takes the pointer here, or -1.
+fn long_touch(s: *const LongState, c: *const Canvas, t: *const Theme, spec: *const LongSpec, x: i64, y: i64) -> i64 {
+    let row = long_hit(s,x,y)
+    if row < 0 || !spec.snug || pick_has(&s.pick,row) { return row }
+    let at = long_spots(s,row,long_name_size(s,c,t,long_name(spec,row)))
+    if long_inside(at.picture,x,y) || long_inside(at.name,x,y) { return row }
+    return -1
+}
+// Pixels of a row whose middle always takes the pointer.
+fn long_spot(s: *const LongState, c: *const Canvas, t: *const Theme, spec: *const LongSpec, row: i64, name: *const u8) -> Box {
+    if !spec.snug || spec.shape == LongShape.Tiles { return long_place(s,row) }
+    return intersect_device(snapped(long_spots(s,row,long_name_size(s,c,t,name)).name,s.view.view.percent),long_body(s))
+}
 // The column whose header is here, or -1. Edge is the column whose width the
 // line below the pointer changes, or -1.
 fn long_head_hit(s: *const LongState, x: i64, y: i64, edge: *i64) -> i64 {
@@ -458,7 +521,9 @@ fn long_find(s: *const LongState, spec: *const LongSpec, what: *const u8, from: 
 }
 // The band from where it began to here, x and y from the top of all rows. True
 // when the selection became another one.
-fn long_band(s: *LongState, x: i64, y: i64) -> bool {
+fn long_band(s: *LongState, x: i64, y: i64) -> bool { return long_frame(s,null,null,null,x,y) }
+// The same where only pictures and names count, when the spec says so.
+fn long_frame(s: *LongState, c: *const Canvas, t: *const Theme, spec: *const LongSpec, x: i64, y: i64) -> bool {
     let v = &s.view
     let b = Box { x:min_i64(x,v.bx),y:max_i64(0,min_i64(y,v.by)),w:abs_i64(x-v.bx)+1,h:abs_i64(y-v.by)+1 }
     v.band = b
@@ -476,10 +541,40 @@ fn long_band(s: *LongState, x: i64, y: i64) -> bool {
     let last = min_i64(v.across-1,to/(v.tile+v.gap))
     if to >= 0 && bottom >= 0 && first <= last {
         for line in (top+v.gap)/v.pitch..min_i64(long_lines(s),bottom/v.pitch+1) {
-            pick_range(&s.pick,line*v.across+first,line*v.across+last+1,true)
+            if spec == null || !spec.snug { pick_range(&s.pick,line*v.across+first,line*v.across+last+1,true); continue }
+            for row in line*v.across+first..min_i64(s.pick.rows,line*v.across+last+1) {
+                if long_framed(s,c,t,spec,row,Box { x:v.body.x+b.x,y:v.body.y+b.y-s.offset,w:b.w,h:b.h }) { pick_set(&s.pick,row,true) }
+            }
         }
     }
     return s.pick.count != old || long_sum(&s.pick) != had
+}
+// Measures the name only when the frame can reach it, and once in each frame.
+fn long_framed(s: *LongState, c: *const Canvas, t: *const Theme, spec: *const LongSpec, row: i64, frame: Box) -> bool {
+    let v = &s.view
+    let most = long_spots(s,row,Box { w:v.wide[0],h:v.pitch })
+    if long_near(most.picture,frame) { return true }
+    if !long_near(most.name,frame) { return false }
+    if v.sizes == null || v.sizes_rows != s.pick.rows || v.sizes_tile != v.tile || v.sizes_line != v.line {
+        long_forget(s)
+        let rows = s.pick.rows
+        if rows > 0 && rows <= PICK_LIMIT { v.sizes = heap_alloc_zeroed(rows*4) as *u32 }
+        v.sizes_rows = rows
+        v.sizes_tile = v.tile
+        v.sizes_line = v.line
+    }
+    var size: Box
+    if v.sizes != null && v.sizes[row] != 0 { size = Box { w:(v.sizes[row] >> 12) as i64,h:(v.sizes[row] & 4095) as i64 } }
+    else {
+        size = long_name_size(s,c,t,long_name(spec,row))
+        // An empty name keeps a height, so that it is not measured again.
+        if v.sizes != null { v.sizes[row] = (size.w << 12 | max_i64(1,min_i64(4095,size.h))) as u32 }
+    }
+    return long_near(long_spots(s,row,size).name,frame)
+}
+fn long_forget(s: *LongState) {
+    if s.view.sizes != null { heap_free(s.view.sizes as *u8) }
+    s.view.sizes = null
 }
 // Two different selections of the same size have different sums, but for a freak.
 fn long_sum(p: *const Pick) -> u64 {
@@ -500,7 +595,7 @@ fn long_ink(t: *const Theme, bg: u32, r: *const LongRow, state: InputSemantics, 
     if second || r.faint { ink = t.sub }
     return readable_ink(bg,ink)
 }
-fn paint_long_row(c: *const Canvas, t: *const Theme, s: *const LongState, r: *const LongRow, row: i64, focused: bool) {
+fn paint_long_row(c: *const Canvas, t: *const Theme, s: *const LongState, r: *const LongRow, row: i64, focused: bool, snug: bool) {
     let v = &s.view
     let m = &v.metrics
     let p = v.view.percent
@@ -508,11 +603,20 @@ fn paint_long_row(c: *const Canvas, t: *const Theme, s: *const LongState, r: *co
     let now = focused && row == s.pick.now
     let chosen = pick_has(&s.pick,row)
     let tile = v.shape == LongShape.Tiles
-    let state = InputSemantics { visible:true,enabled:true,selected:chosen,focused:now,ring:now && (focus_shown() || chosen && !tile),
+    var state = InputSemantics { visible:true,enabled:true,selected:chosen,focused:now,ring:now && (focus_shown() || chosen && !tile),
         hovered:row == v.hover-1 && v.drag == LongDrag.None }
     let wide = long_wide(s,row)
     device_clip(c,snapped(wide,p),p)
     defer restore(c)
+    // The light of the pointer is only where a press takes the row.
+    let part = snug && state.hovered && !chosen
+    if part {
+        state.hovered = false
+        let at = long_spots(s,row,long_name_size(s,c,t,r.name))
+        let light = state_fill(t,t.deep,true,false)
+        if tile { fill(c,at.picture,m.field_radius,light) }
+        fill(c,at.name,m.field_radius,light)
+    }
     if v.shape == LongShape.Tiles {
         paint_long_tile(c,t,v,r,b,state,v.renaming && v.rename_row == row)
         return
@@ -550,10 +654,9 @@ fn paint_long_tile(c: *const Canvas, t: *const Theme, v: *const LongView, r: *co
     if bare || r.name == null { return }
     let body = text_style(t,TypeRole.Body)
     let up = ascent_of(measure_text(c,"Ág",body,TextOptions {}))
-    let w = b.w-2*TILE_BESIDE
     let top = y+v.picture+TILE_BETWEEN
     paint_text(c,Box { x:b.x+m.mark_gap,y:top,w:b.w-2*m.mark_gap,h:2*v.line },b.x+TILE_BESIDE,top+up,r.name,body,
-        TextOptions { width:w,wrap:true,most:2,rtl:v.view.rtl,align:TextAlign.Center },long_ink(t,bg,r,state,false))
+        long_name_options(v),long_ink(t,bg,r,state,false))
 }
 // Dirty is in pixels. Only rows that meet it are asked for.
 fn paint_long(s: *const LongState, c: *const Canvas, t: *const Theme, spec: *const LongSpec, focused: bool, dirty: Box) {
@@ -569,7 +672,7 @@ fn paint_long(s: *const LongState, c: *const Canvas, t: *const Theme, spec: *con
         if q.w <= 0 || q.h <= 0 { continue }
         var r: LongRow
         spec.ask(spec.data,i,&r)
-        paint_long_row(c,t,s,&r,i,focused)
+        paint_long_row(c,t,s,&r,i,focused,spec.snug)
     }
     if s.pick.rows == 0 && spec.empty != null {
         style.paint_row_text(c,v.view,text_style(t,TypeRole.Body),v.body,v.metrics.page_inset,v.body.w-2*v.metrics.page_inset,spec.empty,TextAlign.Center,readable_ink(t.deep,t.sub))

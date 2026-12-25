@@ -1,0 +1,277 @@
+// A long list where only the picture and name of a row take the pointer: in rows and
+// tiles, at 100 and 200 percent, from right to left. With a directory it writes pictures.
+import std.io
+import std.mem
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.long_list as long_lists
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.theme.index
+import lopix.ui.commands
+import lopix.ui.layout
+import lopix.ui.long_pick
+import lopix.ui.long_rows
+import lopix.ui.state
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+
+const ROWS = 9
+// Short, two lines, and too long for both shapes.
+const SHORT = 1
+const TWO = 2
+const LONG = 3
+struct Model { list: LongState, tiles: bool, snug: bool, last: kit.Action, contexts: i64, drags: i64, presses: i64, named: i64 }
+var model: Model
+var app: kit.App
+var style: kit.Style
+var failures: i64
+var round: *const u8
+var clock: u32
+
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprint(round); io_eprint(": "); io_eprintln(name)
+    failures += 1
+}
+fn name_of(d: *void, i: i64) -> *const u8 {
+    let names = ["Projects","a.txt","Meeting 14 December.txt","A very long name that fits into no column and into no two lines of a tile, whatever the size of the window is.jpeg",
+        "Music","Notes.md","b","Holiday pictures","Taxes.pdf"]
+    model.named += 1
+    return names[i%ROWS]
+}
+fn ask(d: *void, i: i64, r: *LongRow) {
+    r.name = name_of(d,i)
+    r.icon = icons.Icon.Files as i64
+    if i > 0 && i != 4 && i != 7 { r.icon = icons.Icon.File as i64 }
+    r.cells[0] = "12 kB"
+    r.cells[1] = "Yesterday"
+}
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    let columns = [LongColumn { name:"Name" },LongColumn { name:"Size",width:90,trailing:true },LongColumn { name:"Changed",width:110 }]
+    var spec = LongSpec { name:"Files",count:ROWS,ask:ask,name_of:name_of,columns:columns[..],snug:m.snug }
+    if m.tiles { spec.shape = LongShape.Tiles }
+    kit.long_list(w,1,w.area,&spec,&m.list)
+    kit.drags(w,1)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Model
+    m.last = *a
+    if a.kind == kit.ActionKind.Context { m.contexts += 1 }
+    if a.kind == kit.ActionKind.Press { m.presses += 1 }
+    if a.kind == kit.ActionKind.Drag { m.drags += 1 }
+}
+fn ink(w: *kit.Window, x: i64, y: i64) -> u32 {
+    let c = &w.native.backing.canvas
+    return cairo_image_surface_get_data(c.surface)[y*cairo_image_surface_get_stride(c.surface) as i64/4+x] & 0xffffff
+}
+struct Spot { x: i64, y: i64 }
+// Logical, as the boxes of the list.
+fn mouse(w: *kit.Window, kind: i64, button: u8, at: Spot, mods: u32) {
+    let s = w.view.percent/100
+    clock += 1000
+    let e = input.Event { kind:kind,button:button,x:at.x*s,y:at.y*s,rx:at.x*s,ry:at.y*s,mods:mods,time:clock }
+    input.event(w,&e)
+    trial.settle(w)
+}
+fn click(w: *kit.Window, button: u8, at: Spot, mods: u32) {
+    mouse(w,InputKind.Move,0,at,mods)
+    mouse(w,InputKind.Down,button,at,mods)
+    mouse(w,InputKind.Up,button,at,mods)
+}
+// So far from the leading edge of the row, or of the tile.
+fn inside(w: *kit.Window, row: i64, x: i64, y: i64) -> Spot {
+    let b = long_box(&model.list,row)
+    if w.view.rtl { return Spot { x:b.x+b.w-1-x,y:b.y+y } }
+    return Spot { x:b.x+x,y:b.y+y }
+}
+fn on_picture(w: *kit.Window, row: i64) -> Spot {
+    if model.tiles { return inside(w,row,58,30) }
+    return inside(w,row,20,12)
+}
+// Beside a short name, at the height of its letters.
+fn beside(w: *kit.Window, row: i64) -> Spot {
+    if model.tiles { return inside(w,row,8,75) }
+    return inside(w,row,190,12)
+}
+fn takes(w: *kit.Window, x: i64, y: i64) -> bool {
+    let h = long_lists.find(w,1)
+    return long_touch(h.state,w.canvas,&w.theme,&h.spec,x,y) >= 0
+}
+// Every painted pixel of picture and name takes the pointer, and the light of the
+// pointer covers what takes it and nothing else.
+fn pixels(w: *kit.Window, row: i64) {
+    let s = w.view.percent/100
+    let ground = w.theme.deep
+    let b = long_box(&model.list,row)
+    var wide = b.w
+    if !model.tiles { wide = model.list.view.wide[0] }
+    long_select_none(&model.list)
+    kit.refresh(w)
+    mouse(w,InputKind.Move,0,beside(w,SHORT),0)
+    check(model.list.view.hover == 0,"no light beside a name")
+    flush(&w.native.backing.canvas)
+    var seen = 0
+    var lost = 0
+    for y in b.y..b.y+b.h { for i in 0..wide {
+        var x = b.x+i
+        if w.view.rtl { x = b.x+b.w-1-i }
+        if ink(w,x*s,y*s) != ground { seen += 1; if !takes(w,x,y) { lost += 1 } }
+    } }
+    check(seen > 60 && lost == 0,"all of the picture and name takes the pointer")
+    mouse(w,InputKind.Move,0,on_picture(w,row),0)
+    check(model.list.view.hover == row+1,"light on the picture")
+    flush(&w.native.backing.canvas)
+    var dark = 0
+    var spilled = 0
+    var hot = 0
+    for y in b.y..b.y+b.h { for i in 0..wide {
+        var x = b.x+i
+        if w.view.rtl { x = b.x+b.w-1-i }
+        let lit = ink(w,x*s,y*s) != ground
+        let takes_it = takes(w,x,y)
+        if takes_it { hot += 1 }
+        if takes_it && !lit { dark += 1 }
+        if lit && !takes_it { spilled += 1 }
+    } }
+    // Round corners stay dark.
+    check(dark < 60 && spilled == 0,"the light is where a press counts")
+    if row == SHORT { check(hot*2 < b.w*b.h,"most of it is empty room") }
+}
+fn pointer(w: *kit.Window) {
+    let l = &model.list
+    let m = &model
+    click(w,1,on_picture(w,SHORT),0)
+    check(long_selected(l,SHORT) && long_selected_count(l) == 1,"a click on the picture")
+    let contexts = m.contexts
+    click(w,3,beside(w,TWO+3),0)
+    check(m.contexts == contexts+1 && m.last.row == 0 && long_selected_count(l) == 0,"the right button beside a name is for the list")
+    click(w,3,on_picture(w,5),0)
+    check(m.last.row == 6 && long_selected(l,5),"and on a picture for the file")
+    click(w,3,beside(w,5),0)
+    check(m.last.row == 6 && long_selected(l,5),"all of a selected one counts")
+    check(l.view.hover == 6,"also for the light")
+    // Another one is selected with the keyboard while the pointer rests.
+    trial.key(w,0xff50,0)
+    check(long_selected(l,0) && l.view.hover == 0,"no light is left behind")
+    click(w,1,beside(w,5),0)
+    check(long_selected_count(l) == 0 && l.view.drag == LongDrag.None,"a click beside a name clears the selection")
+    // A press beside a name begins a frame, one on it takes the file along.
+    let drags = m.drags
+    mouse(w,InputKind.Down,1,beside(w,5),0)
+    var to = beside(w,5)
+    to.y += 5
+    mouse(w,InputKind.Move,0,to,0)
+    check(l.view.drag == LongDrag.Band && m.drags == drags && long_selected_count(l) == 0,"a frame beside a name takes nothing")
+    let end = on_picture(w,5)
+    mouse(w,InputKind.Move,0,end,0)
+    check(long_selected(l,5) && !long_selected(l,8),"it takes what it touches")
+    mouse(w,InputKind.Move,0,to,0)
+    check(long_selected_count(l) == 0,"and leaves it again")
+    mouse(w,InputKind.Up,1,to,0)
+    check(l.view.sizes == null,"what it measured is gone")
+    mouse(w,InputKind.Down,1,on_picture(w,5),0)
+    var far = on_picture(w,5)
+    far.y += 8
+    mouse(w,InputKind.Move,0,far,0)
+    check(m.drags == drags+1 && m.last.row == 6,"a file is dragged by its picture")
+    trial.end_drag(w,kit.DropKind.None)
+    // Ctrl keeps the others, also beside a name.
+    click(w,1,on_picture(w,0),0)
+    click(w,1,beside(w,SHORT),COMMAND_CTRL)
+    check(long_selected(l,0) && long_selected_count(l) == 1,"Ctrl beside a name keeps the selection")
+    for i in 1..ROWS+1 {
+        check(trial.click(w,1,i) && long_selected(l,i-1) && long_selected_count(l) == 1,"the middle of what a reader is told takes each row")
+        long_select_none(l)
+    }
+}
+// The frame reaches a name only where its letters are, and measures each once.
+fn frames(w: *kit.Window) {
+    let l = &model.list
+    if model.tiles { return }
+    long_select_none(l)
+    kit.refresh(w)
+    mouse(w,InputKind.Down,1,inside(w,0,250,20),0)
+    mouse(w,InputKind.Move,0,inside(w,8,180,12),0)
+    check(long_selected_count(l) == 2 && long_selected(l,TWO) && long_selected(l,LONG),"only long names reach the frame")
+    let before = model.named
+    let h = long_lists.find(w,1)
+    let v = &l.view
+    let at = inside(w,8,181,12)
+    long_frame(l,w.canvas,&w.theme,&h.spec,at.x-v.body.x,at.y-v.body.y+l.offset)
+    check(model.named == before,"names are measured once")
+    mouse(w,InputKind.Up,1,inside(w,8,180,12),0)
+    check(long_selected_count(l) == 2,"the selection stays")
+}
+fn open(scale: i64, rtl: bool, light: bool, h: i64) -> *kit.Window {
+    style = kit.Style {}
+    if !resolve(Appearance { scale:scale,light:light },&style.theme) { return null }
+    style.rtl = rtl
+    let p = kit.Program { id:"org.lopix.SnugTest",name:"Files",view:view,act:act,style:&style }
+    return trial.open(&app,&p,&model as *void,560*scale/100,h*scale/100)
+}
+fn whole(name: *const u8, scale: i64, rtl: bool) {
+    round = name
+    for i in 0..2 {
+        model = Model { snug:true,tiles:i == 1 }
+        let w = open(scale,rtl,false,400)
+        if w == null { check(false,"window"); return }
+        for row in SHORT..LONG+1 { pixels(w,row) }
+        pointer(w)
+        frames(w)
+        trial.close(w)
+        long_close(&model.list)
+    }
+}
+// Hover beside a selected one, and a frame. The same moves without the choice first.
+fn pictures(into: *const u8) {
+    let shapes = ["rows","tiles"]
+    let looks = ["graphite","silver","200","rtl"]
+    let turn = ["before","after"]
+    for i in 0..16 {
+        let look = i/4
+        model = Model { snug:i%2 == 1,tiles:i/2%2 == 1 }
+        for frame in 0..2 {
+            var scale = 100
+            if look == 2 { scale = 200 }
+            let w = open(scale,look == 3,look == 1,360)
+            if w == null { check(false,"window"); return }
+            if frame == 0 {
+                long_go(&model.list,5)
+                kit.refresh(w)
+                trial.settle(w)
+                mouse(w,InputKind.Move,0,on_picture(w,TWO),0)
+            } else {
+                long_select_none(&model.list)
+                mouse(w,InputKind.Down,1,beside(w,SHORT),0)
+                var to = on_picture(w,7)
+                if !model.tiles { to = inside(w,7,120,12) }
+                mouse(w,InputKind.Move,0,to,0)
+            }
+            var path: [512]u8
+            var n = 0
+            var what = "-hover-"
+            if frame == 1 { what = "-frame-" }
+            for part in [into,"/",shapes[i/2%2],"-",looks[look],what,turn[i%2],".png"] {
+                mem_copy_bytes(&path[n],part,str_len(part)+1)
+                n += str_len(part)
+            }
+            check(trial.picture(w,&path),"picture")
+            trial.close(w)
+            long_close(&model.list)
+        }
+    }
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc > 1 { round = "pictures"; pictures(argv[1]); return failures }
+    whole("100",100,false)
+    whole("200",200,false)
+    whole("from right to left",100,true)
+    whole("from right to left, 200",200,true)
+    if failures > 0 { return 1 }
+    io_println("PASS only pictures and names take the pointer: light, press, frame, right button")
+    return 0
+}
