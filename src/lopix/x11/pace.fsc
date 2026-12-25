@@ -1,0 +1,136 @@
+// One frame on the way. A server can paint slower than a client draws, and
+// every pointer move can ask for a new highlight. Without a limit, moves and
+// frames pile up and the window follows the pointer later and later.
+//
+// After a frame, pace_mark asks for a small reply. Until that reply is here
+// the server still paints, so the program draws nothing new and keeps only the
+// newest move. Keys, buttons and all other events pass at once and in order.
+//
+// The turn of an event loop:
+//     while pace_next(&pace,&d,&e) == 1 { handle(&e) }
+//     if damaged && pace_idle(&pace,&d) { draw(); damaged = false; pace_mark(&pace,&d) }
+//     pace_settle(&pace,&d)
+//     if pace_due(&pace,&d,damaged) { continue }
+//     wait for the connection
+// Nothing may read from the connection between pace_due and the wait.
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.windows
+
+struct Pace {
+    // A reply is still to come, and the number of its request.
+    busy: bool, request: u32,
+    // A move was handed out and is not marked yet.
+    given: bool,
+    // The newest move that waits, and an event that comes right after it.
+    holding: bool, held: Event,
+    behind: bool, next: Event,
+}
+
+extern "libxcb.so.1" fn xcb_poll_for_reply(c: *void, request: u32, reply: **void, err: **u8) -> i32
+extern "libxcb.so.1" fn xcb_discard_reply(c: *void, request: u32)
+
+fn pace_joins(a: *const Event, b: *const Event) -> bool {
+    return a.kind == 6 && b.kind == 6 && a.window == b.window && a.child == b.child && a.state == b.state && a.synthetic == b.synthetic
+}
+
+// Keep a move in place of the one before it. False when e is not a move, or
+// when the move that waits is another one and must be handled first.
+fn pace_hold(p: *Pace, e: *const Event) -> bool {
+    if e.kind != 6 || p.behind || (p.holding && !pace_joins(&p.held,e)) { return false }
+    p.held = *e
+    p.holding = true
+    return true
+}
+
+// The move that waits, whether or not the server is ready.
+fn pace_take(p: *Pace, out: *Event) -> bool {
+    if !p.holding { return false }
+    *out = p.held
+    p.holding = false
+    p.given = true
+    return true
+}
+
+// The same, only when nothing is on the way.
+fn pace_release(p: *Pace, out: *Event) -> bool { return !p.busy && !p.given && pace_take(p,out) }
+
+// A frame was sent, and the server answers this request after it.
+fn pace_sent(p: *Pace, request: u32) {
+    p.given = false
+    p.request = request
+    p.busy = request != 0
+}
+fn pace_answered(p: *Pace) { p.busy = false }
+
+// Something can be done now. Damaged says that a frame waits.
+fn pace_ready(p: *const Pace, damaged: bool) -> bool {
+    return p.behind || ((damaged || p.holding) && !p.given && !p.busy)
+}
+
+// 1 event, 0 nothing left but perhaps a move that waits, -1 disconnected.
+fn pace_pull(p: *Pace, source: fn(*void, *Event) -> i64, data: *void, out: *Event) -> i64 {
+    if p.behind {
+        p.behind = false
+        *out = p.next
+        return 1
+    }
+    var e: Event
+    loop {
+        let rc = source(data,&e)
+        if rc != 1 { return rc }
+        if pace_hold(p,&e) { continue }
+        if !p.holding { *out = e; return 1 }
+        // The place of the pointer before this event counts.
+        pace_take(p,out)
+        if e.kind == 6 { p.held = e; p.holding = true }
+        else { p.next = e; p.behind = true }
+        return 1
+    }
+}
+
+fn pace_source(data: *void, out: *Event) -> i64 { return next(data as *const Display,false,out) }
+
+// In place of events.next with wait false.
+fn pace_next(p: *Pace, d: *const Display, out: *Event) -> i64 {
+    let rc = pace_pull(p,pace_source,d as *void,out)
+    if rc != 0 || !p.holding || !pace_idle(p,d) { return rc }
+    if pace_release(p,out) { return 1 }
+    return 0
+}
+
+// Has the server finished the last marked frame? Never waits. This looks only
+// at what was read already, so read the events first. A connection that ended
+// counts as finished, and the next request or event reports it.
+fn pace_idle(p: *Pace, d: *const Display) -> bool {
+    if !p.busy { return true }
+    var reply: *void
+    var err: *u8
+    if xcb_connection_has_error(d.conn) == 0 && xcb_poll_for_reply(d.conn,p.request,&reply,&err) == 0 { return false }
+    if reply != null { d.release(reply) }
+    if err != null { d.release(err as *void) }
+    pace_answered(p)
+    return true
+}
+
+// Call after a frame. A frame that is still on the way keeps its mark.
+fn pace_mark(p: *Pace, d: *const Display) {
+    if !pace_idle(p,d) { return }
+    pace_sent(p,xcb_get_input_focus(d.conn))
+    xcb_flush(d.conn)
+}
+
+// Before a wait. A move can also have drawn in a window of its own.
+fn pace_settle(p: *Pace, d: *const Display) { if p.given { pace_mark(p,d) } }
+
+// True when the loop must turn again instead of waiting.
+fn pace_due(p: *Pace, d: *const Display, damaged: bool) -> bool {
+    pace_idle(p,d)
+    return pace_ready(p,damaged)
+}
+
+// Forget everything, for a window that goes while its connection stays.
+fn pace_forget(p: *Pace, d: *const Display) {
+    if p.busy && !pace_idle(p,d) { xcb_discard_reply(d.conn,p.request) }
+    *p = Pace {}
+}
