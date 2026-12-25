@@ -1,0 +1,501 @@
+// Draws the cells of lopix.ui.cells. Everything here is in device pixels, so
+// that each cell has the same whole number of them at every scale.
+import std.math
+import std.mem
+import lopix.draw.canvas
+import lopix.draw.paths as paths
+import lopix.draw.text as td
+import lopix.theme.index
+import lopix.theme.roles
+import lopix.theme.terminal
+import lopix.ui.cells as cl
+
+extern "libcairo.so.2" fn cairo_set_scaled_font(cr: *void, font: *void)
+extern "libcairo.so.2" fn cairo_scaled_font_reference(font: *void) -> *void
+extern "libcairo.so.2" fn cairo_scaled_font_destroy(font: *void)
+extern "libcairo.so.2" fn cairo_show_glyphs(cr: *void, glyphs: *const Glyph, count: i32)
+extern "libpango-1.0.so.0" fn pango_font_description_set_style(desc: *void, style: i32)
+extern "libpango-1.0.so.0" fn pango_font_description_copy(desc: *void) -> *void
+extern "libpango-1.0.so.0" fn pango_context_get_metrics(ctx: *void, desc: *void, language: *void) -> *void
+extern "libpango-1.0.so.0" fn pango_font_metrics_get_ascent(m: *void) -> i32
+extern "libpango-1.0.so.0" fn pango_font_metrics_get_descent(m: *void) -> i32
+extern "libpango-1.0.so.0" fn pango_font_metrics_unref(m: *void)
+extern "libpango-1.0.so.0" fn pango_layout_get_size(layout: *void, w: *i32, h: *i32)
+extern "libpango-1.0.so.0" fn pango_layout_get_iter(layout: *void) -> *void
+extern "libpango-1.0.so.0" fn pango_layout_iter_get_run_readonly(iter: *void) -> *Run
+extern "libpango-1.0.so.0" fn pango_layout_iter_next_run(iter: *void) -> i32
+extern "libpango-1.0.so.0" fn pango_layout_iter_free(iter: *void)
+extern "libpangocairo-1.0.so.0" fn pango_cairo_font_get_scaled_font(font: *void) -> *void
+
+// Public structures of pango-item.h, pango-glyph.h and cairo.h, 64 bits.
+struct Glyph { index: u64, x: f64, y: f64 }
+struct Piece { offset: i32, length: i32, count: i32, pad: i32, shape: *void, language: *void, font: *void }
+struct Sign { glyph: u32, width: i32, x: i32, y: i32, attr: u32 }
+struct Signs { count: i32, pad: i32, items: *Sign }
+struct Run { piece: *Piece, signs: *Signs }
+
+// The fixed-width font. The system adds letters that these do not have.
+const FIXED = "Adwaita Mono, DejaVu Sans Mono, monospace"
+const FONT_LIMIT = 64
+const SHAPE_LIMIT = 4096
+const PARTS = 4
+// One letter, shaped one time.
+struct Shaped { key: u64, font: i32, count: i32, index: [4]u32, x: [4]i32, y: [4]i32 }
+struct Pen {
+    size: i64, percent: i64, compact: bool,
+    // A cell, its base line, the thickness of a line, and the edge around all cells.
+    w: i64, h: i64, base: i64, thick: i64, side: i64, edge: i64,
+    layout: *void, fonts: [FONT_LIMIT]*void, font_count: i64,
+    shapes: *Shaped, shape_count: i64,
+    colors: GridColors, guards: [256]Guard,
+}
+struct Guard { fore: u32, back: u32, result: u32, known: bool }
+
+// ---- Fonts ----
+
+fn close_pen(p: *Pen) {
+    if p.layout != null { td.g_object_unref(p.layout) }
+    for f in p.fonts[..p.font_count] { cairo_scaled_font_destroy(f) }
+    if p.shapes != null { heap_free(p.shapes as *u8) }
+    *p = Pen {}
+}
+fn new_font(p: *const Pen, look: u32, pixels: f64) -> *void {
+    let desc = td.pango_font_description_new()
+    td.pango_font_description_set_family(desc,FIXED)
+    td.pango_font_description_set_absolute_size(desc,pixels*1024.0)
+    if (look & cl.BOLD) != 0 { td.pango_font_description_set_weight(desc,700) }
+    if (look & cl.ITALIC) != 0 { pango_font_description_set_style(desc,2) }
+    return desc
+}
+fn font_pixels(p: *const Pen) -> f64 { return (p.size*p.percent) as f64/100.0 }
+fn pixels(n: i64, percent: i64) -> i64 { return max_i64(1,(n*percent+50)/100) }
+// Measures again only after a change of scale or text size.
+fn prepare_pen(p: *Pen, c: *const Canvas, t: *const Theme, percent: i64, compact: bool) -> bool {
+    if p.layout != null && p.size == t.text_size && p.percent == percent && p.compact == compact { return true }
+    close_pen(p)
+    p.size = t.text_size
+    p.percent = percent
+    p.compact = compact
+    p.shapes = heap_alloc_zeroed(SHAPE_LIMIT*sizeof(Shaped)) as *Shaped
+    if p.shapes == null { return false }
+    cairo_save(c.cr)
+    paths.cairo_identity_matrix(c.cr)
+    p.layout = td.pango_cairo_create_layout(c.cr)
+    cairo_restore(c.cr)
+    td.pango_layout_set_auto_dir(p.layout,0)
+    td.pango_layout_set_single_paragraph_mode(p.layout,1)
+    let desc = new_font(p,0,font_pixels(p))
+    defer td.pango_font_description_free(desc)
+    td.pango_layout_set_font_description(p.layout,desc)
+    td.pango_layout_set_text(p.layout,"MMMMMMMMMM",10)
+    var w: i32
+    var h: i32
+    pango_layout_get_size(p.layout,&w,&h)
+    p.w = max_i64(1,(w as i64+5120)/10240)
+    let m = pango_context_get_metrics(td.pango_layout_get_context(p.layout),desc,null)
+    let up = (pango_font_metrics_get_ascent(m) as i64+1023)/1024
+    let down = (pango_font_metrics_get_descent(m) as i64+1023)/1024
+    pango_font_metrics_unref(m)
+    p.h = up+down
+    // The concept's line is one and a half times the text.
+    if !compact { p.h = max_i64(p.h,(p.size*percent*3+100)/200) }
+    p.base = (p.h-up-down)/2+up
+    p.thick = max_i64(1,(p.size*percent+700)/1400)
+    p.side = pixels(12,percent)
+    p.edge = pixels(10,percent)
+    if compact { p.side = pixels(6,percent); p.edge = pixels(4,percent) }
+    return true
+}
+fn font_number(p: *Pen, font: *void) -> i64 {
+    for i, f in p.fonts[..p.font_count] { if f == font { return i } }
+    if p.font_count == FONT_LIMIT { return -1 }
+    p.fonts[p.font_count] = cairo_scaled_font_reference(font)
+    p.font_count += 1
+    return p.font_count-1
+}
+fn lay_out(p: *Pen, letter: u32, look: u32, size: f64) -> i64 {
+    var text: [32]u8
+    let n = cl.letter_text(letter,&text)
+    let desc = new_font(p,look,size)
+    td.pango_layout_set_font_description(p.layout,desc)
+    td.pango_font_description_free(desc)
+    td.pango_layout_set_text(p.layout,&text,n as i32)
+    var w: i32
+    var h: i32
+    pango_layout_get_size(p.layout,&w,&h)
+    return w as i64
+}
+fn shape(p: *Pen, letter: u32, look: u32) -> *const Shaped {
+    let key = letter as u64 | ((look & (cl.BOLD | cl.ITALIC | cl.WIDE)) as u64) << 32 | 1u64 << 48
+    var i = ((key*0x9e3779b97f4a7c15u64) >> 52) as i64
+    while p.shapes[i].key != 0 {
+        if p.shapes[i].key == key { return &p.shapes[i] }
+        i = (i+1) & (SHAPE_LIMIT-1)
+    }
+    if p.shape_count >= SHAPE_LIMIT*3/4 {
+        // Too many different letters. Start again.
+        mem_set_bytes(p.shapes as *u8,0,SHAPE_LIMIT*sizeof(Shaped))
+        p.shape_count = 0
+        i = ((key*0x9e3779b97f4a7c15u64) >> 52) as i64
+    }
+    let s = &p.shapes[i]
+    s.key = key
+    p.shape_count += 1
+    var room = p.w*1024
+    if (look & cl.WIDE) != 0 { room *= 2 }
+    var size = font_pixels(p)
+    var width = lay_out(p,letter,look,size)
+    // A letter of another font may be too wide. The own font only rounds.
+    if width > room+1024 {
+        size = size*room as f64/width as f64
+        width = lay_out(p,letter,look,size)
+    }
+    let iter = pango_layout_get_iter(p.layout)
+    defer pango_layout_iter_free(iter)
+    var x = max_i64(0,(room-width)/2)
+    loop {
+        let run = pango_layout_iter_get_run_readonly(iter)
+        if run != null {
+            let font = font_number(p,pango_cairo_font_get_scaled_font(run.piece.font))
+            for j in 0..run.signs.count as i64 {
+                let g = run.signs.items[j]
+                // One letter comes from one font, or only its first part shows.
+                if s.count < PARTS as i32 && font >= 0 && (s.count == 0 || s.font as i64 == font) && g.glyph < 0xfffffff {
+                    let k = s.count as i64
+                    s.font = font as i32
+                    s.index[k] = g.glyph
+                    s.x[k] = ((x+g.x as i64+512) >> 10) as i32
+                    s.y[k] = ((g.y as i64+512) >> 10) as i32
+                    s.count += 1
+                }
+                x += g.width as i64
+            }
+        }
+        if pango_layout_iter_next_run(iter) == 0 { break }
+    }
+    return s
+}
+
+// ---- Letters of one color and font go out together ----
+
+const INK_LIMIT = 16384
+const BUCKETS = 32768
+struct Spill { bucket: i32, index: u32, x: i32, y: i32 }
+struct Bucket { stamp: u32, color: u32, font: i32, count: i32, start: i32 }
+struct Ink {
+    items: [INK_LIMIT]Spill, count: i64, stamp: u32,
+    buckets: [BUCKETS]Bucket, order: [INK_LIMIT]i32, open: i64, glyphs: [INK_LIMIT]Glyph,
+}
+// For all grids, since they paint one after the other.
+var ink: Ink
+
+fn begin_ink() { ink.count = 0; ink.open = 0; ink.stamp += 1 }
+fn bucket(color: u32, font: i32) -> i64 {
+    var i = (((color ^ (font as u32) << 24) as u64*0x9e3779b97f4a7c15u64) >> 49) as i64
+    loop {
+        let b = &ink.buckets[i]
+        if b.stamp != ink.stamp {
+            *b = Bucket { stamp:ink.stamp,color:color,font:font }
+            ink.order[ink.open] = i as i32
+            ink.open += 1
+            return i
+        }
+        if b.color == color && b.font == font { return i }
+        i = (i+1) & (BUCKETS-1)
+    }
+}
+fn flush_ink(p: *Pen, c: *const Canvas) {
+    var at = 0i32
+    for i in ink.order[..ink.open] {
+        let b = &ink.buckets[i as i64]
+        b.start = at
+        at += b.count
+        b.count = 0
+    }
+    for s in ink.items[..ink.count] {
+        let b = &ink.buckets[s.bucket as i64]
+        ink.glyphs[(b.start+b.count) as i64] = Glyph { index:s.index as u64,x:s.x as f64,y:s.y as f64 }
+        b.count += 1
+    }
+    for i in ink.order[..ink.open] {
+        let b = &ink.buckets[i as i64]
+        color(c,b.color)
+        cairo_set_scaled_font(c.cr,p.fonts[b.font as i64])
+        cairo_show_glyphs(c.cr,&ink.glyphs[b.start as i64],b.count)
+    }
+    begin_ink()
+}
+
+// ---- Colors ----
+
+fn rect(c: *const Canvas, x: i64, y: i64, w: i64, h: i64, rgb: u32) {
+    if w <= 0 || h <= 0 { return }
+    color(c,rgb)
+    cairo_rectangle(c.cr,x as f64,y as f64,w as f64,h as f64)
+    cairo_fill(c.cr)
+}
+fn color_of(g: *const GridColors, n: u32, plain: u32) -> u32 {
+    if (n & cl.DIRECT) != 0 { return n & 0xffffff }
+    if (n & cl.PALETTE) != 0 { return grid_color(g,(n & 255) as i64) }
+    return plain
+}
+// A color of the theme can be read on everything. Others are as they were asked.
+fn guard(p: *Pen, t: *const Theme, fore: u32, back: u32) -> u32 {
+    let g = &p.guards[(((fore*31+back) as u64*0x9e3779b97f4a7c15u64) >> 56) as i64]
+    if g.known && g.fore == fore && g.back == back { return g.result }
+    var least = 4.5
+    if t.key == t.ink { least = 7.0 }
+    var out = fore
+    let end = strongest_ink(back)
+    for i in 0..8 {
+        if contrast(back,out) >= least { break }
+        out = tint(fore,end,(i as u32+1)*32-1)
+    }
+    *g = Guard { fore:fore,back:back,result:out,known:true }
+    return out
+}
+struct Pair { fore: u32, back: u32 }
+fn pair_of(p: *Pen, t: *const Theme, q: cl.Cell) -> Pair {
+    let g = &p.colors
+    var r = Pair { fore:color_of(g,q.fore,g.fore),back:color_of(g,q.back,g.back) }
+    // Asked for the same color twice is a way to hide text.
+    let hidden = r.fore == r.back
+    var own = q.fore == 0 || ((q.fore & cl.PALETTE) != 0 && (q.fore & 255) < 16)
+    if (q.look & cl.INVERSE) != 0 {
+        r = Pair { fore:r.back,back:r.fore }
+        own = q.back == 0 || ((q.back & cl.PALETTE) != 0 && (q.back & 255) < 16)
+    }
+    if own && !hidden { r.fore = guard(p,t,r.fore,r.back) }
+    if (q.look & cl.DIM) != 0 { r.fore = tint(r.back,r.fore,160) }
+    return r
+}
+
+// ---- Lines and blocks that must join over the edge of a cell ----
+
+// Arms up, right, down, left in two bits each: light, heavy, double.
+const ARMS: [128]u8 = [
+    68,136,17,34,68,136,17,34,68,136,17,34,20,24,36,40,80,144,96,160,5,9,6,10,
+    65,129,66,130,21,25,22,37,38,26,41,42,81,145,82,97,98,146,161,162,84,148,88,
+    152,100,164,104,168,69,133,73,137,70,134,74,138,85,149,89,153,86,101,102,150,
+    90,165,105,154,169,166,106,170,68,136,17,34,204,51,28,52,60,208,112,240,13,7,
+    15,193,67,195,29,55,63,209,115,243,220,116,252,205,71,207,221,119,255,0,0,0,0,
+    0,0,0,64,1,4,16,128,2,8,32,72,33,132,18]
+fn arm_width(p: *const Pen, kind: i64) -> i64 {
+    if kind == 2 { return p.thick*2+(p.thick & 1) }
+    return p.thick
+}
+// Where a stroke of an arm begins, from the middle. Side is the arm across on its
+// side, other the one on the far side.
+fn join_from(side: i64, other: i64, gap: i64) -> i64 {
+    if side == 3 { return gap }
+    if other == 3 { return -gap }
+    return 0
+}
+fn paint_arms(p: *const Pen, c: *const Canvas, x: i64, y: i64, w: i64, kinds: i64, rgb: u32) {
+    let up = kinds & 3
+    let right = kinds >> 2 & 3
+    let down = kinds >> 4 & 3
+    let left = kinds >> 6 & 3
+    let t = p.thick
+    // The middle, as the first pixel of a light line.
+    let mx = x+(w-t)/2
+    let my = y+(p.h-t)/2
+    let gap = max_i64(2,t*3/2)
+    for i in 0..4 {
+        let kind = kinds >> (2*i) & 3
+        if kind == 0 { continue }
+        let flat = (i & 1) != 0
+        let forward = i == 1 || i == 2
+        var across = [up,down]
+        if !flat { across = [left,right] }
+        var strokes = 1
+        if kind == 3 { strokes = 2 }
+        for k in 0..strokes {
+            var shift = 0
+            var from = 0
+            var wide = arm_width(p,kind)
+            if kind == 3 {
+                shift = -gap
+                if k == 1 { shift = gap }
+                from = join_from(across[k],across[1-k],gap)
+            } else if across[0] == 3 || across[1] == 3 {
+                from = -gap
+                if across[0] == 3 && across[1] == 3 { from = gap }
+                // The arm on the other side goes on, so nothing is left open.
+                if (kinds >> (2*((i+2) & 3)) & 3) != 0 { from = 0 }
+            } else {
+                let thick = max_i64(arm_width(p,across[0]),arm_width(p,across[1]))
+                from = -(thick-t)/2
+            }
+            var a = Box { x:mx+from,w:x+w-mx-from,y:my+shift-(wide-t)/2,h:wide }
+            if flat {
+                if !forward { a.x = x; a.w = mx+t-from-x }
+            } else {
+                a = Box { x:mx+shift-(wide-t)/2,w:wide,y:my+from,h:y+p.h-my-from }
+                if !forward { a.y = y; a.h = my+t-from-y }
+            }
+            rect(c,a.x,a.y,a.w,a.h,rgb)
+        }
+    }
+}
+// The round corners, as a quarter of a circle between two light lines.
+fn paint_arc(p: *const Pen, c: *const Canvas, x: i64, y: i64, w: i64, n: i64, rgb: u32) {
+    let t = p.thick
+    let mx = (x+(w-t)/2) as f64+t as f64/2.0
+    let my = (y+(p.h-t)/2) as f64+t as f64/2.0
+    let r = min_i64(w,p.h) as f64/2.0
+    let q = 1.5707963267948966
+    // Down right, down left, up left, up right.
+    let right = n == 0 || n == 3
+    let below = n < 2
+    var cx = mx-r
+    var cy = my-r
+    var edge_x = x as f64
+    var edge_y = y as f64
+    if right { cx = mx+r; edge_x = (x+w) as f64 }
+    if below { cy = my+r; edge_y = (y+p.h) as f64 }
+    let start = [2.0*q,3.0*q,0.0,q]
+    color(c,rgb)
+    cairo_set_line_width(c.cr,t as f64)
+    cairo_new_path(c.cr)
+    cairo_arc(c.cr,cx,cy,r,start[n],start[n]+q)
+    cairo_stroke(c.cr)
+    cairo_move_to(c.cr,mx,cy); cairo_line_to(c.cr,mx,edge_y)
+    cairo_move_to(c.cr,cx,my); cairo_line_to(c.cr,edge_x,my)
+    cairo_stroke(c.cr)
+}
+fn paint_block(p: *const Pen, c: *const Canvas, x: i64, y: i64, w: i64, n: i64, k: Pair) {
+    let h = p.h
+    let f = k.fore
+    if n == 0 { rect(c,x,y,w,(h+1)/2,f); return }
+    if n <= 8 { let part = (h*n+4)/8; rect(c,x,y+h-part,w,part,f); return }
+    if n <= 15 { rect(c,x,y,max_i64(1,(w*(16-n)+4)/8),h,f); return }
+    if n == 16 { let part = w-(w+1)/2; rect(c,x+w-part,y,part,h,f); return }
+    if n <= 19 { rect(c,x,y,w,h,tint(k.back,f,((n-16)*64) as u32)); return }
+    if n == 20 { rect(c,x,y,w,(h+4)/8,f); return }
+    if n == 21 { let part = max_i64(1,(w+4)/8); rect(c,x+w-part,y,part,h,f); return }
+    // Quarters: upper left, upper right, lower left, lower right.
+    let quarters: [10]i64 = [4,8,1,13,9,7,11,2,6,14]
+    let bits = quarters[n-22]
+    let hw = (w+1)/2
+    let hh = (h+1)/2
+    if (bits & 1) != 0 { rect(c,x,y,hw,hh,f) }
+    if (bits & 2) != 0 { rect(c,x+hw,y,w-hw,hh,f) }
+    if (bits & 4) != 0 { rect(c,x,y+hh,hw,h-hh,f) }
+    if (bits & 8) != 0 { rect(c,x+hw,y+hh,w-hw,h-hh,f) }
+}
+// True when it drew the sign itself.
+fn paint_sign(p: *const Pen, c: *const Canvas, x: i64, y: i64, letter: u32, k: Pair) -> bool {
+    if letter < 0x2500 || letter >= 0x25a0 { return false }
+    let n = letter as i64-0x2500
+    if n >= 128 { paint_block(p,c,x,y,p.w,n-128,k); return true }
+    if ARMS[n] != 0 { paint_arms(p,c,x,y,p.w,ARMS[n] as i64,k.fore); return true }
+    if n >= 0x6d && n <= 0x70 { paint_arc(p,c,x,y,p.w,n-0x6d,k.fore); return true }
+    return false
+}
+
+// ---- All of it ----
+
+// What the grid needs besides its cells. Box and dirty are in device pixels.
+struct Look { box: Box, dirty: Box, focused: bool, select: u32, on_select: u32 }
+fn paint_cells(p: *Pen, cv: *const Canvas, t: *const Theme, c: *const cl.Cells, v: *const Look) {
+    let colors = grid_colors(t)
+    if mem_cmp_bytes(&colors as *const u8,&p.colors as *const u8,sizeof(GridColors)) != 0 {
+        p.colors = colors
+        for &g in p.guards { *g = Guard {} }
+    }
+    cairo_save(cv.cr)
+    defer cairo_restore(cv.cr)
+    paths.cairo_identity_matrix(cv.cr)
+    let d = v.dirty
+    rect(cv,d.x,d.y,d.w,d.h,colors.back)
+    let left = v.box.x+p.side
+    let top = v.box.y+p.edge
+    // One cell more on each side, for letters that reach over their own.
+    let r0 = max_i64(0,(d.y-top)/p.h-1)
+    let r1 = min_i64(c.rows,(d.y+d.h-top)/p.h+2)
+    let c0 = max_i64(0,(d.x-left)/p.w-1)
+    let c1 = min_i64(c.cols,(d.x+d.w-left)/p.w+2)
+    let cur_row = c.row+c.offset
+    let cur_col = min_i64(c.col,c.cols-1)
+    begin_ink()
+    // Backgrounds first, since letters may reach into the next row.
+    for pass in 0..2 {
+        for row in r0..r1 {
+            let line = cl.view_line(c,row)
+            let l = cl.line_at(c,line)
+            let marked = cl.selected(c,line)
+            let y = top+row*p.h
+            var n = 0
+            if l != null { n = l.room }
+            var last = cl.Cell { letter:0xffffffff }
+            var pair: Pair
+            var plain: Pair
+            var from = c0
+            var back = colors.back
+            for col in c0..c1 {
+                var q: cl.Cell
+                if col < n { q = l.cells[col] }
+                if q.fore != last.fore || q.back != last.back || ((q.look ^ last.look) & 63) != 0 || last.letter == 0xffffffff {
+                    plain = pair_of(p,t,q)
+                    last = q
+                    last.letter = 0
+                }
+                pair = plain
+                if col >= marked.line && col < marked.col { pair = Pair { fore:v.on_select,back:v.select } }
+                if row == cur_row && !c.hidden && c.shape == cl.Shape.Block && v.focused &&
+                    (col == cur_col || (col == cur_col+1 && (q.look & cl.TAIL) != 0)) {
+                    pair = Pair { fore:readable_ink(colors.cursor,colors.back),back:colors.cursor }
+                }
+                if pass == 0 {
+                    if pair.back != back {
+                        if back != colors.back { rect(cv,left+from*p.w,y,(col-from)*p.w,p.h,back) }
+                        from = col
+                        back = pair.back
+                    }
+                    continue
+                }
+                let x = left+col*p.w
+                if (q.look & (cl.UNDERLINE | cl.STRIKE)) != 0 {
+                    if (q.look & cl.UNDERLINE) != 0 { rect(cv,x,min_i64(y+p.h-p.thick,y+p.base+p.thick+max_i64(1,p.thick/2)),p.w,p.thick,pair.fore) }
+                    if (q.look & cl.STRIKE) != 0 { rect(cv,x,y+p.base-(p.size*p.percent*28)/10000,p.w,p.thick,pair.fore) }
+                }
+                if q.letter == 0 || q.letter == ' ' || (q.look & cl.TAIL) != 0 { continue }
+                if paint_sign(p,cv,x,y,q.letter,pair) { continue }
+                let s = shape(p,q.letter,q.look)
+                if s.count == 0 { continue }
+                if ink.count+PARTS > INK_LIMIT { flush_ink(p,cv) }
+                let b = bucket(pair.fore,s.font)
+                for j in 0..s.count as i64 {
+                    ink.items[ink.count] = Spill { bucket:b as i32,index:s.index[j],
+                        x:(x+s.x[j] as i64) as i32,y:(y+p.base+s.y[j] as i64) as i32 }
+                    ink.count += 1
+                }
+                ink.buckets[b].count += s.count
+            }
+            if pass == 0 && back != colors.back { rect(cv,left+from*p.w,y,(c1-from)*p.w,p.h,back) }
+        }
+    }
+    flush_ink(p,cv)
+    if !c.hidden && cur_row >= r0 && cur_row < r1 { paint_cursor(p,cv,c,left+cur_col*p.w,top+cur_row*p.h,v.focused) }
+}
+fn paint_cursor(p: *const Pen, cv: *const Canvas, c: *const cl.Cells, x: i64, y: i64, focused: bool) {
+    let rgb = p.colors.cursor
+    var w = p.w
+    let q = c.screen[c.row].cells[min_i64(c.col,c.cols-1)]
+    if (q.look & cl.WIDE) != 0 { w *= 2 }
+    let t = p.thick
+    if focused {
+        if c.shape == cl.Shape.Bar { rect(cv,x,y,t*2,p.h,rgb) }
+        if c.shape == cl.Shape.Underline { rect(cv,x,y+p.h-t*2,w,t*2,rgb) }
+        return
+    }
+    // Without the keyboard every shape is only an outline.
+    var b = Box { x:x,y:y,w:w,h:p.h }
+    if c.shape == cl.Shape.Bar { b.w = t*3 }
+    if c.shape == cl.Shape.Underline { b.h = t*3; b.y = y+p.h-b.h }
+    rect(cv,b.x,b.y,b.w,t,rgb)
+    rect(cv,b.x,b.y+b.h-t,b.w,t,rgb)
+    rect(cv,b.x,b.y,t,b.h,rgb)
+    rect(cv,b.x+b.w-t,b.y,t,b.h,rgb)
+}

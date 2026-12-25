@@ -1,0 +1,212 @@
+// The grid of characters and the parts of a long copy, without a display.
+import std.io
+import std.mem
+import lopix.ui.cells
+import lopix.x11.selection as clip
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+var g: Cells
+fn start(cols: i64, rows: i64, limit: i64) {
+    close_cells(&g)
+    check(open_cells(&g,cols,rows,limit),"opens")
+    var a: Area
+    take_changes(&g,&a)
+}
+// Text of a row of the view.
+fn row(n: i64, want: *const u8) -> bool {
+    var b: [512]u8
+    let k = line_text(&g,view_line(&g,n),0,SIDE_LIMIT,b[..511])
+    if k == str_len(want) && mem_cmp_bytes(&b,want,k) == 0 { return true }
+    io_eprint("  has '"); io_eprint(&b); io_eprintln("'")
+    return false
+}
+fn say(s: *const u8) { print(&g,s[..str_len(s)],Style {}) }
+fn chosen(want: *const u8) -> bool {
+    var b: [512]u8
+    let k = selection_text(&g,b[..0])
+    check(selection_text(&g,b[..511]) == k,"length first, then the text")
+    if k == str_len(want) && mem_cmp_bytes(&b,want,k) == 0 { return true }
+    io_eprint("  has '"); io_eprint(&b); io_eprintln("'")
+    return false
+}
+fn spot(row: i64, col: i64) -> Spot { return Spot { line:view_line(&g,row),col:col } }
+
+fn putting() {
+    start(10,4,100)
+    say("ab\tc\r\nde")
+    check(row(0,"ab      c") && row(1,"de") && g.row == 1 && g.col == 2,"text, tab and a new line")
+    check(put(&g,0,2,'x',Style { fore:palette(1),look:BOLD }) == 1 && g.screen[0].cells[2].look == BOLD,"a letter with a look")
+    say("\xcc\x81")
+    check(row(1,"de\xcc\x81") && g.col == 2,"a mark joins the letter before")
+    say("\xff\xe6\x9d")
+    check(row(1,"de\xcc\x81\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd"),"broken bytes")
+    var a: Area
+    take_changes(&g,&a)
+    put(&g,0,2,'x',Style { fore:palette(1),look:BOLD })
+    check(!take_changes(&g,&a),"the same again is no change")
+    put(&g,2,4,'y',Style {})
+    check(take_changes(&g,&a) && a.row == 2 && a.rows == 1 && a.col == 4 && a.cols == 1,"one cell changed")
+    place_cursor(&g,3,3)
+    check(take_changes(&g,&a) && a.rows == 3 && a.row == 1,"the cursor left and came")
+    check(put(&g,9,0,'x',Style {}) == -1 && put(&g,0,10,'x',Style {}) == -1,"outside")
+    erase(&g,0,1,3,Style { back:palette(4) })
+    check(row(0,"a       c") && g.screen[0].cells[1].back == palette(4),"erased cells take the background")
+}
+fn wide() {
+    start(5,3,100)
+    let w = 0x6771u32
+    check(put(&g,0,0,w,Style {}) == 2 && put(&g,0,4,w,Style {}) == -1,"wide, and no room at the edge")
+    put(&g,0,1,'x',Style {})
+    check(row(0," x"),"half of a wide letter takes the other half away")
+    put(&g,1,1,w,Style {})
+    put(&g,1,0,w,Style {})
+    check(g.screen[1].cells[2].letter == 0 && g.screen[1].cells[2].look == 0 && row(1,"\xe6\x9d\xb1"),"over the first half")
+    erase_rows(&g,0,3,Style {})
+    place_cursor(&g,0,0)
+    say("abcd\xe6\x9d\xb1z")
+    check(row(0,"abcd") && row(1,"\xe6\x9d\xb1z") && g.screen[0].wrapped,"wraps to the next line")
+    resize_cells(&g,8,3)
+    check(row(0,"abcd\xe6\x9d\xb1z") && g.row == 0 && g.col == 7,"the hole at the edge goes when there is room")
+    resize_cells(&g,2,3)
+    check(row(0,"cd") && row(1,"\xe6\x9d\xb1") && row(2,"z") && g.kept == 1 && g.row == 2 && g.col == 1,"narrow")
+    start(6,1,0)
+    say("a\xe6\x9d\xb1\xe6\x9d\xb1")
+    delete_cells(&g,0,2,1,Style {})
+    check(row(0,"a \xe6\x9d\xb1"),"delete from the middle of one")
+    start(6,1,0)
+    say("a\xe6\x9d\xb1\xe6\x9d\xb1")
+    insert_cells(&g,0,0,2,Style {})
+    check(row(0,"  a\xe6\x9d\xb1"),"insert pushes half of one out")
+    select(&g,Pick.Letter,spot(0,4),spot(0,6))
+    check(chosen("\xe6\x9d\xb1"),"a selection takes whole letters")
+}
+fn moving() {
+    start(4,5,3)
+    say("1\n2\n3\n4\n5")
+    scroll(&g,1,4,1,Style {})
+    check(row(0,"1") && row(1,"3") && row(2,"4") && row(3,"") && row(4,"5") && g.kept == 0,"a region goes up")
+    scroll(&g,1,4,-2,Style {})
+    check(row(1,"") && row(2,"") && row(3,"3") && row(4,"5"),"and down")
+    insert_lines(&g,0,5,1,Style {})
+    check(row(0,"") && row(1,"1") && row(4,"3"),"insert a line")
+    delete_lines(&g,0,5,2,Style {})
+    check(row(0,"") && row(2,"3") && row(4,"") && g.kept == 0,"deleted lines are not kept")
+    place_cursor(&g,4,0)
+    say("a\nb\nc\nd\ne\nf")
+    check(g.kept == 3 && row(4,"f") && oldest(&g) == g.pushed-3,"the limit of the past")
+    check(look_back(&g,99) && g.offset == 3 && !look_back(&g,3),"scrolled to the oldest")
+    look_back(&g,1)
+    let top = view_line(&g,0)
+    say("\ng")
+    check(view_line(&g,0) == top && g.offset == 2,"output does not move old lines away")
+    use_alternate(&g,true)
+    say("vim")
+    check(g.offset == 0 && row(4," vim") && oldest(&g) == g.pushed && !look_back(&g,1),"second screen has no past")
+    use_alternate(&g,false)
+    check(row(4,"g") && g.row == 4 && g.col == 1,"the first screen comes back")
+    forget_past(&g)
+    check(g.kept == 0 && row(4,"g"),"forget the past")
+}
+fn sizes() {
+    start(10,3,100)
+    say("0123456789abcdefghij\nshort\nend")
+    check(g.kept == 1 && row(0,"abcdefghij"),"wrapped")
+    resize_cells(&g,20,3)
+    check(g.kept == 0 && row(0,"0123456789abcdefghij") && row(1,"short") && row(2,"end") && g.row == 2 && g.col == 3,"one line again")
+    resize_cells(&g,4,3)
+    check(g.kept == 5 && row(0,"shor") && row(1,"t") && row(2,"end"),"wraps into the past")
+    resize_cells(&g,10,3)
+    check(g.kept == 1 && row(0,"abcdefghij") && row(2,"end") && g.row == 2,"and back")
+    resize_cells(&g,10,2)
+    check(g.kept == 2 && row(1,"end") && g.row == 1,"fewer rows")
+    resize_cells(&g,10,6)
+    check(g.kept == 0 && row(0,"0123456789") && row(3,"end") && g.row == 3 && row(5,""),"more rows bring the past back")
+    resize_cells(&g,10,8)
+    check(row(3,"end") && g.row == 3,"empty rows stay below")
+    use_alternate(&g,true)
+    say("full")
+    resize_cells(&g,5,4)
+    check(g.alternate && g.cols == 5,"size of the second screen")
+    use_alternate(&g,false)
+    check(g.row == 3 && g.col == 3 && row(3,"end") && row(2,"short"),"the first one wrapped, too")
+    resize_cells(&g,0,0)
+    check(g.cols == 2 && g.rows == 1,"least size")
+}
+fn selecting() {
+    start(10,4,100)
+    say("see /usr/lib now\nab  cd\nx")
+    select(&g,Pick.Letter,spot(0,4),spot(0,8))
+    check(chosen("/usr"),"letters")
+    select(&g,Pick.Letter,spot(2,2),spot(0,4))
+    check(chosen("/usr/lib now\nab"),"backwards, over a wrapped line")
+    select(&g,Pick.Word,spot(0,6),spot(0,6))
+    check(chosen("/usr/lib"),"a word over the end of the row")
+    select(&g,Pick.Line,spot(1,0),spot(1,0))
+    check(chosen("see /usr/lib now"),"a whole line")
+    select(&g,Pick.Block,spot(0,1),spot(2,3))
+    check(chosen("ee\nb \nb "),"a block")
+    var a: Area
+    select(&g,Pick.Letter,spot(0,0),spot(2,1))
+    take_changes(&g,&a)
+    select(&g,Pick.Letter,spot(0,0),spot(2,2))
+    check(take_changes(&g,&a) && a.row == 2 && a.rows == 1,"only the row that changed")
+    put(&g,3,5,'z',Style {})
+    check(g.mark.on,"text beside it")
+    put(&g,1,0,'z',Style {})
+    check(!g.mark.on,"other text ends the selection")
+    select(&g,Pick.Letter,spot(2,0),spot(2,2))
+    say("\n1\n2\n3\n4")
+    check(chosen("ab"),"it stays with its text in the past")
+    look_back(&g,g.kept)
+    check(chosen("ab") && selected(&g,view_line(&g,2)).col == 2,"and in the view")
+    select_all(&g)
+    check(chosen("see /usr/lzb now\nab  cd\nx    z\n1\n2\n3\n4"),"everything")
+    select(&g,Pick.Letter,spot(0,2),spot(0,2))
+    check(!has_selection(&g),"nothing")
+}
+fn parts() {
+    check(clip.part_size(100) == 8192 && clip.part_size(5000000) == 81920 && clip.part_size(clip.TEXT_MAX) == clip.PART_MAX,"size of a part")
+    var sum = 0
+    var count = 0
+    loop {
+        let n = clip.part_after(5000000,sum)
+        count += 1
+        if n == 0 { break }
+        sum += n
+    }
+    check(sum == 5000000 && count == 63,"all parts and an empty one")
+    let r = heap_alloc_zeroed(sizeof(clip.Incoming)) as *clip.Incoming
+    if r == null { return }
+    defer heap_free(r as *u8)
+    let part = heap_alloc_zeroed(1 << 20)
+    if part == null { return }
+    defer heap_free(part)
+    part[0] = 'a'
+    part[59999] = 'z'
+    check(clip.append_part(r,part[..60000]) && r.large == null && clip.received(r)[59999] == 'z',"small stays inside")
+    check(clip.append_part(r,part[..60000]) && r.large != null && r.size == 120000,"then it moves")
+    let s = clip.received(r)
+    check(s.len == 120000 && s[0] == 'a' && s[59999] == 'z' && s[60000] == 'a' && s[119999] == 'z',"nothing is lost")
+    clip.clear_received(r)
+    check(r.large == null && r.size == 0,"memory goes back")
+    for i in 0..16 { check(clip.append_part(r,part[..1 << 20]),"16 MiB") }
+    check(!clip.append_part(r,part[..1]),"not one byte more")
+    clip.clear_received(r)
+    check(clip.extend(1000,60000) == 6000 && clip.extend(58000,60000) == 60000,"silence and the whole time")
+}
+fn main() -> i64 {
+    putting()
+    wide()
+    moving()
+    sizes()
+    selecting()
+    parts()
+    close_cells(&g)
+    if failures > 0 { return 1 }
+    return 0
+}

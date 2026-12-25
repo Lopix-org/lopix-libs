@@ -1,0 +1,218 @@
+// Several lines of text that a screen reader can read but not change, for a
+// terminal. Offsets count Unicode scalars, each row ends with a new line unless
+// its text goes on. The bridge owns a published page.
+import lopix.access.wire
+import lopix.draw.canvas
+import lopix.service.bus
+import std.math
+import std.mem
+
+const TEXT = "org.a11y.atspi.Text"
+const PAGE_LETTERS = 1 << 21
+struct Letter { byte: u32, code: u32, row: u16, col: u16 }
+struct Page {
+    text: *u8, bytes: i64, byte_room: i64,
+    letters: *Letter, count: i64, room: i64, caret: i64,
+    // One cell in device pixels, and the first one from the control's corner.
+    cell: Box, bad: bool,
+}
+
+fn new_page() -> *Page { return heap_alloc_zeroed(sizeof(Page)) as *Page }
+fn free_page(p: *Page) {
+    if p == null { return }
+    if p.text != null { heap_free(p.text) }
+    if p.letters != null { heap_free(p.letters as *u8) }
+    heap_free(p as *u8)
+}
+fn page_grow(p: *Page) -> bool {
+    if p.count+1 < p.room && p.bytes+5 < p.byte_room { return true }
+    let room = max_i64(4096,p.room*2)
+    if room < 1 || room > PAGE_LETTERS { p.bad = true; return false }
+    let text = heap_alloc(room*4+8)
+    if text == null { p.bad = true; return false }
+    let letters = heap_alloc(room*sizeof(Letter)) as *Letter
+    if letters == null { heap_free(text); p.bad = true; return false }
+    if p.count > 0 {
+        mem_copy_bytes(text,p.text,p.bytes)
+        mem_copy_bytes(letters as *u8,p.letters as *const u8,p.count*sizeof(Letter))
+    }
+    if p.text != null { heap_free(p.text) }
+    if p.letters != null { heap_free(p.letters as *u8) }
+    p.text = text
+    p.letters = letters
+    p.room = room
+    p.byte_room = room*4+8
+    return true
+}
+// One Unicode scalar with its bytes.
+fn page_add(p: *Page, code: u32, s: []const u8, row: i64, col: i64) {
+    if s.len < 1 || s.len > 4 || !page_grow(p) { return }
+    p.letters[p.count] = Letter { byte:p.bytes as u32,code:code,row:row as u16,col:col as u16 }
+    mem_copy_bytes(p.text+p.bytes,s.ptr,s.len)
+    p.bytes += s.len
+    p.count += 1
+    p.text[p.bytes] = 0
+}
+
+// ---- What changed ----
+
+fn byte_of(p: *const Page, i: i64) -> i64 {
+    if i >= p.count { return p.bytes }
+    return p.letters[i].byte as i64
+}
+// The start of the line n lines after the first letter.
+fn line_start(p: *const Page, n: i64) -> i64 {
+    var left = n
+    if n == 0 { return 0 }
+    for i in 0..p.count {
+        if p.letters[i].code == 10 { left -= 1; if left == 0 { return i+1 } }
+    }
+    return p.count
+}
+struct Change { gone: i64, start: i64, removed: i64, added: i64 }
+// First the lines that went out at the top, then one place in what is left.
+fn page_change(a: *const Page, b: *const Page) -> Change {
+    var c: Change
+    var end = a.count
+    // The last line may have grown, so it does not have to be the same.
+    while end > 0 && a.letters[end-1].code != 10 { end -= 1 }
+    var start = 0
+    while start < end {
+        let n = end-start
+        if n <= b.count {
+            var same = true
+            for i in 0..n { if a.letters[start+i].code != b.letters[i].code { same = false; break } }
+            if same { c.gone = start; break }
+        }
+        while start < end && a.letters[start].code != 10 { start += 1 }
+        start += 1
+    }
+    var x = a.count-c.gone
+    var y = b.count
+    while c.start < x && c.start < y && a.letters[c.gone+c.start].code == b.letters[c.start].code { c.start += 1 }
+    while x > c.start && y > c.start && a.letters[c.gone+x-1].code == b.letters[y-1].code { x -= 1; y -= 1 }
+    c.removed = x-c.start
+    c.added = y-c.start
+    return c
+}
+
+// ---- Answers ----
+
+fn is_word(c: u32) -> bool {
+    return c > 127 || (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_'
+}
+// Text needs a zero at its end, so put one there for the time of the call.
+fn part(m: *void, p: *Page, from: i64, to: i64) -> bool {
+    if p.count == 0 || from >= to { return string(m,"") }
+    let end = byte_of(p,to)
+    let kept = p.text[end]
+    p.text[end] = 0
+    let ok = string(m,p.text+byte_of(p,from))
+    p.text[end] = kept
+    return ok
+}
+// Letter, word or row around an offset. Kind 0, 1, or 2.
+fn bounds(p: *const Page, i: i64, kind: i64, from: *i64, to: *i64) {
+    var a = i
+    var b = min_i64(p.count,i+1)
+    if kind == 1 && i < p.count {
+        // A word together with what follows it, up to the next one.
+        while a > 0 && !(is_word(p.letters[a].code) && !is_word(p.letters[a-1].code)) { a -= 1 }
+        while b < p.count && !(is_word(p.letters[b].code) && !is_word(p.letters[b-1].code)) { b += 1 }
+    }
+    if kind == 2 {
+        if i == p.count && i > 0 && p.letters[i-1].code != 10 { a = i-1 }
+        while a > 0 && a < p.count && p.letters[a-1].row == p.letters[a].row { a -= 1 }
+        while a < p.count && b < p.count && p.letters[b].row == p.letters[a].row { b += 1 }
+    }
+    *from = a
+    *to = b
+}
+fn letter_box(p: *const Page, i: i64, origin: Box) -> Box {
+    var at: Letter
+    if i < p.count { at = p.letters[i] }
+    else if p.count > 0 { at = p.letters[p.count-1]; if at.code == 10 { at = Letter { row:at.row+1 } } else { at.col += 1 } }
+    return Box { x:origin.x+p.cell.x+at.col as i64*p.cell.w,y:origin.y+p.cell.y+at.row as i64*p.cell.h,w:p.cell.w,h:p.cell.h }
+}
+fn page_number(q: *void, out: *i64) -> bool {
+    var i: i32
+    if sd_bus_message_read_basic(q,'i',&i) <= 0 { return false }
+    *out = i as i64
+    return true
+}
+fn four(m: *void, b: Box) -> bool { return integer(m,b.x) && integer(m,b.y) && integer(m,b.w) && integer(m,b.h) }
+// Origin is the control's box in the coordinates that the call asks for.
+type Origin = fn(*void, u32) -> Box
+fn page_reply(p: *Page, q: *void, m: *void, ctx: *void, origin: Origin) -> bool {
+    let method = sd_bus_message_get_member(q)
+    var a: i64
+    var b: i64
+    var kind: u32
+    if sd_bus_message_is_method_call(q,TEXT,null) <= 0 { return false }
+    if str_equal(method,"GetNSelections") { return integer(m,0) }
+    if str_equal(method,"GetDefaultAttributes") || str_equal(method,"GetDefaultAttributeSet") {
+        return container(m,'a',"{ss}") && end(m)
+    }
+    if !page_number(q,&a) { return false }
+    if str_equal(method,"GetSelection") { return integer(m,-1) && integer(m,-1) }
+    if str_equal(method,"GetText") {
+        if !page_number(q,&b) { return false }
+        if b == -1 { b = p.count }
+        if a < 0 || b < a || b > p.count { return string(m,"") }
+        return part(m,p,a,b)
+    }
+    if str_equal(method,"GetCharacterAtOffset") {
+        if a < 0 || a >= p.count { return integer(m,-1) }
+        return integer(m,p.letters[a].code as i64)
+    }
+    if str_equal(method,"GetAttributes") || str_equal(method,"GetAttributeRun") {
+        return container(m,'a',"{ss}") && end(m) && integer(m,0) && integer(m,p.count)
+    }
+    if str_equal(method,"GetStringAtOffset") || str_equal(method,"GetTextAtOffset") ||
+        str_equal(method,"GetTextBeforeOffset") || str_equal(method,"GetTextAfterOffset") {
+        if sd_bus_message_read_basic(q,'u',&kind) <= 0 || a < 0 || a > p.count { return false }
+        // Sentences and paragraphs are rows here.
+        var unit = 2
+        if kind == 0 { unit = 0 }
+        if kind == 1 || (kind == 2 && !str_equal(method,"GetStringAtOffset")) { unit = 1 }
+        var from: i64
+        var to: i64
+        bounds(p,a,unit,&from,&to)
+        if str_equal(method,"GetTextBeforeOffset") {
+            if from == 0 { to = 0 } else { bounds(p,from-1,unit,&from,&to) }
+        }
+        if str_equal(method,"GetTextAfterOffset") {
+            if to >= p.count { from = p.count; to = p.count } else { bounds(p,to,unit,&from,&to) }
+        }
+        return part(m,p,from,to) && integer(m,from) && integer(m,to)
+    }
+    if str_equal(method,"GetCharacterExtents") {
+        if sd_bus_message_read_basic(q,'u',&kind) <= 0 || kind > 2 || a < 0 || a > p.count { return false }
+        return four(m,letter_box(p,a,origin(ctx,kind)))
+    }
+    if str_equal(method,"GetRangeExtents") {
+        if !page_number(q,&b) || sd_bus_message_read_basic(q,'u',&kind) <= 0 || kind > 2 || a < 0 || b < a || b > p.count { return false }
+        let o = origin(ctx,kind)
+        var r = letter_box(p,a,o)
+        for i in a..b {
+            let n = letter_box(p,i,o)
+            let x = min_i64(r.x,n.x)
+            let y = min_i64(r.y,n.y)
+            r = Box { x:x,y:y,w:max_i64(r.x+r.w,n.x+n.w)-x,h:max_i64(r.y+r.h,n.y+n.h)-y }
+        }
+        return four(m,r)
+    }
+    if str_equal(method,"GetOffsetAtPoint") {
+        if !page_number(q,&b) || sd_bus_message_read_basic(q,'u',&kind) <= 0 || kind > 2 { return false }
+        let o = origin(ctx,kind)
+        for i in 0..p.count {
+            let r = letter_box(p,i,o)
+            if a >= r.x && a < r.x+r.w && b >= r.y && b < r.y+r.h { return integer(m,i) }
+        }
+        return integer(m,-1)
+    }
+    // It is only for reading.
+    if str_equal(method,"SetCaretOffset") || str_equal(method,"AddSelection") || str_equal(method,"RemoveSelection") ||
+        str_equal(method,"SetSelection") { return boolean(m,false) }
+    return false
+}

@@ -1,6 +1,7 @@
 // AT-SPI application. Single-threaded, pumped alongside the native event queue.
 import lopix.access.wire
 import lopix.access.text as tx
+import lopix.access.page as pg
 import lopix.ui.edit
 import lopix.service.bus
 import lopix.service.patience as pt
@@ -49,6 +50,7 @@ enum NativeRole {
     Icon = 26, Image = 27,
     PasswordText = 40, ProgressBar = 42,
     ScrollBar = 48,
+    Terminal = 60,
     CheckMenuItem = 8, RadioMenuItem = 45, Slider = 51, SpinButton = 52, SplitPane = 53,
     Status = 54, Table = 55, TableCell = 56, Tooltip = 64,
     Heading = 83, Notification = 101, MenuButton = 129, Switch = 130,
@@ -70,6 +72,8 @@ struct Publication {
 }
 struct Node {
     entry: *tx.Entry,
+    // The visible lines of a terminal.
+    page: *pg.Page,
     kind: Kind,
     native: Publication,
     info: SettingInfo, parent: *Node, index: i64, count: i64,
@@ -112,7 +116,7 @@ fn access_connect_bridge(b: *Bridge, address: *const u8, name: *const u8, slots:
     // The registry owns the external ordering. Local children start at zero.
     b.root.index = -1
     b.root.info.state.name = name
-    for &slot in slots { slot.path = null; slot.entry = null }
+    for &slot in slots { slot.path = null; slot.entry = null; slot.page = null }
     if sd_bus_new(&b.bus) < 0 || sd_bus_set_address(b.bus, address) < 0 ||
         sd_bus_set_bus_client(b.bus, 1) < 0 ||
         sd_bus_set_method_call_timeout(b.bus, pt.NEVER_US) < 0 || sd_bus_start(b.bus) < 0 {
@@ -301,6 +305,10 @@ fn states(b: *Bridge, m: *void, n: *Node) -> bool {
             high |= 1u32 << 6
             if s.actionable { bits |= 1u32 << 7 }
         }
+        if p.role == NativeRole.Terminal {
+            bits |= 1u32 << 17
+            if s.actionable { bits |= 1u32 << 11 }
+        }
         if p.busy { bits |= 1u32 << 3 }
         if p.indeterminate { high |= 1u32 << 0 }
         if p.state.checked { bits |= 1u32 << 4 }
@@ -320,6 +328,7 @@ fn states(b: *Bridge, m: *void, n: *Node) -> bool {
 fn interfaces(m: *void, n: *Node) -> bool {
     return container(m, 'a', "s") && string(m, ACCESS) &&
         (role(n) != NativeRole.Entry as u32 || (string(m, tx.TEXT) && string(m, tx.EDITABLE))) &&
+        (n.page == null || string(m, tx.TEXT)) &&
         (n.parent != null || string(m, APP)) && (n.parent == null || string(m, COMPONENT)) &&
         (!action(n) || string(m, ACTION)) && (!range(n) || string(m, VALUE)) &&
         (!group(n) || string(m, SELECTION)) &&
@@ -642,6 +651,10 @@ fn property(b: *Bridge, n: *Node, m: *void, iface: *const u8, key: *const u8) ->
         if str_equal(key,"CharacterCount") { return container(m,'v',"i") && integer(m,n.entry.count) }
         if str_equal(key,"CaretOffset") { return container(m,'v',"i") && integer(m,n.entry.caret) }
     }
+    if n.page != null && str_equal(iface,tx.TEXT) {
+        if str_equal(key,"CharacterCount") { return container(m,'v',"i") && integer(m,n.page.count) }
+        if str_equal(key,"CaretOffset") { return container(m,'v',"i") && integer(m,n.page.caret) }
+    }
     if str_equal(iface, ACCESS) {
         if str_equal(key, "Parent") { return container(m, 'v', "(so)") && parent_ref(b, m, n) }
         if str_equal(key, "ChildCount") { return container(m, 'v', "i") && integer(m, n.count) }
@@ -760,7 +773,7 @@ fn respond(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
                 NativeRole.Combo, NativeRole.MenuButton => { label = "open" }
                 NativeRole.TreeItem, NativeRole.MenuItem => { label = "activate" }
                 NativeRole.Alert, NativeRole.Icon, NativeRole.Image, NativeRole.PasswordText,
-                NativeRole.ProgressBar, NativeRole.ScrollBar, NativeRole.Slider, NativeRole.SpinButton,
+                NativeRole.ProgressBar, NativeRole.Terminal, NativeRole.ScrollBar, NativeRole.Slider, NativeRole.SpinButton,
                 NativeRole.SplitPane, NativeRole.Status, NativeRole.Table, NativeRole.Tooltip,
                 NativeRole.Heading, NativeRole.Notification, NativeRole.Dialog, NativeRole.Label,
                 NativeRole.Menu, NativeRole.Tabs, NativeRole.Command, NativeRole.Tree,
@@ -818,6 +831,10 @@ fn respond(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
         if str_equal(method, "GetExtents") { return rectangle(m, r) }
         if str_equal(method, "GetSize") { return integer(m, r.w) && integer(m, r.h) }
         if str_equal(method, "GetPosition") { return integer(m, r.x) && integer(m, r.y) }
+    }
+    if n.page != null {
+        var at = PageAt { b:b,n:n }
+        return pg.page_reply(n.page,q,m,&at,page_origin)
     }
     if n.entry != null {
         if sd_bus_message_is_method_call(q,tx.TEXT,"GetCharacterExtents") > 0 {
@@ -1009,6 +1026,7 @@ fn access_native_name(r: NativeRole) -> *const u8 {
         NativeRole.PasswordText => { return "password text" }
         NativeRole.ProgressBar => { return "progress bar" }
         NativeRole.ScrollBar => { return "scroll bar" }
+        NativeRole.Terminal => { return "terminal" }
         NativeRole.SpinButton => { return "spin button" }
         NativeRole.Slider => { return "slider" }
         NativeRole.SplitPane => { return "split pane" }
@@ -1158,7 +1176,8 @@ fn publish_native(b: *Bridge, p: Publication) -> bool {
     let pressed = s.pressed && p.role != NativeRole.Check && p.role != NativeRole.Radio && p.role != NativeRole.Switch
     var info = SettingInfo { text: text, state: Semantics { name: p.name, bounds: r,
         enabled: s.enabled, focused: s.focused, pressed: pressed, selected: s.selected,
-        actionable: s.enabled && s.actionable && (adjustable(p.role) || access_native_action(p.role) || p.role == NativeRole.Entry || p.role == NativeRole.PasswordText) } }
+        actionable: s.enabled && s.actionable && (adjustable(p.role) || access_native_action(p.role) || p.role == NativeRole.Entry || p.role == NativeRole.PasswordText ||
+            p.role == NativeRole.Terminal) } }
     if numeric {
         let a = p.adjustment
         // Keep every integer in the exposed interval exactly representable on D-Bus.
@@ -1219,6 +1238,8 @@ fn character_extents(b: *Bridge, n: *Node, q: *void, m: *void) -> bool {
     return integer(m,r.x) && integer(m,r.y) && integer(m,r.w) && integer(m,r.h)
 }
 fn release_entry(n: *Node) {
+    pg.free_page(n.page)
+    n.page = null
     if n.entry != null {
         heap_free(n.entry as *u8)
         n.entry = null
@@ -1238,6 +1259,34 @@ fn entry_events(b: *Bridge, n: *Node, old: *const tx.Entry, next: *const tx.Entr
                     (old.anchor != next.anchor || old.caret != next.caret)
     return (!selection || emit(b,n,"TextSelectionChanged","",0,null)) &&
            (old.caret == next.caret || emit(b,n,"TextCaretMoved","",next.caret,null))
+}
+// Text that only the reader reads, see page.fsc.
+struct PageAt { b: *Bridge, n: *Node }
+fn page_origin(ctx: *void, coords: u32) -> Box {
+    let at = ctx as *PageAt
+    return rect(at.b,at.n,coords)
+}
+fn page_signal(b: *Bridge, n: *Node, detail: *const u8, p: *pg.Page, from: i64, count: i64, start: i64) -> bool {
+    if count == 0 { return true }
+    let end = pg.byte_of(p,from+count)
+    let kept = p.text[end]
+    p.text[end] = 0
+    let ok = access_signal(b,n,EVENT,"TextChanged",detail,start,count,null,p.text+pg.byte_of(p,from))
+    p.text[end] = kept
+    return ok
+}
+// Takes the page in any case, the bridge frees it. Tells what changed.
+fn publish_page(b: *Bridge, k: ControlKey, next: *pg.Page) -> bool {
+    let n = access_find_key(b,k)
+    if n == null || next == null || next.bad || n.native.role != NativeRole.Terminal { pg.free_page(next); return n != null }
+    let old = n.page
+    n.page = next
+    if old == null { return true }
+    defer pg.free_page(old)
+    let c = pg.page_change(old,next)
+    return page_signal(b,n,"delete",old,0,c.gone,0) && page_signal(b,n,"delete",old,c.gone+c.start,c.removed,c.start) &&
+        page_signal(b,n,"insert",next,c.start,c.added,c.start) &&
+        (old.caret == next.caret || emit(b,n,"TextCaretMoved","",next.caret,null))
 }
 fn allocate_entry(out: **tx.Entry) -> bool {
     let p = heap_alloc_zeroed(sizeof(tx.Entry))

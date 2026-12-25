@@ -1,0 +1,809 @@
+// A grid of characters without pixels: the screen, a second screen, the lines
+// that went out at the top, the cursor, the selection and what changed.
+// One thread. Open it, use it, close it. Never copy it.
+import std.math
+import std.mem
+
+extern "libglib-2.0.so.0" fn g_unichar_iswide(c: u32) -> i32
+extern "libglib-2.0.so.0" fn g_unichar_iszerowidth(c: u32) -> i32
+extern "libglib-2.0.so.0" fn g_unichar_isalnum(c: u32) -> i32
+
+const SIDE_LIMIT = 1024
+const PAST_LIMIT = 100000
+const PAST_USUAL = 10000
+
+// Colors: nothing is the theme's own, else a number of the palette or a color.
+const PALETTE = 0x1000000u32
+const DIRECT = 0x2000000u32
+fn palette(n: u32) -> u32 { return PALETTE | (n & 255) }
+fn direct(rgb: u32) -> u32 { return DIRECT | (rgb & 0xffffff) }
+
+const BOLD = 1u32
+const DIM = 2u32
+const ITALIC = 4u32
+const UNDERLINE = 8u32
+const STRIKE = 16u32
+const INVERSE = 32u32
+// The first and the second half of a wide letter. The grid sets these.
+const WIDE = 64u32
+const TAIL = 128u32
+struct Style { fore: u32, back: u32, look: u32 }
+
+// Letter is a Unicode scalar, zero for nothing, or a cluster with this bit.
+const CLUSTER = 0x80000000u32
+struct Cell { letter: u32, fore: u32, back: u32, look: u32 }
+// Wrapped: the next line goes on with the same text.
+struct Line { cells: *Cell, room: i64, wrapped: bool }
+
+enum Shape { Block, Bar, Underline }
+// A line has a number that it keeps while others go out at the top. Col counts
+// from 0. In a selection it is the edge before that cell.
+struct Spot { line: i64, col: i64 }
+enum Pick { Letter, Word, Line, Block }
+struct Mark { on: bool, pick: Pick, anchor: Spot, head: Spot, low: Spot, high: Spot }
+// Rows and columns of the view.
+struct Area { row: i64, col: i64, rows: i64, cols: i64 }
+struct Cells {
+    cols: i64, rows: i64, screen: *Line, other: *Line, alternate: bool,
+    // The past is a ring.
+    past: *Line, limit: i64, first: i64, kept: i64, pushed: i64,
+    // Lines that the view is scrolled back.
+    offset: i64,
+    // Col is cols after a letter in the last column. The next one wraps.
+    row: i64, col: i64, shape: Shape, hidden: bool, saved_row: i64, saved_col: i64,
+    mark: Mark,
+    changed: Area, told_row: i64, told_col: i64, told_hidden: bool, told_shape: Shape,
+}
+
+// ---- Letters ----
+
+// Letters with marks above or below. They stay until the program ends.
+const CLUSTER_LIMIT = 8192
+const CLUSTER_BYTES = 30
+struct Cluster { len: u8, base: u8, bytes: [30]u8 }
+var clusters: [CLUSTER_LIMIT]Cluster
+var cluster_index: [16384]u16
+var cluster_count: i64
+
+// 0, 1 or 2 columns.
+fn letter_width(c: u32) -> i64 {
+    if c < 0x300 { return 1 }
+    if c >= 0x2500 && c < 0x2600 { return 1 }
+    if g_unichar_iszerowidth(c) != 0 { return 0 }
+    if g_unichar_iswide(c) != 0 { return 2 }
+    return 1
+}
+// The next letter of UTF-8. Broken bytes are U+FFFD, one for each.
+fn decode(s: []const u8, at: *i64) -> u32 {
+    let i = *at
+    let a = s[i] as u32
+    *at = i+1
+    if a < 128 { return a }
+    var n = 0
+    var c = 0u32
+    var least = 0x80u32
+    if a >= 0xc2 && a < 0xe0 { n = 1; c = a & 31 }
+    else if a >= 0xe0 && a < 0xf0 { n = 2; c = a & 15; least = 0x800 }
+    else if a >= 0xf0 && a < 0xf5 { n = 3; c = a & 7; least = 0x10000 }
+    if n == 0 || i+n >= s.len { return 0xfffd }
+    for j in 1..n+1 {
+        let b = s[i+j] as u32
+        if (b & 0xc0) != 0x80 { return 0xfffd }
+        c = c << 6 | (b & 63)
+    }
+    if c < least || c > 0x10ffff || (c >= 0xd800 && c < 0xe000) { return 0xfffd }
+    *at = i+n+1
+    return c
+}
+// Returns the number of bytes.
+fn encode(c: u32, out: *u8) -> i64 {
+    if c < 128 { out[0] = c as u8; return 1 }
+    if c < 0x800 { out[0] = (0xc0 | c >> 6) as u8; out[1] = (0x80 | (c & 63)) as u8; return 2 }
+    if c < 0x10000 {
+        out[0] = (0xe0 | c >> 12) as u8
+        out[1] = (0x80 | (c >> 6 & 63)) as u8
+        out[2] = (0x80 | (c & 63)) as u8
+        return 3
+    }
+    out[0] = (0xf0 | (c >> 18 & 7)) as u8
+    out[1] = (0x80 | (c >> 12 & 63)) as u8
+    out[2] = (0x80 | (c >> 6 & 63)) as u8
+    out[3] = (0x80 | (c & 63)) as u8
+    return 4
+}
+// The text of a cell, at most 30 bytes. A cell without a letter is a space.
+fn letter_text(c: u32, out: *u8) -> i64 {
+    if (c & CLUSTER) != 0 {
+        let q = &clusters[(c & ~CLUSTER) as i64]
+        mem_copy_bytes(out,&q.bytes,q.len as i64)
+        return q.len as i64
+    }
+    if c == 0 { out[0] = ' '; return 1 }
+    return encode(c,out)
+}
+// The letter without its marks.
+fn letter_base(c: u32) -> u32 {
+    if (c & CLUSTER) == 0 { return c }
+    let q = &clusters[(c & ~CLUSTER) as i64]
+    var i: i64
+    return decode(q.bytes[..q.len as i64],&i)
+}
+// One more mark. The letter stays as it is when there is no room for it.
+fn join_letter(c: u32, mark: u32) -> u32 {
+    var next = Cluster {}
+    var n = letter_text(c,&next.bytes)
+    if n+4 > CLUSTER_BYTES { return c }
+    n += encode(mark,&next.bytes[n])
+    next.len = n as u8
+    var h = 2166136261u32
+    for b in next.bytes[..n] { h = (h ^ b as u32)*16777619 }
+    var i = (h ^ h >> 15) as i64 & 16383
+    while cluster_index[i] != 0 {
+        let k = cluster_index[i] as i64-1
+        let q = &clusters[k]
+        if q.len == next.len && mem_cmp_bytes(&q.bytes,&next.bytes,n) == 0 { return CLUSTER | k as u32 }
+        i = (i+1) & 16383
+    }
+    if cluster_count == CLUSTER_LIMIT { return c }
+    clusters[cluster_count] = next
+    cluster_count += 1
+    cluster_index[i] = cluster_count as u16
+    return CLUSTER | (cluster_count-1) as u32
+}
+
+// ---- Life ----
+
+fn new_cells(n: i64) -> *Cell {
+    if n < 1 || n > 2*SIDE_LIMIT { return null }
+    return heap_alloc_zeroed(n*sizeof(Cell)) as *Cell
+}
+fn new_lines(n: i64) -> *Line {
+    if n < 1 || n > 1 << 30 { return null }
+    return heap_alloc_zeroed(n*sizeof(Line)) as *Line
+}
+fn free_lines(p: *Line, n: i64) {
+    if p == null { return }
+    for i in 0..n { if p[i].cells != null { heap_free(p[i].cells as *u8) } }
+    heap_free(p as *u8)
+}
+fn new_screen(cols: i64, rows: i64) -> *Line {
+    let p = new_lines(rows)
+    if p == null { return null }
+    for i in 0..rows {
+        let cells = new_cells(cols)
+        if cells == null { free_lines(p,rows); return null }
+        p[i] = Line { cells:cells,room:cols }
+    }
+    return p
+}
+// Limit is how many lines stay after they went out at the top, up to 100000.
+// 10000 of them with 80 letters take 13 MB.
+fn open_cells(c: *Cells, cols: i64, rows: i64, limit: i64) -> bool {
+    *c = Cells { cols:clamp(cols,2,SIDE_LIMIT),rows:clamp(rows,1,SIDE_LIMIT),limit:clamp(limit,0,PAST_LIMIT) }
+    c.screen = new_screen(c.cols,c.rows)
+    c.other = new_screen(c.cols,c.rows)
+    c.past = new_lines(max_i64(1,c.limit))
+    if c.screen == null || c.other == null || c.past == null { close_cells(c); return false }
+    touch_all(c)
+    return true
+}
+fn close_cells(c: *Cells) {
+    free_lines(c.screen,c.rows)
+    free_lines(c.other,c.rows)
+    free_lines(c.past,max_i64(1,c.limit))
+    *c = Cells {}
+}
+fn clamp(n: i64, low: i64, high: i64) -> i64 { return max_i64(low,min_i64(high,n)) }
+
+// ---- What changed ----
+
+fn touch(c: *Cells, row: i64, col: i64, rows: i64, cols: i64) {
+    let r = max_i64(0,row)
+    let bottom = min_i64(c.rows,row+rows)
+    if bottom <= r || cols <= 0 { return }
+    let a = &c.changed
+    if a.rows == 0 { *a = Area { row:r,col:col,rows:bottom-r,cols:cols }; return }
+    let x = min_i64(a.col,col)
+    let y = min_i64(a.row,r)
+    a.cols = max_i64(a.col+a.cols,col+cols)-x
+    a.rows = max_i64(a.row+a.rows,bottom)-y
+    a.col = x
+    a.row = y
+}
+fn touch_all(c: *Cells) { touch(c,0,0,c.rows,c.cols) }
+// Cells of the screen with a new text. A selection of the old one ends.
+fn touch_text(c: *Cells, row: i64, col: i64, rows: i64, cols: i64) {
+    touch(c,row+c.offset,col,rows,cols)
+    if !c.mark.on { return }
+    if c.pushed+row+rows > c.mark.low.line && c.pushed+row <= c.mark.high.line { unselect(c) }
+}
+// What the view must draw again since the last call. False when nothing.
+fn take_changes(c: *Cells, out: *Area) -> bool {
+    if c.told_row != c.row || c.told_col != c.col || c.told_hidden != c.hidden || c.told_shape != c.shape {
+        for at in [Spot { line:c.told_row,col:c.told_col },Spot { line:c.row,col:c.col }] {
+            touch(c,at.line+c.offset,max_i64(0,min_i64(at.col,c.cols-1)-1),1,3)
+        }
+        c.told_row = c.row
+        c.told_col = c.col
+        c.told_hidden = c.hidden
+        c.told_shape = c.shape
+    }
+    *out = c.changed
+    c.changed = Area {}
+    return out.rows > 0
+}
+
+// ---- Lines ----
+
+// The number of the oldest line, and of the first one of the screen.
+fn oldest(c: *const Cells) -> i64 {
+    if c.alternate { return c.pushed }
+    return c.pushed-c.kept
+}
+fn screen_line(c: *const Cells) -> i64 { return c.pushed }
+fn view_line(c: *const Cells, row: i64) -> i64 { return c.pushed-c.offset+row }
+// Null for a line that is gone.
+fn line_at(c: *const Cells, line: i64) -> *const Line {
+    let i = line-c.pushed
+    if i >= 0 {
+        if i >= c.rows { return null }
+        return &c.screen[i]
+    }
+    if c.alternate || i < -c.kept { return null }
+    return &c.past[(c.first+c.kept+i)%c.limit]
+}
+// Cells up to the last with something in it.
+fn used(l: *const Line) -> i64 {
+    for i in 0..l.room rev {
+        let q = l.cells[i]
+        if q.letter != 0 || q.back != 0 || q.look != 0 { return i+1 }
+    }
+    return 0
+}
+fn text_end(l: *const Line) -> i64 {
+    for i in 0..l.room rev { if l.cells[i].letter != 0 || (l.cells[i].look & TAIL) != 0 { return i+1 } }
+    return 0
+}
+fn wipe(l: *Line, from: i64, to: i64, back: u32) {
+    if back == 0 { if to > from { mem_set_bytes((l.cells+from) as *u8,0,(to-from)*sizeof(Cell)) }; return }
+    for i in from..to { l.cells[i] = Cell { back:back } }
+}
+// A write between the two halves of a wide letter takes both away.
+fn cut(l: *Line, col: i64) {
+    if col <= 0 || col >= l.room || (l.cells[col].look & TAIL) == 0 { return }
+    for i in col-1..col+1 { l.cells[i] = Cell { back:l.cells[i].back } }
+}
+
+// Keeps a line that goes out at the top. Its cells are copied without the end.
+fn keep_line(c: *Cells, l: *const Line) {
+    var n = used(l)
+    if l.wrapped { n = l.room }
+    var copy = Line { room:n,wrapped:l.wrapped }
+    if n > 0 {
+        copy.cells = new_cells(n)
+        if copy.cells == null { copy.room = 0 }
+        else { mem_copy_bytes(copy.cells as *u8,l.cells as *const u8,n*sizeof(Cell)) }
+    }
+    if c.kept == c.limit {
+        let old = &c.past[c.first]
+        if old.cells != null { heap_free(old.cells as *u8) }
+        *old = copy
+        c.first = (c.first+1)%c.limit
+    } else {
+        c.past[(c.first+c.kept)%c.limit] = copy
+        c.kept += 1
+    }
+}
+
+// ---- Writing ----
+
+// One letter. Returns the columns it takes, 0 for a mark on the letter before
+// col, -1 when there is no room: a wide letter in the last column.
+fn put(c: *Cells, row: i64, col: i64, letter: u32, s: Style) -> i64 {
+    if row < 0 || row >= c.rows || col < 0 || col > c.cols { return -1 }
+    let l = &c.screen[row]
+    var n = 1
+    if letter >= 0x300 { n = letter_width(letter) }
+    if n == 0 {
+        if col == 0 { return 0 }
+        var at = col-1
+        if at > 0 && (l.cells[at].look & TAIL) != 0 { at -= 1 }
+        let q = &l.cells[at]
+        if q.letter == 0 { return 0 }
+        q.letter = join_letter(q.letter,letter)
+        touch_text(c,row,at,1,2)
+        return 0
+    }
+    if col+n > c.cols { return -1 }
+    var next = Cell { letter:letter,fore:s.fore,back:s.back,look:s.look & 63 }
+    if letter < 32 || (letter >= 127 && letter < 160) { next.letter = 0xfffd }
+    if n == 2 { next.look |= WIDE }
+    let q = &l.cells[col]
+    if q.letter == next.letter && q.fore == next.fore && q.back == next.back && q.look == next.look { return n }
+    let wide = n == 2 || ((q.look | l.cells[min_i64(col+1,l.room-1)].look) & (WIDE | TAIL)) != 0
+    if wide {
+        cut(l,col)
+        cut(l,col+n)
+    }
+    *q = next
+    if n == 2 { l.cells[col+1] = Cell { fore:s.fore,back:s.back,look:next.look & ~WIDE | TAIL } }
+    if wide { touch_text(c,row,max_i64(0,col-1),1,4) } else { touch_text(c,row,col,1,1) }
+    return n
+}
+// Text at the cursor. Wraps, scrolls, and knows \r \n \b and \t. A terminal does
+// its own escape sequences and gives the text between them.
+fn print(c: *Cells, s: []const u8, style: Style) {
+    var i: i64
+    while i < s.len {
+        let letter = decode(s,&i)
+        if letter < 32 {
+            match letter {
+                13 => { c.col = 0 }
+                10 => { c.col = 0; feed(c,style) }
+                8 => { c.col = max_i64(0,min_i64(c.col,c.cols-1)-1) }
+                9 => { c.col = min_i64(c.cols-1,(c.col/8+1)*8) }
+                _ => {}
+            }
+            continue
+        }
+        var n = put(c,c.row,c.col,letter,style)
+        if n < 0 {
+            c.screen[c.row].wrapped = true
+            c.col = 0
+            feed(c,style)
+            n = put(c,c.row,0,letter,style)
+        }
+        if n > 0 { c.col += n }
+    }
+}
+// One line down, with scrolling at the end.
+fn feed(c: *Cells, style: Style) {
+    if c.row < c.rows-1 { c.row += 1 } else { scroll(c,0,c.rows,1,style) }
+}
+fn place_cursor(c: *Cells, row: i64, col: i64) {
+    c.row = clamp(row,0,c.rows-1)
+    c.col = clamp(col,0,c.cols)
+}
+// Whether the text of this row goes on in the next one. print sets it itself.
+fn wrap_row(c: *Cells, row: i64, yes: bool) { if row >= 0 && row < c.rows { c.screen[row].wrapped = yes } }
+
+// Cells from col on become empty and take the background of the style.
+fn erase(c: *Cells, row: i64, col: i64, count: i64, s: Style) {
+    if row < 0 || row >= c.rows { return }
+    let l = &c.screen[row]
+    let from = clamp(col,0,c.cols)
+    let to = clamp(from+max_i64(0,count),from,c.cols)
+    if from == to { return }
+    cut(l,from)
+    cut(l,to)
+    wipe(l,from,to,s.back)
+    if to == c.cols { l.wrapped = false }
+    touch_text(c,row,max_i64(0,from-1),1,to-from+2)
+}
+fn erase_rows(c: *Cells, row: i64, count: i64, s: Style) { for i in row..row+count { erase(c,i,0,c.cols,s) } }
+// Cells move to the right or left. What leaves the row is gone.
+fn insert_cells(c: *Cells, row: i64, col: i64, count: i64, s: Style) { shift(c,row,col,count,s,true) }
+fn delete_cells(c: *Cells, row: i64, col: i64, count: i64, s: Style) { shift(c,row,col,count,s,false) }
+fn shift(c: *Cells, row: i64, col: i64, count: i64, s: Style, right: bool) {
+    if row < 0 || row >= c.rows || col < 0 || col >= c.cols || count <= 0 { return }
+    let l = &c.screen[row]
+    let n = min_i64(count,c.cols-col)
+    let rest = c.cols-col-n
+    cut(l,col)
+    if right {
+        cut(l,c.cols-n)
+        for i in 0..rest rev { l.cells[col+n+i] = l.cells[col+i] }
+        wipe(l,col,col+n,s.back)
+    } else {
+        cut(l,col+n)
+        for i in 0..rest { l.cells[col+i] = l.cells[col+n+i] }
+        wipe(l,c.cols-n,c.cols,s.back)
+    }
+    l.wrapped = false
+    touch_text(c,row,max_i64(0,col-1),1,c.cols-col+1)
+}
+// Rows from top up to bottom, not with it, move up by count, or down when it is
+// negative. What goes out of the whole screen at the top stays in the past.
+fn scroll(c: *Cells, top: i64, bottom: i64, count: i64, s: Style) {
+    let a = clamp(top,0,c.rows)
+    let b = clamp(bottom,a,c.rows)
+    let n = clamp(count,a-b,b-a)
+    if n == 0 { return }
+    let keep = n > 0 && a == 0 && !c.alternate && c.limit > 0
+    if keep {
+        if b < c.rows { unselect(c) }
+        for i in 0..n { keep_line(c,&c.screen[i]) }
+        c.pushed += n
+        // Who looks at old lines goes on looking at them.
+        if c.offset > 0 { c.offset = min_i64(c.offset+n,c.kept) }
+        if c.mark.on && c.mark.high.line < oldest(c) { c.mark = Mark {} }
+    }
+    // Turn the rows around: three times back to front is a rotation.
+    var k = n
+    if n < 0 { k = b-a+n }
+    reverse(c.screen,a,a+k)
+    reverse(c.screen,a+k,b)
+    reverse(c.screen,a,b)
+    var from = b-n
+    if n < 0 { from = a }
+    for i in from..from+abs_i64(n) { wipe(&c.screen[i],0,c.cols,s.back); c.screen[i].wrapped = false }
+    if keep && b == c.rows {
+        // Looking back, only the last rows of the view may have changed.
+        if c.offset == 0 || c.offset == c.kept { touch_all(c) }
+        else { touch(c,c.offset,0,c.rows,c.cols) }
+        if c.mark.on && c.mark.high.line >= c.pushed+from { unselect(c) }
+    } else {
+        touch_text(c,a,0,b-a,c.cols)
+        if keep { touch_all(c) }
+    }
+}
+fn reverse(p: *Line, from: i64, to: i64) {
+    var i = from
+    var j = to-1
+    while i < j { let t = p[i]; p[i] = p[j]; p[j] = t; i += 1; j -= 1 }
+}
+fn insert_lines(c: *Cells, row: i64, bottom: i64, count: i64, s: Style) { if count > 0 { scroll(c,row,bottom,-count,s) } }
+// Never into the past, also from the first row on.
+fn delete_lines(c: *Cells, row: i64, bottom: i64, count: i64, s: Style) {
+    if count <= 0 { return }
+    let limit = c.limit
+    c.limit = 0
+    scroll(c,row,bottom,count,s)
+    c.limit = limit
+    if row <= 0 { unselect(c); touch_all(c) }
+}
+fn forget_past(c: *Cells) {
+    for i in 0..c.kept {
+        let l = &c.past[(c.first+i)%c.limit]
+        if l.cells != null { heap_free(l.cells as *u8) }
+        *l = Line {}
+    }
+    c.kept = 0
+    c.first = 0
+    if !c.alternate { c.offset = 0 }
+    if c.mark.on && c.mark.low.line < c.pushed { unselect(c) }
+    touch_all(c)
+}
+// The second screen of full-screen programs. It starts empty and has no past.
+fn use_alternate(c: *Cells, on: bool) {
+    if c.alternate == on { return }
+    unselect(c)
+    let t = c.screen
+    c.screen = c.other
+    c.other = t
+    c.alternate = on
+    c.offset = 0
+    if on {
+        c.saved_row = c.row
+        c.saved_col = c.col
+        for i in 0..c.rows { wipe(&c.screen[i],0,c.cols,0); c.screen[i].wrapped = false }
+    } else { place_cursor(c,c.saved_row,c.saved_col) }
+    touch_all(c)
+}
+
+// ---- Looking back ----
+
+fn look_back(c: *Cells, offset: i64) -> bool {
+    var most = c.kept
+    if c.alternate { most = 0 }
+    let n = clamp(offset,0,most)
+    if n == c.offset { return false }
+    c.offset = n
+    touch_all(c)
+    return true
+}
+// Bring a line into view, for example what a search found.
+fn reveal_line(c: *Cells, line: i64) {
+    let first = view_line(c,0)
+    if line >= first && line < first+c.rows { return }
+    look_back(c,c.pushed-line+c.rows/2)
+}
+
+// ---- Another size ----
+
+struct Flow { lines: *Line, count: i64, room: i64, now: *Cell, len: i64, cols: i64, bad: bool }
+fn flow_push(f: *Flow, l: Line) {
+    if f.count == f.room {
+        let more = max_i64(256,f.room*2)
+        let p = new_lines(more)
+        if p == null {
+            f.bad = true
+            if l.cells != null { heap_free(l.cells as *u8) }
+            return
+        }
+        if f.lines != null {
+            mem_copy_bytes(p as *u8,f.lines as *const u8,f.count*sizeof(Line))
+            heap_free(f.lines as *u8)
+        }
+        f.lines = p
+        f.room = more
+    }
+    f.lines[f.count] = l
+    f.count += 1
+}
+fn flow_end(f: *Flow, wrapped: bool) {
+    var l = Line { room:f.len,wrapped:wrapped }
+    if f.len > 0 {
+        l.cells = new_cells(f.len)
+        if l.cells == null { l.room = 0; f.bad = true }
+        else { mem_copy_bytes(l.cells as *u8,f.now as *const u8,f.len*sizeof(Cell)) }
+    }
+    flow_push(f,l)
+    f.len = 0
+}
+fn fit_row(l: *Line, cols: i64) -> bool {
+    let cells = new_cells(cols)
+    if cells == null { return false }
+    let n = min_i64(cols,l.room)
+    if n > 0 { mem_copy_bytes(cells as *u8,l.cells as *const u8,n*sizeof(Cell)) }
+    if l.cells != null { heap_free(l.cells as *u8) }
+    *l = Line { cells:cells,room:cols,wrapped:l.wrapped }
+    // Half of a wide letter at the edge.
+    if n > 0 && (cells[n-1].look & WIDE) != 0 { cells[n-1] = Cell { back:cells[n-1].back } }
+    return true
+}
+// Lines that were one text wrap again at the new width, also in the past. The
+// second screen is only cut or gets room, its program draws it again anyway.
+fn resize_cells(c: *Cells, cols: i64, rows: i64) -> bool {
+    let nc = clamp(cols,2,SIDE_LIMIT)
+    let nr = clamp(rows,1,SIDE_LIMIT)
+    if nc == c.cols && nr == c.rows { return true }
+    var main = c.screen
+    var alt = c.other
+    var row = c.row
+    var col = c.col
+    if c.alternate { main = c.other; alt = c.screen; row = c.saved_row; col = c.saved_col }
+    let next = new_screen(nc,nr)
+    if next == null { return false }
+    let second = new_lines(nr)
+    if second == null { free_lines(next,nr); return false }
+    let now = new_cells(nc+2)
+    var f = Flow { cols:nc,now:now }
+    if now == null { free_lines(next,nr); heap_free(second as *u8); return false }
+    var last = row
+    for i in last..c.rows { if used(&main[i]) > 0 { last = i } }
+    let full = last == c.rows-1
+    let total = c.kept+last+1
+    var top = 0
+    var at_row = 0
+    var at_col = col
+    for i in 0..total {
+        var l: *Line
+        if i < c.kept { l = &c.past[(c.first+i)%c.limit] } else { l = &main[i-c.kept] }
+        if i == c.kept { top = f.count }
+        let here = i == c.kept+row
+        var n = l.room
+        if !l.wrapped || i >= c.kept { n = used(l) }
+        // The common short line of the past goes over as it is.
+        if f.len == 0 && !l.wrapped && !here && n <= nc && i < c.kept {
+            flow_push(&f,*l)
+            *l = Line {}
+            continue
+        }
+        if here && col == 0 { at_row = f.count; at_col = f.len }
+        for j in 0..n {
+            let q = l.cells[j]
+            // The hole that a wide letter left in the last column.
+            if l.wrapped && j == n-1 && n == c.cols && q.letter == 0 && (q.look & TAIL) == 0 { continue }
+            if f.len == nc || ((q.look & WIDE) != 0 && f.len == nc-1) { flow_end(&f,true) }
+            now[f.len] = q
+            f.len += 1
+            if here && j+1 == col { at_row = f.count; at_col = f.len }
+        }
+        if here && col > n { at_row = f.count; at_col = min_i64(nc-1,f.len+col-n) }
+        if !l.wrapped || i == total-1 { flow_end(&f,false) }
+    }
+    heap_free(now as *u8)
+    if full { top = max_i64(0,f.count-nr) } else { top = max_i64(top,f.count-nr) }
+    // Everything above top is the past, the newest of it stays.
+    free_lines(c.past,max_i64(1,c.limit))
+    let past = new_lines(max_i64(1,c.limit))
+    c.past = past
+    c.kept = 0
+    c.first = 0
+    for i in 0..f.count {
+        let l = &f.lines[i]
+        if i < top && i >= top-c.limit && past != null { past[c.kept] = *l; c.kept += 1; continue }
+        if i >= top && i < top+nr {
+            let to = &next[i-top]
+            if l.cells != null { mem_copy_bytes(to.cells as *u8,l.cells as *const u8,l.room*sizeof(Cell)) }
+            to.wrapped = l.wrapped
+        }
+        if l.cells != null { heap_free(l.cells as *u8) }
+    }
+    if f.lines != null { heap_free(f.lines as *u8) }
+    var ok = past != null
+    if !ok { c.limit = 0 }
+    for i in 0..nr {
+        if i < c.rows { second[i] = alt[i]; alt[i] = Line {} }
+        second[i].wrapped = false
+        if !fit_row(&second[i],nc) { ok = false }
+    }
+    free_lines(main,c.rows)
+    free_lines(alt,c.rows)
+    c.mark = Mark {}
+    c.pushed += total
+    c.cols = nc
+    c.rows = nr
+    let r = clamp(at_row-top,0,nr-1)
+    if c.alternate {
+        c.screen = second
+        c.other = next
+        c.saved_row = r
+        c.saved_col = at_col
+        place_cursor(c,c.row,min_i64(c.col,nc-1))
+        c.offset = 0
+    } else {
+        c.screen = next
+        c.other = second
+        c.row = r
+        c.col = at_col
+        c.offset = min_i64(c.offset,c.kept)
+    }
+    c.changed = Area {}
+    touch_all(c)
+    return ok && !f.bad
+}
+
+// ---- Selection ----
+
+fn before(a: Spot, b: Spot) -> bool { return a.line < b.line || (a.line == b.line && a.col < b.col) }
+fn cell_at(c: *const Cells, at: Spot) -> Cell {
+    let l = line_at(c,at.line)
+    if l == null || at.col < 0 || at.col >= l.room { return Cell {} }
+    return l.cells[at.col]
+}
+// Letters and what stands in names and addresses, other signs, empty.
+fn kind_at(c: *const Cells, at: Spot) -> i64 {
+    var q = cell_at(c,at)
+    if (q.look & TAIL) != 0 { q = cell_at(c,Spot { line:at.line,col:at.col-1 }) }
+    let letter = letter_base(q.letter)
+    if letter == 0 || letter == ' ' { return 0 }
+    if letter < 128 {
+        for b in "_-./~:@%+#=?&,$"[..] { if letter == b as u32 { return 1 } }
+        if (letter >= '0' && letter <= '9') || ((letter | 32) >= 'a' && (letter | 32) <= 'z') { return 1 }
+        return 2
+    }
+    if g_unichar_isalnum(letter) != 0 { return 1 }
+    return 2
+}
+// One cell back or on, over the end of a row that wrapped. False at an end.
+fn step(c: *const Cells, at: *Spot, back: bool) -> bool {
+    if back {
+        if at.col > 0 { at.col -= 1; return true }
+        let l = line_at(c,at.line-1)
+        if l == null || !l.wrapped { return false }
+        *at = Spot { line:at.line-1,col:c.cols-1 }
+        return true
+    }
+    if at.col < c.cols-1 { at.col += 1; return true }
+    let l = line_at(c,at.line)
+    if l == null || !l.wrapped { return false }
+    *at = Spot { line:at.line+1 }
+    return true
+}
+fn word_edge(c: *const Cells, from: Spot, back: bool) -> Spot {
+    var at = from
+    at.col = clamp(at.col,0,c.cols-1)
+    let kind = kind_at(c,at)
+    loop {
+        var next = at
+        if !step(c,&next,back) || kind_at(c,next) != kind { break }
+        at = next
+    }
+    if !back { at.col += 1 }
+    return at
+}
+// A line that is there.
+fn real_line(c: *const Cells, at: Spot) -> Spot {
+    let low = oldest(c)
+    if at.line < low { return Spot { line:low } }
+    if at.line >= c.pushed+c.rows { return Spot { line:c.pushed+c.rows-1,col:c.cols } }
+    return Spot { line:at.line,col:clamp(at.col,0,c.cols) }
+}
+fn settle_mark(c: *Cells) {
+    let m = &c.mark
+    var a = m.anchor
+    var b = m.head
+    if before(b,a) { a = m.head; b = m.anchor }
+    match m.pick {
+        Pick.Word => { a = word_edge(c,a,true); b = word_edge(c,b,false) }
+        Pick.Line => {
+            while line_at(c,a.line-1) != null && line_at(c,a.line-1).wrapped { a.line -= 1 }
+            while line_at(c,b.line) != null && line_at(c,b.line).wrapped && line_at(c,b.line+1) != null { b.line += 1 }
+            a.col = 0
+            b.col = c.cols
+        }
+        Pick.Letter => {
+            if (cell_at(c,a).look & TAIL) != 0 { a.col -= 1 }
+            if (cell_at(c,b).look & TAIL) != 0 { b.col += 1 }
+        }
+        Pick.Block => {}
+    }
+    m.low = a
+    m.high = b
+}
+fn touch_mark(c: *Cells, from: i64, to: i64) { touch(c,min_i64(from,to)-view_line(c,0),0,abs_i64(to-from)+1,c.cols) }
+fn unselect(c: *Cells) {
+    if !c.mark.on { return }
+    touch_mark(c,c.mark.low.line,c.mark.high.line)
+    c.mark = Mark {}
+}
+// Starts or changes. For words and lines the spots are cells, else edges.
+fn select(c: *Cells, pick: Pick, anchor: Spot, head: Spot) {
+    let old = c.mark
+    c.mark = Mark { on:true,pick:pick,anchor:real_line(c,anchor),head:real_line(c,head) }
+    settle_mark(c)
+    let m = &c.mark
+    if !old.on || old.pick != pick || pick == Pick.Block {
+        if old.on { touch_mark(c,old.low.line,old.high.line) }
+        touch_mark(c,m.low.line,m.high.line)
+        return
+    }
+    if before(old.low,m.low) || before(m.low,old.low) { touch_mark(c,old.low.line,m.low.line) }
+    if before(old.high,m.high) || before(m.high,old.high) { touch_mark(c,old.high.line,m.high.line) }
+}
+fn select_all(c: *Cells) {
+    var end = c.pushed+c.rows-1
+    while end > oldest(c) && text_end(line_at(c,end)) == 0 { end -= 1 }
+    select(c,Pick.Letter,Spot { line:oldest(c) },Spot { line:end,col:c.cols })
+}
+// Whether there is something to copy.
+fn has_selection(c: *const Cells) -> bool {
+    let m = &c.mark
+    if !m.on { return false }
+    if m.pick == Pick.Block { return m.anchor.col != m.head.col }
+    return before(m.low,m.high)
+}
+// The selected columns of a line, from and to. The same when there are none.
+fn selected(c: *const Cells, line: i64) -> Spot {
+    let m = &c.mark
+    if !m.on || line < m.low.line || line > m.high.line { return Spot {} }
+    if m.pick == Pick.Block {
+        var a = min_i64(m.anchor.col,m.head.col)
+        var b = max_i64(m.anchor.col,m.head.col)
+        if (cell_at(c,Spot { line:line,col:a }).look & TAIL) != 0 && a < b { a -= 1 }
+        if (cell_at(c,Spot { line:line,col:b }).look & TAIL) != 0 && a < b { b += 1 }
+        return Spot { line:a,col:b }
+    }
+    var r = Spot { line:0,col:c.cols }
+    if line == m.low.line { r.line = m.low.col }
+    if line == m.high.line { r.col = m.high.col }
+    return r
+}
+// Some columns of a line as UTF-8. Writes only what fits, returns what it needs.
+fn line_text(c: *const Cells, line: i64, from: i64, to: i64, out: []u8) -> i64 {
+    let l = line_at(c,line)
+    if l == null { return 0 }
+    var n: i64
+    for i in from..min_i64(to,text_end(l)) {
+        let q = l.cells[i]
+        if (q.look & TAIL) != 0 { continue }
+        if q.letter > 0 && q.letter < 128 {
+            if n < out.len { out[n] = q.letter as u8 }
+            n += 1
+            continue
+        }
+        var b: [32]u8
+        let k = letter_text(q.letter,&b)
+        if n+k <= out.len { mem_copy_bytes(out.ptr+n,&b,k) }
+        n += k
+    }
+    return n
+}
+// The selection as text. Lines that wrapped are one. Returns what it needs, so
+// call it with an empty buffer first.
+fn selection_text(c: *const Cells, out: []u8) -> i64 {
+    var n: i64
+    if !has_selection(c) { return 0 }
+    let m = &c.mark
+    for line in max_i64(m.low.line,oldest(c))..m.high.line+1 {
+        let part = selected(c,line)
+        n += line_text(c,line,part.line,part.col,out[min_i64(n,out.len)..])
+        let l = line_at(c,line)
+        if line == m.high.line || (l != null && l.wrapped && m.pick != Pick.Block) { continue }
+        if n < out.len { out[n] = 10 }
+        n += 1
+    }
+    return n
+}
