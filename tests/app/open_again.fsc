@@ -1,0 +1,238 @@
+// examples/drafts.fsc on the desktop of desktop.fsc: killed and started again, two
+// windows, a second start, and under sonic-win the logout of KDE's own session manager.
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import app.desktop as desk
+import app.shared as hand
+import keyed_access.reader as at
+import lopix.config.bytes
+import lopix.x11.properties as prop
+
+const CLASS = "org.example.Drafts\0org.example.Drafts\0"
+const CONTROL = 0xffe3u64
+const LETTER = "/tmp/home/letter.txt"
+const STATE = "/tmp/home/.local/state/org.example.Drafts/open/"
+
+fn start(file: *const u8) -> *Process {
+    let args = ["/suite/examples/drafts",file]
+    if file == null { return desk.start(args[..1]) }
+    return desk.start(args[..])
+}
+fn write(s: *const u8) { for i in 0..str_len(s) { desk.press(0,s[i] as u64) } }
+fn windows(count: i64) -> bool {
+    for i in 0..500 {
+        var ids: [32]u32
+        var found = 0
+        let n = desk.read(desk.d.screen.root,"_NET_CLIENT_LIST"[..],33,ids[..])
+        for j in 0..n {
+            var bytes: [80]u8
+            if prop.get8(&desk.d,ids[j],67,31,bytes[..]) == 38 && mem_cmp_bytes(&bytes,CLASS,38) == 0 { found += 1 }
+        }
+        if found == count { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+// Some text of these windows says this.
+fn one_says(o: *void, text: *const u8, depth: i64) -> bool {
+    if o == null || depth == 0 { return false }
+    if at.atspi_accessible_get_role(o,null) == desk.ENTRY && at.named(o,"Text") {
+        let iface = desk.atspi_accessible_get_text_iface(o)
+        if iface == null { return false }
+        let now = desk.atspi_text_get_text(iface,0,-1,null)
+        if now == null { return false }
+        let same = str_equal(now,text)
+        at.g_free(now)
+        return same
+    }
+    let n = at.atspi_accessible_get_child_count(o,null)
+    for i in 0..n as i64 {
+        let child = at.atspi_accessible_get_child_at_index(o,i as i32,null)
+        let found = one_says(child,text,depth-1)
+        if child != null { at.g_object_unref(child) }
+        if found { return true }
+    }
+    return false
+}
+fn says(text: *const u8) -> bool {
+    for i in 0..300 { at.tick(); if one_says(at.atspi_get_desktop(0),text,8) { return true } }
+    return false
+}
+fn part_of(s: []const u8, part: *const u8) -> bool {
+    let n = str_len(part)
+    for i in 0..s.len-n+1 { if mem_cmp_bytes(&s[i],part,n) == 0 { return true } }
+    return false
+}
+fn file_with(folder: *const u8, long: i64, part: *const u8) -> bool {
+    let d = fs_dir_open(folder)
+    if d == null { return false }
+    defer fs_dir_close(d)
+    var it: FsDirEntry
+    var found = false
+    while fs_dir_next(d,&it) {
+        if long > 0 && it.name_len != long { continue }
+        var path: [512]u8
+        var b: Bytes
+        let n = str_len(folder)
+        if n+it.name_len > 511 { continue }
+        mem_copy_bytes(&path,folder,n)
+        mem_copy_bytes(&path[n],&it.name,it.name_len)
+        if bytes_read(&b,&path,false) && part_of(bytes_of(&b),part) { found = true }
+        bytes_close(&b)
+    }
+    return found
+}
+// Written down, in whatever file.
+fn written(part: *const u8) -> bool {
+    for i in 0..1500 { if file_with(STATE,32,part) { return true }; os_sleep_ms(10) }
+    return false
+}
+fn files() -> i64 {
+    let d = fs_dir_open(STATE)
+    if d == null { return 0 }
+    defer fs_dir_close(d)
+    var it: FsDirEntry
+    var n = 0
+    while fs_dir_next(d,&it) { if it.name_len == 32 { n += 1 } }
+    return n
+}
+// Ends its handle, too.
+fn kill(p: *Process) { proc_kill(p); let _ = proc_wait(p,null) }
+
+fn begin(file: *const u8) -> *Process {
+    let p = start(file)
+    let id = desk.window_with(CLASS[..38],500)
+    if p == null || id == 0 || !desk.active(id) || !desk.heard(desk.ENTRY,"Text",desk.FOCUSED,true) { desk.fail("drafts with the keyboard"); return null }
+    return p
+}
+fn crash() -> bool {
+    let _ = desk.file(LETTER,"dear all"[..])
+    let p = begin(LETTER)
+    if p == null { return false }
+    write("oh ")
+    if !says("oh dear all") { return desk.fail("typing") }
+    desk.press(CONTROL,'n')
+    if !windows(2) { return desk.fail("a second window") }
+    os_sleep_ms(300)
+    write("only here")
+    if !says("only here") || !written("only here") || !written("oh dear all") { return desk.fail("both are written down") }
+    kill(p)
+    if !windows(0) || !hand.holds(LETTER,"dear all") { return desk.fail("the file is as it was") }
+    // The person starts it again, two times at once.
+    let q = start(null)
+    if q == null { return desk.fail("start") }
+    if !windows(2) || !says("oh dear all") || !says("only here") { return desk.fail("both texts are back") }
+    let second = start(null)
+    if second == null || !desk.ended(second) || !windows(2) { return desk.fail("a second start goes to the running one") }
+    proc_close(second)
+    desk.shot("/output/again.png")
+    kill(q)
+    return windows(0) || desk.fail("killed")
+}
+fn after() -> bool {
+    // Save, close all, and nothing is left.
+    let p = start(null)
+    if p == null { return desk.fail("start") }
+    defer proc_close(p)
+    if !windows(2) || !says("oh dear all") || !says("only here") { return desk.fail("and once more") }
+    for i in 0..2 {
+        // The one in front.
+        var now: [1]u32
+        if desk.read(desk.d.screen.root,"_NET_ACTIVE_WINDOW"[..],33,now[..]) != 1 || !desk.active(now[0]) { return desk.fail("a window in front") }
+        desk.ask_to_close(now[0])
+        if !choose("Do not save") || !windows(1-i) || !desk.heard(desk.BUTTON,"Do not save",-1,false) { return desk.fail("Do not save") }
+    }
+    if !desk.ended(p) || files() != 0 || !hand.holds(LETTER,"dear all") { return desk.fail("nothing is left") }
+    return true
+}
+
+// ---- KDE's session manager ----
+
+// The first file in the runtime folder that begins so.
+fn runtime_file(begins: *const u8, out: []u8) -> bool {
+    let d = fs_dir_open("/tmp/runtime")
+    if d == null { return false }
+    defer fs_dir_close(d)
+    let n = str_len(begins)
+    let folder = "/tmp/runtime/"
+    var it: FsDirEntry
+    while fs_dir_next(d,&it) {
+        if it.name_len < n || mem_cmp_bytes(&it.name,begins,n) != 0 || 13+it.name_len >= out.len { continue }
+        mem_copy_bytes(out.ptr,folder,13)
+        mem_copy_bytes(&out[13],&it.name,it.name_len)
+        out[13+it.name_len] = 0
+        return true
+    }
+    return false
+}
+// Its address is the first line of a file, its keys are in another. It tells both to
+// the programs that KDE starts.
+fn manager_there() -> bool {
+    var path: [512]u8
+    for i in 0..500 {
+        var b: Bytes
+        var found = false
+        if runtime_file("KSMserver",path[..]) && bytes_read(&b,&path,true) {
+            for j in 0..b.len {
+                if b.data[j] != '\n' { continue }
+                b.data[j] = 0
+                found = env_set("SESSION_MANAGER",b.data) == 0
+                break
+            }
+        }
+        bytes_close(&b)
+        if found && runtime_file("iceauth_",path[..]) { return env_set("ICEAUTHORITY",&path) == 0 }
+        os_sleep_ms(10)
+    }
+    return false
+}
+// In the question, because the window has a Save of its own.
+fn choose(name: *const u8) -> bool {
+    for i in 0..300 {
+        at.tick()
+        let o = desk.search(desk.search(at.atspi_get_desktop(0),desk.DIALOG,"Save your changes?",-1,true,8),desk.BUTTON,name,desk.SHOWING,true,8)
+        if o == null { continue }
+        let c = at.atspi_accessible_get_component_iface(o)
+        if c == null { continue }
+        let r = at.atspi_component_get_extents(c,0,null)
+        if r != null && r.width > 0 { return hand.click(hand.Point { x:r.x+r.width/2,y:r.y+r.height/2,ok:true },1) }
+    }
+    return false
+}
+fn log_out() -> *Process {
+    let args = ["/usr/bin/gdbus","call","--session","--timeout","60","--dest","org.kde.ksmserver","--object-path","/KSMServer","--method","org.kde.KSMServerInterface.closeSession"]
+    return desk.start(args[..])
+}
+fn kde() -> bool {
+    let args = ["/usr/bin/ksmserver"]
+    let manager = desk.start(args[..])
+    if manager == null { return desk.fail("ksmserver") }
+    defer { proc_kill(manager); proc_close(manager) }
+    if !manager_there() { return desk.fail("the address of ksmserver") }
+    let p = begin(LETTER)
+    if p == null { return false }
+    defer proc_close(p)
+    write("kde ")
+    if !says("kde dear all") || !written("kde dear all") { return desk.fail("typing") }
+    let no = log_out()
+    if no == null || !desk.heard(desk.DIALOG,"Save your changes?",-1,true) { return desk.fail("KDE's logout asks") }
+    desk.shot("/output/logout.png")
+    if !choose("Cancel") || !desk.ended(no) || !windows(1) { return desk.fail("Cancel keeps the session") }
+    proc_close(no)
+    let yes = log_out()
+    if yes == null || !desk.heard(desk.DIALOG,"Save your changes?",-1,true) || !choose("Save") { return desk.fail("asks again") }
+    if !hand.holds(LETTER,"kde dear all") || !windows(0) || !desk.ended(p) { return desk.fail("saved, and gone with the session") }
+    proc_close(yes)
+    if files() != 1 { return desk.fail("what was open is kept") }
+    var saved = false
+    for i in 0..300 { if file_with("/tmp/home/",0,"--open-again=") { saved = true; break }; os_sleep_ms(10) }
+    return saved || desk.fail("KDE knows how to start it again")
+}
+fn use_it() -> bool {
+    if !crash() || !after() { return false }
+    return !desk.sonic || kde()
+}

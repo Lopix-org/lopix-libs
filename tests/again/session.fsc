@@ -1,0 +1,440 @@
+// The kit at a session manager: a small one stands here, in the same thread. It speaks
+// as XSMP 1.0 says, and sometimes as it does not.
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import lopix.app.again as again
+import lopix.app.kit as kit
+import lopix.app.leaving as leaving
+import lopix.app.notes as notes
+import lopix.app.trial as trial
+import lopix.config.bytes
+import lopix.config.file
+import lopix.service.ice as ice
+import lopix.service.session as service
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+
+// ---- The session manager ----
+
+const PLACE = "/tmp/home/manager"
+const WHERE = "tcp/far:77,local/here:/tmp/home/manager"
+var refuses: bool
+struct Manager { door: i64, fd: i64, input: Bytes, seen: Bytes }
+var manager: Manager
+fn listen() {
+    var a = service.Address { family:1 }
+    let n = str_len(PLACE)
+    mem_copy_bytes(&a.path,PLACE,n)
+    manager.door = @syscall(41,1,0x80801,0)
+    check(manager.door >= 0 && @syscall(49,manager.door,&a,3+n) == 0 && @syscall(50,manager.door,8) == 0,"a place to meet")
+}
+fn accept() -> bool {
+    hang_up()
+    manager.fd = @syscall(288,manager.door,0,0,0x80800)
+    return manager.fd >= 0
+}
+fn hang_up() {
+    if manager.fd > 0 { @syscall(3,manager.fd) }
+    manager.fd = -1
+    bytes_close(&manager.input)
+    bytes_close(&manager.seen)
+}
+fn tell(t: *Bytes) {
+    check(!t.failed && @syscall(44,manager.fd,t.data,t.len,0x4000,0,0) == t.len,"manager can speak")
+    bytes_close(t)
+}
+fn say(major: u8, minor: i64, a: i64, b: i64) {
+    var t: Bytes
+    ice.finish(&t,ice.begin(&t,major,minor,a,b))
+    tell(&t)
+}
+// The next message, out of what is there already. minor -1 when there is none.
+fn hear() -> ice.Message {
+    let m = &manager
+    var part: [4096]u8
+    loop {
+        let n = @syscall(0,m.fd,&part,4096)
+        if n <= 0 { break }
+        bytes_add(&m.input,part[..n])
+    }
+    let size = ice.size_of(bytes_of(&m.input),false)
+    if size == 0 || size > m.input.len { return ice.Message { minor:-1 } }
+    m.seen.len = 0
+    bytes_add(&m.seen,m.input.data[0..size])
+    bytes_drop(&m.input,size)
+    return ice.message_of(bytes_of(&m.seen))
+}
+fn hears(major: u8, minor: i64) -> bool {
+    let m = hear()
+    return m.minor == minor && m.major == major
+}
+fn sm(minor: ice.Sm) -> bool { return hears(ice.XSMP,minor as i64) }
+fn silent() -> bool { return hear().minor == -1 }
+fn holds(s: []const u8, part: *const u8) -> bool {
+    let n = str_len(part)
+    for i in 0..s.len-n+1 { if mem_cmp_bytes(&s[i],part,n) == 0 { return true } }
+    return false
+}
+// All until the program is known, step for step. s takes its turn in between.
+fn greet(s: *service.Session, key: bool, id: *const u8, previous: *const u8) -> bool {
+    let none = service.SessionNews.None
+    if !accept() || !hears(ice.ICE,ice.Ice.ByteOrder as i64) { return false }
+    say(ice.ICE,ice.Ice.ByteOrder as i64,0,0)
+    if service.session_turn(s) != none || !hears(ice.ICE,ice.Ice.ConnectionSetup as i64) { return false }
+    if key {
+        if !holds(bytes_of(&manager.seen),ice.COOKIE) { return false }
+        say(ice.ICE,ice.Ice.AuthRequired as i64,0,0)
+        if service.session_turn(s) != none || !hears(ice.ICE,ice.Ice.AuthReply as i64) || !holds(bytes_of(&manager.seen),"ice-key-ice-key!") { return false }
+    }
+    say(ice.ICE,ice.Ice.ConnectionReply as i64,0,0)
+    if service.session_turn(s) != none || !hears(ice.ICE,ice.Ice.ProtocolSetup as i64) || !holds(bytes_of(&manager.seen),"XSMP") { return false }
+    if key {
+        say(ice.ICE,ice.Ice.AuthRequired as i64,0,0)
+        if service.session_turn(s) != none || !hears(ice.ICE,ice.Ice.AuthReply as i64) || !holds(bytes_of(&manager.seen),"ice-key-ice-key!") { return false }
+        // One that wants the key of the file refuses it. The next is the right one.
+        if refuses {
+            say(ice.ICE,ice.Ice.Error as i64,4,0)
+            if service.session_turn(s) != none || !hears(ice.ICE,ice.Ice.ProtocolSetup as i64) { return false }
+            say(ice.ICE,ice.Ice.AuthRequired as i64,0,0)
+            if service.session_turn(s) != none || !hears(ice.ICE,ice.Ice.AuthReply as i64) || !holds(bytes_of(&manager.seen),"smp-key-smp-key!") { return false }
+        }
+    }
+    say(ice.ICE,ice.Ice.ProtocolReply as i64,0,ice.XSMP as i64)
+    if service.session_turn(s) != none || !sm(ice.Sm.RegisterClient) { return false }
+    if previous[0] != 0 && !holds(bytes_of(&manager.seen),previous) { return false }
+    var t: Bytes
+    let at = ice.begin(&t,ice.XSMP,ice.Sm.RegisterClientReply as i64,0,0)
+    ice.put_array(&t,id[..str_len(id)])
+    ice.finish(&t,at)
+    tell(&t)
+    return true
+}
+fn save_all(ends: bool, style: ice.Style, fast: bool) {
+    var t: Bytes
+    let at = ice.begin(&t,ice.XSMP,ice.Sm.SaveYourself as i64,0,0)
+    for n in [1,ends as i64,style as i64,fast as i64,0,0,0,0] { bytes_add_byte(&t,n) }
+    ice.finish(&t,at)
+    tell(&t)
+}
+
+// ---- Words ----
+
+fn key_file() {
+    var t: Bytes
+    defer bytes_close(&t)
+    let rows = [["ICE","local/there:/x","wrong"],["XSMP","local/here:/tmp/home/manager","smp-key-smp-key!"],["ICE","local/here:/tmp/home/manager","ice-key-ice-key!"]]
+    for row in rows {
+        let words = [row[0],"",row[1],ice.COOKIE,row[2]]
+        for one in words {
+            let n = str_len(one)
+            bytes_add_byte(&t,n >> 8)
+            bytes_add_byte(&t,n & 255)
+            bytes_add(&t,one[..n])
+        }
+    }
+    let where = "local/here:/tmp/home/manager"
+    let place = where[..str_len(where)]
+    check(bytes_same(ice.cookie_of(bytes_of(&t),"XSMP",place),"smp-key-smp-key!"[..]) && ice.cookie_of(bytes_of(&t),"XSMP","local/there:/x"[..]).len == 0,"the right key")
+    // Cut anywhere it finds a whole key or none.
+    for n in 0..t.len {
+        let k = ice.cookie_of(t.data[0..n],"ICE",place)
+        check(k.len == 0,"no part of a key")
+    }
+    check(atomic_write("/tmp/home/keys",bytes_of(&t)),"key file")
+}
+fn addresses() {
+    var at: i64
+    var whole: []const u8
+    var a: service.Address
+    let line = "tcp/x:1,local/pc:@/tmp/a,unix/pc:/tmp/b,local/pc:,unix/pc:relative"
+    let s = line[..str_len(line)]
+    check(service.session_address(s,&at,&whole,&a) == 2+6+1 && a.path[0] == 0 && a.path[1] == '/' && bytes_same(whole,"local/pc:@/tmp/a"[..]),"name without a file")
+    check(service.session_address(s,&at,&whole,&a) == 3+6 && str_equal(&a.path,"/tmp/b"),"name with a file")
+    check(service.session_address(s,&at,&whole,&a) == 0,"no others")
+}
+fn wire() {
+    var s: service.Session
+    env_unset(service.VARIABLE)
+    service.session_open(&s,""[..0])
+    check(s.phase == service.SessionPhase.Off && service.session_turn(&s) == service.SessionNews.None && service.session_poll(&s).fd == -1,"no session manager")
+    check(env_set(service.VARIABLE,"local/here:/tmp/home/nobody") == 0,"variable")
+    service.session_open(&s,""[..0])
+    check(s.phase == service.SessionPhase.Off,"one that is gone")
+    check(env_set(service.VARIABLE,WHERE) == 0 && env_set("ICEAUTHORITY","/tmp/home/keys") == 0,"variable")
+    service.session_open(&s,"old-id"[..])
+    check(greet(&s,true,"new-id","old-id") && service.session_turn(&s) == service.SessionNews.Joined && bytes_same(service.client_id(&s),"new-id"[..]),"with keys")
+    say(ice.ICE,ice.Ice.Ping as i64,0,0)
+    check(service.session_turn(&s) == service.SessionNews.None && hears(ice.ICE,ice.Ice.PingReply as i64),"it answers")
+    // One byte after the other.
+    var t: Bytes
+    ice.plain(&t,ice.XSMP,ice.Sm.Die as i64,0)
+    for i in 0..t.len {
+        check(service.session_turn(&s) == service.SessionNews.None,"half a message")
+        check(@syscall(44,manager.fd,t.data+i,1,0x4000,0,0) == 1,"one byte")
+    }
+    bytes_close(&t)
+    check(service.session_turn(&s) == service.SessionNews.End,"a message in pieces")
+    hang_up()
+    check(service.session_turn(&s) == service.SessionNews.Gone && s.phase == service.SessionPhase.Off,"the manager went")
+    service.session_close(&s)
+    refuses = true
+    service.session_open(&s,""[..0])
+    check(greet(&s,true,"id","") && service.session_turn(&s) == service.SessionNews.Joined,"the other key")
+    refuses = false
+    service.session_close(&s)
+    // High byte first.
+    service.session_open(&s,""[..0])
+    check(accept() && hears(ice.ICE,ice.Ice.ByteOrder as i64),"again")
+    say(ice.ICE,ice.Ice.ByteOrder as i64,1,0)
+    say(ice.ICE,ice.Ice.ConnectionReply as i64,0,0)
+    say(ice.ICE,ice.Ice.ProtocolReply as i64,0,ice.XSMP as i64)
+    let big = [1u8,2u8,0u8,0u8,0u8,0u8,0u8,1u8, 0u8,0u8,0u8,2u8,'i','d',0u8,0u8]
+    check(@syscall(44,manager.fd,&big,16,0x4000,0,0) == 16,"high byte first")
+    check(service.session_turn(&s) == service.SessionNews.Joined && bytes_same(service.client_id(&s),"id"[..]),"the other order of bytes")
+    service.session_close(&s)
+    // The old name is refused.
+    service.session_open(&s,"stale"[..])
+    check(accept() && hears(ice.ICE,ice.Ice.ByteOrder as i64),"again")
+    say(ice.ICE,ice.Ice.ByteOrder as i64,0,0)
+    say(ice.ICE,ice.Ice.ConnectionReply as i64,0,0)
+    say(ice.ICE,ice.Ice.ProtocolReply as i64,0,ice.XSMP as i64)
+    say(ice.XSMP,ice.Sm.Error as i64,0,0)
+    check(service.session_turn(&s) == service.SessionNews.None && s.id.len == 0,"a name nobody knows is given up")
+    service.session_close(&s)
+}
+// Whatever comes, it ends or goes on, and never reads outside.
+fn noise() {
+    var seed = 77u64
+    for round in 0..300 {
+        var s: service.Session
+        service.session_open(&s,""[..0])
+        if !accept() { check(false,"noise"); return }
+        if round%2 == 0 { say(ice.ICE,ice.Ice.ByteOrder as i64,round/2%2,0); say(ice.ICE,ice.Ice.ConnectionReply as i64,0,0); say(ice.ICE,ice.Ice.ProtocolReply as i64,0,1) }
+        var data: [256]u8
+        for i in 0..256 {
+            seed = seed*6364136223846793005u64+1442695040888963407u64
+            data[i] = (seed >> 56) as u8
+            // Mostly heads that make sense.
+            if i%16 == 0 { data[i] = data[i] & 1 }
+            if i%16 == 1 { data[i] = data[i]%19 }
+            if i%16 > 3 && i%16 < 8 { data[i] = 0 }
+            if i%16 == 4 { data[i] = 1 }
+        }
+        @syscall(44,manager.fd,&data,256,0x4000,0,0)
+        for i in 0..64 { if service.session_turn(&s) == service.SessionNews.None { break } }
+        service.session_close(&s)
+    }
+}
+
+// ---- The end of the session ----
+
+struct Model { saves: i64, stays: i64, closings: i64, answer: i64, saves_well: bool, number: i64, lost: i64, stops: i64 }
+var models: [3]Model
+var app: kit.App
+fn view(data: *void, w: *kit.Window) { kit.label(w,1,w.area,"Text") }
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Model
+    if a.kind == kit.ActionKind.Save { m.saves += 1; if m.saves_well { kit.unsaved(w,false) } }
+    if a.kind == kit.ActionKind.Stay { m.stays += 1 }
+    if a.kind == kit.ActionKind.Stop { m.stops += 1 }
+    if a.kind == kit.ActionKind.Answer && a.id == 9 && a.value == 1 { kit.close_now(w) }
+}
+fn closing(data: *void, w: *kit.Window) -> bool {
+    let m = data as *Model
+    m.closings += 1
+    if m.closings > 90 { return true }
+    let names = ["Keep","End"]
+    let q = kit.Question { title:"A command runs",body:"It ends with the window.",buttons:names[..] }
+    kit.ask(w,9,&q)
+    return false
+}
+fn remember(data: *void, w: *kit.Window, n: *notes.Notes) {
+    let m = data as *Model
+    kit.note_number(n,"number",m.number)
+    if kit.is_unsaved(w) { kit.note_unsaved(n,"text","not saved"[..]) }
+}
+fn turn() { leaving.turn(&app); for w in app.windows[..app.count] { trial.settle(w) }; leaving.turn(&app) }
+fn begin(p: *const kit.Program, count: i64) {
+    mem_set_bytes(&app as *u8,0,sizeof(kit.App))
+    app.single.socket = -1
+    again.begin(&app,p)
+    for i in 0..count { models[i] = Model { number:i+1 }; trial.open(&app,p,&models[i],400,300) }
+    again.ready(&app)
+    leaving.begin(&app)
+    check(greet(&app.leaving.session,true,"kit-id",""),"the kit greets")
+    turn()
+    check(sm(ice.Sm.SetProperties),"and says what it is")
+}
+fn finish() {
+    while app.count > 0 { trial.close(app.windows[0]) }
+    again.stop(&app)
+    leaving.stop(&app)
+}
+fn kept() -> Bytes {
+    var b: Bytes
+    var path: [8192]u8
+    var n: i64
+    for part in [&app.again.where as *const u8,"/",&app.again.name] { let size = str_len(part); mem_copy_bytes(&path[n],part,size+1); n += size }
+    let _ = bytes_read(&b,&path,false)
+    return b
+}
+fn has(s: *const u8) -> bool {
+    var b = kept()
+    let yes = holds(bytes_of(&b),s)
+    bytes_close(&b)
+    return yes
+}
+fn questions() {
+    var p = kit.Program { id:"org.example.Leave",name:"Leave",many:true,view:view,act:act,remember:remember }
+    begin(&p,2)
+    let props = bytes_of(&manager.seen)
+    check(holds(props,"RestartCommand") && holds(props,again.OPTION) && holds(props,&app.again.name) && holds(props,"/session"),"how it is started again")
+    // The first save, as after every greeting. Nothing is asked.
+    save_all(false,ice.Style.None,false)
+    turn()
+    check(sm(ice.Sm.SaveYourselfDone) && app.count == 2 && has("number"),"a save without an end")
+    save_all(true,ice.Style.Any,false)
+    turn()
+    check(sm(ice.Sm.SaveYourselfDone) && trial.question(app.windows[0]) == null,"nothing unsaved, nothing asked")
+    say(ice.XSMP,ice.Sm.ShutdownCancelled as i64,0,0)
+    turn()
+    // Two windows with changes. Cancel at the second.
+    let one = app.windows[0]
+    let two = app.windows[1]
+    kit.unsaved(one,true)
+    kit.unsaved(two,true)
+    save_all(true,ice.Style.Any,false)
+    turn()
+    check(sm(ice.Sm.InteractRequest) && silent() && trial.question(one) == null && has("not saved"),"it waits for its turn, all is written")
+    say(ice.XSMP,ice.Sm.Interact as i64,0,0)
+    turn()
+    check(trial.question(one) != null && trial.question(two) == null,"one question at a time")
+    trial.answer(one,1)
+    turn()
+    check(trial.question(one) == null && trial.question(two) != null && silent(),"then the next")
+    trial.answer(two,0)
+    turn()
+    check(sm(ice.Sm.InteractDone) && manager.seen.data[2] == 1 && sm(ice.Sm.SaveYourselfDone),"Cancel keeps the session")
+    say(ice.XSMP,ice.Sm.ShutdownCancelled as i64,0,0)
+    turn()
+    again.flush(&app)
+    check(silent() && app.count == 2 && !one.done && !one.kept.dropped && has("not saved"),"and what was not saved counts again")
+    // Do not save, and Save.
+    models[1].saves_well = true
+    save_all(true,ice.Style.Any,false)
+    turn()
+    check(sm(ice.Sm.InteractRequest),"once more")
+    say(ice.XSMP,ice.Sm.Interact as i64,0,0)
+    turn()
+    trial.answer(one,1)
+    turn()
+    trial.answer(two,2)
+    turn()
+    check(models[1].saves == 1 && sm(ice.Sm.InteractDone) && manager.seen.data[2] == 0 && sm(ice.Sm.SaveYourselfDone) && !one.done,"both have an answer")
+    check(!has("not saved") && has("number"),"what was not wanted is not kept")
+    say(ice.XSMP,ice.Sm.Die as i64,0,0)
+    turn()
+    check(one.done && two.done && models[0].saves == 0,"the end")
+    finish()
+    check(has("number") && !has("not saved") && sm(ice.Sm.ConnectionClosed),"the file stays for the next start")
+    // Nobody may be asked: it is kept.
+    begin(&p,1)
+    kit.unsaved(app.windows[0],true)
+    save_all(true,ice.Style.None,false)
+    turn()
+    check(sm(ice.Sm.SaveYourselfDone) && has("not saved"),"no question allowed")
+    save_all(true,ice.Style.Any,true)
+    turn()
+    check(sm(ice.Sm.SaveYourselfDone) && trial.question(app.windows[0]) == null,"nor in a hurry")
+    // A save that does not succeed, then the person works on.
+    save_all(true,ice.Style.Any,false)
+    turn()
+    check(sm(ice.Sm.InteractRequest),"asks")
+    say(ice.XSMP,ice.Sm.Interact as i64,0,0)
+    turn()
+    trial.answer(app.windows[0],2)
+    turn()
+    check(models[0].saves == 1 && silent(),"it waits for the save")
+    leaving.went_on(app.windows[0])
+    turn()
+    check(sm(ice.Sm.InteractDone) && manager.seen.data[2] == 1 && sm(ice.Sm.SaveYourselfDone),"who works on does not leave")
+    // The window goes while it is asked.
+    say(ice.XSMP,ice.Sm.ShutdownCancelled as i64,0,0)
+    turn()
+    save_all(true,ice.Style.Any,false)
+    turn()
+    check(sm(ice.Sm.InteractRequest),"asks")
+    say(ice.XSMP,ice.Sm.Interact as i64,0,0)
+    turn()
+    trial.close(app.windows[0])
+    turn()
+    check(sm(ice.Sm.InteractDone) && manager.seen.data[2] == 0 && sm(ice.Sm.SaveYourselfDone),"a closed window has nothing to say")
+    // The manager dies in the middle.
+    trial.open(&app,&p,&models[0],400,300)
+    kit.unsaved(app.windows[0],true)
+    save_all(true,ice.Style.Any,false)
+    turn()
+    say(ice.XSMP,ice.Sm.Interact as i64,0,0)
+    turn()
+    check(trial.question(app.windows[0]) != null,"asked")
+    hang_up()
+    turn()
+    check(trial.question(app.windows[0]) == null && !app.windows[0].done && app.leaving.way == leaving.Way.No,"without a manager life goes on")
+    finish()
+}
+fn own_question() {
+    // A program with its own question, and one that keeps nothing.
+    let p = kit.Program { id:"org.example.Own",name:"Own",many:true,view:view,act:act,closing:closing }
+    begin(&p,1)
+    check(!holds(bytes_of(&manager.seen),"RestartCommand") && holds(bytes_of(&manager.seen),"ProcessID"),"it does not say how it comes back")
+    let w = app.windows[0]
+    save_all(true,ice.Style.Any,false)
+    turn()
+    check(sm(ice.Sm.InteractRequest),"it may have a question")
+    say(ice.XSMP,ice.Sm.Interact as i64,0,0)
+    turn()
+    check(trial.question(w) != null && str_equal(trial.question(w),"A command runs"),"its own")
+    trial.answer(w,0)
+    turn()
+    check(sm(ice.Sm.InteractDone) && manager.seen.data[2] == 1 && sm(ice.Sm.SaveYourselfDone) && models[0].stays == 1,"Keep stays")
+    say(ice.XSMP,ice.Sm.ShutdownCancelled as i64,0,0)
+    turn()
+    save_all(true,ice.Style.Any,false)
+    turn()
+    check(sm(ice.Sm.InteractRequest),"again")
+    say(ice.XSMP,ice.Sm.Interact as i64,0,0)
+    turn()
+    trial.answer(w,1)
+    turn()
+    check(!w.done && sm(ice.Sm.InteractDone) && manager.seen.data[2] == 0 && sm(ice.Sm.SaveYourselfDone),"close_now agrees, the window waits for the others")
+    say(ice.XSMP,ice.Sm.ShutdownCancelled as i64,0,0)
+    turn()
+    check(models[0].stays == 2 && !w.done,"another program said no")
+    kit.close_now(w)
+    check(w.done,"by itself it closes as before")
+    finish()
+    check(!fs_exists("/tmp/home/.local/state/org.example.Own"),"no file")
+}
+fn main() -> i64 {
+    mem_enable_mt()
+    manager.fd = -1
+    listen()
+    key_file()
+    addresses()
+    wire()
+    noise()
+    questions()
+    own_question()
+    hang_up()
+    @syscall(3,manager.door)
+    if failures > 0 { return 1 }
+    return 0
+}
