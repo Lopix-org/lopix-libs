@@ -1,0 +1,160 @@
+// The Lopix look on another desktop: Graphite or Silver with the wishes that the
+// desktop tells through the settings portal and XSETTINGS. No bus and no X11 here.
+import lopix.theme.index
+import lopix.theme.published as published
+import lopix.theme.roles
+import std.mem
+
+extern "libpango-1.0.so.0" fn pango_font_description_from_string(s: *const u8) -> *void
+extern "libpango-1.0.so.0" fn pango_font_description_get_family(d: *void) -> *const u8
+extern "libpango-1.0.so.0" fn pango_font_description_get_size(d: *void) -> i32
+extern "libpango-1.0.so.0" fn pango_font_description_get_size_is_absolute(d: *void) -> i32
+extern "libpango-1.0.so.0" fn pango_font_description_free(d: *void)
+
+// The numbers of the portal's color-scheme.
+enum WishScheme { None, Dark, Light }
+// What one source says. Zero is no wish.
+struct Wishes {
+    scheme: WishScheme, has_accent: bool, accent: u32, contrast: bool, calm: bool,
+    // Text in logical pixels, scale and text_percent in percent.
+    family: [published.FAMILY]u8, text: i64, scale: i64, text_percent: i64,
+}
+
+// X11's own settings know best about font and scale, the portal about the rest.
+fn wishes_join(x: *const Wishes, portal: *const Wishes) -> Wishes {
+    var w = *portal
+    w.calm = x.calm || portal.calm
+    if x.family[0] != 0 { w.family = x.family; w.text = x.text }
+    // The scale of X11 has the larger text of GNOME in it already.
+    if x.scale != 0 { w.scale = x.scale; w.text_percent = 0 }
+    return w
+}
+
+// ---- Fonts ----
+
+// "Noto Sans Bold 10" as GTK writes it, points or px.
+fn wish_font(w: *Wishes, name: *const u8) {
+    let d = pango_font_description_from_string(name)
+    if d == null { return }
+    defer pango_font_description_free(d)
+    let family = pango_font_description_get_family(d)
+    if family == null || !published.read_family(family[..str_len(family)],&w.family[0]) { return }
+    let size = pango_font_description_get_size(d) as i64
+    w.text = 0
+    if size <= 0 || size > 1000*1024 { return }
+    if pango_font_description_get_size_is_absolute(d) != 0 { w.text = (size+512)/1024 }
+    else { w.text = (size*96+36*1024)/(72*1024) }
+}
+// "Noto Sans,10,-1,5,50,0" as Qt writes it.
+fn wish_qt_font(w: *Wishes, s: []const u8) {
+    var at = 0
+    while at < s.len && s[at] != ',' { at += 1 }
+    if at == s.len || !published.read_family(s[..at],&w.family[0]) { return }
+    var end = at+1
+    while end < s.len && s[end] >= '0' && s[end] <= '9' { end += 1 }
+    var points = 0
+    w.text = 0
+    if published.read_number(s[at+1..end],&points) && points < 1000 { w.text = (points*96+36)/72 }
+}
+
+// ---- XSETTINGS ----
+// https://specifications.freedesktop.org/xsettings/latest/
+
+const XSETTINGS_BYTES = 65536
+struct Reader { s: []const u8, at: i64, big: bool, bad: bool }
+fn number_at(r: *Reader, size: i64) -> i64 {
+    if r.bad || r.at+size > r.s.len { r.bad = true; return 0 }
+    var n = 0
+    for i in 0..size {
+        var shift = 8*i
+        if r.big { shift = 8*(size-1-i) }
+        n |= (r.s[r.at+i] as i64) << shift
+    }
+    r.at += size
+    return n
+}
+fn text_at(r: *Reader, size: i64) -> []const u8 {
+    // Padded to four bytes.
+    if r.bad || size < 0 || r.at+((size+3)&~3) > r.s.len { r.bad = true; return ""[..] }
+    let part = r.s[r.at..r.at+size]
+    r.at += (size+3)&~3
+    return part
+}
+// Out stays as it is when the bytes are broken.
+fn xsettings_read(s: []const u8, out: *Wishes) -> bool {
+    if s.len < 12 || s.len > XSETTINGS_BYTES || s[0] > 1 { return false }
+    var r = Reader { s:s,at:8,big:s[0] == 1 }
+    var w: Wishes
+    var dpi = 0
+    var plain_dpi = 0
+    var factor = 0
+    let count = number_at(&r,4)
+    for i in 0..count {
+        let kind = number_at(&r,1)
+        number_at(&r,1)
+        let name = text_at(&r,number_at(&r,2))
+        number_at(&r,4)
+        if r.bad || kind > 2 { return false }
+        if kind == 2 { number_at(&r,8); continue }
+        if kind == 1 {
+            let value = text_at(&r,number_at(&r,4))
+            if r.bad { return false }
+            if published.bytes_are(name,"Gtk/FontName") && value.len < 256 {
+                var font: [256]u8
+                mem_copy_bytes(&font,value.ptr,value.len)
+                wish_font(&w,&font)
+            }
+            continue
+        }
+        let n = number_at(&r,4)
+        if r.bad { return false }
+        if published.bytes_are(name,"Gtk/EnableAnimations") { w.calm = n == 0 }
+        if n == 0 || n > 0x7fffffff { continue }
+        if published.bytes_are(name,"Xft/DPI") { dpi = n }
+        if published.bytes_are(name,"Gdk/UnscaledDPI") { plain_dpi = n }
+        if published.bytes_are(name,"Gdk/WindowScalingFactor") && n < 10 { factor = n }
+    }
+    if r.bad { return false }
+    // In 1024ths of a dot. Xft/DPI has the factor in it.
+    if dpi == 0 && factor > 0 { dpi = 96*1024*factor }
+    if plain_dpi > 0 && factor > 0 { dpi = plain_dpi*factor }
+    if dpi > 0 { w.scale = published.clamped((dpi*100+48*1024)/(96*1024),75,400) }
+    *out = w
+    return true
+}
+
+// ---- The look ----
+
+// The color as it is, or moved towards the ink until it can be told from all of
+// the grounds.
+fn readable_on(color: u32, grounds: []const u32, ink: u32, least: f64) -> u32 {
+    for step in 0..16 {
+        let c = tint(color,ink,(step*17) as u32)
+        var good = true
+        for g in grounds { if contrast(c,g) < least { good = false } }
+        if good { return c }
+    }
+    return ink
+}
+fn set_accent(t: *Theme, rgb: u32) {
+    let grounds = [t.base,t.face,t.deep,t.control]
+    // High contrast marks in ink and keeps the accent for fills.
+    if t.key != t.ink { t.key = readable_on(rgb,grounds[..],t.ink,4.5) }
+    t.action = readable_on(rgb,grounds[..],t.ink,3.0)
+    t.on_action = readable_ink(t.action,t.on_action)
+    t.tint = wash(t,t.base,Wash.Tint)
+    t.on_tint = readable_ink(t.tint,t.ink)
+}
+fn elsewhere_theme(w: *const Wishes, out: *published.Published) {
+    var r: published.Published
+    var scale = 100
+    if w.scale != 0 { scale = published.clamped(w.scale,75,400) }
+    if !resolve(Appearance { light:w.scheme == WishScheme.Light,high_contrast:w.contrast,reduced_motion:w.calm,scale:scale },&r.theme) { return }
+    if w.has_accent { set_accent(&r.theme,w.accent & 0xffffff) }
+    if w.text != 0 { r.theme.text_size = w.text }
+    if w.text_percent != 0 { r.theme.text_size = (r.theme.text_size*w.text_percent+50)/100 }
+    r.theme.text_size = published.clamped(r.theme.text_size,10,24)
+    r.family = w.family
+    if w.family[0] == 0 { mem_copy_bytes(&r.family[0],r.theme.font,str_len(r.theme.font)+1) }
+    *out = r
+}
