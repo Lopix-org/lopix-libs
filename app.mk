@@ -7,24 +7,27 @@ WM ?= ../lopix-desktop/build/lopix-wm
 STARTER := $(BUILD)/examples/starter/src/main
 $(STARTER): COMPILE += -I examples/starter/src
 $(STARTER): $(wildcard examples/starter/src/*.fsc)
-NOTE := $(BUILD)/examples/note $(BUILD)/examples/text $(BUILD)/examples/shelf $(BUILD)/examples/folder $(BUILD)/examples/layouts $(STARTER) $(BUILD)/tests/app/gtk $(BUILD)/tests/portal_client/fixture
+NOTE := $(BUILD)/examples/note $(BUILD)/examples/text $(BUILD)/examples/shelf $(BUILD)/examples/folder $(BUILD)/examples/layouts $(BUILD)/examples/pictures $(STARTER) $(BUILD)/tests/app/gtk $(BUILD)/tests/portal_client/fixture
 DESKTOP := $(BUILD)/tests/app/desktop
 HELD := $(BUILD)/tests/app/held
 $(DESKTOP): COMPILE += -I tests
-$(DESKTOP): tests/keyed_access/reader.fsc tests/app/portal_mock.fsc tests/app/shared.fsc tests/app/folder.fsc tests/app/window_parts.fsc tests/app/starter.fsc
+$(DESKTOP): tests/keyed_access/reader.fsc tests/app/portal_mock.fsc tests/app/shared.fsc tests/app/folder.fsc tests/app/pictures.fsc tests/app/window_parts.fsc tests/app/starter.fsc
 # With examples/folder.fsc instead: a list of 100000 files, and files copied to and
 # from a program of GTK 3 and Dolphin.
 #   make -f app.mk folder-sonic
-.PHONY: app-lopix app-sonic folder-lopix folder-sonic
-app-lopix folder-lopix: EXTRA = --ro-bind "$(abspath $(WM))" /wm
+# With examples/pictures.fsc: zoom, full screen, slider, and pictures copied to and
+# from a program of GTK 3.
+#   make -f app.mk pictures-sonic
+.PHONY: app-lopix app-sonic folder-lopix folder-sonic pictures-lopix pictures-sonic
+app-lopix folder-lopix pictures-lopix: EXTRA = --ro-bind "$(abspath $(WM))" /wm
 SYSTEM = $(lastword $(subst -, ,$@))
-app-lopix app-sonic folder-lopix folder-sonic: $(NOTE) $(DESKTOP) $(HELD)
+app-lopix app-sonic folder-lopix folder-sonic pictures-lopix pictures-sonic: $(NOTE) $(DESKTOP) $(HELD)
 	mkdir -p build/app/$(SYSTEM)
 	timeout -k 3s 150s $(ISOLATE) --chdir /tmp/home --setenv PATH /usr/bin --symlink usr/bin /bin --setenv LANG C.UTF-8 \
 		--setenv QT_QPA_PLATFORM xcb --setenv LIBGL_ALWAYS_SOFTWARE 1 --perms 1777 --dir /tmp/.X11-unix \
-		--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime $(EXTRA) \
+		--perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime $(EXTRA) --ro-bind "$(abspath tests/pictures/files)" /pictures \
 		--ro-bind "$(abspath $(SERVER))" /server --bind "$(abspath build/app/$(SYSTEM))" /output \
-		/usr/bin/dbus-run-session -- /suite/tests/app/desktop $(SYSTEM) $(filter folder,$(subst -, ,$@))
+		/usr/bin/dbus-run-session -- /suite/tests/app/desktop $(SYSTEM) $(filter folder pictures,$(subst -, ,$@))
 # How long a text of 10 MB takes from a key to a finished frame.
 .PHONY: text-measure
 text-measure: $(addprefix text-measure-,1 2 3 4)

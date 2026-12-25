@@ -1,0 +1,225 @@
+// examples/pictures.fsc on the desktop of desktop.fsc: opening, zoom with wheel and keys,
+// full screen, slider and switch, what a screen reader hears, and pictures copied to and
+// from a program of GTK 3, a small and a large one.
+import std.env
+import std.io
+import std.mem
+import std.os
+import std.process
+import app.desktop as desk
+import app.shared as hand
+import keyed_access.reader as at
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+import lopix.x11.windows as win
+
+extern "libatspi.so.0" fn atspi_accessible_get_description(o: *void, e: *void) -> *u8
+extern "libatspi.so.0" fn atspi_accessible_get_value_iface(o: *void) -> *void
+extern "libatspi.so.0" fn atspi_value_get_current_value(o: *void, e: *void) -> f64
+extern "libatspi.so.0" fn atspi_value_set_current_value(o: *void, v: f64, e: *void) -> i32
+const NOTICE = 101
+const IMAGE = 27
+const SLIDER = 51
+const SWITCH = 130
+const CTRL = 0xffe3u64
+const F11 = 0xffc8u64
+const GOT = "/tmp/home/got"
+var id: u32
+
+fn image() -> *void { return desk.search(at.atspi_get_desktop(0),IMAGE,"Picture",-1,true,8) }
+// What the reader says of the picture begins with this.
+fn says(want: *const u8) -> bool {
+    var last: [160]u8
+    for i in 0..500 {
+        at.tick()
+        let o = image()
+        if o == null { continue }
+        let now = atspi_accessible_get_description(o,null)
+        if now == null { continue }
+        let n = str_len(want)
+        let same = str_len(now) >= n && mem_cmp_bytes(now,want,n) == 0
+        let size = min(159,str_len(now))
+        mem_copy_bytes(&last,now,size)
+        last[size] = 0
+        at.g_free(now)
+        if same { return true }
+        os_sleep_ms(5)
+    }
+    io_eprint("it says: "); io_eprintln(&last)
+    return false
+}
+fn min(a: i64, b: i64) -> i64 { if a < b { return a }; return b }
+fn slider_is(want: f64) -> bool {
+    for i in 0..300 {
+        at.tick()
+        let o = desk.search(at.atspi_get_desktop(0),SLIDER,"Pen",-1,true,8)
+        if o == null { continue }
+        let v = atspi_accessible_get_value_iface(o)
+        if v != null && atspi_value_get_current_value(v,null) == want { return true }
+        os_sleep_ms(5)
+    }
+    return false
+}
+fn color_at(x: i32, y: i32) -> u64 {
+    let i = desk.XGetImage(desk.keys,desk.d.screen.root as u64,x,y,1,1,0xffffffu64,2)
+    if i == null { return 0 }
+    let c = desk.XGetPixel(i,0,0) & 0xffffffu64
+    desk.XDestroyImage(i)
+    return c
+}
+fn becomes(x: i32, y: i32, want: u64) -> bool {
+    for i in 0..300 { if color_at(x,y) == want { return true }; os_sleep_ms(10) }
+    return false
+}
+fn style(light: *const u8, scale: *const u8) -> bool {
+    var text: [160]u8
+    var n: i64
+    for part in ["lopix-theme 1 1\nlight=",light,"\nscale=",scale,"\n"] {
+        let k = str_len(part)
+        mem_copy_bytes(&text[n],part,k)
+        n += k
+    }
+    return desk.publish(text[..n])
+}
+fn zoom() -> bool {
+    if !says("96 by 64, 100 percent") { return desk.fail("a small picture opens in its own size") }
+    let mid = hand.spot(IMAGE,"Picture")
+    if !mid.ok { return desk.fail("where the picture is") }
+    hand.go(mid)
+    for i in 0..3 { hand.button(4,1); hand.button(4,0) }
+    if !says("96 by 64, 195 percent") { return desk.fail("three steps of the wheel") }
+    hand.button(5,1); hand.button(5,0)
+    if !says("96 by 64, 156 percent") { return desk.fail("and one back") }
+    desk.press(0,'+')
+    if !says("96 by 64, 195 percent") { return desk.fail("+") }
+    desk.press(0,'1')
+    if !says("96 by 64, 100 percent") { return desk.fail("1") }
+    if !hand.click(hand.spot(desk.BUTTON,"Larger"),1) || !says("96 by 64, 125 percent") { return desk.fail("the button for larger") }
+    // Red, green and blue around the middle, as in the file.
+    if !becomes(mid.x-20,mid.y-20,0xff0000) || !becomes(mid.x+20,mid.y-20,0x00ff00) || !becomes(mid.x-20,mid.y+20,0x0000ff) { return desk.fail("its colors on the screen") }
+    return true
+}
+fn whole_screen() -> bool {
+    var before: win.Geometry
+    win.geometry(&desk.d,id,&before)
+    desk.press(0,F11)
+    if !desk.size(id,desk.d.screen.width,desk.d.screen.height) || !desk.heard(desk.BUTTON,"Larger",-1,false) { return desk.fail("full screen") }
+    var x: i32; var y: i32
+    if !desk.origin(id,&x,&y) || x != 0 || y != 0 { return desk.fail("from edge to edge") }
+    desk.shot("/output/pictures-full.png")
+    desk.press(0,desk.ESCAPE)
+    if !desk.size(id,before.width,before.height) || !desk.heard(desk.BUTTON,"Larger",-1,true) { return desk.fail("Escape goes back to the size before") }
+    return true
+}
+fn pen() -> bool {
+    if !slider_is(6.0) { return desk.fail("the reader knows the slider") }
+    if !hand.click(hand.spot(SWITCH,"Draw"),1) || !desk.heard(SWITCH,"Draw",desk.CHECKED,true) { return desk.fail("the switch") }
+    desk.press(0,desk.TAB)
+    if !desk.heard(SLIDER,"Pen",desk.FOCUSED,true) { return desk.fail("Tab to the slider") }
+    desk.press(0,desk.RIGHT)
+    if !slider_is(7.0) { return desk.fail("an arrow on the slider") }
+    let o = desk.search(at.atspi_get_desktop(0),SLIDER,"Pen",-1,true,8)
+    if o == null || atspi_value_set_current_value(atspi_accessible_get_value_iface(o),20.0,null) == 0 || !slider_is(20.0) { return desk.fail("the reader moves the slider") }
+    let mid = hand.spot(IMAGE,"Picture")
+    hand.go(hand.Point { x:mid.x-60,y:mid.y+90,ok:true })
+    hand.button(1,1)
+    hand.go(hand.Point { x:mid.x+60,y:mid.y+90,ok:true })
+    hand.button(1,0)
+    let c = color_at(mid.x,mid.y+120)
+    if color_at(mid.x,mid.y+90) == c && !becomes(mid.x,mid.y+90,0xff814c) { return desk.fail("the pen draws") }
+    desk.shot("/output/pictures-pen.png")
+    if !hand.click(hand.spot(SWITCH,"Draw"),1) || !desk.heard(SWITCH,"Draw",desk.CHECKED,false) { return desk.fail("the switch again") }
+    return true
+}
+// To the other program and back, with the keys that everybody knows.
+fn exchange(there: u32, want: *const u8) -> bool {
+    let _ = desk.file(GOT,"nothing"[..])
+    if !bring(id) { return desk.fail("the picture to the front") }
+    desk.press(CTRL,'c')
+    if !desk.heard(NOTICE,"Picture copied",-1,true) { return desk.fail("it says that it is copied") }
+    if !bring(there) { return desk.fail("the other program to the front") }
+    desk.press(0,'i')
+    if want != null { return hand.holds(GOT,want) }
+    // The message of the copy before may still stand there, so ask until it comes. The
+    // first dot of a photo is what it is.
+    for i in 0..60 {
+        os_sleep_ms(100)
+        desk.press(0,'i')
+        var text: [64]u8
+        let fd = @syscall(2,GOT,0,0)
+        let n = @syscall(0,fd,&text,63)
+        @syscall(3,fd)
+        if n > 10 && mem_cmp_bytes(&text,"3000 2000 ",10) == 0 { return true }
+    }
+    return false
+}
+fn bring(w: u32) -> bool {
+    // As a taskbar asks for it.
+    let m = ev.Message { window:w,atom:prop.atom(&desk.d,"_NET_ACTIVE_WINDOW"[..]),data:[2,0,0,0,0] }
+    ev.send_message(&desk.d,desk.d.screen.root,ev.REDIRECT|ev.SUBSTRUCTURE,&m)
+    return desk.active(w)
+}
+fn clipboard() -> bool {
+    let args = ["/suite/tests/app/gtk","/tmp/home/give.txt",GOT]
+    let other = proc_spawn(args[..],null)
+    if other == null { return desk.fail("start GTK") }
+    defer { proc_kill(other); proc_close(other) }
+    let there = desk.window_titled("Other"[..],500)
+    if there == 0 || !desk.active(there) { return desk.fail("window of GTK") }
+    win.configure(&desk.d,there,15,win.Changes { x:1500,y:900,width:300,height:240 })
+    if !desk.size(there,300,240) { return desk.fail("its place") }
+    if !exchange(there,"96 64 255 0 0") { return desk.fail("a small picture for the other program") }
+    // Noise of 4,5 MB, so it travels in many parts.
+    desk.press(0,'j')
+    os_sleep_ms(300)
+    if !bring(id) { return desk.fail("back to the pictures") }
+    desk.press(CTRL,'v')
+    if !says("1500 by 1000,") { return desk.fail("a large picture from the other program") }
+    // And a photo, which becomes a PNG of some megabytes.
+    if !desk.heard(desk.BUTTON,"Next picture",desk.SHOWING,true) || !hand.click(hand.spot(desk.BUTTON,"Next picture"),1) || !says("3000 by 2000,") { return desk.fail("the next picture") }
+    if !exchange(there,null) { return desk.fail("a large picture for the other program") }
+    return true
+}
+fn looks() -> bool {
+    desk.press(0,desk.ESCAPE)
+    for i in 0..4 {
+        let lights = ["0","1","0","1"]
+        let scales = ["100","100","200","200"]
+        let names = ["/output/pictures-graphite-100.png","/output/pictures-silver-100.png","/output/pictures-graphite-200.png","/output/pictures-silver-200.png"]
+        let grounds = [0x222326u64,0xf4f5f7,0x222326,0xf4f5f7]
+        // As large at 200 percent as at 100, for the person.
+        if i == 2 { win.configure(&desk.d,id,12,win.Changes { width:1800,height:1280 }) }
+        if !style(lights[i],scales[i]) || !desk.shows(id,grounds[i]) { return desk.fail("the look of the session") }
+        os_sleep_ms(300)
+        desk.shot(names[i])
+    }
+    return style("0","100")
+}
+fn use_them() -> bool {
+    let make = ["/usr/bin/magick","-size","3000x2000","-seed","7","plasma:tomato-steelblue","-quality","90","/tmp/home/photo.jpg"]
+    let m = proc_spawn(make[..],null)
+    if m == null { return desk.fail("a photo") }
+    let _ = proc_wait(m,null)
+    if !style("0","100") { return desk.fail("publish") }
+    let args = ["/suite/examples/pictures","/pictures/rgb.png","/tmp/home/photo.jpg"]
+    let p = desk.start(args[..])
+    if p == null { return desk.fail("start") }
+    defer proc_close(p)
+    id = desk.window_with("org.example.Pictures\0org.example.Pictures\0"[..],500)
+    if id == 0 || !desk.active(id) { return desk.fail("window with the keyboard") }
+    win.configure(&desk.d,id,15,win.Changes { x:40,y:60,width:900,height:640 })
+    if !desk.size(id,900,640) { return desk.fail("place") }
+    let ok = zoom() && whole_screen() && pen() && clipboard()
+    if !ok { desk.shot("/output/pictures-failed.png"); proc_kill(p); return false }
+    desk.ask_to_close(id)
+    if !desk.ended(p) { return desk.fail("it closes") }
+    let again = ["/suite/examples/pictures","/tmp/home/photo.jpg"]
+    let q = desk.start(again[..])
+    if q == null { return desk.fail("second start") }
+    defer proc_close(q)
+    id = desk.window_with("org.example.Pictures\0org.example.Pictures\0"[..],500)
+    if id == 0 || !desk.active(id) || !says("3000 by 2000,") { return desk.fail("the photo") }
+    if !looks() { proc_kill(q); return false }
+    desk.ask_to_close(id)
+    return desk.ended(q) || desk.fail("it closes again")
+}
