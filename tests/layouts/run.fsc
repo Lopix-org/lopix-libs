@@ -1,0 +1,239 @@
+// The ready-made parts of a window without a display: the rules for their places,
+// then examples/layouts.fsc by keyboard and pointer, also in a small window.
+import std.io
+import std.mem
+import layouts as show
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.menu as menu_part
+import lopix.app.parts as parts
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.bars as bars
+import lopix.ui.commands
+import lopix.ui.control
+import lopix.ui.edit
+import lopix.ui.fields
+import lopix.ui.state
+
+var failures: i64
+var app: kit.App
+var model: show.Example
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+
+// ---- Rules ----
+
+fn rules_of_tabs() {
+    var f = bars.fit_tabs(1000,3,0,0,90,212,34)
+    check(f.width == 212 && f.shown == 3 && !f.more,"few tabs are as wide as they get")
+    f = bars.fit_tabs(500,4,0,0,90,212,34)
+    check(f.width < 212 && f.width >= 90 && f.shown == 4 && 4*f.width+6 <= 500,"tabs share the room")
+    f = bars.fit_tabs(400,9,7,0,90,212,34)
+    check(f.more && f.width >= 90 && f.first <= 7 && f.first+f.shown > 7 && f.shown*(f.width+2)+34 <= 400,"the chosen tab stays in sight")
+    f = bars.fit_tabs(400,9,4,f.first,90,212,34)
+    let kept = bars.fit_tabs(400,9,5,f.first,90,212,34)
+    check(kept.first == f.first || kept.first == f.first+1,"tabs do not jump")
+    check(bars.fit_tabs(20,5,2,0,90,212,34).shown == 1,"at least one tab")
+    let b = bars.Bar { first:0,shown:4,pitch:100 }
+    check(bars.tab_slot(&b,1,49) == 1 && bars.tab_slot(&b,1,51) == 2 && bars.tab_slot(&b,1,-51) == 0 && bars.tab_slot(&b,1,900) == 3,"where a tab falls")
+}
+fn rules_of_bars() {
+    let widths = [60,100,80,90]
+    check(bars.fit_crumbs(widths[..],400,26) == 0,"whole path")
+    let first = bars.fit_crumbs(widths[..],260,26)
+    check(first > 0 && first < 4,"the last folders stay")
+    check(bars.fit_crumbs(widths[..],10,26) == 3,"this folder always stays")
+    check(!layouts.stacks(700,400,200) && layouts.stacks(400,400,200) && !layouts.stacks(300,90,200),"buttons below the text")
+    let ends = [50,120]
+    check(layouts.status_fit(400,100,ends[..],20) == 2 && layouts.status_fit(200,100,ends[..],20) == 1 && layouts.status_fit(110,100,ends[..],20) == 0,"status")
+    check(layouts.side_fits(600) && !layouts.side_fits(599),"room for places")
+    check(layouts.half_width(599,500) == 0 && layouts.half_width(1000,500) == 500 && layouts.half_width(1000,100) == 300,"halves")
+}
+
+// ---- Help ----
+
+fn open(editor: bool, w: i64, h: i64, scale: i64, rtl: bool) -> *kit.Window {
+    var style = kit.Style { rtl:rtl }
+    resolve(Appearance { scale:scale,reduced_motion:true },&style.theme)
+    var p = show.program()
+    p.style = &style
+    model = show.Example {}
+    show.setup(&model,editor)
+    return trial.open(&app,&p,&model as *void,w,h)
+}
+fn close(w: *kit.Window) { trial.close(w); show.close_all(&model) }
+fn again(w: *kit.Window) { kit.refresh(w); trial.settle(w) }
+fn box_of(w: *kit.Window, k: ControlKey) -> Box {
+    let p = parts.of(w,k)
+    if p == null { return Box {} }
+    return input.part_box(w,p,k)
+}
+// The pointer on any control, also on the pieces of a part.
+fn press(w: *kit.Window, k: ControlKey, button: u8) -> bool {
+    let b = box_of(w,k)
+    if b.w <= 0 { return false }
+    for i in 0..3 {
+        var e = input.Event { kind:InputKind.Move,time:1000,x:b.x+b.w/2,y:b.y+b.h/2 }
+        e.rx = e.x+w.native.client.x
+        e.ry = e.y+w.native.client.y
+        if i == 1 { e.kind = InputKind.Down; e.button = button }
+        if i == 2 { e.kind = InputKind.Up; e.button = button }
+        input.event(w,&e)
+        if !trial.settle(w) { return false }
+    }
+    return true
+}
+fn piece(id: show.Id, row: i64, p: layouts.Piece) -> ControlKey { return layouts.piece(id as i64,row,p) }
+fn own(id: show.Id, row: i64) -> ControlKey { return kit.key(id as i64,row) }
+fn focused(w: *kit.Window, k: ControlKey) -> bool { return same_key(w.state.focus,k) }
+fn inside(w: *kit.Window, k: ControlKey) -> bool {
+    let b = box_of(w,k)
+    return b.w > 0 && b.h > 0 && b.x >= 0 && b.y >= 0 && b.x+b.w <= w.native.client.w && b.y+b.h <= w.native.client.h
+}
+
+// ---- Tabs ----
+
+const LEFT = 0xff51u32
+const UP = 0xff52u32
+const RIGHT = 0xff53u32
+const DOWN = 0xff54u32
+const TAB = 0xff09u32
+const ENTER = 0xff0du32
+const ESCAPE = 0xff1bu32
+fn tabs() {
+    let w = open(true,1000,600,100,false)
+    let s = &model
+    let t = show.Id.Tabs
+    check(press(w,own(t,2),1) && s.tab == 2,"click a tab")
+    check(press(w,own(show.Id.NewTab,1),1) && s.count == 3 && s.tab == 3,"new tab")
+    check(press(w,own(t,1),1) && trial.key(w,RIGHT,0) && s.tab == 2 && focused(w,own(t,2)),"arrow goes on")
+    trial.key(w,0xff57,0)
+    check(s.tab == 3 && focused(w,own(t,3)),"End is the last tab")
+    trial.key(w,TAB,COMMAND_CTRL)
+    check(s.tab == 1,"Ctrl+Tab goes around")
+    trial.key(w,0xff55,COMMAND_CTRL)
+    check(s.tab == 3,"Ctrl+Page Up goes back")
+    trial.key(w,0xff55,COMMAND_CTRL | COMMAND_SHIFT)
+    check(s.rows[1] == 3 && s.rows[2] == 2 && s.tab == 3,"Ctrl+Shift+Page Up moves the tab")
+    check(trial.pull(w,t as i64,1,2,true) && s.rows[2] == 1 && s.rows[0] == 3,"drag a tab to the end")
+    check(trial.pull(w,t as i64,1,-2,false) && s.rows[2] == 1 && !w.drag.tab.on,"Escape leaves it where it was")
+    check(press(w,piece(t,2,layouts.Piece.Cross),1) && s.count == 2 && show.tab_at(s,2) < 0,"the cross closes")
+    check(press(w,own(t,1),2) && s.count == 1,"the middle button closes")
+    show.open_tab(s,"One more"); again(w)
+    trial.right_click(w,t as i64,4)
+    check(menu_part.shown(w) && trial.choose(w,show.Id.TabMenu as i64,4) && s.count == 1,"menu of a tab")
+    for i in 0..14 { show.open_tab(s,"One more") }
+    again(w)
+    let last = s.rows[s.count-1]
+    check(inside(w,own(t,last)) && box_of(w,own(t,3)).w == 0,"many tabs, the chosen one in sight")
+    check(press(w,piece(t,1,layouts.Piece.More),1) && trial.choose(w,t as i64,3) && s.tab == 3 && inside(w,own(t,3)),"a tab from the menu")
+    kit.focus_key(w,own(t,3)); trial.settle(w); trial.key(w,0xffff,0)
+    check(show.tab_at(s,3) < 0,"Delete closes")
+    close(w)
+}
+
+// ---- Toolbar, path and places ----
+
+fn files() {
+    let w = open(false,1000,600,100,false)
+    let s = &model
+    let path = show.Id.Path
+    check(press(w,piece(path,1,layouts.Piece.Crumb),1) && s.depth == 1,"a folder of the path")
+    s.depth = 2; again(w)
+    trial.key(w,'l',COMMAND_CTRL)
+    check(s.path.editing && focused(w,own(path,1)) && s.path.field.edit.line.text.len == 19,"Ctrl+L types the path")
+    trial.key(w,ESCAPE,0)
+    check(!s.path.editing && focused(w,piece(path,1,layouts.Piece.Crumb)),"Escape ends it")
+    trial.key(w,RIGHT,0)
+    check(focused(w,piece(path,2,layouts.Piece.Crumb)),"arrows in the path")
+    check(press(w,piece(path,1,layouts.Piece.Well),1) && s.path.editing,"the empty place types, too")
+    trial.key(w,DOWN,0); trial.key(w,DOWN,0)
+    check(s.path.guess == 2 && trial.submit(w,false) && !s.path.editing && s.path.field.edit.line.text.len == 23,"a suggestion by keyboard")
+    trial.key(w,'l',COMMAND_CTRL)
+    check(press(w,piece(path,1,layouts.Piece.Guess),1) && !s.path.editing && s.path.field.edit.line.text.len == 19,"a suggestion by pointer")
+    trial.key(w,'l',COMMAND_CTRL)
+    check(press(w,own(show.Id.Places,3),1) && !s.path.editing && s.place == 3,"elsewhere ends it")
+    trial.key(w,DOWN,0)
+    check(focused(w,own(show.Id.Places,4)) && trial.key(w,ENTER,0) && s.place == 4,"places by keyboard")
+    trial.key(w,0xff57,0); trial.key(w,RIGHT,0)
+    check(focused(w,own(show.Id.Eject,9)) && trial.key(w,LEFT,0) && focused(w,own(show.Id.Places,9)),"the button of a drive")
+    trial.key(w,UP,0); trial.key(w,UP,0)
+    check(focused(w,own(show.Id.Places,7)),"over a heading")
+    check(trial.click(w,show.Id.Shapes as i64,1) && s.tiles,"tiles or list")
+    check(trial.click(w,show.Id.More as i64,1) && trial.choose(w,show.Id.Choice as i64,show.Choice.Split as i64) && s.split,"menu of the window")
+    check(s.half.width > 300 && box_of(w,own(show.Id.Others,1)).w > 0,"two halves")
+    trial.resize(w,1200,600)
+    check(s.half.width*2 > 1200-206-4 && s.half.width*2 < 1200-206+4,"halves stay halves")
+    close(w)
+}
+fn small() {
+    let w = open(false,1120,800,200,false)
+    let s = &model
+    check(!layouts.sidebar_fits(w) && parts.of(w,own(show.Id.Places,1)) == null,"no room for places")
+    check(box_of(w,own(show.Id.Upward,1)).w == 0 && inside(w,own(show.Id.Search,1)) && inside(w,own(show.Id.More,1)),"a button went into the menu")
+    trial.click(w,show.Id.More as i64,1)
+    check(trial.choose(w,show.Id.Upward as i64,1) && s.depth == 1,"and works there")
+    trial.click(w,show.Id.SidePlaces as i64,1)
+    check(kit.panel_open(w,show.Id.Places as i64) && focused(w,own(show.Id.Places,2)),"places over the window")
+    trial.key(w,DOWN,0); trial.key(w,ENTER,0)
+    check(s.place == 3 && !kit.panel_open(w,show.Id.Places as i64) && focused(w,own(show.Id.SidePlaces,1)),"choosing one closes them")
+    s.work = true; s.problem = true; s.admin = true; s.state = show.Choice.Refused as i64; again(w)
+    check(inside(w,own(show.Id.Again,1)) && inside(w,own(show.Id.CloseMessage,1)) && inside(w,own(show.Id.Cancel,1)) &&
+        inside(w,own(show.Id.Leave,1)),"messages in a small window")
+    s.split = true; s.work = false; s.problem = false; s.admin = false; s.state = 0; again(w)
+    check(parts.of(w,own(show.Id.Others,1)) == null,"only one half")
+    s.half.second = true; again(w)
+    check(parts.of(w,own(show.Id.Others,1)) != null && parts.of(w,own(show.Id.Files,1)) == null,"or the other")
+    close(w)
+}
+
+// ---- Find ----
+
+fn finding(width: i64, scale: i64) {
+    let w = open(true,width,600,scale,false)
+    let s = &model
+    let f = show.Id.Find
+    trial.key(w,'f',COMMAND_CTRL)
+    check(s.finding && focused(w,own(f,layouts.FindPart.Text as i64)),"Ctrl+F")
+    trial.type_text(w,"path"[..])
+    check(trial.submit(w,false) && s.found == 1 && trial.submit(w,true) && s.found == 0,"Enter goes on, with Shift back")
+    show.choose(s,w,show.Choice.Replace as i64); again(w)
+    for i in 1..9 { check(inside(w,own(f,i)),"all of it is in the window") }
+    check(press(w,own(f,layouts.FindPart.Exact as i64),1) && s.exact,"upper and lower case")
+    kit.focus_key(w,own(f,1)); trial.settle(w)
+    trial.type_text(w,"x"[..]); trial.key(w,'a',COMMAND_CTRL)
+    let _ = edit_select_all(&s.find.edit)
+    trial.type_text(w,"zebra"[..])
+    check(!press(w,own(f,layouts.FindPart.Next as i64),1) || s.found == 0,"nothing to go to")
+    kit.focus_key(w,own(f,1)); trial.settle(w); trial.key(w,ESCAPE,0)
+    check(!s.finding && focused(w,own(show.Id.Text,1)),"Escape closes it")
+    close(w)
+}
+fn mirrored() {
+    let w = open(true,1000,600,100,true)
+    let s = &model
+    check(box_of(w,own(show.Id.Tabs,1)).x > box_of(w,own(show.Id.Tabs,2)).x,"right to left")
+    press(w,own(show.Id.Tabs,1),1)
+    trial.key(w,LEFT,0)
+    check(s.tab == 2,"arrows follow the direction")
+    check(trial.pull(w,show.Id.Tabs as i64,1,1,true) && s.rows[1] == 1,"dragging does, too")
+    close(w)
+}
+fn main() -> i64 {
+    rules_of_tabs()
+    rules_of_bars()
+    tabs()
+    files()
+    small()
+    finding(1000,100)
+    finding(560,100)
+    finding(800,200)
+    mirrored()
+    return failures
+}

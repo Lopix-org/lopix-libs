@@ -8,12 +8,13 @@ import lopix.theme.metrics
 import lopix.theme.roles
 import lopix.ui.control
 import lopix.ui.layout
+import lopix.ui.paint
 import lopix.ui.push_button
 import lopix.ui.state
 
 // Source order is traversal order. Context commands may collapse into More.
 enum CommandPart { Navigation, Title, Context, More, Tab, Leading, Status, Trailing }
-enum CommandRole { Button, Heading, MenuButton, PageTab, Status }
+enum CommandRole { Button, Heading, MenuButton, PageTab, Status, Toggle, Choice }
 const COMMAND_LIMIT = 64
 struct Command {
     key: ControlKey, part: i64, name: *const u8, reason: *const u8,
@@ -24,10 +25,15 @@ struct Command {
     plain: bool, brief: *const u8,
     // A Context command that is always in the More menu.
     tucked: bool,
+    // For the look Tools. Toggle can be on or off. Joined ones beside each other
+    // stand in one frame and one of them is on. Folds says who goes into the menu
+    // first when there is no room, 1 before 2. Zero stays. Brief is the text
+    // shown in place of the icon, such as Aa.
+    on: bool, toggle: bool, joined: bool, folds: i64,
 }
 // Strip is a toolbar or footer of the older windows. Bar and Dialog have the
-// push buttons of the concept.
-enum CommandLook { Strip, Bar, Dialog }
+// push buttons of the concept. Tools has the flat ones with an icon.
+enum CommandLook { Strip, Bar, Dialog, Tools }
 // Symbol shows the icon instead of the name. Text is what the cell shows.
 struct CommandCell {
     item: Command, box: Placement, width: i64, overflow: bool, wrap: bool,
@@ -48,6 +54,7 @@ fn command_static(part: i64) -> bool {
 }
 
 fn command_type(t: *const Theme, a: Command, look: CommandLook) -> TextStyle {
+    if look == CommandLook.Tools { return text_style(t, TypeRole.Body) }
     if look != CommandLook.Strip {
         if a.part == CommandPart.Status { return text_style(t, TypeRole.Body) }
         return text_style(t, TypeRole.Emphasis)
@@ -214,7 +221,9 @@ fn measure_commands(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, c
                 prev == CommandPart.More || prev == CommandPart.Leading)) { return CommandGroups {} }
         }
         prev = a.part
-        if look != CommandLook.Strip && (a.part <= CommandPart.Tab || a.part > CommandPart.Trailing) { return CommandGroups {} }
+        if look == CommandLook.Tools {
+            if a.part > CommandPart.More || command_static(a.part) { return CommandGroups {} }
+        } else if look != CommandLook.Strip && (a.part <= CommandPart.Tab || a.part > CommandPart.Trailing) { return CommandGroups {} }
         if input_index(p.nodes[..i],a.key) >= 0 { return CommandGroups {} }
         if a.primary { primary = true }
         if a.part < CommandPart.Tab { header += 1 }
@@ -223,7 +232,7 @@ fn measure_commands(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, c
         if a.part == CommandPart.Tab && a.reason == null && (entry < 0 || a.selected) { entry = i }
         let passive = command_static(a.part)
         p.nodes[i] = InputNode { key:a.key, scope:scope, hidden:true, disabled:a.reason != null || passive,
-            skip_tab:a.part == CommandPart.Tab, selected:a.selected, space:!passive, enter:!passive }
+            skip_tab:a.part == CommandPart.Tab, selected:a.selected, checked:a.on, space:!passive, enter:!passive }
         var style = command_type(t,a,look)
         if a.part == CommandPart.Tab {
             let regular = measure_text(c,a.name,text_style(t,TypeRole.Body),TextOptions { rtl:v.rtl })
@@ -452,6 +461,138 @@ fn arrange_dialog_commands(c: *const Canvas, t: *const Theme, v: Viewport, area:
     return true
 }
 
+// ---- Tools: flat buttons with an icon ----
+
+const TOOL_ICON = 17
+const TOOL_PAD = 8
+const TOOL_GAP = 4
+const TOOL_EDGE = 3
+
+// One row of tools as high as area. Navigation stands at the start, the rest at
+// the end. Content is what is left between them, with the gap taken off. As long
+// as it has less than least, commands go into the More menu. Joined ones go
+// together. The owner of the row draws what is behind it.
+fn arrange_tools(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, compact: bool, scope: i64,
+                 least: i64, items: []const Command, out: *CommandView) -> bool {
+    *out = CommandView {}
+    var p: CommandView
+    if !measure_commands(c,t,v,area,compact,CommandLook.Tools,scope,items,&p).ok { return false }
+    let side = max_i64(area.h,p.metrics.min_target)
+    var more = -1
+    for i, a in items {
+        var w = side
+        if a.brief != null {
+            p.cells[i].text = a.brief
+            w = max_i64(side,measure_text(c,a.brief,command_type(t,a,p.look),TextOptions { rtl:v.rtl }).logical.w+2*TOOL_PAD)
+        }
+        p.cells[i].width = w
+        if a.part == CommandPart.More { more = i }
+    }
+    for step in 0..items.len {
+        if tools_width(&p,area.w)+least <= area.w || more < 0 { break }
+        var next = -1
+        for i, a in items {
+            if a.folds > 0 && !p.cells[i].overflow && (next < 0 || a.folds < items[next].folds) { next = i }
+        }
+        if next < 0 { break }
+        p.cells[next].overflow = true
+        if items[next].joined {
+            for way in 0..2 {
+                var i = next
+                loop {
+                    if way == 0 { i -= 1 } else { i += 1 }
+                    if i < 0 || i == items.len || !items[i].joined { break }
+                    p.cells[i].overflow = true
+                }
+            }
+        }
+    }
+    var start: i64
+    for i, a in items {
+        if a.part != CommandPart.Navigation || p.cells[i].overflow { continue }
+        command_place(&p,i,area,start,area.y,p.cells[i].width,area.h)
+        start += p.cells[i].width+TOOL_GAP
+    }
+    var end = area.w
+    for i in 0..items.len rev {
+        if items[i].part == CommandPart.Navigation || p.cells[i].overflow { continue }
+        let joined = items[i].joined
+        if joined && last_joined(&p,i) { end -= TOOL_GAP+TOOL_EDGE }
+        end -= p.cells[i].width
+        var y = area.y
+        var h = area.h
+        if joined { y += TOOL_EDGE; h -= 2*TOOL_EDGE }
+        command_place(&p,i,area,end,y,p.cells[i].width,h)
+        if !joined { end -= TOOL_GAP }
+        else if first_joined(&p,i) { end -= 2*TOOL_GAP+TOOL_EDGE }
+    }
+    if end < start-TOOL_GAP { return false }
+    p.content = leading_part(v,area,start,area.y,max_i64(0,end-start),area.h)
+    *out = p
+    return true
+}
+fn first_joined(p: *const CommandView, i: i64) -> bool { return i == 0 || !p.cells[i-1].item.joined || p.cells[i-1].overflow }
+fn last_joined(p: *const CommandView, i: i64) -> bool { return i+1 == p.count || !p.cells[i+1].item.joined || p.cells[i+1].overflow }
+fn tools_width(p: *const CommandView, room: i64) -> i64 {
+    var w: i64
+    for i in 0..p.count {
+        if p.cells[i].overflow { continue }
+        w += p.cells[i].width
+        if !p.cells[i].item.joined { w += TOOL_GAP }
+        else if first_joined(p,i) { w += 3*TOOL_GAP+2*TOOL_EDGE }
+    }
+    return w
+}
+// Open is the button whose menu is shown.
+fn paint_tools(c: *const Canvas, t: *const Theme, p: *const CommandView, s: *const InputState, open: ControlKey, surface: u32) {
+    let v = p.view
+    for i in 0..p.count {
+        let cell = p.cells[i]
+        let a = cell.item
+        let state = describe_input(s,p.nodes[..p.count],a.key)
+        if !state.visible { continue }
+        let b = cell.box.logical
+        var bg = surface
+        var ink = t.ink
+        let on = a.on || same_key(open,a.key)
+        if a.joined {
+            if first_joined(p,i) {
+                var well = b
+                for j in i+1..p.count {
+                    if !p.cells[j].item.joined || p.cells[j].overflow { break }
+                    let r = p.cells[j].box.logical
+                    well = Box { x:min_i64(well.x,r.x),y:well.y,w:max_i64(well.x+well.w,r.x+r.w)-min_i64(well.x,r.x),h:well.h }
+                }
+                edge_fill(c,inset(well,-TOOL_EDGE),v.percent,t.radius,max_i64(1,t.border),wash(t,surface,Wash.Line),t.deep)
+            }
+            bg = t.deep
+            if !a.on { ink = t.sub }
+            if state.hovered { ink = t.ink }
+        }
+        var shape = bg
+        if a.joined && on { shape = t.control }
+        else if on { shape = wash(t,bg,Wash.Tint); ink = t.key }
+        shape = state_fill(t,shape,state.hovered && !on,state.pressed)
+        var radius = t.radius
+        if a.joined { radius = max_i64(0,radius-1) }
+        if shape != bg { device_round(c,snapped(b,v.percent),v.percent,radius,shape) }
+        if !state.enabled {
+            ink = tint(shape,t.ink,97)
+            if t.disabled_ink == t.ink { ink = t.ink; paint_unavailable(c,v,snapped(b,v.percent),CueSpace.Toolbar,shape,ink) }
+        } else { ink = indicator_ink(shape,ink) }
+        if a.brief != null {
+            paint_text_centered(c,b,b.x,cell.text,command_type(t,a,p.look),TextOptions { width:b.w,rtl:v.rtl,align:TextAlign.Center },ink)
+        } else {
+            var size = TOOL_ICON
+            if a.joined { size = 16 }
+            var slot = icons.measure_icon(b.x+(b.w-size)/2,b.y+(b.h-size)/2,size,v.percent)
+            if a.icon == icons.Icon.Dots { slot.weight = 3.0 }
+            icons.paint_icon(c,a.icon,slot,ink,v.rtl)
+        }
+        if state.ring { focus_outline(c,t,inset(b,2),radius,shape) }
+    }
+}
+
 // Surface is the color behind the buttons.
 fn paint_push_commands(c: *const Canvas, t: *const Theme, p: *const CommandView, s: *const InputState, surface: u32) {
     let v = p.view
@@ -488,6 +629,7 @@ fn describe_command(p: *const CommandView, s: *const InputState, key: ControlKey
         CommandPart.Tab => { role = CommandRole.PageTab }
         CommandPart.More => { role = CommandRole.MenuButton }
     }
+    if a.joined { role = CommandRole.Choice } else if a.toggle { role = CommandRole.Toggle }
     var state = describe_input(s,p.nodes[..p.count],key)
     if command_static(a.part) { state.enabled = true }
     return CommandInfo { key:key, role:role, name:a.name, reason:a.reason, shortcut:a.shortcut,

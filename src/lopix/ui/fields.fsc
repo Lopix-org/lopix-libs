@@ -18,11 +18,17 @@ enum FieldRole { Text, Search, Numeric }
 struct FieldSpec {
     key: ControlKey, role: FieldRole, name: *const u8, placeholder: *const u8,
     reason: *const u8, error: *const u8, compact: bool, clearable: bool, clear_name: *const u8,
+    // A symbol before the text. A search has its own.
+    icon: i64,
+    // A short text at the end, such as "2 of 5". Wrong makes it red.
+    note: *const u8, wrong: bool,
+    // Room at the end for a control that the caller puts there.
+    tail: i64,
 }
 struct FieldState { edit: EditModel, scroll: i64, weak: bool, anchor_weak: bool }
 struct FieldGeometry {
     outer: Placement, content: Placement, clear_part: Placement, mark: Box,
-    caret: Box, baseline: i64, origin: i64, top: i64, height: i64,
+    caret: Box, baseline: i64, origin: i64, top: i64, height: i64, note: Box,
 }
 struct FieldFrame {
     layout: *void, spec: FieldSpec, view: Viewport, metrics: NativeMetrics,
@@ -127,8 +133,19 @@ fn arrange_field(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, spec
     if search { pad = m.search_pad; gap = m.search_gap }
     var lead = pad
     var tail = pad
-    if search || spec.error != null { lead += m.toolbar_icon+gap }
+    let marked = search || spec.error != null || spec.icon != 0
+    if spec.icon != 0 { gap = m.search_gap; pad = m.search_pad; lead = pad }
+    if marked { lead += m.toolbar_icon+gap }
     if clearable { tail = m.clear_end+m.min_target+m.mark_gap }
+    if spec.tail > 0 { tail = max_i64(tail,spec.tail+m.mark_gap) }
+    var note: i64
+    if spec.note != null && spec.note[0] != 0 {
+        note = measure_text(c,spec.note,text_style(t,TypeRole.Auxiliary),TextOptions { rtl: v.rtl }).logical.w
+        // What is typed comes first.
+        if b.w < lead+tail+note+m.search_gap+4*m.min_target { note = 0 }
+    }
+    let after = tail
+    if note > 0 { tail += note+m.search_gap }
     if !layout_box(b) || (area.h > 0 && area.h < b.h) || b.w < lead+tail+m.mark_gap {
         close_field(&f)
         return false
@@ -143,6 +160,7 @@ fn arrange_field(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, spec
     }
     g.mark = Box { x: mark_x, y: b.y+(b.h-m.toolbar_icon)/2, w: m.toolbar_icon, h: m.toolbar_icon }
     if clearable { g.clear_part = place_box(v,field_end(&m,b,v.rtl)) }
+    if note > 0 { g.note = leading_part(v,b,b.w-after-note,b.y,note,b.h).logical }
     let inside = max_i64(1,m.border)+3
     let text = Box { x: start, y: b.y+inside, w: b.w-lead-tail, h: b.h-2*inside }
     g.content = place_box(v,text)
@@ -276,6 +294,13 @@ fn paint_field(c: *const Canvas, t: *const Theme, f: *const FieldFrame, state: *
         if s.focused { ink = t.key }
         if !s.enabled { ink = indicator_ink(bg,fg) }
         icons.paint_icon(c,icons.Icon.Search,slot,ink,f.view.rtl)
+    } else if s.spec.icon != 0 { icons.paint_icon(c,s.spec.icon,slot,indicator_ink(bg,t.sub),f.view.rtl) }
+    if g.note.w > 0 {
+        var ink = t.sub
+        if s.spec.wrong { ink = t.error }
+        let n = g.note
+        paint_text_centered(c,Box { x: n.x-1, y: n.y, w: n.w+2, h: n.h },n.x,s.spec.note,text_style(t,TypeRole.Auxiliary),
+            TextOptions { rtl: f.view.rtl },readable_ink(bg,ink))
     }
     if g.clear_part.device.w > 0 {
         let part = g.clear_part.logical
@@ -308,6 +333,8 @@ enum FieldAction { None, Submit, Copy, Cut, Paste, Context, Invalid, Rejected }
 struct FieldResult {
     handled: bool, changed: bool, selection: bool, composition: bool,
     action: FieldAction, payload: EditText, anchor: Box,
+    // Submitted with Shift.
+    shift: bool,
 }
 
 fn field_target(f: *const FieldFrame, x: i64, y: i64) -> ControlKey {
@@ -382,7 +409,7 @@ fn field_key(f: *const FieldFrame, s: *FieldState, e: FieldEvent) -> FieldResult
     } else if e.sym == 0xff0d || e.sym == 0xff8d {
         if !e.repeat {
             if f.spec.error != null { r.action = FieldAction.Invalid }
-            else if edit_submit(m,&r.payload) { r.action = FieldAction.Submit }
+            else if edit_submit(m,&r.payload) { r.action = FieldAction.Submit; r.shift = e.shift }
         }
     } else if e.sym == 0xff67 || (e.shift && e.sym == 0xffc7) {
         if !e.repeat { r.action = FieldAction.Context; r.anchor = f.geo.caret }

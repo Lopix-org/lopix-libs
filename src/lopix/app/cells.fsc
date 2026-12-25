@@ -1,0 +1,215 @@
+// Tabs, the path and the places of a window: what the pointer, the keys and the
+// screen reader do with a bar of lopix.ui.bars. layouts.fsc places them.
+import std.math
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.parts as parts
+import lopix.app.voice as voice
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.ui.bars as bars
+import lopix.ui.commands as strip
+import lopix.ui.cue
+import lopix.ui.layout
+import lopix.ui.menu as menus
+import lopix.ui.state
+
+// The tab below the pressed button. From and moved are in logical units. On is
+// true once it has left its place.
+struct Pull { key: ControlKey, from: i64, moved: i64, on: bool }
+
+fn place_of(p: *const parts.Part, k: ControlKey) -> Placement {
+    let b = parts.cells_of(p)
+    let i = bars.cell_index(b,k)
+    if i < 0 { return Placement {} }
+    return b.cells[i].box
+}
+fn cell_of(p: *const parts.Part, k: ControlKey) -> *bars.Cell {
+    if p == null || p.kind != parts.Kind.Bar { return null }
+    let i = bars.cell_index(parts.cells_of(p),k)
+    if i < 0 { return null }
+    return &parts.cells_of(p).cells[i]
+}
+
+// ---- Dragging a tab ----
+
+fn lifted(w: *kit.Window, p: *const parts.Part) -> bars.Lifted {
+    let d = &w.drag.tab
+    let b = parts.cells_of(p)
+    if !d.on || b.kind != bars.BarKind.Tabs { return bars.Lifted {} }
+    let i = bars.cell_index(b,d.key)
+    if i < 0 || b.cells[i].away { return bars.Lifted {} }
+    let moved = layout_clamp(d.moved,(b.first-i)*b.pitch,(b.first+b.shown-1-i)*b.pitch)
+    return bars.Lifted { on:true,from:i,moved:moved,to:bars.tab_slot(b,i,moved) }
+}
+// True when the event was only for a tab.
+fn pointer(w: *kit.Window, p: *parts.Part, e: *const input.Event, target: ControlKey) -> bool {
+    let d = &w.drag.tab
+    let c = cell_of(p,target)
+    if e.kind == InputKind.Down {
+        if valid_key(w.state.capture) { return false }
+        *d = Pull {}
+        if c == null || (c.kind != bars.CellKind.Tab && c.kind != bars.CellKind.Cross) { return false }
+        if e.button == 2 { close(w,p,target); return true }
+        if e.button == 1 && c.kind == bars.CellKind.Tab { *d = Pull { key:target,from:e.x } }
+        return false
+    }
+    if !valid_key(d.key) { return false }
+    if c == null || !same_key(d.key,target) { *d = Pull {}; w.repaint = true; return false }
+    d.moved = (e.x-d.from)*100/w.view.percent
+    if w.view.rtl { d.moved = -d.moved }
+    if e.kind == InputKind.Move {
+        if !d.on && abs_i64(d.moved) < 2*input.APART { return false }
+        d.on = true
+        w.repaint = true
+        return true
+    }
+    let l = lifted(w,p)
+    let on = d.on
+    let k = d.key
+    *d = Pull {}
+    if !on { return false }
+    cancel_input(&w.state)
+    w.repaint = true
+    if l.on && l.to != l.from { move(w,k,l.to) }
+    return true
+}
+
+// ---- What they mean ----
+
+fn close(w: *kit.Window, p: *const parts.Part, k: ControlKey) {
+    let c = cell_of(p,k)
+    if c == null || c.index < 0 { return }
+    let tab = parts.cells_of(p).cells[c.index].key
+    parts.act(w,kit.Action { kind:kit.ActionKind.Close,key:tab })
+}
+fn move(w: *kit.Window, k: ControlKey, to: i64) { parts.act(w,kit.Action { kind:kit.ActionKind.Move,key:k,value:to }) }
+fn invoke(w: *kit.Window, p: *parts.Part, k: ControlKey) {
+    let c = cell_of(p,k)
+    if c == null { return }
+    match c.kind {
+        bars.CellKind.Cross => { close(w,p,k) }
+        bars.CellKind.More => { rest(w,p,k) }
+        bars.CellKind.Well => { layouts.start_typing(w,p.path,p.reason,p.key.name) }
+        bars.CellKind.Guess => { layouts.take_guess(w,p,c.index) }
+        _ => { parts.press(w,k) }
+    }
+}
+// The menu of all tabs, or of the folders before the first one shown.
+fn rest(w: *kit.Window, p: *const parts.Part, k: ControlKey) {
+    let b = parts.cells_of(p)
+    let items = kit.many[menus.MenuItem](w,b.cells.len)
+    var n: i64
+    for &c in b.cells {
+        if c.kind != bars.CellKind.Tab && (c.kind != bars.CellKind.Crumb || !c.away) { continue }
+        items[n] = menus.MenuItem { target:c.key,name:c.name,icon:c.icon }
+        if c.kind == bars.CellKind.Tab { items[n].role = menus.MenuRole.Radio; items[n].checked = c.chosen }
+        n += 1
+    }
+    if n == 0 { return }
+    input.want_menu(w,k,false,items[..n])
+    w.want.end = b.kind == bars.BarKind.Tabs
+}
+
+// ---- Keys ----
+
+fn key(w: *kit.Window, p: *parts.Part, e: *const input.Event) -> bool {
+    let b = parts.cells_of(p)
+    let i = bars.cell_index(b,w.state.focus)
+    if i < 0 || e.mods != 0 { return false }
+    let c = &b.cells[i]
+    if b.kind == bars.BarKind.Tabs {
+        if c.kind != bars.CellKind.Tab { return false }
+        let n = (b.cells.len-2)/2
+        var to = i
+        var by = 1
+        if w.view.rtl { by = -1 }
+        match e.sym {
+            0xffff => { if !e.repeat { cue_key(e.sym); close(w,p,c.key) }; return true }
+            0xff51 => { to -= by }
+            0xff53 => { to += by }
+            0xff50 => { to = 0 }
+            0xff57 => { to = n-1 }
+            _ => { return false }
+        }
+        cue_key(e.sym)
+        to = layout_clamp(to,0,n-1)
+        if to != i { show(w,b.cells[to].key) }
+        return true
+    }
+    let to = bars.bar_step(b,i,e.sym)
+    if to < 0 { return false }
+    cue_key(e.sym)
+    w.reveal = true
+    return focus_input(&w.state,kit.nodes(w),b.cells[to].key)
+}
+// The keyboard follows once the tab is there.
+fn show(w: *kit.Window, k: ControlKey) {
+    w.refocus = k
+    parts.press(w,k)
+}
+// From everywhere in the window: Ctrl+Tab and Ctrl+Page Down go on, with Shift
+// Ctrl+Page Down moves the tab.
+fn tab_keys(w: *kit.Window, e: *const input.Event) -> bool {
+    let tab = e.sym == 0xff09 || e.sym == 0xfe20
+    let shift = (e.mods & strip.COMMAND_SHIFT) != 0
+    if (e.mods & ~strip.COMMAND_SHIFT) != strip.COMMAND_CTRL || (!tab && e.sym != 0xff55 && e.sym != 0xff56) { return false }
+    let all = kit.picture(w)
+    for &p in all.parts[..all.count] {
+        if p.kind != parts.Kind.Bar || p.scope != w.state.scope || parts.cells_of(p).kind != bars.BarKind.Tabs { continue }
+        let b = parts.cells_of(p)
+        let n = (b.cells.len-2)/2
+        var at_tab = -1
+        for i in 0..n { if b.cells[i].chosen { at_tab = i } }
+        if at_tab < 0 { return false }
+        var to = at_tab+1
+        if e.sym == 0xff55 || (tab && shift) { to = at_tab-1 }
+        if !tab && shift {
+            if to >= 0 && to < n { move(w,b.cells[at_tab].key,to) }
+            return true
+        }
+        if n < 2 { return true }
+        let k = b.cells[(to+n)%n].key
+        // Who was in the row stays in the row.
+        if parts.of(w,w.state.focus) == p { show(w,k) } else { parts.press(w,k) }
+        return true
+    }
+    return false
+}
+
+// ---- Screen reader ----
+
+fn describe(w: *kit.Window, p: *const parts.Part) {
+    let b = parts.cells_of(p)
+    var root_key = p.key
+    root_key.part = layouts.Piece.Root as i64
+    var role = at.NativeRole.Group
+    if b.kind == bars.BarKind.Tabs { role = at.NativeRole.Tabs }
+    if b.kind == bars.BarKind.Places || b.kind == bars.BarKind.Guesses { role = at.NativeRole.List }
+    let root = voice.push(w,-1,at.Publication { key:root_key,role:role,name:p.name,device:p.box.device,state:shown() })
+    if root < 0 { return }
+    for &c in b.cells {
+        if c.away || c.name == null { continue }
+        var q = at.Publication { key:c.key,role:at.NativeRole.Command,name:c.name,reason:c.reason,device:c.box.device,
+            state:describe_input(&w.state,kit.nodes(w),c.key) }
+        match c.kind {
+            bars.CellKind.Tab => { q.role = at.NativeRole.Tab; q.name = said(w,c) }
+            bars.CellKind.Place,bars.CellKind.Guess => { q.role = at.NativeRole.Item; q.value = full(w,c) }
+            bars.CellKind.Heading => { q.role = at.NativeRole.Heading; q.state = shown() }
+            bars.CellKind.More => { q.role = at.NativeRole.MenuButton; q.expandable = true; q.expanded = same_key(parts.open_key(w),c.key) }
+            bars.CellKind.Crumb => { q.state.selected = false }
+            _ => {}
+        }
+        voice.push(w,root,q)
+    }
+}
+fn shown() -> InputSemantics { return InputSemantics { visible:true,enabled:true } }
+fn said(w: *kit.Window, c: *const bars.Cell) -> *const u8 {
+    if !c.dotted { return c.name }
+    return layouts.join(w,c.name,", not saved")
+}
+fn full(w: *kit.Window, c: *const bars.Cell) -> *const u8 {
+    if c.meter == 0 { return null }
+    return layouts.join(w,layouts.count_text(w,(c.meter-1+5)/10)," percent full")
+}

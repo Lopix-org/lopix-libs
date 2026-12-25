@@ -1,0 +1,372 @@
+// Every ready-made part of a window, once
+// as a file manager and once as an editor. Nothing here reads or writes a disk.
+//   layouts            files
+//   layouts editor     one text
+import std.math
+import std.mem
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.files.looks as looks
+import lopix.files.pictures as pictures
+import lopix.ui.collection
+import lopix.ui.commands
+import lopix.ui.fields
+import lopix.ui.long_rows
+import lopix.ui.menu
+import lopix.ui.state
+import lopix.ui.text_edit
+
+enum Id { Tabs = 1, NewTab, Back, Onward, Upward, Shapes, Search, More, Places, Eject, SidePlaces, Path, TypePath, HalfPath, Halves, Files, Others,
+    Status, HalfStatus, Details, Where, Query, Find, Message, CloseMessage, Again, Admin, Leave, Work, Pause, Cancel, Screen, Go,
+    Text, Open, Save, FindShow, TabMenu, Choice }
+// What the menu of the example shows. An application has its own reasons for them.
+enum Choice { Split = 1, Details, Work, Admin, Problem, Empty, Loading, Refused, Replace }
+const CTRL = COMMAND_CTRL
+fn folder_names() -> [12]*const u8 {
+    return ["Projects","Receipts","Travel","Build notes.txt","Budget 2026.ods","Demo mix.flac","Meeting 14 December.txt",
+    "Harbour.jpg","North ridge at sunrise.jpg","Trail map.pdf","Trail notes.txt","backup.sh"]
+}
+const TEXT = "North ridge, Saturday\n\nThe upper path reopened on Saturday. Start from the north car park, where the first two kilometres are flat and mostly shaded. Bring water: the hut at the ridge is closed until March.\n\nWhat to bring\n- tent, stove, two mugs\n- the map, printed, because the path has no signal\n- a spare battery for the lamp\n"
+
+struct Example {
+    editor: bool, names: [32]*const u8, rows: [32]i64, unsaved: [32]bool, count: i64, tab: i64, next: i64,
+    place: i64, side: layouts.SideState, path: layouts.PathState, depth: i64, list: LongState, other: LongState, tiles: bool,
+    half: layouts.HalfState, split: bool, details: bool, details_offset: i64, searching: bool, query: FieldState, where: i64,
+    work: bool, admin: bool, problem: bool, state: i64, paused: bool,
+    text: TextState, finding: bool, replacing: bool, exact: bool, find: FieldState, with: FieldState, found: i64,
+}
+var example: Example
+
+fn open_tab(s: *Example, name: *const u8) {
+    if s.count == s.names[..].len { return }
+    s.next += 1
+    s.names[s.count] = name
+    s.rows[s.count] = s.next
+    s.unsaved[s.count] = false
+    s.count += 1
+    s.tab = s.next
+}
+fn setup(s: *Example, editor: bool) {
+    s.editor = editor
+    s.place = 2
+    s.depth = 2
+    s.count = 0
+    if editor { open_tab(s,"Trail notes.txt"); open_tab(s,"Build notes.txt"); s.tab = s.rows[0]; let _ = text_load(&s.text,TEXT[..str_len(TEXT)]) }
+    else { open_tab(s,"Documents") }
+}
+fn close_all(s: *Example) {
+    long_close(&s.list)
+    long_close(&s.other)
+    text_close(&s.text)
+}
+fn tab_at(s: *const Example, row: i64) -> i64 {
+    for i in 0..s.count { if s.rows[i] == row { return i } }
+    return -1
+}
+fn icon(n: icons.Icon) -> i64 { return n as i64 }
+fn tool(id: Id, part: CommandPart, name: *const u8, n: icons.Icon) -> Command {
+    return Command { key:kit.key(id as i64,1),part:part as i64,name:name,icon:n as i64 }
+}
+
+// ---- The tabs ----
+
+fn tab_row(s: *Example, w: *kit.Window, room: *Box, commands: []const Command) {
+    let tabs = kit.many[layouts.Tab](w,s.count)
+    for i in 0..s.count { tabs[i] = layouts.Tab { row:s.rows[i],name:s.names[i],unsaved:s.unsaved[i] } }
+    let row = layouts.TabRow { id:Id.Tabs as i64,name:"Tabs",tabs:tabs,selected:s.tab,new_id:Id.NewTab as i64,new_name:"New tab",commands:commands }
+    layouts.tabs(w,room,&row)
+}
+fn tab_act(s: *Example, w: *kit.Window, a: *const kit.Action) {
+    let i = tab_at(s,a.row)
+    if i < 0 { return }
+    if a.kind == kit.ActionKind.Press { s.tab = a.row }
+    if a.kind == kit.ActionKind.Close {
+        if s.count == 1 { kit.close(w); return }
+        for j in i..s.count-1 { s.names[j] = s.names[j+1]; s.rows[j] = s.rows[j+1]; s.unsaved[j] = s.unsaved[j+1] }
+        s.count -= 1
+        if s.tab == a.row { s.tab = s.rows[min_i64(i,s.count-1)] }
+    }
+    if a.kind == kit.ActionKind.Move {
+        let name = s.names[i]
+        let unsaved = s.unsaved[i]
+        var at = i
+        while at != a.value {
+            var from = at+1
+            if a.value < at { from = at-1 }
+            s.names[at] = s.names[from]; s.rows[at] = s.rows[from]; s.unsaved[at] = s.unsaved[from]
+            at = from
+        }
+        s.names[at] = name; s.rows[at] = a.row; s.unsaved[at] = unsaved
+    }
+    if a.kind == kit.ActionKind.Context {
+        let items = [MenuItem { target:kit.key(Id.NewTab as i64,1),name:"New tab",icon:icon(icons.Icon.Plus) },
+            MenuItem { target:kit.key(Id.TabMenu as i64,a.row),name:"Close tab",icon:icon(icons.Icon.Close) }]
+        kit.menu(w,0,items[..])
+    }
+}
+
+// ---- Files ----
+
+fn row_of(data: *void, row: i64, r: *LongRow) {
+    let names = folder_names()
+    r.name = names[row]
+    r.icon = icon(icons.Icon.File)
+    r.cells[0] = "Document"
+    if row < 3 { r.icon = icon(icons.Icon.Files); r.cells[0] = "Folder" }
+    r.cells[1] = "Today, 09:12"
+}
+fn list(s: *Example, w: *kit.Window, id: Id, box: Box, count: i64, state: *LongState) {
+    let columns = [LongColumn { name:"Name",sort:LongSort.Up },LongColumn { name:"Type",width:120 },LongColumn { name:"Changed",width:150 }]
+    var spec = LongSpec { name:"Files",count:count,ask:row_of,data:s as *void,columns:columns[..] }
+    if s.tiles { spec.shape = LongShape.Tiles }
+    kit.long_list(w,id as i64,box,&spec,state)
+}
+fn crumbs(s: *Example, w: *kit.Window, bare: bool) -> layouts.PathSpec {
+    let names = kit.many[*const u8](w,4)
+    let all = ["Home","Documents","Projects","trail-map"]
+    for i in 0..4 { names[i] = all[i] }
+    if bare { names[0] = "BACKUP"; names[1] = "Photos 2026"; return layouts.PathSpec { name:"Folder on the right",parts:names[..2],icon:icon(icons.Icon.Drive) } }
+    var text = "/home/sam"
+    if s.depth > 1 { text = "/home/sam/Documents" }
+    let p = layouts.PathSpec { name:"Folder",parts:names[..s.depth],icon:icon(icons.Icon.Home),text:text }
+    return p
+}
+fn files(s: *Example, w: *kit.Window) {
+    var room = w.area
+    if s.count > 1 { tab_row(s,w,&room,[Command {}][..0]) }
+    if s.admin {
+        let leave = [layouts.Button { id:Id.Leave as i64,name:"Leave" }]
+        let bar = layouts.Banner { id:Id.Admin as i64,icon:icon(icons.Icon.Shield),title:"Administrator mode",
+            text:"You can change files of the system and of other users.",caution:true,buttons:leave[..] }
+        layouts.banner(w,&room,&bar)
+    }
+    var items: [9]Command
+    var n: i64
+    if !layouts.sidebar_fits(w) { items[n] = tool(Id.SidePlaces,CommandPart.Navigation,"Places",icons.Icon.Panel); n += 1 }
+    items[n] = tool(Id.Back,CommandPart.Navigation,"Back",icons.Icon.Back)
+    items[n+1] = tool(Id.Onward,CommandPart.Navigation,"Forward",icons.Icon.Forward)
+    items[n+1].reason = "There is no later folder"
+    items[n+2] = tool(Id.Upward,CommandPart.Navigation,"Up",icons.Icon.Upward)
+    items[n+2].folds = 1
+    items[n+3] = tool(Id.Search,CommandPart.Context,"Search",icons.Icon.Search)
+    items[n+3].sym = 'f'
+    items[n+3].modifiers = CTRL
+    items[n+3].shortcut = "Ctrl+F"
+    items[n+3].on = s.searching
+    items[n+3].toggle = true
+    items[n+4] = tool(Id.Shapes,CommandPart.Context,"Tiles",icons.Icon.Workspaces)
+    items[n+4].joined = true
+    items[n+4].on = s.tiles
+    items[n+4].folds = 2
+    items[n+5] = items[n+4]
+    items[n+5].key = kit.key(Id.Shapes as i64,2)
+    items[n+5].name = "List"
+    items[n+5].icon = icon(icons.Icon.List)
+    items[n+5].on = !s.tiles
+    items[n+6] = tool(Id.More,CommandPart.More,"Menu",icons.Icon.Dots)
+    let middle = layouts.toolbar(w,&room,items[..n+7],240)
+    if s.searching {
+        let places = [CollectionItem { name:"In Documents",checked:s.where == 0 },CollectionItem { name:"In Home",checked:s.where == 1 }]
+        let spec = layouts.SearchSpec { name:"Search",placeholder:"Name of a file",where_id:Id.Where as i64,where_name:"Where to search",places:places[..] }
+        layouts.search(w,Id.Query as i64,middle,&spec,&s.query)
+    } else {
+        var spec = crumbs(s,w,false)
+        let guesses = ["/home/sam/Documents","/home/sam/Documents old"]
+        if s.path.editing { spec.guesses = guesses[..] }
+        layouts.path(w,Id.Path as i64,middle,&spec,&s.path)
+        kit.shortcut(w,Id.TypePath as i64,'l',CTRL)
+    }
+    let places = [layouts.Place { name:"Places",heading:true },
+        layouts.Place { row:1,name:"Home",icon:icon(icons.Icon.Home) },layouts.Place { row:2,name:"Documents",icon:icon(icons.Icon.File) },
+        layouts.Place { row:3,name:"Downloads",icon:icon(icons.Icon.Download) },layouts.Place { row:4,name:"Music",icon:icon(icons.Icon.Music) },
+        layouts.Place { row:5,name:"Pictures",icon:icon(icons.Icon.Camera) },layouts.Place { row:6,name:"Videos",icon:icon(icons.Icon.Video) },
+        layouts.Place { row:7,name:"Trash",icon:icon(icons.Icon.Trash) },
+        layouts.Place { name:"Drives",heading:true },layouts.Place { row:8,name:"System",icon:icon(icons.Icon.Laptop),full:610 },
+        layouts.Place { row:9,name:"BACKUP",icon:icon(icons.Icon.Drive),full:340,button:"Eject BACKUP",button_icon:icon(icons.Icon.Eject) }]
+    let side = layouts.Side { id:Id.Places as i64,name:"Places",places:places[..],selected:s.place,button_id:Id.Eject as i64 }
+    layouts.sidebar(w,&room,&side,&s.side)
+    if s.details {
+        var look = looks.Look { thing:pictures.Thing.Photo as i64 }
+        let facts = [layouts.Fact { name:"Type",value:"Picture" },layouts.Fact { name:"Size",value:"6.8 MB" },
+            layouts.Fact { name:"Pixels",value:"6000 × 4000" },layouts.Fact { name:"Changed",value:"2 October 2026" }]
+        let d = layouts.Details { id:Id.Details as i64,name:"Details",look:&look,title:"North ridge at sunrise.jpg",facts:facts[..] }
+        let _ = layouts.details(w,&room,&d,&s.details_offset)
+    }
+    if !s.split { half(s,w,room); return }
+    let two = layouts.halves(w,Id.Halves as i64,&room,&s.half)
+    if two.first.w > 0 { half(s,w,two.first) }
+    if two.second.w > 0 {
+        var second = two.second
+        let head = crumbs(s,w,true)
+        layouts.half_head(w,Id.HalfPath as i64,&second,&head)
+        let free = ["21 GB free"]
+        layouts.status(w,Id.HalfStatus as i64,&second,"3 items",free[..])
+        list(s,w,Id.Others,second,3,&s.other)
+    }
+}
+fn half(s: *Example, w: *kit.Window, box: Box) {
+    var room = box
+    let free = ["182 GB free"]
+    layouts.status(w,Id.Status as i64,&room,"12 items",free[..])
+    if s.work {
+        var names = [layouts.Button { id:Id.Pause as i64,name:"Pause" },layouts.Button { id:Id.Cancel as i64,name:"Cancel" }]
+        if s.paused { names[0].name = "Go on" }
+        let k = layouts.Work { id:Id.Work as i64,icon:icon(icons.Icon.Copy),title:"Copying 312 files to BACKUP",
+            text:"148 of 312, about 2 minutes left",done:148,total:312,buttons:names[..] }
+        layouts.work(w,&room,&k)
+    }
+    if s.problem {
+        let again = [layouts.Button { id:Id.Again as i64,name:"Try again" }]
+        let bar = layouts.Banner { id:Id.Message as i64,icon:icon(icons.Icon.Warning),title:"BACKUP cannot be ejected yet",
+            text:"Larp is still using it. Close it there, then try again.",bad:true,buttons:again[..],close_id:Id.CloseMessage as i64 }
+        layouts.banner(w,&room,&bar)
+    }
+    let go = [layouts.Button { id:Id.Go as i64,name:"Go back" },layouts.Button { id:Id.Admin as i64,name:"Open as administrator",primary:true }]
+    var q = layouts.Screen { id:Id.Screen as i64,icon:icon(icons.Icon.Files),title:"This folder is empty",text:"Drop files here, or paste them with Ctrl+V." }
+    match s.state {
+        Choice.Empty => {}
+        Choice.Loading => { q.busy = true; q.title = "Reading the folder…"; q.text = "The drive is slow to answer."; q.buttons = go[..1] }
+        Choice.Refused => {
+            q.icon = icon(icons.Icon.Lock)
+            q.title = "You may not open this folder"
+            q.text = "It belongs to the system. Administrators can open it."
+            q.buttons = go[..]
+        }
+        _ => { list(s,w,Id.Files,room,12,&s.list); return }
+    }
+    layouts.screen(w,room,&q)
+}
+
+// ---- Editor ----
+
+fn editor(s: *Example, w: *kit.Window) {
+    var room = w.area
+    var items = [tool(Id.Open,CommandPart.Context,"Open",icons.Icon.OpenFolder),tool(Id.Save,CommandPart.Context,"Save",icons.Icon.Save),
+        tool(Id.FindShow,CommandPart.Context,"Find",icons.Icon.Search),tool(Id.More,CommandPart.More,"Menu",icons.Icon.Dots)]
+    let i = tab_at(s,s.tab)
+    if i < 0 || !s.unsaved[i] { items[1].reason = "Everything is saved" }
+    for j in 0..3 { items[j].folds = 3-j; items[j].modifiers = CTRL }
+    items[0].sym = 'o'; items[0].shortcut = "Ctrl+O"
+    items[1].sym = 's'; items[1].shortcut = "Ctrl+S"
+    items[2].sym = 'f'; items[2].shortcut = "Ctrl+F"
+    items[2].toggle = true
+    items[2].on = s.finding
+    tab_row(s,w,&room,items[..])
+    let ends = ["UTF-8","Linux line endings"]
+    layouts.status(w,Id.Status as i64,&room,"Line 8, column 31",ends[..])
+    if s.problem {
+        let again = [layouts.Button { id:Id.CloseMessage as i64,name:"Save as…" },layouts.Button { id:Id.Again as i64,name:"Try again",primary:true }]
+        let bar = layouts.Banner { id:Id.Message as i64,icon:icon(icons.Icon.Warning),title:"“Trail notes.txt” could not be saved: the disk is full",
+            text:"Your text is still here, and the old file is unchanged.",bad:true,buttons:again[..] }
+        layouts.banner(w,&room,&bar)
+    }
+    if s.finding { let f = finder(s); layouts.find(w,&room,&f) }
+    let spec = TextSpec { name:"Text",wrap:true,numbers:true,bare:true }
+    kit.text_area(w,Id.Text as i64,room,&spec,&s.text)
+}
+fn finder(s: *Example) -> layouts.Find {
+    var f = layouts.Find { id:Id.Find as i64,text:&s.find,exact:s.exact,note:"2 of 5" }
+    if s.find.edit.line.text.len == 0 { f.note = null }
+    else if mem_cmp_bytes(&s.find.edit.line.text.bytes,"path",min_i64(4,s.find.edit.line.text.len)) != 0 { f.note = "Nothing found"; f.none = true }
+    if s.replacing { f.with = &s.with }
+    return f
+}
+
+// ---- Both ----
+
+fn view(data: *void, w: *kit.Window) {
+    let s = data as *Example
+    kit.title(w,"Layouts")
+    if s.editor { editor(s,w) } else { files(s,w) }
+}
+fn app_menu(s: *Example, w: *kit.Window) {
+    let k = Id.Choice as i64
+    var items = [MenuItem { target:kit.key(k,Choice.Split as i64),name:"Two halves",icon:icon(icons.Icon.Tile),checked:s.split },
+        MenuItem { target:kit.key(k,Choice.Details as i64),name:"Details",icon:icon(icons.Icon.SidePanel),checked:s.details },
+        MenuItem { target:kit.key(k,Choice.Work as i64),name:"Copying files",icon:icon(icons.Icon.Copy),checked:s.work },
+        MenuItem { target:kit.key(k,Choice.Admin as i64),name:"Administrator mode",icon:icon(icons.Icon.Shield),checked:s.admin },
+        MenuItem { target:kit.key(k,Choice.Problem as i64),name:"A problem",icon:icon(icons.Icon.Warning),checked:s.problem },
+        MenuItem { target:kit.key(k,Choice.Empty as i64),name:"An empty folder",checked:s.state == Choice.Empty as i64 },
+        MenuItem { target:kit.key(k,Choice.Loading as i64),name:"A slow folder",checked:s.state == Choice.Loading as i64 },
+        MenuItem { target:kit.key(k,Choice.Refused as i64),name:"A closed folder",checked:s.state == Choice.Refused as i64 }]
+    for &a in items { a.role = MenuRole.Check }
+    if !s.editor { layouts.open_menu(w,Id.More as i64,items[..]); return }
+    let own = [MenuItem { target:kit.key(k,Choice.Replace as i64),name:"Replace…",icon:icon(icons.Icon.Replace) },items[4]]
+    layouts.open_menu(w,Id.More as i64,own[..])
+}
+fn choose(s: *Example, w: *kit.Window, row: i64) {
+    match row {
+        Choice.Split => { s.split = !s.split }
+        Choice.Details => { s.details = !s.details }
+        Choice.Work => { s.work = !s.work }
+        Choice.Admin => { s.admin = !s.admin }
+        Choice.Problem => { s.problem = !s.problem }
+        Choice.Replace => { s.finding = true; s.replacing = true; let f = finder(s); layouts.focus_find(w,&f) }
+        _ => { if s.state == row { s.state = 0 } else { s.state = row } }
+    }
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let s = data as *Example
+    if a.id == Id.Tabs as i64 { tab_act(s,w,a); return }
+    if a.id == Id.Find as i64 { find_act(s,w,a); return }
+    if a.kind == kit.ActionKind.Submit && a.id == Id.Path as i64 { s.depth = 2; kit.focus(w,Id.Files as i64); return }
+    if a.kind == kit.ActionKind.Change && a.id == Id.Where as i64 { s.where = a.value; return }
+    if a.kind == kit.ActionKind.Change && a.id == Id.Text as i64 {
+        let i = tab_at(s,s.tab)
+        if i >= 0 { s.unsaved[i] = true }
+        return
+    }
+    if a.kind == kit.ActionKind.Escape && s.searching { s.searching = false; return }
+    if a.kind != kit.ActionKind.Press { return }
+    match a.id {
+        Id.NewTab => { open_tab(s,"New tab") }
+        Id.TabMenu => { let close = kit.Action { kind:kit.ActionKind.Close,id:Id.Tabs as i64,row:a.row }; tab_act(s,w,&close) }
+        Id.Shapes => { s.tiles = a.row == 1 }
+        Id.Search => { s.searching = !s.searching; if s.searching { kit.focus(w,Id.Query as i64) } }
+        Id.More => { app_menu(s,w) }
+        Id.SidePlaces => { layouts.show_sidebar(w,Id.Places as i64,Id.SidePlaces as i64,s.place) }
+        Id.Places => { s.place = a.row }
+        Id.Path => { s.depth = a.row }
+        Id.TypePath => { layouts.edit_path(w,Id.Path as i64,"/home/sam/Documents",&s.path) }
+        Id.Upward => { s.depth = max_i64(1,s.depth-1) }
+        Id.Pause => { s.paused = !s.paused }
+        Id.Cancel => { s.work = false }
+        Id.CloseMessage => { s.problem = false }
+        Id.Again => { s.problem = false }
+        Id.Leave => { s.admin = false }
+        Id.Admin => { s.admin = true; s.state = 0 }
+        Id.Go => { s.state = 0 }
+        Id.FindShow => {
+            s.finding = !s.finding
+            s.replacing = false
+            if s.finding { let f = finder(s); layouts.focus_find(w,&f) } else { kit.focus(w,Id.Text as i64) }
+        }
+        Id.Save => { let i = tab_at(s,s.tab); if i >= 0 { s.unsaved[i] = false } }
+        Id.Choice => { choose(s,w,a.row) }
+        _ => {}
+    }
+}
+fn find_act(s: *Example, w: *kit.Window, a: *const kit.Action) {
+    if a.kind == kit.ActionKind.Submit { if a.value == 1 { s.found -= 1 } else { s.found += 1 }; return }
+    if a.kind != kit.ActionKind.Press { return }
+    match a.row {
+        layouts.FindPart.Previous => { s.found -= 1 }
+        layouts.FindPart.Next => { s.found += 1 }
+        layouts.FindPart.Exact => { s.exact = !s.exact }
+        layouts.FindPart.Close => { s.finding = false; s.replacing = false; kit.focus(w,Id.Text as i64) }
+        _ => {}
+    }
+}
+fn program() -> kit.Program {
+    return kit.Program { id:"org.example.Layouts",name:"Layouts",width:1060,height:680,least_width:560,least_height:400,view:view,act:act }
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    let words = kit.files(argc,argv)
+    setup(&example,words.len > 0 && str_equal(words[0],"editor"))
+    let p = program()
+    let rc = kit.run(&p,&example,words[..0])
+    close_all(&example)
+    return rc
+}

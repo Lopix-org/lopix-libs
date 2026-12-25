@@ -1,0 +1,475 @@
+// The row of tabs, the path and the places at the side: cells beside or below
+// each other, one stop for the Tab key and arrows between them. Knows no window.
+// Import it as bars. lopix.app.layouts is the way for an application.
+import std.math
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.progress as progress
+import lopix.ui.state
+
+enum BarKind { Tabs, Path, Places, Guesses }
+// More opens a menu of what has no room. Well is the empty place of the path.
+// Side is the button at the end of a place.
+enum CellKind { Tab, Cross, New, More, Crumb, Well, Place, Side, Heading, Guess }
+// Meter is thousandths and one more, zero for none.
+struct Cell {
+    key: ControlKey, kind: CellKind, name: *const u8, icon: i64, reason: *const u8,
+    // The index in the model, and whether there is no room.
+    index: i64, away: bool, chosen: bool, dotted: bool, meter: i64, box: Placement, line: Box,
+}
+struct Bar {
+    kind: BarKind, view: Viewport, metrics: NativeMetrics, area: Placement, cells: []Cell, height: i64,
+    // Tabs: the first that is shown, how many, and the way from one to the next.
+    first: i64, shown: i64, pitch: i64, bare: bool, surface: u32,
+    // The places move under a clip, so one out of sight still counts.
+    scrolls: bool,
+}
+
+// ---- Tabs ----
+
+const TAB_WIDTH = 212
+const TAB_LEAST = 90
+const TAB_GAP = 2
+const TAB_PAD = 8
+const TAB_RADIUS = 6
+const CROSS = 26
+// Every tab gets the same width. When the least width is not enough, only some
+// are shown, always with the chosen one, and a button lists the others.
+struct TabFit { width: i64, first: i64, shown: i64, more: bool }
+fn fit_tabs(room: i64, count: i64, chosen: i64, first: i64, least: i64, most: i64, button: i64) -> TabFit {
+    if count <= 0 { return TabFit {} }
+    let all = (room-TAB_GAP*(count-1))/count
+    if all >= least { return TabFit { width:min_i64(all,most),shown:count } }
+    let rest = max_i64(1,room-button-TAB_GAP)
+    let shown = layout_clamp((rest+TAB_GAP)/(least+TAB_GAP),1,count)
+    var at = layout_clamp(first,0,count-shown)
+    if chosen >= 0 { at = layout_clamp(at,chosen-shown+1,chosen) }
+    return TabFit { width:min_i64(most,(rest-TAB_GAP*(shown-1))/shown),first:layout_clamp(at,0,count-shown),shown:shown,more:shown < count }
+}
+// Text of another size needs other widths.
+fn scaled_to(t: *const Theme, n: i64) -> i64 { return max_i64(n,n*t.text_size/14) }
+fn tab_row_height(m: *const NativeMetrics) -> i64 { return m.field_height+10 }
+
+// Tab i has cell i, its cross count+i, then New and More. Area is the row without
+// the commands at its end. A new key without a name leaves New out.
+fn arrange_tabs(t: *const Theme, v: Viewport, m: NativeMetrics, area: Box, count: i64, chosen: i64, first: i64,
+                cells: []Cell, out: *Bar) -> bool {
+    if cells.len != 2*count+2 || !valid_view(v) || !layout_box(area) { return false }
+    let tool = m.field_height
+    let new = &cells[2*count]
+    var room = area.w-TAB_PAD
+    if new.name != null { room -= tool+TAB_GAP }
+    let f = fit_tabs(room,count,chosen,first,scaled_to(t,TAB_LEAST),scaled_to(t,TAB_WIDTH),tool)
+    *out = Bar { kind:BarKind.Tabs,view:v,metrics:m,area:place_box(v,area),cells:cells,height:area.h,
+        first:f.first,shown:f.shown,pitch:f.width+TAB_GAP }
+    // The tab covers the line below the row.
+    let high = area.h-7
+    for i in 0..count {
+        let a = &cells[i]
+        let x = &cells[count+i]
+        a.chosen = i == chosen
+        x.chosen = a.chosen
+        a.away = i < f.first || i >= f.first+f.shown
+        x.away = a.away
+        if a.away { continue }
+        let at = TAB_PAD+(i-f.first)*out.pitch
+        a.box = leading_part(v,area,at,area.y+7,f.width,high)
+        x.away = f.width < 2*CROSS
+        if !x.away { x.box = leading_part(v,area,at+f.width-CROSS-6,area.y+8+(high-1-CROSS)/2,CROSS,CROSS) }
+    }
+    var at = TAB_PAD+f.shown*out.pitch
+    new.away = new.name == null
+    if !new.away { new.box = leading_part(v,area,at,area.y+5,tool,tool); at += tool+TAB_GAP }
+    let more = &cells[2*count+1]
+    more.away = !f.more
+    if f.more { more.box = leading_part(v,area,at,area.y+5,tool,tool) }
+    return true
+}
+// Where a tab goes that was moved by this many units toward the end.
+fn tab_slot(b: *const Bar, from: i64, moved: i64) -> i64 {
+    var steps = (2*abs_i64(moved)+b.pitch)/(2*b.pitch)
+    if moved < 0 { steps = -steps }
+    return layout_clamp(from+steps,b.first,b.first+max_i64(1,b.shown)-1)
+}
+
+// ---- Path ----
+
+const CRUMB_PAD = 8
+const CRUMB_HEIGHT = 26
+const CRUMB_ICON = 15
+const CRUMB_GAP = 8
+const ARROW = 12
+// The last ones are shown, as many as have room. Returns the first of them.
+fn fit_crumbs(widths: []const i64, room: i64, button: i64) -> i64 {
+    var sum: i64
+    for i, w in widths { sum += w; if i > 0 { sum += ARROW+2 } }
+    var first = 0
+    while first < widths.len-1 && sum+min_i64(first,1)*(button+ARROW+2) > room {
+        sum -= widths[first]+ARROW+2
+        first += 1
+    }
+    return first
+}
+// Crumb i has cell i, then More and Well. Bare has no frame and stands above the
+// contents of one half.
+fn arrange_path(c: *const Canvas, t: *const Theme, v: Viewport, m: NativeMetrics, area: Box, bare: bool, icon: i64,
+                widths: []i64, cells: []Cell, out: *Bar) -> bool {
+    let n = widths.len
+    if n == 0 || cells.len != n+2 || !valid_view(v) || !layout_box(area) || area.w < 2*m.min_target { return false }
+    *out = Bar { kind:BarKind.Path,view:v,metrics:m,area:place_box(v,area),cells:cells,height:area.h,bare:bare }
+    for i in 0..n {
+        var role = TypeRole.Body
+        if i == n-1 { role = TypeRole.Emphasis }
+        widths[i] = measure_text(c,cells[i].name,text_style(t,role),TextOptions { rtl:v.rtl }).logical.w+2*CRUMB_PAD
+        if i == 0 && icon != 0 { widths[i] += CRUMB_ICON+CRUMB_GAP }
+    }
+    let pad = 6
+    let room = area.w-2*pad
+    let first = fit_crumbs(widths,room,CRUMB_HEIGHT)
+    let high = max_i64(CRUMB_HEIGHT,min_i64(area.h-8,m.field_height-8))
+    let y = area.y+(area.h-high)/2
+    var at = pad
+    let more = &cells[n]
+    more.away = first == 0
+    if first > 0 {
+        more.box = leading_part(v,area,at,y,CRUMB_HEIGHT,high)
+        more.line = leading_part(v,area,at+CRUMB_HEIGHT+1,area.y+(area.h-ARROW)/2,ARROW,ARROW).logical
+        at += CRUMB_HEIGHT+ARROW+2
+    }
+    for i in 0..n {
+        let a = &cells[i]
+        a.away = i < first
+        a.chosen = i == n-1
+        if a.away { continue }
+        if i == 0 { a.icon = icon }
+        let w = min_i64(widths[i],area.w-pad-at)
+        a.box = leading_part(v,area,at,y,w,high)
+        if i < n-1 { a.line = leading_part(v,area,at+w+1,area.y+(area.h-ARROW)/2,ARROW,ARROW).logical }
+        at += w+ARROW+2
+    }
+    cells[n+1].away = bare
+    if !bare { cells[n+1].box = out.area }
+    return true
+}
+
+// ---- Places ----
+
+const PLACE_PAD = 8
+const PLACE_TOP = 6
+const PLACE_ICON = 17
+const PLACE_INSET = 10
+const PLACE_GAP = 11
+// Place i has cell i, its button count+i. Area may be higher than the room: the
+// caller scrolls. Returns the height it needs, also without cells.
+fn arrange_places(t: *const Theme, v: Viewport, m: NativeMetrics, area: Box, cells: []Cell, out: *Bar) -> i64 {
+    let n = cells.len/2
+    *out = Bar { kind:BarKind.Places,view:v,metrics:m,area:place_box(v,area),cells:cells,surface:t.face }
+    let row = max_i64(33,m.field_height-1)
+    var y = area.y+PLACE_TOP
+    for i in 0..n {
+        let a = &cells[i]
+        let b = &cells[n+i]
+        b.away = b.name == null
+        b.chosen = a.chosen
+        if a.kind == CellKind.Heading {
+            let h = scaled_to(t,31)
+            a.box = leading_part(v,area,PLACE_PAD,y,area.w-2*PLACE_PAD,h)
+            y += h
+            continue
+        }
+        a.box = leading_part(v,area,PLACE_PAD,y,area.w-2*PLACE_PAD,row)
+        if !b.away { b.box = leading_part(v,area,area.w-PLACE_PAD-PLACE_INSET+5-CROSS,y+(row-CROSS)/2,CROSS,CROSS) }
+        y += row
+        if a.meter > 0 {
+            let start = PLACE_PAD+PLACE_INSET+PLACE_ICON+PLACE_GAP
+            a.line = leading_part(v,area,start,y,area.w-start-PLACE_PAD-PLACE_INSET,3).logical
+            y += 10
+        }
+    }
+    out.height = y+PLACE_TOP-area.y
+    return out.height
+}
+
+// ---- Guesses below a field ----
+
+const GUESS_PAD = 5
+fn guess_height(m: *const NativeMetrics, count: i64) -> i64 { return count*m.list_pitch+2*GUESS_PAD+2 }
+fn arrange_guesses(t: *const Theme, v: Viewport, m: NativeMetrics, area: Box, cells: []Cell, out: *Bar) {
+    *out = Bar { kind:BarKind.Guesses,view:v,metrics:m,area:place_box(v,area),cells:cells,height:area.h,surface:t.base }
+    for i, &a in cells {
+        let y = area.y+GUESS_PAD+1+i*m.list_pitch
+        a.away = y+m.list_pitch > area.y+area.h
+        if !a.away { a.box = leading_part(v,area,GUESS_PAD+1,y,area.w-2*GUESS_PAD-2,m.list_pitch) }
+    }
+}
+
+// ---- Input ----
+
+fn cell_index(b: *const Bar, k: ControlKey) -> i64 {
+    for i, &a in b.cells { if same_key(a.key,k) { return i } }
+    return -1
+}
+fn can_stand(b: *const Bar, i: i64) -> bool {
+    let a = &b.cells[i]
+    return !a.away && a.reason == null && a.kind != CellKind.Heading && a.kind != CellKind.Well && a.box.logical.w > 0
+}
+// One stop for the Tab key, New and More besides. Guesses have none: the field
+// keeps the keyboard.
+fn bar_nodes(b: *const Bar, focus: ControlKey, scope: i64, out: []InputNode) {
+    var stop = -1
+    for i, &a in b.cells {
+        if !can_stand(b,i) || a.kind == CellKind.Cross || a.kind == CellKind.Side || a.kind == CellKind.Guess { continue }
+        if (a.kind == CellKind.New || a.kind == CellKind.More) && b.kind != BarKind.Path { continue }
+        if stop < 0 || same_key(focus,a.key) || (a.chosen && !same_key(focus,b.cells[stop].key)) { stop = i }
+    }
+    for i, &a in b.cells {
+        let live = !a.away && a.kind != CellKind.Heading
+        let own = b.kind == BarKind.Tabs && (a.kind == CellKind.New || a.kind == CellKind.More)
+        out[i] = InputNode { key:a.key,scope:scope,hidden:!live || (!b.scrolls && (a.box.device.w == 0 || a.box.device.h == 0)),disabled:a.reason != null,
+            selected:a.chosen && (a.kind == CellKind.Tab || a.kind == CellKind.Place || a.kind == CellKind.Crumb || a.kind == CellKind.Guess),
+            skip_tab:i != stop && !own,space:true,enter:true }
+    }
+}
+// The part of a cell lies above it, so it counts first.
+fn bar_hit(b: *const Bar, x: i64, y: i64) -> ControlKey {
+    var well: ControlKey
+    for i in 0..b.cells.len rev {
+        let a = &b.cells[i]
+        if a.away || a.kind == CellKind.Heading || !contains(a.box.device,x,y) { continue }
+        if a.kind == CellKind.Well { well = a.key } else { return a.key }
+    }
+    return well
+}
+// Where an arrow, Home or End leads from here, or -1.
+fn bar_step(b: *const Bar, from: i64, sym: u32) -> i64 {
+    if from < 0 { return -1 }
+    let a = &b.cells[from]
+    let side = sym == 0xff51 || sym == 0xff53
+    var by = 1
+    if sym == 0xff51 || sym == 0xff52 { by = -1 }
+    if side && b.view.rtl { by = -by }
+    var at = from+by
+    var kind = a.kind
+    match sym {
+        0xff51,0xff53 => {
+            if b.kind == BarKind.Places {
+                // To the button of the same place and back.
+                let n = b.cells.len/2
+                if a.kind == CellKind.Side && by < 0 { return from-n }
+                if a.kind == CellKind.Place && by > 0 && can_stand(b,from+n) { return from+n }
+                return -1
+            }
+            if b.kind == BarKind.Path {
+                // More stands before the first one.
+                let more = b.cells.len-2
+                if a.kind == CellKind.More {
+                    if by < 0 { return -1 }
+                    for i in 0..more { if can_stand(b,i) { return i } }
+                    return -1
+                }
+                if at < 0 || at >= more { return -1 }
+                if b.cells[at].away { return more }
+                return at
+            }
+        }
+        0xff52,0xff54 => {
+            if b.kind != BarKind.Places { return -1 }
+            if a.kind == CellKind.Side { at -= b.cells.len/2; kind = CellKind.Place }
+        }
+        0xff50 => { at = 0; by = 1; if kind == CellKind.Side { kind = CellKind.Place } }
+        0xff57 => { at = b.cells.len-1; by = -1; if kind == CellKind.Side { kind = CellKind.Place } }
+        _ => { return -1 }
+    }
+    if kind == CellKind.New || kind == CellKind.More || kind == CellKind.Cross { return -1 }
+    while at >= 0 && at < b.cells.len {
+        if b.cells[at].kind == kind && can_stand(b,at) { return at }
+        at += by
+    }
+    return -1
+}
+
+// ---- Pixels ----
+
+// A tab that is dragged: its index, how far it is from its place toward the end,
+// and where it would go.
+struct Lifted { on: bool, from: i64, moved: i64, to: i64 }
+
+fn paint_bar(c: *const Canvas, t: *const Theme, b: *const Bar, s: *const InputState, nodes: []const InputNode,
+             open: ControlKey, lifted: Lifted) {
+    if b.kind == BarKind.Path && !b.bare {
+        let edge = max_i64(1,t.border)
+        edge_fill(c,b.area.logical,b.view.percent,t.radius,edge,wash(t,t.base,Wash.Line),t.deep)
+    }
+    if b.kind == BarKind.Guesses { edge_fill(c,b.area.logical,b.view.percent,t.popup_radius,max_i64(1,t.border),wash(t,t.base,Wash.Frame),t.base) }
+    for i, &a in b.cells {
+        if a.away || (lifted.on && (i == lifted.from || i == lifted.from+(b.cells.len-2)/2)) { continue }
+        paint_cell(c,t,b,a,s,nodes,open,shift_of(b,i,lifted),false)
+    }
+    if lifted.on {
+        paint_cell(c,t,b,&b.cells[lifted.from],s,nodes,open,lifted.moved,true)
+        paint_cell(c,t,b,&b.cells[lifted.from+(b.cells.len-2)/2],s,nodes,open,lifted.moved,true)
+    }
+}
+// The others make room for it.
+fn shift_of(b: *const Bar, i: i64, l: Lifted) -> i64 {
+    let n = (b.cells.len-2)/2
+    if !l.on || i >= 2*n { return 0 }
+    let tab = i%max_i64(1,n)
+    if tab > l.from && tab <= l.to { return -b.pitch }
+    if tab < l.from && tab >= l.to { return b.pitch }
+    return 0
+}
+fn moved_box(b: *const Bar, box: Box, by: i64) -> Box {
+    var r = box
+    if b.view.rtl { r.x -= by } else { r.x += by }
+    return r
+}
+fn small_icon(c: *const Canvas, b: *const Bar, box: Box, id: i64, size: i64, ink: u32) {
+    let r = Box { x:box.x+(box.w-size)/2,y:box.y+(box.h-size)/2,w:size,h:size }
+    if size < 16 { paint_arrow(c,b.view,r,id,ink); return }
+    icons.paint_icon(c,id,icons.measure_icon(r.x,r.y,size,b.view.percent),ink,b.view.rtl)
+}
+fn cell_text(c: *const Canvas, b: *const Bar, box: Box, name: *const u8, s: TextStyle, ink: u32) {
+    if box.w <= 0 { return }
+    paint_text_centered(c,Box { x:box.x-1,y:box.y,w:box.w+2,h:box.h },box.x,name,s,TextOptions { width:box.w,rtl:b.view.rtl },ink)
+}
+fn paint_cell(c: *const Canvas, t: *const Theme, b: *const Bar, a: *const Cell, s: *const InputState, nodes: []const InputNode,
+              open: ControlKey, by: i64, lifted: bool) {
+    let v = b.view
+    let p = v.percent
+    let state = describe_input(s,nodes,a.key)
+    let r = moved_box(b,a.box.logical,by)
+    let strong = t.frame == t.ink
+    device_clip(c,snapped(v.clip,p),p)
+    defer restore(c)
+    match a.kind {
+        CellKind.Tab => {
+            var bg = t.face
+            var ink = t.sub
+            if state.hovered && !a.chosen { bg = wash(t,bg,Wash.Hover); ink = t.ink }
+            if a.chosen { bg = t.deep; ink = t.ink }
+            if lifted { bg = t.control; ink = t.ink }
+            if a.chosen || lifted || state.hovered {
+                var edge = wash(t,t.face,Wash.Line)
+                if lifted { edge = t.key }
+                if lifted && t.shadow_alpha > 0 { shadow_layer(c,t,r,TAB_RADIUS,2,8,t.contact_alpha) }
+                // Round above, open below.
+                device_clip(c,snapped(r,p),p)
+                let tall = Box { x:r.x,y:r.y,w:r.w,h:r.h+TAB_RADIUS+2 }
+                if a.chosen || lifted { edge_fill(c,tall,p,TAB_RADIUS,1,edge,bg) } else { device_round(c,snapped(tall,p),p,TAB_RADIUS,bg) }
+                if a.chosen && !lifted {
+                    device_clip(c,snapped(Box { x:r.x,y:r.y,w:r.w,h:2 },p),p)
+                    device_round(c,snapped(tall,p),p,TAB_RADIUS,indicator_ink(t.face,t.key))
+                    restore(c)
+                }
+                restore(c)
+            }
+            var role = TypeRole.Body
+            if a.chosen && !lifted { role = TypeRole.Emphasis }
+            var end = 14
+            if b.pitch-TAB_GAP >= 2*CROSS { end = 6+CROSS+9 }
+            cell_text(c,b,leading_part(v,r,14,r.y+1,r.w-14-end,r.h-1).logical,a.name,text_style(t,role),readable_ink(bg,ink))
+            if state.ring { focus_outline(c,t,inset(Box { x:r.x,y:r.y,w:r.w,h:r.h-1 },4),t.radius,bg) }
+        }
+        CellKind.Cross => {
+            let tab = &b.cells[a.index]
+            var bg = t.face
+            if tab.chosen { bg = t.deep }
+            if lifted { bg = t.control }
+            let face = state_fill(t,bg,state.hovered,state.pressed)
+            if face != bg { device_round(c,snapped(r,p),p,t.radius,face) }
+            // The dot gives way to the cross below the pointer.
+            if a.dotted && !state.hovered {
+                let dot = Box { x:r.x+(r.w-8)/2,y:r.y+(r.h-8)/2,w:8,h:8 }
+                device_round(c,snapped(dot,p),p,4,indicator_ink(bg,t.key))
+            } else {
+                var ink = t.sub
+                if state.hovered { ink = t.ink }
+                small_icon(c,b,r,icons.Icon.Close,12,indicator_ink(face,ink))
+            }
+        }
+        CellKind.New,CellKind.More => {
+            var bg = t.face
+            if b.kind == BarKind.Path { bg = t.deep; if b.bare { bg = t.deep } }
+            var face = state_fill(t,bg,state.hovered,state.pressed)
+            var ink = t.ink
+            if same_key(open,a.key) { face = wash(t,bg,Wash.Tint); ink = t.key }
+            if face != bg { device_round(c,snapped(r,p),p,t.radius,face) }
+            var size = 17
+            if b.kind == BarKind.Path { size = CRUMB_ICON }
+            small_icon(c,b,r,a.icon,size,indicator_ink(face,ink))
+            if a.line.w > 0 { small_icon(c,b,a.line,icons.Icon.Disclosure,ARROW,t.sub) }
+            if state.ring { focus_outline(c,t,inset(r,2),t.radius,bg) }
+        }
+        CellKind.Crumb => {
+            let bg = state_fill(t,t.deep,state.hovered,state.pressed)
+            if bg != t.deep { device_round(c,snapped(r,p),p,3,bg) }
+            var ink = t.sub
+            var role = TypeRole.Body
+            if a.chosen { role = TypeRole.Emphasis }
+            if a.chosen || state.hovered { ink = t.ink }
+            var start = CRUMB_PAD
+            if a.icon != 0 {
+                let slot = leading_part(v,r,start,r.y+(r.h-CRUMB_ICON)/2,CRUMB_ICON,CRUMB_ICON).logical
+                small_icon(c,b,slot,a.icon,CRUMB_ICON,indicator_ink(bg,t.sub))
+                start += CRUMB_ICON+CRUMB_GAP
+            }
+            cell_text(c,b,leading_part(v,r,start,r.y,r.w-start-CRUMB_PAD+1,r.h).logical,a.name,text_style(t,role),readable_ink(bg,ink))
+            if a.line.w > 0 { small_icon(c,b,a.line,icons.Icon.Disclosure,ARROW,t.sub) }
+            if state.ring { focus_outline(c,t,inset(r,1),t.radius,t.deep) }
+        }
+        CellKind.Heading => {
+            // Ten above and five below its line.
+            let box = leading_part(v,r,PLACE_INSET,r.y+5,r.w-2*PLACE_INSET,r.h-5).logical
+            cell_text(c,b,box,a.name,text_style(t,TypeRole.Heading),readable_ink(b.surface,t.sub))
+        }
+        CellKind.Place,CellKind.Guess => {
+            var bg = b.surface
+            if a.chosen && a.kind == CellKind.Place { bg = wash(t,bg,Wash.Tint) }
+            if a.chosen && a.kind == CellKind.Guess { bg = wash(t,bg,Wash.Press) }
+            bg = state_fill(t,bg,state.hovered && !a.chosen,state.pressed)
+            if bg != b.surface { device_round(c,snapped(r,p),p,t.radius,bg) }
+            var ink = t.sub
+            var role = TypeRole.Body
+            if a.chosen && a.kind == CellKind.Place { ink = t.key; role = TypeRole.Emphasis }
+            var fg = t.ink
+            if a.reason != null { fg = disabled_row_ink(t,bg,t.ink); ink = fg }
+            // High contrast has no wash, so a mark says which one it is.
+            if a.chosen && strong { device_fill(c,leading_part(v,r,0,r.y,3,r.h).device,p,t.ink) }
+            var start = PLACE_INSET
+            var size = PLACE_ICON
+            if a.kind == CellKind.Guess { size = 16 }
+            if a.icon != 0 {
+                small_icon(c,b,leading_part(v,r,start,r.y,size,r.h).logical,a.icon,size,indicator_ink(bg,ink))
+                start += size+PLACE_GAP
+            }
+            var end = PLACE_INSET
+            if a.kind == CellKind.Place && !b.cells[a.index+b.cells.len/2].away { end += CROSS }
+            cell_text(c,b,leading_part(v,r,start,r.y,r.w-start-end,r.h).logical,a.name,text_style(t,role),readable_ink(bg,fg))
+            if a.meter > 0 {
+                var part = a.line
+                part.w = a.line.w*layout_clamp(a.meter-1,0,1000)/1000
+                if v.rtl { part.x += a.line.w-part.w }
+                progress.paint_meter(c,t,p,a.line,part,b.surface,t.sub)
+            }
+            if state.ring { focus_outline(c,t,inset(r,2),t.radius,bg) }
+        }
+        CellKind.Side => {
+            var bg = b.surface
+            var ink = t.sub
+            if a.chosen { bg = wash(t,bg,Wash.Tint); ink = t.key }
+            let face = state_fill(t,bg,state.hovered,state.pressed)
+            if face != bg { device_round(c,snapped(r,p),p,t.radius,face) }
+            small_icon(c,b,r,a.icon,15,indicator_ink(face,ink))
+            if state.ring { focus_outline(c,t,inset(r,2),t.radius,bg) }
+        }
+        _ => {}
+    }
+}

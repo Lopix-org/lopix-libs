@@ -1,0 +1,908 @@
+// Ready-made parts of a window: tabs, toolbar, path, search, places at the side,
+// two halves, details, status bar, find bar, messages, running work, and the
+// screen for nothing, loading or an error. Import it as
+// layouts. Each takes its piece off the room, and the next one gets the rest.
+import std.math
+import std.mem
+import lopix.app.cells as cells
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.rules as rules
+import lopix.app.surface as surface
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text as text_draw
+import lopix.files.looks as looks
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.bars as bars
+import lopix.ui.collection
+import lopix.ui.commands as strip
+import lopix.ui.edit
+import lopix.ui.fields as fields
+import lopix.ui.layout
+import lopix.ui.menu as menus
+import lopix.ui.paint
+import lopix.ui.progress as progress
+import lopix.ui.push_button as push
+import lopix.ui.scroll as scrolls
+import lopix.ui.splitter
+import lopix.ui.state
+
+// What a key of these parts has besides id and row, so that an application may
+// use every row itself.
+enum Piece { Root = 101, Cross, More, Well, Crumb, Guess, Bar, Divider, Rail, Words, Meter }
+fn piece(id: i64, row: i64, p: Piece) -> ControlKey {
+    var k = kit.key(id,row)
+    k.part = p as i64
+    return k
+}
+
+// ---- Rules without a window ----
+
+// A message has its buttons beside the text while the text keeps enough room.
+const TEXT_LEAST = 260
+fn stacks(room: i64, wanted: i64, buttons: i64) -> bool { return buttons > 0 && room-buttons < min_i64(wanted,TEXT_LEAST) }
+// How many words at the end of the status bar have room, the first ones first.
+fn status_fit(room: i64, start: i64, ends: []const i64, gap: i64) -> i64 {
+    var used = start
+    for i, n in ends {
+        used += n+gap
+        if used > room { return i }
+    }
+    return ends.len
+}
+const SIDE_LEAST = 160
+const SIDE_MOST = 400
+const SIDE_WIDE = 206
+const CONTENT_LEAST = 440
+fn side_limits() -> SplitLimits { return SplitLimits { minimum:SIDE_LEAST,maximum:SIDE_MOST,initial:SIDE_WIDE,content_min:CONTENT_LEAST } }
+const DETAILS = 260
+const PICTURE = 168
+const HALF_LEAST = 300
+fn side_fits(room: i64) -> bool { return room >= SIDE_LEAST+CONTENT_LEAST }
+// The width of the first half, for a share in thousandths. Zero: only one fits.
+fn half_width(room: i64, share: i64) -> i64 {
+    if room < 2*HALF_LEAST { return 0 }
+    return layout_clamp(room*share/1000,HALF_LEAST,room-HALF_LEAST)
+}
+
+// ---- Words, pictures and grounds ----
+
+enum Tone { Base, Face, Deep, Caution }
+enum Ink { Main, Sub, Key, Bad }
+struct Ground { tone: Tone, top: bool, bottom: bool, start: bool }
+struct Mark { name: *const u8, icon: i64, weight: f64, style: i64, ink: Ink, tone: Tone, center: bool, wrap: bool }
+
+fn tone_color(t: *const Theme, tone: Tone) -> u32 {
+    match tone {
+        Tone.Face => { return t.face }
+        Tone.Deep => { return t.deep }
+        Tone.Caution => { return caution_of(t).fill }
+        _ => { return t.base }
+    }
+}
+fn paint_ground(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    let g = v.data as *const Ground
+    let bg = tone_color(v.theme,g.tone)
+    let r = snapped(v.box,v.percent)
+    let line = wash(v.theme,bg,Wash.Line)
+    let n = max_i64(1,snap_edge(1,v.percent))
+    device_fill(c,r,v.percent,bg)
+    if g.top { device_fill(c,Box { x:r.x,y:r.y,w:r.w,h:n },v.percent,line) }
+    if g.bottom { device_fill(c,Box { x:r.x,y:r.y+r.h-n,w:r.w,h:n },v.percent,line) }
+    if g.start {
+        var x = r.x
+        if w.view.rtl { x = r.x+r.w-n }
+        device_fill(c,Box { x:x,y:r.y,w:n,h:r.h },v.percent,line)
+    }
+}
+fn ground(w: *kit.Window, box: Box, g: Ground) {
+    let own = kit.take[Ground](w)
+    *own = g
+    kit.drawing(w,box,paint_ground,own as *void)
+}
+fn paint_mark(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    let m = v.data as *const Mark
+    let t = v.theme
+    let bg = tone_color(t,m.tone)
+    var ink = t.ink
+    match m.ink {
+        Ink.Sub => { ink = t.sub }
+        Ink.Key => { ink = t.key }
+        Ink.Bad => { ink = t.error }
+        _ => {}
+    }
+    if m.tone == Tone.Caution { ink = caution_of(t).ink }
+    if m.icon != 0 {
+        var slot = icons.measure_icon(v.box.x,v.box.y,v.box.w,v.percent)
+        slot.weight = m.weight
+        icons.paint_icon(c,m.icon,slot,indicator_ink(bg,ink),w.view.rtl)
+        return
+    }
+    var o = text_draw.TextOptions { width:v.box.w,wrap:m.wrap,rtl:w.view.rtl }
+    if m.center { o.align = text_draw.TextAlign.Center }
+    text_draw.paint_text_centered(c,v.box,v.box.x,m.name,text_style(t,m.style),o,readable_ink(bg,ink))
+}
+fn mark(w: *kit.Window, box: Box, m: Mark) {
+    if m.icon == 0 && (m.name == null || m.name[0] == 0) { return }
+    let own = kit.take[Mark](w)
+    *own = m
+    kit.drawing(w,box,paint_mark,own as *void)
+}
+fn speak(w: *kit.Window, id: i64, row: i64, role: at.NativeRole, name: *const u8, box: Box) {
+    if name == null || name[0] == 0 { return }
+    kit.describe(w,at.Publication { key:piece(id,row,Piece.Words),role:role,name:name,device:place_box(w.view,box).device })
+}
+// Width without a limit, height with one.
+fn measure(w: *kit.Window, name: *const u8, style: i64, width: i64) -> Box {
+    if name == null || name[0] == 0 { return Box {} }
+    let b = text_draw.measure_text(w.canvas,name,text_style(&w.theme,style),
+        text_draw.TextOptions { width:width,wrap:width > 0,rtl:w.view.rtl }).logical
+    return Box { w:b.w+1,h:b.h }
+}
+fn join(w: *kit.Window, a: *const u8, b: *const u8) -> *const u8 {
+    let n = str_len(a)
+    let m = str_len(b)
+    let out = kit.many[u8](w,n+m+1)
+    if out.ptr == null { return a }
+    mem_copy_bytes(out.ptr,a,n)
+    mem_copy_bytes(&out[n],b,m)
+    return out.ptr
+}
+fn count_text(w: *kit.Window, n: i64) -> *const u8 {
+    let out = kit.many[u8](w,24)
+    var size: i64
+    rules.add_number(out[..23],&size,n)
+    // A space ends the number.
+    out[max_i64(0,size-1)] = 0
+    return out.ptr
+}
+fn metrics_of(w: *kit.Window) -> NativeMetrics { return native_metrics(&w.theme,0,w.compact) }
+fn part_at(w: *kit.Window, box: Box, start: i64, y: i64, wide: i64, high: i64) -> Box {
+    return leading_part(w.view,box,start,y,max_i64(0,wide),high).logical
+}
+
+// ---- Buttons of a message ----
+
+struct Button { id: i64, name: *const u8, primary: bool, reason: *const u8 }
+struct Shape { gap: i64, high: i64, tight: i64, caution: bool }
+fn of_button(b: *const Button, s: Shape) -> push.PushButton { return push.PushButton { name:b.name,primary:b.primary,caution:s.caution } }
+fn button_wide(w: *kit.Window, b: *const Button, s: Shape) -> i64 { return kit.button_width(w,of_button(b,s))-s.tight }
+fn buttons_wide(w: *kit.Window, items: []const Button, s: Shape) -> i64 {
+    var sum: i64
+    for i, &b in items { sum += button_wide(w,b,s); if i > 0 { sum += s.gap } }
+    return sum
+}
+// In rows from the start, or centered. Returns the height. Only measures without put.
+fn button_rows(w: *kit.Window, box: Box, items: []const Button, s: Shape, center: bool, put: bool) -> i64 {
+    var i: i64
+    var y: i64
+    while i < items.len {
+        var n = 1
+        var wide = min_i64(box.w,button_wide(w,&items[i],s))
+        while i+n < items.len {
+            let next = s.gap+button_wide(w,&items[i+n],s)
+            if wide+next > box.w { break }
+            wide += next
+            n += 1
+        }
+        var start: i64
+        if center { start = (box.w-wide)/2 }
+        for j in i..i+n {
+            let one = min_i64(box.w,button_wide(w,&items[j],s))
+            if put { kit.button(w,items[j].id,part_at(w,box,start,box.y+y,one,s.high),of_button(&items[j],s),items[j].reason) }
+            start += one+s.gap
+        }
+        i += n
+        y += s.high
+        if i < items.len { y += 8 }
+    }
+    return y
+}
+fn bar_shape(w: *kit.Window) -> Shape { return Shape { gap:12,high:kit.line(w)-2,tight:4 } }
+
+// ---- Tools ----
+
+fn place_tools(w: *kit.Window, box: Box, items: []const strip.Command, least: i64, face: bool) -> Box {
+    let v = kit.take[strip.CommandView](w)
+    if items.len == 0 || !strip.arrange_tools(w.canvas,&w.theme,w.view,box,w.compact,w.scope,least,items,v) { return box }
+    let p = parts.add(w,parts.Kind.Commands,ControlKey {})
+    if p == null { return box }
+    p.view = v as *void
+    p.count = v.count
+    p.face = face
+    parts.ready(w,p)
+    return v.content.logical
+}
+// One row of buttons below the title. Returns the room between them, for the path
+// or a search. While that has less than least, commands with folds go into the
+// menu of the command with CommandPart.More.
+fn toolbar(w: *kit.Window, room: *Box, items: []const strip.Command, least: i64) -> Box {
+    kit.pane(w)
+    let high = kit.line(w)
+    let row = kit.cut_top(w,room,high+14)
+    ground(w,row,Ground { bottom:true })
+    return place_tools(w,Box { x:row.x+8,y:row.y+(row.h-high)/2,w:row.w-16,h:high },items,least,false)
+}
+// The menu of the application, below its button. What had no room in the toolbar
+// comes first. A row arrives as Press. kit.submenu works after it as usual.
+fn open_menu(w: *kit.Window, id: i64, items: []const menus.MenuItem) {
+    let k = kit.key(id,1)
+    let p = parts.of(w,k)
+    let all = kit.many[menus.MenuItem](w,strip.COMMAND_LIMIT+items.len+1)
+    var n: i64
+    if p != null && p.kind == parts.Kind.Commands { n = menus.menu_overflow(parts.commands_of(p),all[..strip.COMMAND_LIMIT]) }
+    if n > 0 && items.len > 0 { all[n] = menus.MenuItem { role:menus.MenuRole.Separator }; n += 1 }
+    for a in items { all[n] = a; n += 1 }
+    if n == 0 { return }
+    input.want_menu(w,k,false,all[..n])
+    w.want.end = true
+}
+
+// ---- Tabs ----
+
+struct Tab { row: i64, name: *const u8, unsaved: bool }
+// Selected is the row of a tab. New_name is the plus after the tabs, null for none.
+// Commands stand at the end of the same row.
+struct TabRow {
+    id: i64, name: *const u8, tabs: []const Tab, selected: i64,
+    new_id: i64, new_name: *const u8, commands: []const strip.Command,
+}
+fn tabs(w: *kit.Window, room: *Box, s: *const TabRow) {
+    kit.pane(w)
+    let m = metrics_of(w)
+    let row = kit.cut_top(w,room,bars.tab_row_height(&m))
+    let n = s.tabs.len
+    ground(w,row,Ground { tone:Tone.Face,bottom:true })
+    var end = row.w
+    if s.commands.len > 0 {
+        let least = min_i64(n,2)*(bars.TAB_LEAST+bars.TAB_GAP)+2*(m.field_height+bars.TAB_GAP)
+        let left = place_tools(w,Box { x:row.x+8,y:row.y+5,w:row.w-16,h:m.field_height },s.commands,least,true)
+        end = 8+left.w
+    }
+    let own = kit.many[bars.Cell](w,2*n+2)
+    if own.ptr == null { return }
+    var chosen = -1
+    for i, &a in s.tabs {
+        if a.row == s.selected { chosen = i }
+        own[i] = bars.Cell { key:kit.key(s.id,a.row),kind:bars.CellKind.Tab,name:a.name,index:i,dotted:a.unsaved }
+        own[n+i] = bars.Cell { key:piece(s.id,a.row,Piece.Cross),kind:bars.CellKind.Cross,name:join(w,"Close ",a.name),index:i,dotted:a.unsaved }
+    }
+    own[2*n] = bars.Cell { key:kit.key(max_i64(1,s.new_id),1),kind:bars.CellKind.New,name:s.new_name,icon:icons.Icon.Plus as i64,index:-1 }
+    own[2*n+1] = bars.Cell { key:piece(s.id,1,Piece.More),kind:bars.CellKind.More,name:"All tabs",icon:icons.Icon.Dropdown as i64,index:-1 }
+    let k = piece(s.id,1,Piece.Bar)
+    let old = parts.last(w,k) as *const bars.Bar
+    var first: i64
+    if old != null { first = old.first }
+    let b = kit.take[bars.Bar](w)
+    let place = part_at(w,row,0,row.y,end,row.h)
+    if bars.arrange_tabs(&w.theme,w.view,m,place,n,chosen,first,own,b) { place_bar(w,k,s.name,b) }
+}
+fn place_bar(w: *kit.Window, k: ControlKey, name: *const u8, b: *bars.Bar) -> *parts.Part {
+    let p = parts.add(w,parts.Kind.Bar,k)
+    if p == null { return null }
+    p.view = b as *void
+    p.name = name
+    p.box = b.area
+    b.scrolls = w.scroll > 0
+    parts.ready(w,p)
+    return p
+}
+
+// ---- Path and search ----
+
+// The model owns it. Editing is true while the path is a field.
+struct PathState { field: fields.FieldState, editing: bool, guess: i64 }
+// Parts are the folders from the first to this one, and text is all of it as one
+// types it. Guesses are shown below the field, one can be chosen with the arrows.
+struct PathSpec {
+    name: *const u8, parts: []const *const u8, icon: i64, text: *const u8, error: *const u8, guesses: []const *const u8,
+}
+// In the room that toolbar returned. Pressing a folder is Press with this id and its
+// number, from one. A finished text is Submit with this id.
+fn path(w: *kit.Window, id: i64, box: Box, s: *const PathSpec, state: *PathState) {
+    let b = Box { x:box.x+6,y:box.y,w:max_i64(0,box.w-12),h:box.h }
+    if !state.editing { let _ = crumbs(w,id,b,s,state,false); return }
+    let k = kit.key(id,1)
+    kit.field_as(w,b,fields.FieldSpec { key:k,name:s.name,error:s.error },&state.field)
+    let p = last_part(w,k)
+    if p != null { p.path = state }
+    let n = min_i64(8,s.guesses.len)
+    state.guess = layout_clamp(state.guess,0,n)
+    if n == 0 || p == null { return }
+    let m = metrics_of(w)
+    let own = kit.many[bars.Cell](w,n)
+    for i in 0..n {
+        own[i] = bars.Cell { key:piece(id,i+1,Piece.Guess),kind:bars.CellKind.Guess,name:s.guesses[i],icon:s.icon,index:i,chosen:i+1 == state.guess }
+    }
+    let list = kit.take[bars.Bar](w)
+    let high = min_i64(bars.guess_height(&m,n),w.area.y+w.area.h-b.y-b.h-8)
+    if high < m.list_pitch { return }
+    bars.arrange_guesses(&w.theme,w.view,m,Box { x:b.x,y:b.y+b.h+4,w:b.w,h:high },own,list)
+    let q = place_bar(w,piece(id,1,Piece.Bar),"Suggestions",list)
+    if q != null { q.top = true; q.path = state }
+}
+fn crumbs(w: *kit.Window, id: i64, box: Box, s: *const PathSpec, state: *PathState, bare: bool) -> bool {
+    let n = s.parts.len
+    let own = kit.many[bars.Cell](w,n+2)
+    let b = kit.take[bars.Bar](w)
+    for i, name in s.parts { own[i] = bars.Cell { key:piece(id,i+1,Piece.Crumb),kind:bars.CellKind.Crumb,name:name,index:i } }
+    own[n] = bars.Cell { key:piece(id,1,Piece.More),kind:bars.CellKind.More,name:"Folders before",icon:icons.Icon.Dots as i64,index:-1 }
+    own[n+1] = bars.Cell { key:piece(id,1,Piece.Well),kind:bars.CellKind.Well,name:"Type a path",index:-1 }
+    if !bars.arrange_path(w.canvas,&w.theme,w.view,metrics_of(w),box,bare,s.icon,kit.many[i64](w,n),own,b) { return false }
+    let p = place_bar(w,piece(id,1,Piece.Bar),s.name,b)
+    if p == null { return false }
+    p.path = state
+    // The well starts with this text.
+    if state != null { state.guess = 0 }
+    if s.text != null { p.reason = s.text }
+    return true
+}
+fn last_part(w: *kit.Window, k: ControlKey) -> *parts.Part {
+    let c = kit.picture(w)
+    if c.count == 0 || !same_key(c.parts[c.count-1].key,k) { return null }
+    return &c.parts[c.count-1]
+}
+fn put_text(s: *fields.FieldState, text: *const u8) {
+    var from = text
+    if from == null { from = "" }
+    let _ = edit_splice(&s.edit,0,s.edit.line.text.len,from[..str_len(from)])
+    let _ = edit_select_all(&s.edit)
+}
+// The path becomes a field, for Ctrl+L. Its text is selected.
+fn edit_path(w: *kit.Window, id: i64, text: *const u8, state: *PathState) { start_typing(w,state,text,id) }
+fn start_typing(w: *kit.Window, state: *PathState, text: *const u8, id: i64) {
+    if state == null { return }
+    put_text(&state.field,text)
+    state.editing = true
+    state.guess = 0
+    w.refocus = kit.key(id,1)
+    w.rebuild = true
+}
+fn end_typing(w: *kit.Window, id: i64, state: *PathState, back: bool) {
+    state.editing = false
+    state.guess = 0
+    w.rebuild = true
+    // The first Tab stop of the path.
+    if back { w.refocus = piece(id,1,Piece.Crumb) }
+}
+fn take_guess(w: *kit.Window, p: *parts.Part, i: i64) {
+    let s = p.path
+    if s == null { return }
+    s.guess = i+1
+    parts.act(w,kit.Action { kind:kit.ActionKind.Submit,key:kit.key(p.key.name,1) })
+}
+fn guesses_of(w: *kit.Window, state: *const PathState) -> *bars.Bar {
+    let c = kit.picture(w)
+    for &p in c.parts[..c.count] { if p.top && p.kind == parts.Kind.Bar && p.path == state { return parts.cells_of(p) } }
+    return null
+}
+
+// A search in place of the path. Places say where to search, as in a dropdown, and
+// change with where_id. Without them there is none.
+struct SearchSpec { name: *const u8, placeholder: *const u8, where_id: i64, where_name: *const u8, places: []const CollectionItem }
+fn search(w: *kit.Window, id: i64, box: Box, s: *const SearchSpec, state: *fields.FieldState) {
+    let b = Box { x:box.x+6,y:box.y,w:max_i64(0,box.w-12),h:box.h }
+    var tail: i64
+    if s.places.len > 0 {
+        for a in s.places { tail = max_i64(tail,measure(w,a.name,TypeRole.Body,0).w) }
+        tail = min_i64(tail+58,b.w/2)
+    }
+    kit.field_as(w,b,fields.FieldSpec { key:kit.key(id,1),role:fields.FieldRole.Search,name:s.name,placeholder:s.placeholder,
+        clearable:tail == 0,clear_name:"Clear",tail:tail },state)
+    if tail == 0 { return }
+    let old = w.compact
+    w.compact = true
+    let high = kit.line(w)
+    kit.dropdown(w,s.where_id,part_at(w,b,b.w-tail-4,b.y+(b.h-high)/2,tail,high),s.where_name,s.places)
+    w.compact = old
+}
+
+// ---- Places at the side ----
+
+// Heading is a title above others and has no row. Full says how full a drive is, in
+// thousandths, and zero shows nothing. Button is what the small button at the end
+// does, such as Eject BACKUP.
+struct Place { row: i64, name: *const u8, icon: i64, heading: bool, full: i64, button: *const u8, button_icon: i64, reason: *const u8 }
+struct Side { id: i64, name: *const u8, places: []const Place, selected: i64, button_id: i64 }
+// The model owns it. The person changes the width.
+struct SideState { width: i64, offset: i64 }
+// Whether there is room for it. If not, the toolbar shows a button for show_sidebar.
+fn sidebar_fits(w: *kit.Window) -> bool { return side_fits(w.area.w) }
+// Takes the start of the room. In a narrow window it is only there after show_sidebar.
+fn sidebar(w: *kit.Window, room: *Box, s: *const Side, state: *SideState) {
+    if state.width == 0 { state.width = SIDE_WIDE }
+    if sidebar_fits(w) {
+        kit.pane(w)
+        let v = kit.take[SplitView](w)
+        *v = arrange_split(w.view,*room,metrics_of(w),side_limits(),state.width,false)
+        if !v.ok || v.collapsed { return }
+        places(w,v.pane.logical,s,state)
+        v.quiet = true
+        kit.place_split(w,piece(s.id,1,Piece.Divider),join(w,"Width of ",s.name),v,&state.width)
+        *room = v.content.logical
+        kit.pane(w)
+        return
+    }
+    var all = *room
+    let box = kit.cut_start(w,&all,min_i64(room.w-48,SIDE_WIDE+34))
+    if kit.panel(w,s.id,box) {
+        places(w,box,s,state)
+        kit.end_panel(w)
+    }
+}
+// Over the window, until a place is chosen, or Escape. Opener is the button, and
+// row the place that gets the keyboard, usually the selected one.
+fn show_sidebar(w: *kit.Window, id: i64, opener: i64, row: i64) {
+    input.want_panel(w,id,kit.key(opener,1),kit.key(id,max_i64(1,row)))
+}
+fn places(w: *kit.Window, box: Box, s: *const Side, state: *SideState) {
+    ground(w,box,Ground { tone:Tone.Face })
+    let n = s.places.len
+    if n == 0 { return }
+    let own = kit.many[bars.Cell](w,2*n)
+    for i, &a in s.places {
+        let row = max_i64(1,a.row)
+        own[i] = bars.Cell { key:kit.key(s.id,row),kind:bars.CellKind.Place,name:a.name,icon:a.icon,index:i,
+            chosen:a.row == s.selected && a.row != 0,meter:a.full,reason:a.reason }
+        if a.heading { own[i].kind = bars.CellKind.Heading; own[i].key = piece(s.id,i+1,Piece.Words); own[i].chosen = false }
+        own[n+i] = bars.Cell { key:kit.key(max_i64(1,s.button_id),row),kind:bars.CellKind.Side,name:a.button,icon:a.button_icon,index:i }
+        if a.button == null { own[n+i].key = piece(s.id,i+1,Piece.Cross) }
+    }
+    let b = kit.take[bars.Bar](w)
+    let m = metrics_of(w)
+    let high = bars.arrange_places(&w.theme,w.view,m,box,own,b)
+    let inner = scroll_in(w,s.id,box,s.name,high,&state.offset)
+    bars.arrange_places(&w.theme,w.view,m,inner,own,b)
+    let _ = place_bar(w,piece(s.id,1,Piece.Bar),s.name,b)
+    kit.end_scroll(w)
+}
+// As kit.begin_scroll, with a key of its own.
+fn scroll_in(w: *kit.Window, id: i64, box: Box, name: *const u8, high: i64, offset: *i64) -> Box {
+    let m = metrics_of(w)
+    let v = kit.take[scrolls.ScrollView](w)
+    *v = scrolls.arrange_scroll(w.view,part_at(w,box,box.w-m.inline_gap,box.y,m.inline_gap,box.h),high,*offset,m.min_target,false)
+    kit.place_scroll(w,piece(id,1,Piece.Rail),name,v,box,offset)
+    return Box { x:box.x,y:box.y-v.offset,w:box.w,h:max_i64(high,box.h) }
+}
+
+// ---- Two halves, and details ----
+
+// Second says which half is in use. A narrow window shows only that one. Share is
+// the first half in thousandths, zero for a half.
+struct HalfState { share: i64, second: bool, width: i64, room: i64 }
+struct Halves { first: Box, second: Box }
+fn halves(w: *kit.Window, id: i64, room: *Box, state: *HalfState) -> Halves {
+    let all = *room
+    *room = Box { x:all.x,y:all.y+all.h,w:all.w }
+    if state.share == 0 { state.share = 500 }
+    // Between two pictures the person may have moved the divider.
+    if state.room == all.w && state.width > 0 { state.share = state.width*1000/all.w }
+    let first = half_width(all.w,state.share)
+    if first == 0 {
+        state.room = 0
+        if state.second { return Halves { second:all } }
+        return Halves { first:all }
+    }
+    if state.room != all.w || state.width == 0 { state.width = first; state.room = all.w }
+    let v = kit.take[SplitView](w)
+    let limits = SplitLimits { minimum:HALF_LEAST,maximum:all.w-HALF_LEAST,initial:half_width(all.w,500),content_min:HALF_LEAST }
+    *v = arrange_split(w.view,all,metrics_of(w),limits,state.width,false)
+    if !v.ok || v.collapsed { return Halves { first:all } }
+    v.quiet = true
+    kit.place_split(w,piece(id,1,Piece.Divider),"Width of the first half",v,&state.width)
+    return Halves { first:v.pane.logical,second:v.content.logical }
+}
+// The path above one half, without a field. Press as with path.
+fn half_head(w: *kit.Window, id: i64, room: *Box, s: *const PathSpec) {
+    let row = kit.cut_top(w,room,max_i64(34,kit.line(w)))
+    ground(w,row,Ground { tone:Tone.Deep,bottom:true })
+    let _ = crumbs(w,id,Box { x:row.x+4,y:row.y,w:max_i64(0,row.w-8),h:row.h-1 },s,null,true)
+}
+
+struct Fact { name: *const u8, value: *const u8 }
+// Look is the picture, see kit.file_look. It is only read during the call.
+struct Details { id: i64, name: *const u8, look: *const looks.Look, title: *const u8, facts: []const Fact }
+// Takes the end of the room, or nothing when that would leave too little. Offset is
+// the model's, for a small window.
+fn details(w: *kit.Window, room: *Box, s: *const Details, offset: *i64) -> bool {
+    if room.w < DETAILS+CONTENT_LEAST-100 { return false }
+    kit.pane(w)
+    let box = kit.cut_end(w,room,DETAILS)
+    ground(w,box,Ground { tone:Tone.Face,start:true })
+    let wide = box.w-32
+    let label = 70
+    var high = 32+12+measure(w,s.title,TypeRole.Emphasis,wide).h
+    if s.look != null { high += PICTURE+12 }
+    for f in s.facts { high += 8+max_i64(measure(w,f.name,TypeRole.Body,label).h,measure(w,f.value,TypeRole.Body,wide-label-10).h) }
+    let b = scroll_in(w,s.id,box,s.name,high,offset)
+    var y = b.y+16
+    if s.look != null {
+        kit.icon(w,part_at(w,b,16,y,wide,PICTURE),s.look)
+        y += PICTURE+12
+    }
+    let title = part_at(w,b,16,y,wide,measure(w,s.title,TypeRole.Emphasis,wide).h)
+    mark(w,title,Mark { name:s.title,style:TypeRole.Emphasis,tone:Tone.Face,wrap:true })
+    speak(w,s.id,1,at.NativeRole.Heading,s.title,title)
+    y += title.h+12
+    for i, f in s.facts {
+        let one = measure(w,f.name,TypeRole.Body,label).h
+        let two = measure(w,f.value,TypeRole.Body,wide-label-10).h
+        mark(w,part_at(w,b,16,y,label,one),Mark { name:f.name,style:TypeRole.Body,ink:Ink.Sub,tone:Tone.Face,wrap:true })
+        let r = part_at(w,b,16+label+10,y,wide-label-10,two)
+        mark(w,r,Mark { name:f.value,style:TypeRole.Body,tone:Tone.Face,wrap:true })
+        speak(w,s.id,i+2,at.NativeRole.Label,join(w,join(w,f.name,": "),f.value),r)
+        y += 8+max_i64(one,two)
+    }
+    kit.end_scroll(w)
+    return true
+}
+
+// ---- Status bar ----
+
+// At the bottom of the room. Words at the end go when there is no room, the last first.
+fn status(w: *kit.Window, id: i64, room: *Box, start: *const u8, ends: []const *const u8) {
+    let row = kit.cut_bottom(w,room,max_i64(30,measure(w,"Ag",TypeRole.Auxiliary,0).h+13))
+    ground(w,row,Ground { tone:Tone.Face,top:true })
+    let wide = kit.many[i64](w,ends.len)
+    for i, s in ends { wide[i] = measure(w,s,TypeRole.Auxiliary,0).w }
+    let first = measure(w,start,TypeRole.Auxiliary,0).w
+    let inner = row.w-28
+    let n = status_fit(inner,first,wide,20)
+    let look = Mark { style:TypeRole.Auxiliary,ink:Ink.Sub,tone:Tone.Face }
+    var one = look
+    one.name = start
+    let b = part_at(w,row,14,row.y+1,min_i64(first,inner),row.h-1)
+    mark(w,b,one)
+    speak(w,id,1,at.NativeRole.Status,start,b)
+    var end = row.w-14
+    for i in 0..n rev {
+        end -= wide[i]
+        one.name = ends[i]
+        let r = part_at(w,row,end,row.y+1,wide[i],row.h-1)
+        mark(w,r,one)
+        speak(w,id,i+2,at.NativeRole.Status,ends[i],r)
+        end -= 20
+    }
+}
+
+// ---- Find and replace ----
+
+// The rows of its actions: Press for a button, Change and Submit for Text and With.
+enum FindPart { Text = 1, Previous, Next, Exact, Close, With, Replace, All }
+// Note is "2 of 5". None says that nothing was found. With is what to put there, null
+// for a search alone.
+struct Find { id: i64, note: *const u8, none: bool, exact: bool, text: *fields.FieldState, with: *fields.FieldState }
+fn find(w: *kit.Window, room: *Box, s: *const Find) {
+    kit.pane(w)
+    let line = kit.line(w)
+    let icon = line+2
+    let shape = Shape { gap:4,high:line }
+    let two = [Button { id:s.id,name:"Replace" },Button { id:s.id,name:"Replace all" }]
+    var reason: *const u8
+    if s.none { reason = "Nothing found" }
+    let k = kit.key(s.id,1)
+    var items = [
+        strip.Command { key:k,name:"Previous",icon:icons.Icon.Up as i64,reason:reason },
+        strip.Command { key:k,name:"Next",icon:icons.Icon.Dropdown as i64,reason:reason },
+        strip.Command { key:k,name:"Match upper and lower case",brief:"Aa",toggle:true,on:s.exact },
+        strip.Command { key:k,name:"Close",icon:icons.Icon.Close as i64 }]
+    for i, &a in items { a.key.object = FindPart.Previous as i64+i }
+    // Wide enough for both rows, and Aa may be wider than an icon.
+    let aa = max_i64(icon,measure(w,"Aa",TypeRole.Body,0).w+2*strip.TOOL_PAD)
+    var side = 3*icon+aa+3*strip.TOOL_GAP
+    if s.with != null { side = max_i64(side,buttons_wide(w,two[..],shape)) }
+    var rows = 1
+    if s.with != null { rows = 2 }
+    let narrow = room.w-20-8-side < 200
+    var high = 12+icon+1
+    if rows == 2 { high += 8+line }
+    if narrow { high += rows*(8+line) }
+    let box = kit.cut_top(w,room,high)
+    ground(w,box,Ground { bottom:true })
+    var y = box.y+6
+    var wide = box.w-20-8-side
+    if narrow { wide = box.w-20 }
+    find_field(w,s,part_at(w,box,12,y+1,wide,line),FindPart.Text)
+    var x = 12+wide+8
+    if narrow { x = 12; y += icon+8 }
+    let _ = place_tools(w,part_at(w,box,x,y,side,icon),items[..],0,false)
+    y += icon+8
+    if s.with == null { return }
+    find_field(w,s,part_at(w,box,12,y,wide,line),FindPart.With)
+    if narrow { y += line+8 }
+    for i in 0..2 {
+        let one = button_wide(w,&two[i],shape)
+        row_button(w,kit.key(s.id,FindPart.Replace as i64+i),part_at(w,box,x,y,one,line),of_button(&two[i],shape),reason)
+        x += one+shape.gap
+    }
+}
+fn row_button(w: *kit.Window, k: ControlKey, box: Box, b: push.PushButton, reason: *const u8) {
+    let p = parts.add(w,parts.Kind.Button,k)
+    if p == null { return }
+    p.button = b
+    p.box = place_box(w.view,box)
+    p.reason = reason
+    parts.ready(w,p)
+}
+fn find_field(w: *kit.Window, s: *const Find, box: Box, which: FindPart) {
+    let k = kit.key(s.id,which as i64)
+    if which == FindPart.With { kit.field_as(w,box,fields.FieldSpec { key:k,name:"Replace with",icon:icons.Icon.Replace as i64 },s.with) }
+    else { kit.field_as(w,box,fields.FieldSpec { key:k,name:"Find",icon:icons.Icon.Search as i64,note:s.note,wrong:s.none },s.text) }
+    let p = last_part(w,k)
+    if p != null { p.find = true }
+}
+// The keyboard goes to the text to find, and all of it is selected.
+fn focus_find(w: *kit.Window, s: *const Find) {
+    let _ = edit_select_all(&s.text.edit)
+    w.refocus = kit.key(s.id,FindPart.Text as i64)
+    w.rebuild = true
+}
+
+// ---- Messages above or below the contents ----
+
+// Bad is for what went wrong. Caution is the yellow bar of a mode that lasts. Below
+// puts it at the bottom of the room. Close_id is a cross at the end, zero for none.
+struct Banner {
+    id: i64, icon: i64, title: *const u8, text: *const u8, bad: bool, caution: bool, below: bool,
+    buttons: []const Button, close_id: i64,
+}
+fn banner(w: *kit.Window, room: *Box, s: *const Banner) {
+    kit.pane(w)
+    var shape = bar_shape(w)
+    var tone = Tone.Base
+    var start = 48
+    var pad = 7
+    var least = 50
+    var icon = 20
+    if s.below { icon = 19; pad = 9 }
+    if s.caution { shape.high = kit.line(w)-6; shape.tight = 6; shape.caution = true; tone = Tone.Caution; start = 43; pad = 6; least = 40; icon = 17 }
+    let line = kit.line(w)
+    var close: i64
+    if s.close_id != 0 { close = line+4 }
+    var bold = TypeRole.Body
+    var small = TypeRole.Auxiliary
+    if s.caution { bold = TypeRole.Emphasis; small = TypeRole.Body }
+    let t1 = measure(w,s.title,bold,0).w
+    let t2 = measure(w,s.text,small,0).w
+    var wanted = max_i64(t1,t2)
+    if s.caution { wanted = t1+8+t2 }
+    let all = room.w-start-10
+    let side = buttons_wide(w,s.buttons,shape)
+    var reach = side
+    if side > 0 { reach += 12 }
+    let stacked = stacks(all-close,wanted,reach)
+    var wide = max_i64(40,all-close-reach)
+    if stacked { wide = max_i64(40,all-close) }
+    let flat = s.caution && wanted <= wide
+    let h1 = measure(w,s.title,bold,wide).h
+    let h2 = measure(w,s.text,small,wide).h
+    var texts = h1+h2
+    if flat { texts = h1 }
+    let lower = part_at(w,Box { x:room.x,w:room.w },start,0,all,shape.high)
+    var under: i64
+    if stacked { under = 8+button_rows(w,lower,s.buttons,shape,false,false) }
+    let first = max_i64(max_i64(least-2*pad-1,texts),icon)
+    var row: Box
+    if s.below { row = kit.cut_bottom(w,room,first+under+2*pad+1) } else { row = kit.cut_top(w,room,first+under+2*pad+1) }
+    ground(w,row,Ground { tone:tone,top:s.below,bottom:!s.below && !s.caution })
+    var y = row.y+pad
+    if s.below { y += 1 }
+    var ink = Ink.Key
+    if s.below { ink = Ink.Sub }
+    if s.bad { ink = Ink.Bad }
+    var icon_y = y+(first-icon)/2
+    if stacked { icon_y = y+(h1-icon)/2 }
+    mark(w,part_at(w,row,start-12-icon,icon_y,icon,icon),Mark { icon:s.icon,ink:ink,tone:tone })
+    let top = y+(first-texts)/2
+    mark(w,part_at(w,row,start,top,wide,h1),Mark { name:s.title,style:bold,tone:tone,wrap:true })
+    if flat { mark(w,part_at(w,row,start+t1+8,top,wide-t1-8,h1),Mark { name:s.text,style:small,tone:tone }) }
+    else { mark(w,part_at(w,row,start,top+h1,wide,h2),Mark { name:s.text,style:small,ink:Ink.Sub,tone:tone,wrap:true }) }
+    var said = s.title
+    if s.text != null && s.text[0] != 0 { said = join(w,join(w,s.title,". "),s.text) }
+    var role = at.NativeRole.Notification
+    if s.bad { role = at.NativeRole.Alert }
+    speak(w,s.id,1,role,said,row)
+    if stacked { button_rows(w,part_at(w,row,start,y+first+8,all,under-8),s.buttons,shape,false,true) }
+    else if side > 0 { button_rows(w,part_at(w,row,row.w-10-close-side,y+(first-shape.high)/2,side,shape.high),s.buttons,shape,false,true) }
+    if close > 0 {
+        kit.button(w,s.close_id,part_at(w,row,row.w-10-line,y+(first-line)/2,line,line),
+            push.PushButton { name:"Close",icon:icons.Icon.Close as i64,symbol:true,plain:true },null)
+    }
+}
+
+// ---- Running work ----
+
+// Done of total, or busy when nobody knows how long it takes. Above the status bar.
+struct Work { id: i64, icon: i64, title: *const u8, text: *const u8, done: i64, total: i64, busy: bool, bad: bool, buttons: []const Button }
+struct Turning { id: i64, spec: progress.ProgressSpec }
+fn work(w: *kit.Window, room: *Box, s: *const Work) {
+    kit.pane(w)
+    var shape = bar_shape(w)
+    shape.gap = 14
+    let start = 50
+    let all = room.w-start-10
+    let side = buttons_wide(w,s.buttons,shape)
+    var reach = side
+    if side > 0 { reach += 14 }
+    let t1 = measure(w,s.title,TypeRole.Body,0)
+    let t2 = measure(w,s.text,TypeRole.Auxiliary,0)
+    let stacked = stacks(all,t1.w,reach)
+    var wide = max_i64(40,all-reach)
+    if stacked { wide = max_i64(40,all) }
+    let flat = t1.w+16+t2.w <= wide
+    var texts = max_i64(t1.h,t2.h)
+    if !flat { texts = measure(w,s.title,TypeRole.Body,wide).h+measure(w,s.text,TypeRole.Auxiliary,wide).h }
+    let upper = texts+8+4
+    var under: i64
+    if stacked { under = 10+button_rows(w,Box { w:all },s.buttons,shape,false,false) }
+    let row = kit.cut_bottom(w,room,1+10+max_i64(upper,shape.high)+under+11)
+    ground(w,row,Ground { top:true })
+    let y = row.y+11+max_i64(0,(shape.high-upper)/2)
+    var ink = Ink.Sub
+    if s.bad { ink = Ink.Bad }
+    mark(w,part_at(w,row,16,y+(upper-20)/2,20,20),Mark { icon:s.icon,ink:ink })
+    if flat {
+        mark(w,part_at(w,row,start,y,t1.w,texts),Mark { name:s.title,style:TypeRole.Body })
+        mark(w,part_at(w,row,start+wide-t2.w,y,t2.w,texts),Mark { name:s.text,style:TypeRole.Auxiliary,ink:Ink.Sub })
+    } else {
+        let h1 = measure(w,s.title,TypeRole.Body,wide).h
+        mark(w,part_at(w,row,start,y,wide,h1),Mark { name:s.title,style:TypeRole.Body,wrap:true })
+        mark(w,part_at(w,row,start,y+h1,wide,texts-h1),Mark { name:s.text,style:TypeRole.Auxiliary,ink:Ink.Sub,wrap:true })
+    }
+    let turn = kit.take[Turning](w)
+    turn.id = s.id
+    turn.spec = progress.ProgressSpec { key:kit.key(s.id,1),name:s.title,maximum:max_i64(1,s.total),value:s.done,busy:s.busy,thin:true }
+    let track = part_at(w,row,start,y+texts+8,wide,4)
+    if s.busy { turning(w,track,turn,s.title,s.text,paint_line) }
+    else {
+        kit.drawing(w,track,paint_line,turn as *void)
+        let percent = progress.progress_percent(turn.spec)
+        kit.describe(w,at.Publication { key:piece(s.id,1,Piece.Meter),role:at.NativeRole.ProgressBar,name:s.title,
+            value:join(w,join(w,count_text(w,percent)," percent. "),or_empty(s.text)),device:place_box(w.view,track).device,
+            adjustment:at.Adjustment { maximum:100,current:percent,step:1,unit:"%" } })
+    }
+    if stacked { button_rows(w,part_at(w,row,start,y+upper+10,all,under-10),s.buttons,shape,false,true) }
+    else if side > 0 { button_rows(w,part_at(w,row,row.w-10-side,row.y+1+(row.h-1-shape.high)/2,side,shape.high),s.buttons,shape,false,true) }
+}
+fn or_empty(s: *const u8) -> *const u8 { if s == null { return "" }; return s }
+fn paint_line(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    var spec = (v.data as *const Turning).spec
+    spec.reduced_motion = v.theme.motion_ms == 0
+    spec.phase_permille = kit.now()%2000/2
+    var f: progress.ProgressFrame
+    if progress.arrange_progress(c,v.theme,w.view,v.box,spec,&f) { progress.paint_progress(c,v.theme,&f) }
+}
+// An area that draws itself again while it is in the window. Not with reduced motion.
+fn turning(w: *kit.Window, box: Box, turn: *Turning, name: *const u8, value: *const u8, draw: kit.Draw) {
+    let a = kit.Area { name:name,value:value,role:at.NativeRole.Status,draw:draw,data:turn as *void,tick:turn_on }
+    kit.area(w,turn.id,box,&a)
+    if w.theme.motion_ms > 0 { let _ = kit.tick_after(w,turn.id,40) }
+}
+fn turn_on(data: *void, w: *kit.Window) {
+    let id = (data as *const Turning).id
+    var next = 40
+    if w.native.mapped { kit.redraw(w,id,Box {}) } else { next = 1000 }
+    let _ = kit.tick_after(w,id,next)
+}
+
+// ---- Nothing there, loading, or an error ----
+
+// Busy shows the ring in place of the icon.
+struct Screen { id: i64, icon: i64, title: *const u8, text: *const u8, bad: bool, busy: bool, buttons: []const Button }
+fn screen(w: *kit.Window, box: Box, s: *const Screen) {
+    kit.pane(w)
+    ground(w,box,Ground { tone:Tone.Deep })
+    let shape = Shape { gap:10,high:kit.line(w) }
+    let wide = min_i64(460,box.w-32)
+    if wide < 40 { return }
+    let h1 = measure(w,s.title,TypeRole.Emphasis,wide).h+4
+    // Lines of about equal length read better than a long and a short one.
+    let text = balanced(w,s.text,wide)
+    let h2 = measure(w,s.text,TypeRole.Body,text).h
+    let in_wide = Box { w:wide }
+    var h3: i64
+    if s.buttons.len > 0 { h3 = 16+button_rows(w,in_wide,s.buttons,shape,true,false) }
+    var size = 40
+    if s.busy { size = 32 }
+    var h0 = size+14
+    // A low window keeps the words and the buttons.
+    if h0+h1+h2+h3 > box.h-16 { h0 = 0 }
+    let start = (box.w-wide)/2
+    var y = box.y+max_i64(8,(box.h-h0-h1-h2-h3)/2)
+    if s.busy {
+        let turn = kit.take[Turning](w)
+        turn.id = s.id
+        if h0 > 0 { turning(w,part_at(w,box,(box.w-size)/2,y,size,size),turn,s.title,s.text,paint_ring) }
+    } else if h0 > 0 {
+        var ink = Ink.Sub
+        if s.bad { ink = Ink.Bad }
+        mark(w,part_at(w,box,(box.w-size)/2,y,size,size),Mark { icon:s.icon,weight:1.3,ink:ink,tone:Tone.Deep })
+    }
+    y += h0
+    let title = part_at(w,box,start,y,wide,h1-4)
+    mark(w,title,Mark { name:s.title,style:TypeRole.Emphasis,tone:Tone.Deep,center:true,wrap:true })
+    y += h1
+    let body = part_at(w,box,(box.w-text)/2,y,text,h2)
+    mark(w,body,Mark { name:s.text,style:TypeRole.Body,ink:Ink.Sub,tone:Tone.Deep,center:true,wrap:true })
+    if s.bad { speak(w,s.id,1,at.NativeRole.Alert,join(w,join(w,s.title,". "),or_empty(s.text)),title) }
+    else { speak(w,s.id,1,at.NativeRole.Heading,s.title,title); speak(w,s.id,2,at.NativeRole.Label,s.text,body) }
+    y += h2+16
+    if h3 > 0 { button_rows(w,part_at(w,box,start,y,wide,h3-16),s.buttons,shape,true,true) }
+}
+// The least width that needs no more lines.
+fn balanced(w: *kit.Window, s: *const u8, wide: i64) -> i64 {
+    let most = measure(w,s,TypeRole.Body,wide).h
+    let line = measure(w,"Ag",TypeRole.Body,wide).h
+    if most <= line { return wide }
+    var low = wide/2
+    var high = wide
+    while high-low > 4 {
+        let mid = (low+high)/2
+        if measure(w,s,TypeRole.Body,mid).h <= most { high = mid } else { low = mid }
+    }
+    return high
+}
+fn paint_ring(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    let t = v.theme
+    var angle: f64
+    if t.motion_ms > 0 { angle = (kit.now()%1000) as f64*6.283185307179586/1000.0 }
+    icons.paint_ring(c,v.box,3.0,wash(t,t.deep,Wash.Frame),indicator_ink(t.deep,t.key),angle)
+}
+
+// ---- What the kit asks ----
+
+// Before the application gets an action. True keeps it from there.
+fn answers(w: *kit.Window, a: *const kit.Action) -> bool {
+    if a.kind == kit.ActionKind.Submit {
+        let p = parts.of(w,a.key)
+        if p == null || p.path == null { return false }
+        let g = guesses_of(w,p.path)
+        if g != null && p.path.guess > 0 && p.path.guess <= g.cells.len { put_text(&p.path.field,g.cells[p.path.guess-1].name) }
+        end_typing(w,a.key.name,p.path,true)
+    }
+    if a.kind == kit.ActionKind.Press && w.panel.id != 0 {
+        let p = parts.of(w,a.key)
+        if p != null && p.scope != 0 && p.kind == parts.Kind.Bar && parts.cells_of(p).kind == bars.BarKind.Places { kit.close_panel(w) }
+    }
+    return false
+}
+// Keys in the field of a path or of the find bar.
+fn key(w: *kit.Window, p: *const parts.Part, e: *const input.Event) -> bool {
+    if p == null || e.mods != 0 { return false }
+    if p.find && e.sym == 0xff1b {
+        var k = p.key
+        k.object = FindPart.Close as i64
+        parts.press(w,k)
+        return true
+    }
+    if p.path == null || p.kind != parts.Kind.Field { return false }
+    if e.sym == 0xff1b { end_typing(w,p.key.name,p.path,true); return true }
+    let g = guesses_of(w,p.path)
+    if g == null || (e.sym != 0xff52 && e.sym != 0xff54) { return false }
+    var by = 1
+    if e.sym == 0xff52 { by = -1 }
+    let n = g.cells.len+1
+    p.path.guess = (p.path.guess+by+n)%n
+    w.rebuild = true
+    return true
+}
+// After each event. A path stays a field only while it has the keyboard.
+fn follow(w: *kit.Window) {
+    let c = kit.picture(w)
+    for &p in c.parts[..c.count] {
+        if p.kind != parts.Kind.Field || p.path == null || !p.path.editing { continue }
+        let f = w.state.focus
+        if same_key(f,p.key) || w.popup.kind != input.PopupKind.None || valid_key(w.refocus) { continue }
+        if f.name == p.key.name && f.part == Piece.Guess as i64 {
+            if !valid_key(w.state.capture) { let _ = focus_input(&w.state,kit.nodes(w),p.key) }
+            continue
+        }
+        end_typing(w,p.key.name,p.path,false)
+        return
+    }
+}
