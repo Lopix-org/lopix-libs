@@ -7,12 +7,14 @@ import lopix.access.bridge as at
 import lopix.access.page as pages
 import lopix.app.input as input_of
 import lopix.app.kit as kit
+import lopix.app.rules as rules
 import lopix.app.surface as surface
 import lopix.draw.canvas
 import lopix.theme.index
 import lopix.theme.metrics
 import lopix.theme.roles
 import lopix.theme.terminal
+import lopix.ui.cell_find as finds
 import lopix.ui.cells as cl
 import lopix.ui.cell_paint as ink
 import lopix.ui.commands as strip
@@ -29,8 +31,14 @@ struct Grid {
     marking: bool, spot: cl.Spot,
     // The bar as it was drawn last.
     offset: i64, kept: i64, rows: i64,
-    due: i64, unread: bool,
+    // When the timer of the grid rings, and what is to be done then: tell the
+    // reader, scroll while selecting, arrange the window with the new count.
+    due: i64, say_at: i64, step_at: i64, count_at: i64,
+    // What the window shows of a search, and the words for the reader.
+    told: Found, words: [96]u8,
 }
+// Row counts from 1 at the top of the view, 0 when the match is not in it.
+struct Found { on: bool, count: i64, place: i64, row: i64, busy: bool }
 
 // Limit is the number of lines to look back at, 0 for the usual 10000.
 fn open(g: *Grid, limit: i64) -> bool {
@@ -55,6 +63,7 @@ fn place(w: *kit.Window, id: i64, box: Box, g: *Grid, name: *const u8, input: ki
     if !g.open || !ink.prepare_pen(&g.pen,w.canvas,&w.theme,w.view.percent,w.compact) { return false }
     let c = &g.cells
     let p = &g.pen
+    g.told = found(g)
     g.id = id
     g.box = place_box(w.view,box)
     let d = g.box.device
@@ -71,11 +80,13 @@ fn place(w: *kit.Window, id: i64, box: Box, g: *Grid, name: *const u8, input: ki
         }
     }
     measure_bar(w,g)
+    // The application may have asked for the count before.
+    if go_on(w,g,finds.CELL_SLICE) { later(w,g,&g.count_at,0) }
     // The whole window is painted after view.
     var none: cl.Area
     cl.take_changes(c,&none)
     let a = kit.Area { name:name,draw:draw,input:input,keys:kit.Keys.All,role:at.NativeRole.Terminal,data:g as *void,
-        read:read,tick:tick }
+        value:found_words(g),read:read,tick:tick }
     kit.area(w,id,box,&a)
     return other
 }
@@ -114,10 +125,19 @@ fn draw(ctx: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
     var back = t.field_edge
     if live { back = t.action }
     let select = indicator_ink(grid_colors(t).back,back)
-    let look = ink.Look { box:g.box.device,dirty:dirty,focused:live && !g.marking,select:select,on_select:readable_ink(select,t.on_tint) }
+    let found = found_colors(t)
+    let look = ink.Look { found:found.found,current:found.current,on_current:found.on_current,
+        box:g.box.device,dirty:dirty,focused:live && !g.marking,select:select,on_select:readable_ink(select,t.on_tint) }
     ink.paint_cells(&g.pen,c,t,&g.cells,&look)
     if g.marking { mark_place(g,c,t,v.percent) }
     if g.rail.enabled { device_fill(c,g.rail.thumb,v.percent,t.field_edge) }
+}
+// The current match has the color of the cursor, the others are weaker.
+struct FoundColors { found: u32, current: u32, on_current: u32 }
+fn found_colors(t: *const Theme) -> FoundColors {
+    var weak = t.key
+    if t.key == t.ink { weak = t.action }
+    return FoundColors { found:tint(grid_colors(t).back,weak,87),current:t.key,on_current:readable_ink(t.key,t.on_action) }
 }
 // A thin line before the place where marking goes on.
 fn mark_place(g: *const Grid, c: *const Canvas, t: *const Theme, percent: i64) {
@@ -131,11 +151,13 @@ fn down(n: i64, percent: i64) -> i64 { return max_i64(0,n)*100/percent }
 fn up(n: i64, percent: i64) -> i64 { return (n*100+percent-1)/percent }
 // After any change to the cells: draws only what is different. When nothing
 // else in the window changed, call kit.still as well.
-fn show(w: *kit.Window, g: *Grid) {
+fn show(w: *kit.Window, g: *Grid) { show_for(w,g,finds.CELL_SLICE) }
+fn show_for(w: *kit.Window, g: *Grid, ns: i64) {
     var a: cl.Area
     let c = &g.cells
     if !g.open || g.id == 0 { return }
     let s = w.view.percent
+    if go_on(w,g,ns) { later(w,g,&g.count_at,100) }
     if cl.take_changes(c,&a) {
         let p = &g.pen
         // Slanted and wide letters may reach over their own cell.
@@ -143,7 +165,7 @@ fn show(w: *kit.Window, g: *Grid) {
         let y = p.edge+a.row*p.h-p.thick
         let b = Box { x:down(x,s),y:down(y,s) }
         kit.redraw(w,g.id,Box { x:b.x,y:b.y,w:up(x+(a.cols+2)*p.w,s)-b.x,h:up(y+a.rows*p.h+2*p.thick,s)-b.y })
-        if w.voice.online { g.unread = true; wake(w,g,100) }
+        if w.voice.online { later(w,g,&g.say_at,100) }
     }
     if g.offset != c.offset || g.kept != c.pushed-cl.oldest(c) || g.rows != c.rows {
         let before = g.rail
@@ -199,18 +221,110 @@ fn wake(w: *kit.Window, g: *Grid, ms: i64) {
     if g.due > now-50 && g.due <= now+ms { return }
     if kit.tick_after(w,g.id,ms) { g.due = now+ms }
 }
+// What is already planned stays when it is.
+fn later(w: *kit.Window, g: *Grid, when_due: *i64, ms: i64) {
+    let now = kit.now()
+    if *when_due == 0 { *when_due = now+ms }
+    wake(w,g,max_i64(0,*when_due-now))
+}
+fn is_due(w: *kit.Window, g: *Grid, when_due: *i64) -> bool {
+    if *when_due == 0 { return false }
+    if *when_due > kit.now() { later(w,g,when_due,0); return false }
+    *when_due = 0
+    return true
+}
 fn tick(ctx: *void, w: *kit.Window) {
     let g = ctx as *Grid
     g.due = 0
-    if g.unread { g.unread = false; kit.say(w,g.id) }
-    if g.drag != Drag.Text || !valid_key(w.state.capture) { return }
-    let step = outside(g)
-    if step == 0 { return }
-    cl.look_back(&g.cells,g.cells.offset-step)
-    follow(g)
+    if is_due(w,g,&g.say_at) { kit.say(w,g.id) }
+    if is_due(w,g,&g.step_at) && g.drag == Drag.Text && valid_key(w.state.capture) {
+        let step = outside(g)
+        if step != 0 {
+            cl.look_back(&g.cells,g.cells.offset-step)
+            follow(g)
+            later(w,g,&g.step_at,40)
+        }
+    }
     show(w,g)
-    wake(w,g,40)
+    if is_due(w,g,&g.count_at) { kit.refresh(w) }
 }
+
+// ---- Finding ----
+
+fn found(g: *Grid) -> Found {
+    let c = &g.cells
+    let f = &c.find
+    if f.count == 0 { return Found {} }
+    var r = Found { on:true,count:finds.cell_find_count(c),place:finds.cell_find_place(c),busy:finds.cell_find_busy(c) }
+    if r.place > 0 && finds.in_view(c,f.lo.line) { r.row = f.lo.line-cl.view_line(c,0)+1 }
+    return r
+}
+// Searches what is new, and what is left for about that long. True when the
+// window shows something else than what is found.
+fn go_on(w: *kit.Window, g: *Grid, ns: i64) -> bool {
+    if g.cells.find.count > 0 && !finds.cell_find_work(&g.cells,ns) { wake(w,g,1) }
+    let now = found(g)
+    let old = g.told
+    return now.on != old.on || now.count != old.count || now.place != old.place || now.row != old.row || now.busy != old.busy
+}
+fn found_words(g: *Grid) -> *const u8 {
+    let f = found(g)
+    if !f.on { return null }
+    var n: i64
+    if f.count == 0 { n = put_words(g,n,"Nothing found") }
+    else if f.place == 0 { n = put_number(g,n,f.count); n = put_words(g,n," found") }
+    else {
+        n = put_number(g,put_words(g,n,"Match "),f.place)
+        n = put_number(g,put_words(g,n," of "),f.count)
+        if f.row > 0 { n = put_number(g,put_words(g,n,", row "),f.row) } else { n = put_words(g,n,", not in view") }
+    }
+    if f.busy { n = put_words(g,n,", still searching") }
+    g.words[n] = 0
+    return &g.words
+}
+fn put_words(g: *Grid, at_byte: i64, s: *const u8) -> i64 {
+    mem_copy_bytes(&g.words[at_byte],s,str_len(s))
+    return at_byte+str_len(s)
+}
+fn put_number(g: *Grid, at_byte: i64, n: i64) -> i64 {
+    var end = at_byte
+    // With a blank behind it.
+    if rules.add_number(g.words[..],&end,n) { end -= 1 }
+    return end
+}
+// These are for a search bar, with the names of lopix.ui.text_find. What to
+// find, and to show from now on. Empty ends it. Without exact, small and capital
+// letters are the same. False when it is longer than FIND_MAX bytes.
+fn search(w: *kit.Window, g: *Grid, what: []const u8, exact: bool) -> bool {
+    let ok = finds.cell_search(&g.cells,what,exact)
+    searched(w,g)
+    return ok
+}
+// After each letter typed: the current match stays, or it is the last one down
+// to the end of the view.
+fn find_here(w: *kit.Window, g: *Grid) -> bool {
+    let ok = finds.cell_find_here(&g.cells)
+    searched(w,g)
+    return ok
+}
+// The match below the current one, or above it, and around the end. False when
+// there is none.
+fn find_next(w: *kit.Window, g: *Grid, back: bool) -> bool {
+    let ok = finds.cell_find_next(&g.cells,back)
+    searched(w,g)
+    return ok
+}
+fn searched(w: *kit.Window, g: *Grid) {
+    // The time for one event is used already.
+    show_for(w,g,1)
+    kit.refresh(w)
+}
+// How many there are, and which one is the current one, from 1 for the oldest.
+// 0 without one.
+fn find_count(g: *Grid) -> i64 { return finds.cell_find_count(&g.cells) }
+fn find_place(g: *Grid) -> i64 { return finds.cell_find_place(&g.cells) }
+// Older lines are still to be searched, so the count may grow.
+fn find_busy(g: *const Grid) -> bool { return finds.cell_find_busy(&g.cells) }
 
 // ---- Selection ----
 
@@ -344,7 +458,7 @@ fn moved(w: *kit.Window, g: *Grid, e: *const kit.AreaEvent) -> bool {
         return true
     }
     follow(g)
-    if outside(g) != 0 { wake(w,g,40) }
+    if outside(g) != 0 { later(w,g,&g.step_at,40) }
     return true
 }
 fn release(w: *kit.Window, g: *Grid, e: *const kit.AreaEvent) -> bool {

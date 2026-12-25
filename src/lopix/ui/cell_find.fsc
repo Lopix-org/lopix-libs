@@ -1,0 +1,599 @@
+// Finding in a grid of characters: every match in the past and on the screen,
+// one of them is the current one. One thread.
+//
+// Nothing is kept for a match, only two small numbers for each row. A row that
+// went out at the top is searched one time. The screen is searched again after
+// a change. A long past is searched in parts, from the newest text to the oldest.
+import std.math
+import std.mem
+import std.os
+import lopix.ui.cells as cl
+import lopix.ui.text_find as texts
+
+extern "libglib-2.0.so.0" fn g_unichar_compose(a: u32, b: u32, out: *u32) -> i32
+
+// How long one part of the work may take, in nanoseconds.
+const CELL_SLICE = 4000000
+const BLOCK_ROWS = 128
+const NEVER = 0xffffffffffffffffu64
+
+// How many matches begin in a row, and how many of its columns belong to a match
+// that began above it.
+struct FoundRow { count: u16, skip: u16 }
+// What to do as soon as enough is searched.
+enum FindWish { None, Here, Next, Back, Rank }
+struct CellFind {
+    // What to find, one number for each cell of it. Without any it is off.
+    exact: bool, want: [texts.FIND_MAX]u64, count: i64, first: u32, other: u32,
+    // A ring by the number of the line, and what the view was drawn with.
+    rows: *FoundRow, room: i64, seen: *u64,
+    // Rows from low up to high cannot change any more. A match may begin at tail.
+    begun: bool, low: i64, high: i64, tail: cl.Spot, settled: i64,
+    // The rest down to the last row of the screen.
+    fresh: bool, revision: i64, live_from: i64, live: i64,
+    // Older rows, from the start of a text on. They join when they reach low.
+    older: bool, block: i64, block_at: i64, block_tail: cl.Spot, block_total: i64,
+    // The current match, or where it was.
+    here: bool, lo: cl.Spot, hi: cl.Spot, known: bool,
+    wish: FindWish, rank: i64, reveal: bool,
+    // Counts changes of the result. Place is remembered for one of them.
+    version: i64, place: i64, placed: i64,
+    drawn: i64, drawn_line: i64, drawn_revision: i64,
+}
+struct FoundAt { ok: bool, wait: bool, lo: cl.Spot, hi: cl.Spot }
+
+// ---- Letters ----
+
+// The same letter gives the same number, however its marks are written.
+var cluster_keys: [2*cl.CLUSTER_LIMIT]u64
+fn letters_key(all: []const u32, exact: bool) -> u64 {
+    var rest: [cl.CLUSTER_BYTES]u32
+    var base = texts.fold_letter(all[0],exact)
+    var n: i64
+    for &c in all[1..] {
+        var both: u32
+        if n == 0 && g_unichar_compose(base,*c,&both) != 0 { base = both; continue }
+        rest[n] = *c
+        n += 1
+    }
+    if n == 0 { return base as u64 }
+    var h = 14695981039346656037u64 ^ base as u64
+    for c in rest[..n] { h = (h*1099511628211u64) ^ c as u64 }
+    return h | 1u64 << 63
+}
+fn cell_key(q: *const cl.Cell, exact: bool) -> u64 {
+    let c = q.letter
+    if c == 0 {
+        if (q.look & cl.TAIL) != 0 { return NEVER }
+        return 32
+    }
+    if (c & cl.CLUSTER) == 0 { return texts.fold_letter(c,exact) as u64 }
+    let known = &cluster_keys[2*((c & ~cl.CLUSTER) as i64)+exact as i64]
+    if *known != 0 { return *known }
+    var text: [32]u8
+    var all: [cl.CLUSTER_BYTES]u32
+    let size = cl.letter_text(c,&text)
+    var i: i64
+    var n: i64
+    while i < size { all[n] = cl.decode(text[..size],&i); n += 1 }
+    *known = letters_key(all[..n],exact)
+    return *known
+}
+// Into cells, as print would put them.
+fn read_wanted(f: *CellFind, what: []const u8) {
+    var i: i64
+    while i < what.len {
+        var all: [cl.CLUSTER_BYTES]u32
+        var text: [4]u8
+        all[0] = cl.decode(what,&i)
+        var n = 1
+        var size = cl.encode(all[0],&text)
+        while i < what.len {
+            var next = i
+            let mark = cl.decode(what,&next)
+            if mark < 0x300 || cl.letter_width(mark) != 0 { break }
+            i = next
+            if size+4 > cl.CLUSTER_BYTES { continue }
+            size += cl.encode(mark,&text)
+            all[n] = mark
+            n += 1
+        }
+        f.want[f.count] = letters_key(all[..n],f.exact)
+        if all[0] < 32 { f.want[f.count] = NEVER }
+        f.count += 1
+    }
+    // Most cells are not the first letter, so these two are asked first.
+    f.first = 0xffffffff
+    f.other = 0xffffffff
+    if f.count > 0 && f.want[0] < 128 {
+        f.first = f.want[0] as u32
+        f.other = f.first
+        if !f.exact && f.first >= 'a' && f.first <= 'z' { f.other = f.first-32 }
+        if f.first == 32 { f.other = 0 }
+    }
+}
+
+// ---- One row ----
+
+fn row_end(l: *const cl.Line) -> i64 {
+    if !l.wrapped { return cl.text_end(l) }
+    // The hole that a wide letter left in the last column.
+    if l.room > 0 && l.cells[l.room-1].letter == 0 && (l.cells[l.room-1].look & cl.TAIL) == 0 { return l.room-1 }
+    return l.room
+}
+// Far is the last row that was looked at.
+fn match_here(c: *const cl.Cells, from: *const cl.Line, line: i64, col: i64, hi: *cl.Spot, far: *i64) -> bool {
+    let f = &c.find
+    var at = cl.Spot { line:line,col:col }
+    var l = from
+    var end = row_end(l)
+    for want in f.want[..f.count] {
+        while at.col >= end {
+            if !l.wrapped { return false }
+            at = cl.Spot { line:at.line+1 }
+            *far = max_i64(*far,at.line)
+            l = cl.line_at(c,at.line)
+            if l == null { return false }
+            end = row_end(l)
+        }
+        let q = &l.cells[at.col]
+        if cell_key(q,f.exact) != want { return false }
+        at.col += 1
+        if (q.look & cl.WIDE) != 0 { at.col += 1 }
+    }
+    *hi = at
+    return true
+}
+// The first match of this row from a column on.
+fn match_in_row(c: *const cl.Cells, l: *const cl.Line, line: i64, col: i64, end: i64, out: *FoundAt, far: *i64) -> bool {
+    let f = &c.find
+    for i in col..end {
+        let letter = l.cells[i].letter
+        if letter < 128 && letter != f.first && letter != f.other { continue }
+        if match_here(c,l,line,i,&out.hi,far) {
+            out.ok = true
+            out.lo = cl.Spot { line:line,col:i }
+            return true
+        }
+    }
+    return false
+}
+fn covered(c: *const cl.Cells, line: i64, tail: cl.Spot) -> i64 {
+    if tail.line > line { return c.cols }
+    if tail.line == line { return tail.col }
+    return 0
+}
+// Moves tail behind the last match that begins here.
+fn search_row(c: *const cl.Cells, line: i64, tail: *cl.Spot, far: *i64) -> FoundRow {
+    var r = FoundRow { skip:covered(c,line,*tail) as u16 }
+    let l = cl.line_at(c,line)
+    if l == null || tail.line > line { return r }
+    let end = row_end(l)
+    var col = r.skip as i64
+    var m: FoundAt
+    while col < end && match_in_row(c,l,line,col,end,&m,far) {
+        r.count += 1
+        *tail = m.hi
+        if m.hi.line > line { break }
+        col = m.hi.col
+    }
+    return r
+}
+fn row_of(f: *const CellFind, line: i64) -> *FoundRow { return &f.rows[line%f.room] }
+
+// ---- The work, in parts ----
+
+fn late(stop: i64) -> bool { return os_clock_ns() >= stop }
+// The first line of the text that a line belongs to.
+fn text_start(c: *const cl.Cells, line: i64) -> i64 {
+    var i = line
+    loop {
+        let l = cl.line_at(c,i-1)
+        if l == null || !l.wrapped { return i }
+        i -= 1
+    }
+    return i
+}
+// Lines that are gone.
+fn drop_rows(c: *cl.Cells) {
+    let f = &c.find
+    let start = c.pushed-c.kept
+    if f.high <= start {
+        f.low = start
+        f.high = start
+        f.tail = cl.Spot { line:start }
+        f.settled = 0
+        f.older = false
+        return
+    }
+    while f.low < start { f.settled -= row_of(f,f.low).count as i64; f.low += 1 }
+    if !f.older || f.block >= start { return }
+    if f.low <= start { f.older = false; return }
+    if f.block_at <= start {
+        f.block = start
+        f.block_at = start
+        f.block_tail = cl.Spot { line:start }
+        f.block_total = 0
+        return
+    }
+    while f.block < start { f.block_total -= row_of(f,f.block).count as i64; f.block += 1 }
+}
+// Lines that went out at the top since the last time, then the screen. False
+// when it was too much for now.
+fn search_new(c: *cl.Cells, stop: i64) -> bool {
+    let f = &c.find
+    var tail = cl.Spot { line:c.pushed }
+    f.live_from = c.pushed
+    if !c.alternate {
+        while f.high < c.pushed {
+            var next = f.tail
+            var far = f.high
+            let r = search_row(c,f.high,&next,&far)
+            // What reaches into the screen may still change.
+            if far >= c.pushed { break }
+            *row_of(f,f.high) = r
+            f.settled += r.count as i64
+            f.tail = next
+            f.high += 1
+            if (f.high & 31) == 0 && late(stop) { return false }
+        }
+        tail = f.tail
+        f.live_from = f.high
+    }
+    f.live = 0
+    for line in f.live_from..c.pushed+c.rows {
+        var far: i64
+        let r = search_row(c,line,&tail,&far)
+        *row_of(f,line) = r
+        f.live += r.count as i64
+    }
+    f.fresh = true
+    f.version += 1
+    return true
+}
+fn search_older(c: *cl.Cells, stop: i64) {
+    let f = &c.find
+    if !f.older {
+        f.block = text_start(c,max_i64(cl.oldest(c),f.low-BLOCK_ROWS))
+        f.block_at = f.block
+        f.block_tail = cl.Spot { line:f.block }
+        f.block_total = 0
+        f.older = true
+    }
+    while f.block_at < f.low {
+        var far: i64
+        let r = search_row(c,f.block_at,&f.block_tail,&far)
+        *row_of(f,f.block_at) = r
+        f.block_total += r.count as i64
+        f.block_at += 1
+        if (f.block_at & 31) == 0 && late(stop) { return }
+    }
+    f.older = false
+    f.low = f.block
+    f.settled += f.block_total
+    f.version += 1
+}
+// The first line that is searched. From there on all are.
+fn known_from(c: *const cl.Cells) -> i64 {
+    if c.alternate { return c.find.live_from }
+    return c.find.low
+}
+fn all_known(c: *const cl.Cells) -> bool { return c.find.fresh && known_from(c) <= cl.oldest(c) }
+// Goes on with the search for about that long. True when all is searched. The
+// grid calls it after each change of the cells and until it is true.
+fn cell_find_work(c: *cl.Cells, ns: i64) -> bool {
+    let f = &c.find
+    if f.count == 0 { return true }
+    let stop = os_clock_ns()+ns
+    if f.revision != c.revision {
+        f.revision = c.revision
+        f.fresh = false
+        if f.begun { drop_rows(c) }
+    }
+    if !f.begun && !c.alternate {
+        f.begun = true
+        f.low = text_start(c,c.pushed)
+        f.high = f.low
+        f.tail = cl.Spot { line:f.low }
+    }
+    if !f.fresh {
+        if !search_new(c,stop) { mark_rows(c); return false }
+        check_current(c)
+    }
+    var worked = false
+    loop {
+        try_wish(c)
+        if all_known(c) || (late(stop) && worked) { break }
+        // A little in any case, so that it comes to an end.
+        search_older(c,stop)
+        worked = true
+    }
+    mark_rows(c)
+    return all_known(c)
+}
+
+// ---- The current match ----
+
+// Other text may stand there now, or nothing.
+fn check_current(c: *cl.Cells) {
+    let f = &c.find
+    if !f.here || (c.alternate && f.lo.line < c.pushed) { return }
+    if f.lo.line >= cl.oldest(c) {
+        if f.lo.line < known_from(c) { return }
+        let m = near_in_row(c,f.lo.line,f.lo.col,false)
+        if m.ok && m.lo.col == f.lo.col { f.hi = m.hi; return }
+    }
+    f.here = false
+    f.version += 1
+}
+// In a searched row: the first match that begins at a column or behind it, or
+// back, the last one that begins before it.
+fn near_in_row(c: *const cl.Cells, line: i64, col: i64, back: bool) -> FoundAt {
+    let r = *row_of(&c.find,line)
+    let l = cl.line_at(c,line)
+    var out: FoundAt
+    if r.count == 0 || l == null { return out }
+    let end = row_end(l)
+    var from = r.skip as i64
+    for i in 0..r.count as i64 {
+        var m: FoundAt
+        var far: i64
+        if !match_in_row(c,l,line,from,end,&m,&far) { break }
+        if back && m.lo.col >= col { break }
+        out = m
+        if !back && m.lo.col >= col { return out }
+        from = m.hi.col
+    }
+    if !back { return FoundAt {} }
+    return out
+}
+// From a place on, then around the end.
+fn near(c: *const cl.Cells, from: cl.Spot, back: bool) -> FoundAt {
+    let f = &c.find
+    let low = known_from(c)
+    let end = c.pushed+c.rows
+    let whole = low <= cl.oldest(c)
+    var at = from
+    if at.line >= end { at = cl.Spot { line:end } }
+    if at.line < low {
+        if !whole { return FoundAt { wait:true } }
+        at = cl.Spot { line:low }
+    }
+    if at.line < end {
+        let m = near_in_row(c,at.line,at.col,back)
+        if m.ok { return m }
+    }
+    if back {
+        for i in low..at.line rev { if row_of(f,i).count > 0 { return near_in_row(c,i,cl.SIDE_LIMIT,true) } }
+        if !whole { return FoundAt { wait:true } }
+        for i in at.line..end rev { if row_of(f,i).count > 0 { return near_in_row(c,i,cl.SIDE_LIMIT,true) } }
+        return FoundAt {}
+    }
+    for i in at.line+1..end { if row_of(f,i).count > 0 { return near_in_row(c,i,0,false) } }
+    if !whole { return FoundAt { wait:true } }
+    for i in low..min_i64(end,at.line+1) { if row_of(f,i).count > 0 { return near_in_row(c,i,0,false) } }
+    return FoundAt {}
+}
+// The one with so many behind it.
+fn ranked(c: *const cl.Cells, rank: i64) -> FoundAt {
+    var left = rank
+    for i in known_from(c)..c.pushed+c.rows rev {
+        let n = row_of(&c.find,i).count as i64
+        if left >= n { left -= n; continue }
+        var m: FoundAt
+        var col = 0
+        for j in 0..n-left { m = near_in_row(c,i,col,false); col = m.lo.col+1 }
+        return m
+    }
+    return FoundAt { wait:known_from(c) > cl.oldest(c) }
+}
+fn in_view(c: *const cl.Cells, line: i64) -> bool { return line >= cl.view_line(c,0) && line < cl.view_line(c,c.rows) }
+fn try_wish(c: *cl.Cells) {
+    let f = &c.find
+    if f.wish == FindWish.None { return }
+    var m: FoundAt
+    let below = cl.Spot { line:cl.view_line(c,c.rows) }
+    match f.wish {
+        FindWish.Here => {
+            // As long as more is typed, it stays where it is.
+            var from = below
+            if f.known && in_view(c,f.lo.line) { from = cl.Spot { line:f.lo.line,col:f.lo.col+1 } }
+            m = near(c,from,true)
+        }
+        FindWish.Next => {
+            var from = cl.Spot { line:cl.view_line(c,0) }
+            if f.known { from = f.lo }
+            if f.here { from = f.hi }
+            m = near(c,from,false)
+        }
+        FindWish.Back => {
+            var from = below
+            if f.known { from = f.lo }
+            m = near(c,from,true)
+        }
+        _ => { m = ranked(c,f.rank) }
+    }
+    if m.wait { return }
+    f.wish = FindWish.None
+    f.version += 1
+    f.here = m.ok
+    if !m.ok { return }
+    f.known = true
+    f.lo = m.lo
+    f.hi = m.hi
+    if f.reveal { cl.reveal_line(c,m.lo.line) }
+}
+
+// ---- For the grid ----
+
+// The columns of a line that belong to matches: 1, and 2 for the current one.
+// False when there are none, then out is not written.
+fn cell_marks(c: *const cl.Cells, line: i64, out: []u8) -> bool {
+    let f = &c.find
+    let l = cl.line_at(c,line)
+    if f.count == 0 || l == null { return false }
+    var tail = cl.Spot { line:line }
+    var far: i64
+    if f.fresh && line >= known_from(c) {
+        let r = *row_of(f,line)
+        if r.count == 0 && r.skip == 0 { return false }
+        tail.col = r.skip as i64
+    } else {
+        // Not searched yet. Right but for the middle of a very long text.
+        var from = line
+        while from > line-64 && cl.line_at(c,from-1) != null && cl.line_at(c,from-1).wrapped { from -= 1 }
+        tail = cl.Spot { line:from }
+        for i in from..line { search_row(c,i,&tail,&far) }
+    }
+    let end = min_i64(row_end(l),out.len)
+    var from = min_i64(covered(c,line,tail),end)
+    mem_set_bytes(out.ptr,0,out.len)
+    // The start of the match above may be gone.
+    var any = from > 0 && line > cl.oldest(c)
+    if any { mem_set_bytes(out.ptr,1,from) }
+    var m: FoundAt
+    while from < end && match_in_row(c,l,line,from,end,&m,&far) {
+        any = true
+        var to = end
+        if m.hi.line == line { to = min_i64(end,m.hi.col) }
+        mem_set_bytes(&out[m.lo.col],1,to-m.lo.col)
+        from = to
+    }
+    if any && f.here && line >= f.lo.line && line <= f.hi.line {
+        var a = 0
+        var b = end
+        if line == f.lo.line { a = min_i64(end,f.lo.col) }
+        if line == f.hi.line { b = min_i64(end,f.hi.col) }
+        if b > a { mem_set_bytes(&out[a],2,b-a) }
+    }
+    return any
+}
+// Rows of the view whose matches are others than those that were drawn.
+fn mark_rows(c: *cl.Cells) {
+    let f = &c.find
+    let top = cl.view_line(c,0)
+    if f.drawn == f.version && f.drawn_line == top && f.drawn_revision == c.revision { return }
+    f.drawn = f.version
+    f.drawn_line = top
+    f.drawn_revision = c.revision
+    var marks: [cl.SIDE_LIMIT]u8
+    for row in 0..c.rows {
+        var h: u64
+        if cell_marks(c,top+row,marks[..c.cols]) {
+            h = 14695981039346656037u64
+            for m in marks[..c.cols] { h = (h ^ m as u64)*1099511628211u64 }
+        }
+        if f.seen[row] == h { continue }
+        f.seen[row] = h
+        cl.touch(c,row,0,1,c.cols)
+    }
+}
+fn close_cell_find(c: *cl.Cells) {
+    if c.find.rows != null { heap_free(c.find.rows as *u8) }
+    if c.find.seen != null { heap_free(c.find.seen as *u8) }
+    c.find = CellFind {}
+}
+// Every line gets another number. The current match is found again by the number
+// of those behind it, since old lines may go.
+fn before_resize(c: *cl.Cells) {
+    let f = &c.find
+    if f.count == 0 { return }
+    cell_find_work(c,CELL_SLICE)
+    let again = f.here && f.fresh && f.lo.line >= known_from(c)
+    if again {
+        f.rank = cell_find_count(c)-cell_find_place(c)
+        f.reveal = in_view(c,f.lo.line)
+        f.wish = FindWish.Rank
+    } else if f.wish == FindWish.Rank { f.wish = FindWish.None }
+    f.here = false
+    f.known = false
+    f.begun = false
+    f.older = false
+    f.settled = 0
+    f.fresh = false
+    f.low = 0
+    f.high = 0
+    f.version += 1
+}
+
+// ---- As in lopix.ui.text_find ----
+
+fn new_rows(n: i64) -> *FoundRow {
+    if n < 1 || n > cl.PAST_LIMIT+cl.SIDE_LIMIT { return null }
+    return heap_alloc_zeroed(n*sizeof(FoundRow)) as *FoundRow
+}
+// What to find, and to show in the grid from now on. Empty ends it. Without
+// exact, small and capital letters are the same. False when it is longer than
+// FIND_MAX bytes or there is no memory; then nothing is found.
+fn cell_search(c: *cl.Cells, what: []const u8, exact: bool) -> bool {
+    let f = &c.find
+    let known = f.known
+    let lo = f.lo
+    let version = f.version
+    if f.seen != null { for i in 0..c.rows { if f.seen[i] != 0 { cl.touch(c,i,0,1,c.cols) } } }
+    close_cell_find(c)
+    if what.len == 0 { return true }
+    if what.len > texts.FIND_MAX || c.screen == null { return false }
+    let room = max_i64(1,min_i64(cl.PAST_LIMIT,c.limit)+cl.SIDE_LIMIT)
+    f.rows = new_rows(room)
+    f.seen = heap_alloc_zeroed(cl.SIDE_LIMIT*sizeof(u64)) as *u64
+    if f.rows == null || f.seen == null { close_cell_find(c); return false }
+    f.room = room
+    f.exact = exact
+    f.version = version+1
+    f.placed = -1
+    f.drawn = -1
+    // Nothing is searched yet.
+    f.revision = c.revision-1
+    f.known = known
+    f.lo = lo
+    read_wanted(f,what)
+    return true
+}
+fn wish(c: *cl.Cells, what: FindWish) -> bool {
+    let f = &c.find
+    if f.count == 0 { return false }
+    f.wish = what
+    f.reveal = true
+    cell_find_work(c,CELL_SLICE)
+    return f.here && f.wish == FindWish.None
+}
+// For each letter typed into the search field: the current match stays, else it
+// is the last one down to the end of the view. False when there is none yet; a
+// search that is not done goes on, and the match comes when it is found.
+fn cell_find_here(c: *cl.Cells) -> bool { return wish(c,FindWish.Here) }
+// The match behind the current one, or before it. At the end it goes on from the
+// start. It comes into view.
+fn cell_find_next(c: *cl.Cells, back: bool) -> bool {
+    if back { return wish(c,FindWish.Back) }
+    return wish(c,FindWish.Next)
+}
+// How many there are, as far as it is searched.
+fn cell_find_count(c: *cl.Cells) -> i64 {
+    let f = &c.find
+    if f.revision != c.revision { cell_find_work(c,CELL_SLICE) }
+    if c.alternate { return f.live }
+    return f.settled+f.live
+}
+// Which one is the current one, from 1 for the oldest. 0 without one.
+fn cell_find_place(c: *cl.Cells) -> i64 {
+    let f = &c.find
+    if f.count == 0 { return 0 }
+    if f.revision != c.revision { cell_find_work(c,CELL_SLICE) }
+    if !f.here || !f.fresh || f.lo.line < known_from(c) { return 0 }
+    if f.placed == f.version { return f.place }
+    var n: i64
+    for i in known_from(c)..f.lo.line { n += row_of(f,i).count as i64 }
+    var col = 0
+    loop {
+        let m = near_in_row(c,f.lo.line,col,false)
+        if !m.ok || m.lo.col > f.lo.col { break }
+        n += 1
+        col = m.lo.col+1
+    }
+    f.place = n
+    f.placed = f.version
+    return n
+}
+// Whether older lines are still to be searched.
+fn cell_find_busy(c: *const cl.Cells) -> bool { return c.find.count > 0 && !(c.find.revision == c.revision && all_known(c)) }

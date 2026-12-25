@@ -3,6 +3,7 @@
 // One thread. Open it, use it, close it. Never copy it.
 import std.math
 import std.mem
+import lopix.ui.cell_find as finds
 
 extern "libglib-2.0.so.0" fn g_unichar_iswide(c: u32) -> i32
 extern "libglib-2.0.so.0" fn g_unichar_iszerowidth(c: u32) -> i32
@@ -53,6 +54,8 @@ struct Cells {
     row: i64, col: i64, shape: Shape, hidden: bool, saved_row: i64, saved_col: i64,
     mark: Mark,
     changed: Area, told_row: i64, told_col: i64, told_hidden: bool, told_shape: Shape,
+    // Counts changes of the text. What is looked for in it, see cell_find.fsc.
+    revision: i64, find: finds.CellFind,
 }
 
 // ---- Letters ----
@@ -188,6 +191,7 @@ fn open_cells(c: *Cells, cols: i64, rows: i64, limit: i64) -> bool {
     return true
 }
 fn close_cells(c: *Cells) {
+    finds.close_cell_find(c)
     free_lines(c.screen,c.rows)
     free_lines(c.other,c.rows)
     free_lines(c.past,max_i64(1,c.limit))
@@ -213,6 +217,7 @@ fn touch(c: *Cells, row: i64, col: i64, rows: i64, cols: i64) {
 fn touch_all(c: *Cells) { touch(c,0,0,c.rows,c.cols) }
 // Cells of the screen with a new text. A selection of the old one ends.
 fn touch_text(c: *Cells, row: i64, col: i64, rows: i64, cols: i64) {
+    c.revision += 1
     touch(c,row+c.offset,col,rows,cols)
     if !c.mark.on { return }
     if c.pushed+row+rows > c.mark.low.line && c.pushed+row <= c.mark.high.line { unselect(c) }
@@ -349,6 +354,7 @@ fn print(c: *Cells, s: []const u8, style: Style) {
         var n = put(c,c.row,c.col,letter,style)
         if n < 0 {
             c.screen[c.row].wrapped = true
+            c.revision += 1
             c.col = 0
             feed(c,style)
             n = put(c,c.row,0,letter,style)
@@ -365,7 +371,11 @@ fn place_cursor(c: *Cells, row: i64, col: i64) {
     c.col = clamp(col,0,c.cols)
 }
 // Whether the text of this row goes on in the next one. print sets it itself.
-fn wrap_row(c: *Cells, row: i64, yes: bool) { if row >= 0 && row < c.rows { c.screen[row].wrapped = yes } }
+fn wrap_row(c: *Cells, row: i64, yes: bool) {
+    if row < 0 || row >= c.rows { return }
+    c.screen[row].wrapped = yes
+    c.revision += 1
+}
 
 // Cells from col on become empty and take the background of the style.
 fn erase(c: *Cells, row: i64, col: i64, count: i64, s: Style) {
@@ -409,6 +419,7 @@ fn scroll(c: *Cells, top: i64, bottom: i64, count: i64, s: Style) {
     let b = clamp(bottom,a,c.rows)
     let n = clamp(count,a-b,b-a)
     if n == 0 { return }
+    c.revision += 1
     let keep = n > 0 && a == 0 && !c.alternate && c.limit > 0
     if keep {
         if b < c.rows { unselect(c) }
@@ -460,6 +471,7 @@ fn forget_past(c: *Cells) {
     }
     c.kept = 0
     c.first = 0
+    c.revision += 1
     if !c.alternate { c.offset = 0 }
     if c.mark.on && c.mark.low.line < c.pushed { unselect(c) }
     touch_all(c)
@@ -467,6 +479,7 @@ fn forget_past(c: *Cells) {
 // The second screen of full-screen programs. It starts empty and has no past.
 fn use_alternate(c: *Cells, on: bool) {
     if c.alternate == on { return }
+    c.revision += 1
     unselect(c)
     let t = c.screen
     c.screen = c.other
@@ -548,6 +561,7 @@ fn resize_cells(c: *Cells, cols: i64, rows: i64) -> bool {
     let nc = clamp(cols,2,SIDE_LIMIT)
     let nr = clamp(rows,1,SIDE_LIMIT)
     if nc == c.cols && nr == c.rows { return true }
+    finds.before_resize(c)
     var main = c.screen
     var alt = c.other
     var row = c.row
@@ -623,6 +637,7 @@ fn resize_cells(c: *Cells, cols: i64, rows: i64) -> bool {
     free_lines(alt,c.rows)
     c.mark = Mark {}
     c.pushed += total
+    c.revision += 1
     c.cols = nc
     c.rows = nr
     let r = clamp(at_row-top,0,nr-1)
