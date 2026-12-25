@@ -21,6 +21,7 @@ extern "libgobject-2.0.so.0" fn g_object_unref(obj: *void)
 extern "libcairo.so.2" fn cairo_get_matrix(cr: *void, matrix: *CairoMatrix)
 
 struct CairoMatrix { xx: f64, yx: f64, xy: f64, yy: f64, x0: f64, y0: f64 }
+struct PangoAttribute { class_of: *void, start: u32, end: u32 }
 struct PangoRect { x: i32, y: i32, w: i32, h: i32 }
 extern "libpango-1.0.so.0" fn pango_layout_get_pixel_extents(layout: *void, ink: *PangoRect, logical: *PangoRect)
 extern "libpango-1.0.so.0" fn pango_layout_get_baseline(layout: *void) -> i32
@@ -34,14 +35,19 @@ extern "libpango-1.0.so.0" fn pango_layout_get_context(layout: *void) -> *void
 extern "libpango-1.0.so.0" fn pango_context_set_base_dir(ctx: *void, dir: i32)
 extern "libpango-1.0.so.0" fn pango_attr_list_new() -> *void
 extern "libpango-1.0.so.0" fn pango_attr_font_features_new(features: *const u8) -> *void
-extern "libpango-1.0.so.0" fn pango_attr_list_insert(attrs: *void, attr: *void)
+extern "libpango-1.0.so.0" fn pango_attr_weight_new(weight: i32) -> *PangoAttribute
+extern "libpango-1.0.so.0" fn pango_attr_list_insert(attrs: *void, attr: *PangoAttribute)
 extern "libpango-1.0.so.0" fn pango_layout_set_attributes(layout: *void, attrs: *void)
 extern "libpango-1.0.so.0" fn pango_attr_list_unref(attrs: *void)
 
 enum TextAlign { Leading, Center, Trailing }
 // Spacing is the extra room between wrapped lines. Most is how many lines there
 // may be with wrap, the last one with an ellipsis. Zero is no limit.
-struct TextOptions { width: i64, wrap: bool, rtl: bool, align: i64, spacing: i64, most: i64 }
+// Strong are parts of the text that are bolder than the rest.
+struct TextOptions { width: i64, wrap: bool, rtl: bool, align: i64, spacing: i64, most: i64, strong: []const TextSpan }
+// Bytes from the first to the one behind the last.
+struct TextSpan { from: i64, to: i64 }
+const STRONG_WEIGHT = 600i32
 struct TextMeasure { logical: Box, ink: Box, baseline: i64, lines: i64, ellipsized: bool }
 
 const FONT_CACHE_CAP = 16
@@ -189,12 +195,21 @@ fn set_text_font(layout: *void, s: TextStyle) {
         pango_font_description_set_weight(font, s.weight)
         pango_layout_set_font_description(layout, font)
     }
-    if s.tabular {
-        let attrs = pango_attr_list_new()
-        defer pango_attr_list_unref(attrs)
-        pango_attr_list_insert(attrs, pango_attr_font_features_new("tnum=1"))
-        pango_layout_set_attributes(layout, attrs)
+    if s.tabular { set_text_parts(layout, s, no_spans()) }
+}
+fn no_spans() -> []const TextSpan { return (null as *const TextSpan)[..0] }
+fn set_text_parts(layout: *void, s: TextStyle, strong: []const TextSpan) {
+    let attrs = pango_attr_list_new()
+    defer pango_attr_list_unref(attrs)
+    if s.tabular { pango_attr_list_insert(attrs, pango_attr_font_features_new("tnum=1") as *PangoAttribute) }
+    for part in strong {
+        if part.from < 0 || part.to <= part.from || part.to > 2097151 { continue }
+        let a = pango_attr_weight_new(STRONG_WEIGHT)
+        a.start = part.from as u32
+        a.end = part.to as u32
+        pango_attr_list_insert(attrs, a)
     }
+    pango_layout_set_attributes(layout, attrs)
 }
 
 // Width zero requests natural size. Both passes use the canvas transform and
@@ -210,6 +225,7 @@ fn draw_pango_text(c: *const Canvas, name: *const u8, s: TextStyle, o: TextOptio
     defer g_object_unref(layout)
     pango_layout_creates += 1
     set_text_font(layout, s)
+    if o.strong.len > 0 { set_text_parts(layout, s, o.strong) }
     pango_layout_set_auto_dir(layout, 0)
     var align = o.align
     if o.rtl {
@@ -261,7 +277,7 @@ fn measure_text(c: *const Canvas, name: *const u8, s: TextStyle, o: TextOptions)
 }
 
 fn measure_text_cached(cache: *TextCache, c: *const Canvas, name: *const u8, s: TextStyle, o: TextOptions) -> TextMeasure {
-    if cache == null || cache.entries.len == 0 || name == null || s.family == null || o.most > 0 ||
+    if cache == null || cache.entries.len == 0 || name == null || s.family == null || o.most > 0 || o.strong.len > 0 ||
        s.size <= 0 || s.size > 2097151 || o.width < 0 || o.width > 2097151 ||
        o.align < 0 || o.align > TextAlign.Trailing {
         return measure_text(c, name, s, o)

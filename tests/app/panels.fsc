@@ -1,0 +1,124 @@
+// examples/browse.fsc on the desktop of desktop.fsc: panels with windows of their own
+// above a child window of another program, a question, and the list below a field.
+import std.io
+import std.os
+import std.process
+import app.desktop as desk
+import app.shared as hand
+import app.window_parts as parts
+import keyed_access.reader as at
+import lopix.x11.core as x
+import lopix.x11.properties as prop
+import lopix.x11.windows as win
+
+const MENU_BUTTON = 129
+const LIST_ITEM = 32
+const LABEL = 29
+const SELECTED = 23
+const CTRL = 0xffe3u64
+const PAGE = 0x2060c0u32
+
+var window: u32
+fn run() -> *Process {
+    let one = ["/suite/examples/browse"]
+    let p = desk.start(one[..])
+    let id = desk.window_with("org.example.Browse\0org.example.Browse\0"[..],1000)
+    if p == null || id == 0 || !desk.active(id) { desk.fail("the window with the panels"); return p }
+    window = id
+    return p
+}
+// How much of the screen has this color around a point.
+fn covered(p: hand.Point) -> bool {
+    let image = desk.XGetImage(desk.keys,desk.d.screen.root as u64,p.x-10,p.y-2,20,4,0xffffffu64,2)
+    if image == null { return false }
+    var page = false
+    for i in 0..20 { if (desk.XGetPixel(image,i as i32,1) & 0xffffffu64) == PAGE as u64 { page = true } }
+    desk.XDestroyImage(image)
+    return !page
+}
+fn becomes(p: hand.Point, want: bool) -> bool {
+    for i in 0..200 { if covered(p) == want { return true }; os_sleep_ms(10) }
+    return false
+}
+fn panel_over_a_page() -> bool {
+    var g: win.Geometry
+    if win.geometry(&desk.d,window,&g) != 0 { return desk.fail("size of the window") }
+    // Another program fills most of the window.
+    let page = x.window(&desk.d,window,8,48,g.width-16,g.height-56,PAGE,0,false)
+    if page == 0 || !x.map_window(&desk.d,page) { return desk.fail("a page of another program") }
+    os_sleep_ms(200)
+    if !hand.click(hand.spot(MENU_BUTTON,"About this site"),1) { return desk.fail("the button of the panel") }
+    let row = hand.spot(MENU_BUTTON,"Location, Ask")
+    if !row.ok || !desk.heard(MENU_BUTTON,"Notifications, Allowed",desk.FOCUSED,true) { return desk.fail("the panel and its keyboard") }
+    hand.go(row)
+    desk.shot("/output/panel-site.png")
+    if !covered(row) { return desk.fail("the panel lies above the page") }
+    // A menu over the panel, then the panel again.
+    if !hand.click(row,1) || !hand.click(hand.spot(RADIO_ITEM,"Blocked"),1) || !desk.heard(MENU_BUTTON,"Location, Blocked",desk.SHOWING,true) { return desk.fail("a menu over the panel") }
+    let outside = hand.Point { x:1018,y:760,ok:true }
+    if !hand.click(outside,1) || !desk.heard(MENU_BUTTON,"Location, Blocked",-1,false) { return desk.fail("a press outside of the window closes it") }
+    if !hand.click(hand.spot(MENU_BUTTON,"Downloads"),1) || !desk.heard(desk.BUTTON,"Open the folder",desk.FOCUSED,true) { return desk.fail("the next panel") }
+    hand.go(hand.spot(desk.BUTTON,"Show in Explorer"))
+    desk.shot("/output/panel-downloads.png")
+    // The page swallows nothing: this press is for the panel.
+    if !hand.click(hand.middle(page),1) || !desk.heard(desk.BUTTON,"Open the folder",-1,false) { return desk.fail("a press on the page closes it") }
+    if !desk.heard(MENU_BUTTON,"Downloads",desk.FOCUSED,true) { return desk.fail("the keyboard goes back") }
+    return true
+}
+const RADIO_ITEM = 45
+fn list_of_the_field() -> bool {
+    desk.press(CTRL,'l')
+    if !desk.heard(desk.ENTRY,"Address",desk.FOCUSED,true) { return desk.fail("Ctrl+L") }
+    desk.press(CTRL,'a')
+    for c in ['h','u','t'] { desk.press(0,c as u64) }
+    if !desk.says("Address","huts.example") || !desk.heard(LIST_ITEM,"huts.example",SELECTED,true) { return desk.fail("the first suggestion completes the address") }
+    desk.shot("/output/panel-typing.png")
+    if !covered(hand.spot(LIST_ITEM,"Forest hut")) { return desk.fail("the list lies above the page") }
+    desk.press(0,desk.DOWN)
+    desk.press(0,desk.DOWN)
+    if !desk.heard(LIST_ITEM,"Lookout hut bookings",SELECTED,true) || !desk.heard(desk.ENTRY,"Address",desk.FOCUSED,true) { return desk.fail("Down chooses, and the field keeps the keyboard") }
+    if !hand.click(hand.spot(LIST_ITEM,"Hut shoes and socks"),1) || !desk.says("Address","outpost.example/hut-shoes") ||
+        !desk.heard(LIST_ITEM,"Forest hut",-1,false) { return desk.fail("a click takes a row") }
+    return true
+}
+// As if a compositor ran: the windows then have an alpha channel and a shadow. Nobody
+// blends them here, but the server would refuse what is wrong with them.
+fn glass(on: bool) -> bool {
+    var owner: u32
+    if on { owner = desk.d.screen.root }
+    return x.check(&desk.d,prop.xcb_set_selection_owner_checked(desk.d.conn,owner,prop.atom(&desk.d,"_NET_WM_CM_S0"[..]),0)) == 0
+}
+fn question() -> bool {
+    if !glass(true) { return desk.fail("claim the compositor") }
+    desk.press(CTRL,'l')
+    if !hand.click(hand.spot(desk.BUTTON,"More"),1) || !desk.heard(desk.BUTTON,"Do not allow",desk.SHOWING,true) { return desk.fail("a question") }
+    desk.shot("/output/panel-question.png")
+    let answer = hand.spot(desk.BUTTON,"Allow this time")
+    if !covered(answer) { return desk.fail("the question lies above the page") }
+    if !desk.heard(desk.BUTTON,"Do not allow",desk.FOCUSED,false) { return desk.fail("it does not take the keyboard") }
+    desk.press(CTRL,'l')
+    desk.press(CTRL,'a')
+    desk.press(0,'x')
+    if !desk.says("Address","x") { return desk.fail("typing goes on") }
+    desk.press(0,desk.ESCAPE)
+    desk.press(0,desk.ESCAPE)
+    // Another program has the keyboard for a while.
+    let other = x.window(&desk.d,desk.d.screen.root,0,0,4,4,0,0,true)
+    if other == 0 || !x.map_window(&desk.d,other) || win.set_input_focus(&desk.d,other,1,0) != 0 { return desk.fail("another program") }
+    if !becomes(answer,false) { return desk.fail("the question waits out of sight") }
+    if win.set_input_focus(&desk.d,window,1,0) != 0 || !becomes(answer,true) { return desk.fail("the question comes back") }
+    x.destroy(&desk.d,other)
+    os_sleep_ms(600)
+    if !hand.click(answer,1) || !desk.heard(LABEL,"The camera is on",-1,true) || !desk.heard(desk.BUTTON,"Do not allow",-1,false) { return desk.fail("the answer") }
+    if !hand.click(hand.spot(MENU_BUTTON,"Extensions"),1) || !desk.heard(desk.BUTTON,"Find extensions",desk.FOCUSED,true) { return desk.fail("a panel with a shadow") }
+    desk.shot("/output/panel-extensions.png")
+    desk.press(0,desk.ESCAPE)
+    if !desk.heard(desk.BUTTON,"Find extensions",-1,false) || !glass(false) { return desk.fail("Escape closes the panel") }
+    return true
+}
+fn use_them() -> bool {
+    let p = run()
+    let ok = window != 0 && panel_over_a_page() && list_of_the_field() && question()
+    if !ok { desk.shot("/output/panel-failed.png") }
+    return parts.done_with(p,window,ok)
+}

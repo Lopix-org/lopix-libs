@@ -1,0 +1,298 @@
+// What stands in a panel of panels.fsc: its head, small headings, rows and lines, with
+// one look in every application. One list says all of it, so its height is known before
+// the panel is placed. Buttons and other controls at the end of a row are ordinary ones
+// of the application, in the box from tail.
+import std.math
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.panels as panels
+import lopix.app.parts as parts
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.files.looks as looks
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.control
+import lopix.ui.cue
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.push_button
+import lopix.ui.state
+
+// Head has a line below it. Ask is a question in bold with a quieter text. Room is an
+// empty place of a given height for controls of the application.
+enum PanelKind { Row, Head, Title, Line, Ask, Room }
+struct PanelRow {
+    kind: PanelKind,
+    // With an id a row can be pressed: Press with this id and row, from one.
+    id: i64, row: i64,
+    // One of these at the start. Side is how large, or zero for the usual size.
+    icon: i64, picture: Dots, look: *const looks.Look, side: i64,
+    // Note is a second line. Bad is for what went wrong there. End stands at the end.
+    name: *const u8, note: *const u8, bad: bool, end: *const u8,
+    // A thin line that is partly full, from one to a hundred.
+    meter: i64,
+    // More room above and below, for something with a picture and two lines.
+    tall: bool,
+    // A small arrow at the end: it opens a menu.
+    menu: bool, reason: *const u8,
+    // Width of the controls at the end, for tail.
+    tail: i64,
+    // Height of Room, and what stays empty below it.
+    high: i64, under: i64,
+}
+
+const BODY = 6
+const EDGE = 16
+const INSET = 10
+const SPACE = 12
+const HEAD_CONTROL = 34
+const ROW_ICON = 17
+
+fn text_line(w: *const kit.Window) -> i64 { return w.theme.text_size+4 }
+fn edge_of(k: PanelKind) -> bool { return k == PanelKind.Head || k == PanelKind.Ask || k == PanelKind.Room }
+fn says(s: *const u8) -> bool { return s != null && s[0] != 0 }
+
+// ---- Heights ----
+
+fn high_of(w: *kit.Window, r: *const PanelRow, width: i64) -> i64 {
+    let line = text_line(w)
+    match r.kind {
+        PanelKind.Head => {
+            var n = line
+            if says(r.note) { n += line }
+            return max_i64(HEAD_CONTROL,max_i64(n,r.side))+2*14+1
+        }
+        PanelKind.Title => { return line-3+13 }
+        PanelKind.Line => { return 13 }
+        PanelKind.Ask => {
+            var n = 2*EDGE+wrapped(w,r.name,TypeRole.Emphasis,width-2*EDGE)
+            if says(r.note) { n += 4+wrapped(w,r.note,TypeRole.Body,width-2*EDGE) }
+            return n
+        }
+        PanelKind.Room => { return r.high+r.under }
+        PanelKind.Row => {
+            var n = lines_of(w,r)
+            if !r.tall { return max_i64(38+line-18,n) }
+            return max_i64(n,r.side)+2*10
+        }
+    }
+    return 0
+}
+fn lines_of(w: *const kit.Window, r: *const PanelRow) -> i64 {
+    var n = text_line(w)
+    if says(r.note) { n += text_line(w) }
+    if r.meter > 0 { n += 15 }
+    return n
+}
+fn wrapped(w: *kit.Window, s: *const u8, role: TypeRole, width: i64) -> i64 {
+    return measure_text(w.canvas,s,text_style(&w.theme,role),TextOptions { width:width,wrap:true,rtl:w.view.rtl }).logical.h
+}
+// Between head and body, and at both ends of the body, some room stays empty.
+fn before(rows: []const PanelRow, i: i64) -> i64 {
+    if edge_of(rows[i].kind) { return 0 }
+    if i == 0 || edge_of(rows[i-1].kind) { return BODY }
+    return 0
+}
+// Of all these, for PanelAt.height.
+fn height(w: *kit.Window, width: i64, rows: []const PanelRow) -> i64 {
+    var n: i64
+    for i, &r in rows { n += before(rows,i)+high_of(w,r,width) }
+    if rows.len > 0 && !edge_of(rows[rows.len-1].kind) { n += BODY }
+    return n
+}
+fn box_of(w: *kit.Window, room: Box, rows: []const PanelRow, i: i64) -> Box {
+    var y = room.y
+    for j in 0..i { y += before(rows,j)+high_of(w,&rows[j],room.w) }
+    y += before(rows,i)
+    let h = high_of(w,&rows[i],room.w)
+    if edge_of(rows[i].kind) { return Box { x:room.x,y:y,w:room.w,h:h } }
+    return Box { x:room.x+BODY,y:y,w:room.w-2*BODY,h:h }
+}
+// Where the controls at the end of this row go, or all of a Room without its edges.
+fn tail(w: *kit.Window, room: Box, rows: []const PanelRow, i: i64) -> Box {
+    let r = &rows[i]
+    let b = box_of(w,room,rows,i)
+    if r.kind == PanelKind.Room { return Box { x:b.x+EDGE,y:b.y,w:b.w-2*EDGE,h:r.high } }
+    var edge = INSET
+    if r.kind == PanelKind.Head { edge = EDGE }
+    var h = b.h
+    if r.kind == PanelKind.Head { h -= 1 }
+    return leading_part(w.view,b,b.w-edge-r.tail,b.y,r.tail,h).logical
+}
+
+// ---- Placing ----
+
+fn place(w: *kit.Window, room: Box, rows: []const PanelRow) {
+    for i, &r in rows {
+        let b = box_of(w,room,rows,i)
+        let own = kit.take[PanelRow](w)
+        *own = *r
+        if r.kind == PanelKind.Room { continue }
+        if r.kind == PanelKind.Row && r.id != 0 { pressed_row(w,b,own); continue }
+        kit.drawing(w,b,draw,own as *void)
+        if says(r.name) { spoken(w,b,own,i) }
+    }
+}
+fn spoken(w: *kit.Window, b: Box, r: *const PanelRow, i: i64) {
+    var role = at.NativeRole.Label
+    if r.kind == PanelKind.Head || r.kind == PanelKind.Title { role = at.NativeRole.Heading }
+    var k = kit.key(max_i64(1,w.panels.places[w.panels.now as i64].id),i+1)
+    k.part = 122
+    kit.describe(w,at.Publication { key:k,role:role,name:words(w,r),device:place_box(w.view,b).device })
+}
+// Everything that it says, once.
+fn words(w: *kit.Window, r: *const PanelRow) -> *const u8 {
+    var s = r.name
+    if says(r.note) { s = layouts.join(w,layouts.join(w,s,", "),r.note) }
+    if says(r.end) { s = layouts.join(w,layouts.join(w,s,", "),r.end) }
+    return s
+}
+fn pressed_row(w: *kit.Window, b: Box, r: *const PanelRow) {
+    let k = kit.key(r.id,max_i64(1,r.row))
+    let p = parts.add(w,parts.Kind.Button,k)
+    if p == null { return }
+    p.button = PushButton { name:words(w,r),plain:true }
+    p.box = place_box(w.view,b)
+    p.reason = r.reason
+    p.line = r
+    parts.ready(w,p)
+}
+
+// ---- Pixels ----
+
+fn draw(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    let r = v.data as *const PanelRow
+    if r.kind == PanelKind.Row { contents(w,c,r,v.box,w.theme.base,true); return }
+    aside(w,c,r,v.box)
+}
+fn paint_row(w: *kit.Window, c: *const Canvas, p: *const parts.Part) {
+    let t = &w.theme
+    let s = describe_input(&w.state,kit.nodes(w),p.key)
+    let bg = lit(w,p)
+    if bg != t.base { device_round(c,p.box.device,w.view.percent,t.radius,bg) }
+    if s.focused && focus_shown() { focus_outline(c,t,inset(p.box.logical,2),t.radius,t.base) }
+    contents(w,c,p.line,p.box.logical,bg,s.enabled)
+}
+// A row stays lit while the pointer is on one of its own buttons.
+fn lit(w: *kit.Window, p: *const parts.Part) -> u32 {
+    let t = &w.theme
+    let s = describe_input(&w.state,kit.nodes(w),p.key)
+    if s.enabled && s.pressed { return wash(t,t.base,Wash.Press) }
+    if s.enabled && (s.hovered || within(w,p)) { return wash(t,t.base,Wash.Hover) }
+    return t.base
+}
+// The color behind a button, which may stand on such a row.
+fn ground(w: *kit.Window, p: *const parts.Part) -> u32 {
+    if p.sheet == panels.Sheet.None { return w.theme.base }
+    let k = kit.picture(w)
+    for &q in k.parts[..k.count] { if q.line != null && covers(q,p) { return lit(w,q) } }
+    return w.theme.base
+}
+fn within(w: *kit.Window, p: *const parts.Part) -> bool {
+    let q = parts.of(w,w.state.hover)
+    return q != null && covers(p,q)
+}
+fn covers(p: *const parts.Part, q: *const parts.Part) -> bool {
+    if q.sheet != p.sheet { return false }
+    let a = q.box.device
+    let b = p.box.device
+    return a.x >= b.x && a.y >= b.y && a.x+a.w <= b.x+b.w && a.y+a.h <= b.y+b.h
+}
+fn aside(w: *kit.Window, c: *const Canvas, r: *const PanelRow, b: Box) {
+    let t = &w.theme
+    let sub = readable_ink(t.base,t.sub)
+    let small = text_style(t,TypeRole.Auxiliary)
+    match r.kind {
+        PanelKind.Line => { rule(w,c,Box { x:b.x+INSET,y:b.y+6,w:b.w-2*INSET,h:1 }) }
+        PanelKind.Title => {
+            let h = b.h-13
+            paint_row_text(c,w.view,text_style(t,TypeRole.Heading),Box { x:b.x,y:b.y+9,w:b.w,h:h },INSET,b.w-2*INSET,r.name,TextAlign.Leading,sub)
+        }
+        PanelKind.Head => {
+            rule(w,c,Box { x:b.x,y:b.y+b.h-1,w:b.w,h:1 })
+            var strong = small
+            strong.weight = 600
+            var start = EDGE
+            if mark(w,c,r,Box { x:b.x,y:b.y,w:b.w,h:b.h-1 },EDGE,max_i64(30,r.side),t.base,true) { start += max_i64(30,r.side)+SPACE }
+            var room = b.w-start-EDGE
+            if r.tail > 0 { room -= r.tail+SPACE }
+            two_lines(w,c,b,b.h-1,start,room,strong,r.name,strong,r.note,sub,sub,0)
+        }
+        PanelKind.Ask => {
+            let o = TextOptions { width:b.w-2*EDGE,wrap:true,rtl:w.view.rtl }
+            let up = wrapped(w,r.name,TypeRole.Emphasis,o.width)
+            paint_text_centered(c,Box { x:b.x+EDGE,y:b.y+EDGE,w:o.width,h:up },b.x+EDGE,r.name,text_style(t,TypeRole.Emphasis),o,readable_ink(t.base,t.ink))
+            if says(r.note) {
+                paint_text_centered(c,Box { x:b.x+EDGE,y:b.y+EDGE+up+4,w:o.width,h:wrapped(w,r.note,TypeRole.Body,o.width) },b.x+EDGE,r.note,
+                    text_style(t,TypeRole.Body),o,sub)
+            }
+        }
+        _ => {}
+    }
+}
+fn rule(w: *kit.Window, c: *const Canvas, b: Box) {
+    var d = snapped(b,w.view.percent)
+    d.h = max_i64(1,snap_edge(1,w.view.percent))
+    device_fill(c,d,w.view.percent,wash(&w.theme,w.theme.base,Wash.Line))
+}
+fn mark(w: *kit.Window, c: *const Canvas, r: *const PanelRow, b: Box, offset: i64, side: i64, bg: u32, enabled: bool) -> bool {
+    let t = &w.theme
+    let m = leading_part(w.view,b,offset,b.y+(b.h-side)/2,side,side)
+    var alpha = 1.0
+    if !enabled { alpha = 0.45 }
+    if r.picture.dots != null { paint_dots(c,r.picture,m.logical,alpha); return true }
+    if r.look != null { looks.paint(c,r.look,m.device,t.ink); return true }
+    if r.icon == 0 { return false }
+    var ink = indicator_ink(bg,t.sub)
+    if !enabled { ink = t.disabled_ink }
+    icons.paint_icon(c,r.icon,icons.measure_icon(m.logical.x,m.logical.y,side,w.view.percent),ink,w.view.rtl)
+    return true
+}
+fn two_lines(w: *kit.Window, c: *const Canvas, b: Box, high: i64, start: i64, room: i64, one: TextStyle, name: *const u8,
+             two: TextStyle, note: *const u8, ink: u32, sub: u32, between: i64) {
+    let line = text_line(w)
+    var y = b.y+(high-line)/2
+    if says(note) { y = b.y+(high-2*line-between)/2 }
+    paint_row_text(c,w.view,one,Box { x:b.x,y:y,w:b.w,h:line },start,room,name,TextAlign.Leading,ink)
+    if says(note) { paint_row_text(c,w.view,two,Box { x:b.x,y:y+line+between,w:b.w,h:line },start,room,note,TextAlign.Leading,sub) }
+}
+fn contents(w: *kit.Window, c: *const Canvas, r: *const PanelRow, b: Box, bg: u32, enabled: bool) {
+    let t = &w.theme
+    let small = text_style(t,TypeRole.Auxiliary)
+    var ink = readable_ink(bg,t.ink)
+    var sub = readable_ink(bg,t.sub)
+    if !enabled { ink = t.disabled_ink; sub = t.disabled_ink }
+    var side = r.side
+    if side == 0 { side = ROW_ICON }
+    var start = INSET
+    if mark(w,c,r,b,INSET,side,bg,enabled) { start += side+SPACE }
+    var stop = b.w-INSET
+    if r.menu {
+        paint_arrow(c,w.view,leading_part(w.view,b,stop-13,b.y+(b.h-13)/2,13,13).logical,icons.Icon.Dropdown as i64,indicator_ink(bg,sub))
+        stop -= 13+SPACE
+    }
+    if r.tail > 0 { stop -= r.tail+SPACE }
+    if says(r.end) {
+        let n = min_i64((stop-start)/2,measure_text(c,r.end,small,TextOptions { rtl:w.view.rtl }).logical.w+1)
+        stop -= n
+        paint_row_text(c,w.view,small,b,stop,n,r.end,TextAlign.Trailing,sub)
+        stop -= SPACE
+    }
+    let room = max_i64(1,stop-start)
+    var gap: i64
+    if r.meter > 0 { gap = 15 }
+    var second = sub
+    if r.bad && enabled { second = readable_ink(bg,t.error) }
+    two_lines(w,c,b,b.h,start,room,text_style(t,TypeRole.Body),r.name,small,r.note,ink,second,gap)
+    if r.meter > 0 {
+        var y = b.y+(b.h-lines_of(w,r))/2+text_line(w)+7
+        let track = leading_part(w.view,b,start,y,room,4).logical
+        let part = leading_part(w.view,track,0,y,max_i64(4,room*min_i64(100,r.meter)/100),4).logical
+        device_round(c,snapped(track,w.view.percent),w.view.percent,2,wash(t,bg,Wash.Frame))
+        device_round(c,snapped(part,w.view.percent),w.view.percent,2,indicator_ink(bg,t.key))
+    }
+}
