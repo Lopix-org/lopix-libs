@@ -11,6 +11,10 @@ ifeq ($(QUICK_CHOSEN),)
 $(error ONLY=$(ONLY) names no line of tests/quick.tsv)
 endif
 
+# The quick test of examples/starter, with the library of this checkout.
+$(BUILD)/tests/starter/run: COMPILE += -I examples/starter/src -I examples/starter/tests
+$(BUILD)/tests/starter/run: $(wildcard examples/starter/src/*.fsc examples/starter/tests/*.fsc)
+
 .PHONY: quick $(QUICK_TESTS:%=quick-run/%)
 quick: $(QUICK_CHOSEN:%=quick-run/%)
 	@echo "quick: $(words $(QUICK_CHOSEN)) tests passed"

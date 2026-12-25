@@ -4,11 +4,14 @@
 include Makefile
 
 WM ?= ../lopix-desktop/build/lopix-wm
-NOTE := $(BUILD)/examples/note $(BUILD)/examples/text $(BUILD)/examples/shelf $(BUILD)/examples/folder $(BUILD)/examples/layouts $(BUILD)/tests/app/gtk $(BUILD)/tests/portal_client/fixture
+STARTER := $(BUILD)/examples/starter/src/main
+$(STARTER): COMPILE += -I examples/starter/src
+$(STARTER): $(wildcard examples/starter/src/*.fsc)
+NOTE := $(BUILD)/examples/note $(BUILD)/examples/text $(BUILD)/examples/shelf $(BUILD)/examples/folder $(BUILD)/examples/layouts $(STARTER) $(BUILD)/tests/app/gtk $(BUILD)/tests/portal_client/fixture
 DESKTOP := $(BUILD)/tests/app/desktop
 HELD := $(BUILD)/tests/app/held
 $(DESKTOP): COMPILE += -I tests
-$(DESKTOP): tests/keyed_access/reader.fsc tests/app/portal_mock.fsc tests/app/shared.fsc tests/app/folder.fsc tests/app/window_parts.fsc
+$(DESKTOP): tests/keyed_access/reader.fsc tests/app/portal_mock.fsc tests/app/shared.fsc tests/app/folder.fsc tests/app/window_parts.fsc tests/app/starter.fsc
 # With examples/folder.fsc instead: a list of 100000 files, and files copied to and
 # from a program of GTK 3 and Dolphin.
 #   make -f app.mk folder-sonic
