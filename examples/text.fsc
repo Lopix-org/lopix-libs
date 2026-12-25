@@ -1,0 +1,90 @@
+// A small editor for one text.
+// text [FILE]. It opens and finds, but writes nothing.
+import std.mem
+import lopix.app.kit as kit
+import lopix.ui.commands
+import lopix.ui.fields
+import lopix.ui.text_edit
+import lopix.ui.text_find
+import lopix.ui.text_store
+
+enum Id { Text = 1, Find, Next, Wrap, Numbers, Save, Place }
+struct Editor { text: TextState, find: FieldState, wrap: bool, numbers: bool, mono: bool, read_only: bool }
+var editor: Editor
+
+fn view(data: *void, w: *kit.Window) {
+    let e = data as *Editor
+    let bar = [Command { key:kit.key(Id.Next,1),name:"Next",part:CommandPart.Trailing,sym:0xffc0,shortcut:"F3" },
+        Command { key:kit.key(Id.Save,1),name:"Save",part:CommandPart.Trailing,primary:true,sym:'s',modifiers:COMMAND_CTRL,shortcut:"Ctrl+S" }]
+    var room = kit.page(w,kit.commands(w,bar[..]))
+    kit.field(w,Id.Find,kit.row(w,&room,"Find"),"Find",&e.find)
+    var below = kit.cut_bottom(w,&room,kit.line(w))
+    kit.cut_bottom(w,&room,kit.gap(w))
+    kit.check(w,Id.Wrap,kit.cut_end(w,&below,100),"Wrap",e.wrap)
+    kit.check(w,Id.Numbers,kit.cut_end(w,&below,120),"Numbers",e.numbers)
+    let spec = TextSpec { name:"Text",wrap:e.wrap,numbers:e.numbers,mono:e.mono,read_only:e.read_only }
+    kit.text_area(w,Id.Text,room,&spec,&e.text)
+    let p = text_position(&e.text)
+    var line: [96]u8
+    var n: i64
+    n = put_number(line[..],put(line[..],n,"Line "[..]),p.line)
+    n = put_number(line[..],put(line[..],n,", column "[..]),p.column)
+    if e.text.find.count > 0 { n = put(line[..],put_number(line[..],put(line[..],n,", "[..]),text_find_count(&e.text))," found"[..]) }
+    kit.label(w,Id.Place,below,kit.text(w,line[..n]))
+}
+fn put(out: []u8, at: i64, s: []const u8) -> i64 { mem_copy_bytes(&out[at],s.ptr,s.len); return at+s.len }
+fn put_number(out: []u8, at: i64, n: i64) -> i64 {
+    var size = 1
+    var left = n
+    while left > 9 { left /= 10; size += 1 }
+    left = n
+    for i in 0..size rev { out[at+i] = (48+left%10) as u8; left /= 10 }
+    return at+size
+}
+fn open_file(e: *Editor, path: *const u8) -> bool {
+    let fd = @syscall(2,path,0x80000)
+    if fd < 0 { return false }
+    defer @syscall(3,fd)
+    let size = @syscall(8,fd,0,2)
+    @syscall(8,fd,0,0)
+    if size < 0 || size > STORE_LIMIT { return false }
+    let bytes = heap_alloc(size+1)
+    if bytes == null { return false }
+    defer heap_free(bytes)
+    var n: i64
+    while n < size {
+        let got = @syscall(0,fd,bytes+n,size-n)
+        if got <= 0 { return false }
+        n += got
+    }
+    return text_load(&e.text,bytes[..n])
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let e = data as *Editor
+    match a.kind {
+        kit.ActionKind.Open => { open_file(e,a.text.ptr) }
+        kit.ActionKind.Change => {
+            if a.id == Id.Wrap { e.wrap = a.value != 0 }
+            if a.id == Id.Numbers { e.numbers = a.value != 0 }
+            let what = &e.find.edit.line.text
+            if a.id == Id.Find && text_search(&e.text,what.bytes[..what.len],false) { text_find_here(&e.text) }
+        }
+        kit.ActionKind.Submit => { text_find_next(&e.text,false) }
+        kit.ActionKind.Press => {
+            if a.id == Id.Next { text_find_next(&e.text,false) }
+        }
+        _ => {}
+    }
+    if a.kind == kit.ActionKind.Save || (a.kind == kit.ActionKind.Press && a.id == Id.Save) {
+        // Write every text_part here. Then:
+        text_saved(&e.text)
+    }
+    if a.kind == kit.ActionKind.Stop { text_close(&e.text); return }
+    kit.unsaved(w,text_unsaved(&e.text))
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    editor.wrap = true
+    editor.numbers = true
+    let p = kit.Program { id:"org.example.Text",name:"Text",width:640,height:440,view:view,act:act }
+    return kit.run(&p,&editor,kit.files(argc,argv))
+}

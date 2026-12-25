@@ -1,0 +1,167 @@
+// How long a text of 10 MB takes, from a key until the server has painted the
+// frame. A real window on a private server, keys through XTEST.
+//   make -j4 -f app.mk text-measure
+// Argument: 1 to 4, which text.
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import lopix.app.kit as kit
+import lopix.theme.index
+import lopix.ui.text_edit
+import lopix.ui.text_find
+import lopix.ui.text_view
+import lopix.x11.pace as pace
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d: *void, id: u64, back: i32, time: u64) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libc.so.6" fn exit(code: i32)
+extern "libc.so.6" fn alarm(seconds: u32) -> u32
+
+const SIZE = 10485760
+const ROUNDS = 60
+struct Model { text: TextState, spec: TextSpec, frames: i64 }
+var model: Model
+var app: kit.App
+var keys: *void
+var times: [ROUNDS]i64
+
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    m.frames += 1
+    kit.text_area(w,1,w.area,&m.spec,&m.text)
+    // An application shows this with every picture.
+    let p = text_position(&m.text)
+    if p.line < 1 { kit.close_now(w) }
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+fn turn() { kit.turn(&app,false) }
+// The server has answered behind the last frame and nothing waits.
+fn finished(w: *kit.Window) -> bool {
+    return !w.repaint && !w.rebuild && w.touched.w == 0 && !app.native.sent && pace.pace_idle(&app.native.pace,&app.native.display)
+}
+fn say(name: *const u8, n: i64) {
+    // Sorted, the smallest first.
+    for i in 1..n {
+        let t = times[i]
+        var j = i
+        while j > 0 && times[j-1] > t { times[j] = times[j-1]; j -= 1 }
+        times[j] = t
+    }
+    io_print("  "); io_print(name); io_print(": ")
+    io_print_f64(times[n/2] as f64/1000000.0,2); io_print(" ms, the slowest ")
+    io_print_f64(times[n-1] as f64/1000000.0,2); io_println(" ms")
+}
+fn hold(sym: u64, down: i32) { XTestFakeKeyEvent(keys,XKeysymToKeycode(keys,sym) as u32,down,0) }
+// One key, or a button when sym is small.
+fn once(w: *kit.Window, mod: u64, sym: u64) -> i64 {
+    let s = &model.text
+    let revision = s.revision
+    let caret = s.caret
+    let top = s.view.top
+    if mod != 0 { hold(mod,1); XSync(keys,0); for i in 0..5 { turn(); os_sleep_ms(1) } }
+    let from = os_clock_ns()
+    if sym < 32 { XTestFakeButtonEvent(keys,sym as u32,1,0) } else { hold(sym,1) }
+    XSync(keys,0)
+    var to: i64
+    while os_clock_ns()-from < 5000000000 {
+        turn()
+        if (s.revision != revision || s.caret != caret || s.view.top != top) && finished(w) { to = os_clock_ns(); break }
+    }
+    if sym < 32 { XTestFakeButtonEvent(keys,sym as u32,0,0) } else { hold(sym,0) }
+    if mod != 0 { hold(mod,0) }
+    XSync(keys,0)
+    for i in 0..5 { turn() }
+    if to == 0 { io_println("no frame");; exit(6) }
+    return to-from
+}
+fn many(w: *kit.Window, name: *const u8, mod: u64, sym: u64, n: i64) {
+    for i in 0..n { times[i] = once(w,mod,sym) }
+    say(name,n)
+}
+fn settle(w: *kit.Window) { for i in 0..2000 { turn(); if finished(w) { return }; os_sleep_ms(1) } }
+fn case(w: *kit.Window, name: *const u8, bytes: []const u8, wrap: bool) {
+    let s = &model.text
+    io_println(name)
+    model.spec = TextSpec { name:"Text",wrap:wrap,numbers:true }
+    settle(w)
+    let from = os_clock_ns()
+    text_load(s,bytes)
+    kit.refresh(w)
+    settle(w)
+    times[0] = os_clock_ns()-from
+    say("open",1)
+    // The first time looks for the end of the text and its last rows.
+    many(w,"first jump to the end",0xffe3,0xff57,1)
+    text_go_to(s,s.store.lines/2+1,1)
+    if s.store.lines == 0 { text_select(s,SIZE/2,SIZE/2) }
+    kit.refresh(w)
+    settle(w)
+    many(w,"a letter in the middle",0,'x',ROUNDS)
+    many(w,"Enter",0,0xff0d,ROUNDS)
+    many(w,"Backspace",0,0xff08,ROUNDS)
+    many(w,"Undo",0xffe3,'z',3)
+    // A long line has 2,600 rows, and this begins in its middle.
+    many(w,"Page Down",0,0xff56,25)
+    many(w,"wheel",0,5,ROUNDS)
+    for i in 0..10 { times[i*2] = once(w,0xffe3,0xff57); times[i*2+1] = once(w,0xffe3,0xff50) }
+    say("to the end and to the start",20)
+    text_search(s,"zebra"[..],false)
+    let find = os_clock_ns()
+    text_find_count(s)
+    times[0] = os_clock_ns()-find
+    say("count matches in the whole text",1)
+    kit.refresh(w)
+    settle(w)
+    many(w,"Page Down with a search",0,0xff56,20)
+    text_search(s,""[..],false)
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if !env_has("LOPIX_ISOLATED") || env_has("DISPLAY") { return 1 }
+    if argc != 2 { return 1 }
+    alarm(60)
+    let server_args = ["/server",":78","--headless","--software","--width","1024","--height","768","--no-reset","--auth-out","/tmp/home/auth"]
+    let server = proc_spawn(server_args[..],null)
+    if server == null { return 2 }
+    defer { proc_kill(server); proc_close(server) }
+    let _ = env_set("DISPLAY",":78")
+    let _ = env_set("XAUTHORITY","/tmp/home/auth")
+    for i in 0..300 {
+        if fs_exists("/tmp/home/auth") { keys = XOpenDisplay(null); if keys != null { break } }
+        os_sleep_ms(10)
+    }
+    if keys == null { return 2 }
+    let text = heap_alloc(SIZE)
+    if text == null { return 3 }
+    defer heap_free(text)
+    let line = "Some words of a usual line, with a zebra now and then, about this long.\n"[..]
+    for i in 0..SIZE { text[i] = line[i%line.len] }
+    var style: kit.Style
+    resolve(Appearance { scale:100 },&style.theme)
+    let p = kit.Program { id:"org.example.Measure",name:"Measure",width:1000,height:740,view:view,act:act,forget:true,many:true,style:&style }
+    if kit.start(&app,&p,&model,kit.files(argc,argv)) != 0 { return 4 }
+    let w = app.windows[0]
+    settle(w)
+    XSetInputFocus(keys,w.native.id as u64,1,0)
+    XTestFakeMotionEvent(keys,-1,200,200,0)
+    XSync(keys,0)
+    for i in 0..500 { turn(); if w.native.active { break }; os_sleep_ms(2) }
+    if !w.native.active { io_println("no keyboard"); return 5 }
+    let kind = argv[1][0]
+    if kind >= '3' { for i in 0..SIZE { if text[i] == 10 { text[i] = ' ' } } }
+    let names = ["145,000 lines, wrapped","145,000 lines, not wrapped","One line, wrapped","One line, not wrapped"]
+    if kind < '1' || kind > '4' { return 1 }
+    case(w,names[kind as i64-'1'],text[..SIZE],kind == '1' || kind == '3')
+    let bad = w.done
+    kit.stop(&app)
+    text_close(&model.text)
+    if bad { return 6 }
+    return 0
+}

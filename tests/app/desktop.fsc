@@ -7,6 +7,8 @@ import std.io
 import std.mem
 import std.os
 import std.process
+import std.sync
+import app.portal_mock as mock
 import lopix.x11.core as x
 import lopix.x11.events as ev
 import lopix.x11.properties as prop
@@ -16,6 +18,9 @@ import keyed_access.reader as at
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
 extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
 extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libX11.so.6" fn XGetImage(d: *void, id: u64, x: i32, y: i32, w: u32, h: u32, planes: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(i: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(i: *void) -> i32
 extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
 extern "libatspi.so.0" fn atspi_accessible_get_text_iface(o: *void) -> *void
 extern "libatspi.so.0" fn atspi_text_get_text(o: *void, start: i32, end: i32, e: *void) -> *u8
@@ -117,7 +122,63 @@ fn says(name: *const u8, text: *const u8) -> bool {
     return false
 }
 
+// ---- Colors ----
+
+// The window has at least 300 pixels of this color.
+fn shows(id: u32, rgb: u64) -> bool {
+    for i in 0..300 {
+        var g: win.Geometry
+        if win.geometry(&d,id,&g) != 0 { return false }
+        let image = XGetImage(keys,id as u64,0,0,g.width as u32,g.height as u32,0xffffffu64,2)
+        if image == null { return false }
+        var count = 0
+        for y in 0..g.height as i64 { for x in 0..g.width as i64 { if (XGetPixel(image,x as i32,y as i32) & 0xffffffu64) == rgb { count += 1 } } }
+        XDestroyImage(image)
+        if count >= 300 { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+fn publish(text: []const u8) -> bool {
+    return prop.put8(&d,d.screen.root,prop.atom(&d,"_LOPIX_APP_THEME"[..]),prop.atom(&d,"UTF8_STRING"[..]),text)
+}
+// As the Lopix session does it. A later session may say more.
+fn session_look(id: u32) -> bool {
+    if !publish("lopix-theme 1 1\nlight=1\nbase=#f4f5f7\naction=#b9410d\n"[..]) { return fail("publish") }
+    if !shows(id,0xf4f5f7) || !shows(id,0xb9410d) { return fail("the look of the session") }
+    if !publish("lopix-theme 9 1\nlight=1\nbase=#f4f5f7\naction=#135fb4\nglow=soft\ntext=18\n"[..]) { return fail("publish") }
+    if !shows(id,0x135fb4) { return fail("another accent in an open window") }
+    shot("/output/accent.png")
+    if !publish("lopix-theme 9 9\nbase=#ff0000\n"[..]) { return fail("publish") }
+    os_sleep_ms(200)
+    return shows(id,0x135fb4) || fail("a look for later programs changes nothing")
+}
+
+var portal: mock.Mock
+var portal_ends: i64
+var portal_tells: i64
+fn serve(data: *void) {
+    while @atomic_load(&portal_ends,acquire) == 0 {
+        if @atomic_load(&portal_tells,acquire) == 1 {
+            portal.quiet = false
+            mock.tell(&portal)
+            @atomic_store(&portal_tells,0,release)
+        }
+        mock.pump(&portal)
+        os_sleep_ms(2)
+    }
+}
+// The portal had nothing to say until now.
+fn portal_look(id: u32) -> bool {
+    @atomic_store(&portal_tells,1,release)
+    if !shows(id,0xf4f5f7) || !shows(id,0x204a87) { return fail("light and the accent of the portal") }
+    shot("/output/accent.png")
+    return true
+}
+
 // ---- The person's way through it ----
+
+var sonic: bool
 
 fn note() -> *Process {
     let args = ["/suite/examples/note"]
@@ -144,6 +205,10 @@ fn size(id: u32, w: u16, h: u16) -> bool {
     return false
 }
 fn use_it() -> bool {
+    let held_args = ["/suite/tests/app/held"]
+    let held = proc_spawn(held_args[..],null)
+    if held == null || !ended(held) { return fail("a server that is behind") }
+    proc_close(held)
     let p = note()
     if p == null { return fail("start") }
     defer proc_close(p)
@@ -151,6 +216,8 @@ fn use_it() -> bool {
     if id == 0 || !active(id) { return fail("window with the keyboard") }
     if !size(id,480,320) { return fail("first size") }
     if !heard(ENTRY,"Name",-1,true) || !heard(CHECK,"Bold",-1,true) || !heard(BUTTON,"Save",SHOWING,true) { return fail("reader sees the controls") }
+    // Nobody has answered yet: Graphite, and at once.
+    if !shows(id,0x222326) || !shows(id,0xff814c) { return fail("Graphite at the start") }
     shot("/output/open.png")
     press(0,TAB)
     if !heard(BUTTON,"Save",FOCUSED,true) { return fail("Tab to Save") }
@@ -165,6 +232,7 @@ fn use_it() -> bool {
     if !heard(CHECK,"Bold",FOCUSED,true) || !heard(CHECK,"Bold",CHECKED,true) { return fail("Space on Bold") }
     if win.configure(&d,id,12,win.Changes { width:700,height:500 }) != 0 || !size(id,700,500) { return fail("resize") }
     shot("/output/typed.png")
+    if sonic { if !portal_look(id) { return false } } else if !session_look(id) { return false }
     // A second start only brings the first window to the front.
     let again = note()
     if again == null || !ended(again) || window(1) != id { return fail("one running copy") }
@@ -209,8 +277,9 @@ fn file(path: *const u8, text: []const u8) -> bool {
     return ok
 }
 fn main(argc: i64, argv: **u8) -> i64 {
+    mem_enable_mt()
     if !env_has("LOPIX_ISOLATED") || env_has("DISPLAY") || argc != 2 { return 1 }
-    let sonic = str_equal(argv[1],"sonic")
+    sonic = str_equal(argv[1],"sonic")
     let server_args = ["/server",":77","--headless","--software","--width","1024","--height","768","--no-reset","--auth-out","/tmp/home/auth"]
     let server = start(server_args[..])
     if server == null { return 2 }
@@ -250,6 +319,13 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if check[0] == 0 { fail("window manager"); return 5 }
     os_sleep_ms(500)
     if at.atspi_init() > 1 { return 6 }
+    var helper: Thread
+    if sonic {
+        portal = mock.Mock { quiet:true,scheme:2,accent:[32.0/255.0,74.0/255.0,135.0/255.0] }
+        if !mock.open(&portal) { return 6 }
+        helper = thread_spawn[void](serve,null)
+    }
+    defer { if sonic { @atomic_store(&portal_ends,1,release); let _ = thread_join(&helper); mock.close(&portal) } }
     if !use_it() { shot("/output/failed.png"); return 7 }
     io_print("Kit application passed under "); io_println(argv[1])
     return 0

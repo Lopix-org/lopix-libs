@@ -5,11 +5,13 @@ import std.mem
 import std.math
 import lopix.app.input as input
 import lopix.app.kit as kit
+import lopix.app.look as look
 import lopix.app.parts as parts
 import lopix.app.rules as rules
 import lopix.app.single as single
 import lopix.app.rounds as rounds
 import lopix.app.voice as voice
+import lopix.app.text_area as text_areas
 import lopix.access.bridge as at
 import lopix.access.text as tx
 import lopix.draw.backing
@@ -20,6 +22,8 @@ import lopix.platform.accessible_selection as ax
 import lopix.platform.editor as ed
 import lopix.platform.field_input as fi
 import lopix.platform.field_selection as field
+import lopix.theme.elsewhere as elsewhere
+import lopix.theme.published as published
 import lopix.ui.combo
 import lopix.ui.commands as strip
 import lopix.ui.control
@@ -39,8 +43,10 @@ import lopix.x11.events as ev
 import lopix.x11.grabs
 import lopix.x11.keyboard as kb
 import lopix.x11.monitors as monitors
+import lopix.x11.pace as pace
 import lopix.x11.properties as prop
 import lopix.x11.selection as clip
+import lopix.x11.settings as desk
 import lopix.x11.windows as win
 
 const FOCUS_CHANGE = 0x200000u32
@@ -50,6 +56,8 @@ struct Connection {
     protocols: u32, delete: u32, utf8: u32, name: u32, state: u32, wide: u32, tall: u32, activate: u32,
     // Of the last key or button, for the clipboard.
     time: u32,
+    // Sent is a frame without a mark.
+    pace: pace.Pace, sent: bool, desk: desk.SettingsWatch,
 }
 struct Native {
     id: u32, client: Box, work: Box, backing: Backing, active: bool, mapped: bool, full: bool,
@@ -57,6 +65,8 @@ struct Native {
     base: i64,
     child: u32, overlay: Backing, lease: ActiveGrabs,
     editor: ed.Editor, editing: ControlKey, number: field.Transfer, counting: ControlKey, paste: i64,
+    // The text that asked for it, else the application, and which selection.
+    paste_key: ControlKey, paste_from: u32,
     // The control that had the focus before the window became too small for it.
     resized: bool, lost: ControlKey, stand_in: ControlKey,
     before: rules.Place, moved: i64,
@@ -97,6 +107,64 @@ fn disconnect(a: *kit.App) {
 }
 fn descriptor(a: *const kit.App) -> i32 { return x.xcb_get_file_descriptor(a.native.display.conn) }
 fn deadline(a: *const kit.App) -> i64 { return clip.deadline(&a.native.exchange) }
+// The look of the desktop around, as far as it answers at once.
+fn follow_look(a: *kit.App) -> bool {
+    let c = &a.native
+    if !desk.settings_watch(&c.desk,&c.display,published.THEME_PROPERTY[..]) { return false }
+    published_look(a,false)
+    if !a.look.lopix { shared_look(a) }
+    return true
+}
+fn published_look(a: *kit.App, was: bool) -> bool {
+    var text: [published.THEME_BYTES]u8
+    let n = desk.settings_published(&a.native.desk,&a.native.display,text[..])
+    return look.session(a,text[..max_i64(0,n)],was || n > 0)
+}
+fn shared_look(a: *kit.App) -> bool {
+    var bytes: [elsewhere.XSETTINGS_BYTES]u8
+    let n = desk.settings_shared(&a.native.desk,&a.native.display,bytes[..])
+    return n > 0 && look.xsettings(a,bytes[..n])
+}
+// True when the event was only about the look.
+fn look_event(a: *kit.App, e: *const ev.Event) -> bool {
+    var other = false
+    match desk.settings_event(&a.native.desk,&a.native.display,e) {
+        desk.SettingsNews.None => { return false }
+        desk.SettingsNews.Seen => {}
+        desk.SettingsNews.Published => { other = published_look(a,true) }
+        desk.SettingsNews.Gone => {
+            other = look.session(a,""[..],false)
+            if shared_look(a) { other = true }
+        }
+        desk.SettingsNews.Settings => { other = shared_look(a) }
+    }
+    if other { restyle_all(a) }
+    return true
+}
+fn restyle_all(a: *kit.App) { for w in a.windows[..a.count] { restyle(w) } }
+
+// ---- One frame on the way ----
+
+fn ready(a: *kit.App) -> bool { return pace.pace_idle(&a.native.pace,&a.native.display) }
+// Marks what was painted since the last call. False when nothing was.
+fn mark(a: *kit.App) -> bool {
+    let c = &a.native
+    if !c.sent { return false }
+    c.sent = false
+    pace.pace_mark(&c.pace,&c.display)
+    return true
+}
+// Before waiting: true when a frame or a move can go on now.
+fn due(a: *kit.App) -> bool {
+    let c = &a.native
+    var damaged = false
+    for w in a.windows[..a.count] {
+        let n = &w.native
+        if !w.done && (w.repaint || w.touched.w > 0 || n.backing.repairs.count > 0 || n.overlay.repairs.count > 0) { damaged = true }
+    }
+    pace.pace_settle(&c.pace,&c.display)
+    return pace.pace_due(&c.pace,&c.display,damaged)
+}
 // The bus of the screen readers. Zero when there is none.
 fn reader_address(a: *kit.App, out: []u8) -> i64 {
     let n = env_get("AT_SPI_BUS_ADDRESS",out)
@@ -211,7 +279,7 @@ fn close(w: *kit.Window, tell: bool) {
     hide_popup(w)
     retire_editor(w)
     field.retire(&a.native.exchange,&n.number)
-    if n.paste != 0 { clip.discard(&a.native.exchange,a.native.exchange.clipboard.atom,n.paste) }
+    if n.paste != 0 { clip.discard(&a.native.exchange,n.paste_from,n.paste) }
     release_grabs(d,&n.lease)
     for &k in w.pictures { input.release(k); w_memory(k) }
     input.close_popups(w)
@@ -273,9 +341,16 @@ fn restyle(w: *kit.Window) {
     let before = w.view
     let text = w.theme.text_size
     let dense = w.compact
+    let font = w.theme.font
     if !fit(w) { w.app.failed = true }
+    if w.native.id != 0 {
+        // The server fills new room with it before the window is painted.
+        let ground = [w.theme.base]
+        let d = &w.app.native.display
+        x.check(d,x.xcb_change_window_attributes_checked(d.conn,w.native.id,2,&ground))
+    }
     // Other colors leave everything where it is.
-    if before.percent != w.view.percent || before.rtl != w.view.rtl || dense != w.compact || text != w.theme.text_size { unsettle(w) }
+    if before.percent != w.view.percent || before.rtl != w.view.rtl || dense != w.compact || text != w.theme.text_size || !str_equal(font,w.theme.font) { unsettle(w) }
     else { input.dismiss_light(w) }
     input.replace_question(w)
 }
@@ -401,8 +476,11 @@ fn paint(w: *kit.Window) -> bool {
         if n.child != 0 && !paint_popup(w) { return false }
         if n.editor.popup != 0 && !ed.paint(&n.editor,&w.theme,&w.state) { return false }
     }
-    if backing_submit(&n.backing) == Submission.Failed ||
-        (n.child != 0 && backing_submit(&n.overlay) == Submission.Failed) { return false }
+    let sent = backing_submit(&n.backing)
+    var over = Submission.Idle as i64
+    if n.child != 0 { over = backing_submit(&n.overlay) }
+    if sent == Submission.Failed || over == Submission.Failed { return false }
+    if whole || sent == Submission.Copied || over == Submission.Copied { w.app.native.sent = true }
     w.repaint = false
     if whole { voice.publish(w) }
     return true
@@ -502,10 +580,13 @@ fn field_result(w: *kit.Window, k: ControlKey, r: *const fields.FieldResult) {
     else if r.selection || r.composition { w.rebuild = true }
     if r.action == fields.FieldAction.Submit { parts.act(w,kit.Action { kind:kit.ActionKind.Submit,key:k }) }
 }
-fn open_editor_menu(w: *kit.Window, anchor: Box, keyboard: bool) {
-    let labels = EditLabels { names:["Undo","Redo","Cut","Copy","Paste","Select all","Clear"],
+fn edit_labels() -> EditLabels {
+    return EditLabels { names:["Undo","Redo","Cut","Copy","Paste","Select all","Clear"],
         shortcuts:["Ctrl+Z","Ctrl+Y","Ctrl+X","Ctrl+C","Ctrl+V","Ctrl+A","Esc"],
         no_history:"No history",no_selection:"No selection",no_text:"No text",no_clipboard:"Clipboard empty" }
+}
+fn open_editor_menu(w: *kit.Window, anchor: Box, keyboard: bool) {
+    let labels = edit_labels()
     w.token += 1
     let k = kit.picture(w)
     if ed.open_owned(&w.native.editor,owner(w),site(w),paper(w),&w.theme,&labels,
@@ -547,11 +628,29 @@ fn copy(w: *kit.Window, s: []const u8) -> bool {
     return c.open && clip.copy_text(&c.exchange,c.exchange.clipboard.atom,c.time,s)
 }
 fn paste(w: *kit.Window, id: i64) {
-    let c = &w.app.native
     if w.native.paste != 0 { return }
     w.paste_id = id
-    if c.open { w.native.paste = clip.paste(&c.exchange,c.exchange.clipboard.atom,c.time,kit.now()) }
-    if w.native.paste == 0 { w.native.paste = -1 }
+    paste_into(w,ControlKey {},false)
+}
+// For a text with several lines. Primary is what was selected last anywhere.
+fn paste_into(w: *kit.Window, k: ControlKey, primary: bool) {
+    let c = &w.app.native
+    let n = &w.native
+    if n.paste != 0 { return }
+    n.paste_key = k
+    n.paste_from = clip.PRIMARY
+    if !primary { n.paste_from = c.exchange.clipboard.atom }
+    if c.open { n.paste = clip.paste(&c.exchange,n.paste_from,c.time,kit.now()) }
+    if n.paste == 0 { n.paste = -1 }
+}
+fn offer(w: *kit.Window, s: []const u8) -> bool {
+    let c = &w.app.native
+    return c.open && clip.copy_text(&c.exchange,clip.PRIMARY,c.time,s)
+}
+fn has_clipboard(w: *kit.Window) -> bool {
+    let c = &w.app.native
+    var id: u32
+    return c.open && prop.owner(&c.display,c.exchange.clipboard.atom,&id) && id != 0
 }
 fn number_clipboard(w: *kit.Window, p: *parts.Part, f: fields.FieldEvent) -> bool {
     let c = &w.app.native
@@ -579,13 +678,14 @@ fn complete(w: *kit.Window) -> bool {
     if n.paste == 0 { return busy }
     var text = ""[..]
     if n.paste > 0 {
-        let status = clip.result(&c.exchange,c.exchange.clipboard.atom,n.paste,&text)
+        let status = clip.result(&c.exchange,n.paste_from,n.paste,&text)
         if status == clip.Paste.Pending { return busy }
     }
     let serial = n.paste
     n.paste = 0
-    parts.act(w,kit.Action { kind:kit.ActionKind.Paste,id:w.paste_id,text:text })
-    if serial > 0 { clip.discard(&c.exchange,c.exchange.clipboard.atom,serial) }
+    if valid_key(n.paste_key) { text_areas.pasted(w,n.paste_key,text) }
+    else { parts.act(w,kit.Action { kind:kit.ActionKind.Paste,id:w.paste_id,text:text }) }
+    if serial > 0 { clip.discard(&c.exchange,n.paste_from,serial) }
     return true
 }
 
@@ -604,7 +704,7 @@ fn pump(a: *kit.App, busy: *bool) -> bool {
     var count = 0
     // A release may be half of a repeated key, so look at what follows it.
     while count < 48 || (count == 48 && queue[47].kind == 3) {
-        let n = ev.next(&c.display,false,&queue[count])
+        let n = pace.pace_next(&c.pace,&c.display,&queue[count])
         if n < 0 { return false }
         if n == 0 { break }
         count += 1
@@ -613,6 +713,7 @@ fn pump(a: *kit.App, busy: *bool) -> bool {
     for i in 0..count {
         let e = &queue[i]
         *busy = true
+        if look_event(a,e) { continue }
         if i+1 < count {
             // Only the last of several moves or sizes in a row counts.
             let next = &queue[i+1]

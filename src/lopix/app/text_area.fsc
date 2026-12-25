@@ -1,0 +1,353 @@
+// The text with several lines as a control of the kit: keys, pointer, clipboard
+// and menu. The text itself is in lopix.ui.text_edit, its rows in text_view.
+import std.mem
+import std.math
+import lopix.access.bridge as at
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.rounds as rounds
+import lopix.app.surface as surface
+import lopix.draw.canvas
+import lopix.ui.commands as strip
+import lopix.ui.control
+import lopix.ui.edit
+import lopix.ui.edit_menu
+import lopix.ui.fields as fields
+import lopix.ui.layout
+import lopix.ui.scroll as scrolls
+import lopix.ui.state
+import lopix.ui.text_edit
+import lopix.ui.text_store
+import lopix.ui.text_view
+
+// The timer that scrolls while the pointer is held outside. Not an id of an application.
+const SCROLL_TIMER = 4611686018427387906
+const SCROLL_MS = 40
+// What the primary selection gets at most, since every new selection copies it.
+const PRIMARY_MAX = 1048576
+const WHEEL_ROWS = 3
+// Lives as long as the picture. State is the model's.
+struct TextArea { state: *TextState, spec: TextSpec, id: i64 }
+
+fn place(w: *kit.Window, id: i64, box: Box, spec: *const TextSpec, s: *TextState) {
+    let h = kit.take[TextArea](w)
+    if h == null { return }
+    *h = TextArea { state:s,spec:*spec,id:id }
+    view_arrange(s,w.canvas,&w.theme,w.view,box,w.compact,&h.spec)
+    let a = kit.Area { name:spec.name,draw:draw,input:use,keys:kit.Keys.Some,role:at.NativeRole.Entry,reason:spec.reason,data:h as *void }
+    kit.area(w,id,box,&a)
+    let p = parts.of(w,kit.key(id,1))
+    if p != null && p.kind == parts.Kind.Area { p.text = h }
+}
+// The text with this key, or null.
+fn find(w: *kit.Window, k: ControlKey) -> *TextArea {
+    let p = parts.of(w,k)
+    if p == null { return null }
+    return p.text
+}
+fn draw(d: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) {
+    let h = a.data as *TextArea
+    paint_view(h.state,c,a.theme,&h.spec,a.focused,same_key(w.state.hover,kit.key(h.id,1)))
+}
+
+// ---- After an input ----
+
+fn edited(w: *kit.Window, h: *const TextArea) { parts.act(w,kit.Action { kind:kit.ActionKind.Change,key:kit.key(h.id,1) }) }
+// Cursor or selection. The application may show them, so view runs.
+fn moved(w: *kit.Window) { w.rebuild = true }
+// Only another part of the text is in sight.
+fn scrolled(w: *kit.Window, h: *const TextArea) {
+    let v = &h.state.view
+    view_arrange(h.state,v.canvas,&w.theme,v.view,v.outer.logical,w.compact,&h.spec)
+    parts.touch(w,h.id,Box {})
+}
+fn use(d: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    // The next picture frees the original.
+    let h = *(e.data as *const TextArea)
+    let s = h.state
+    let v = &s.view
+    match e.kind {
+        kit.AreaKind.Text => {
+            v.pending_size = 0
+            if !h.spec.read_only && text_type(s,e.text) { edited(w,&h) } else { w.repaint = true }
+        }
+        kit.AreaKind.Compose => {
+            v.pending_size = 0
+            if !h.spec.read_only && e.text.len < 16 {
+                mem_copy_bytes(&v.pending,e.text.ptr,e.text.len)
+                v.pending[e.text.len] = 0
+                v.pending_size = e.text.len
+            }
+            w.repaint = true
+        }
+        kit.AreaKind.Key => {
+            if v.pending_size > 0 { v.pending_size = 0; w.repaint = true }
+            return key(w,&h,e)
+        }
+        kit.AreaKind.Down => { down(w,&h,e) }
+        kit.AreaKind.Move => { drag(w,&h,e) }
+        kit.AreaKind.Up => {
+            if e.button == 1 && v.drag == TextDrag.Text { offer(w,s) }
+            if e.button == 1 { v.drag = TextDrag.None }
+        }
+        kit.AreaKind.Wheel => {
+            if e.button > 5 || (e.mods & strip.COMMAND_SHIFT) != 0 { view_scroll_side(s,e.wheel*2*v.row) }
+            else { view_scroll(s,e.wheel*WHEEL_ROWS) }
+            scrolled(w,&h)
+        }
+        kit.AreaKind.Blur => { v.pending_size = 0; v.drag = TextDrag.None; s.sealed = true }
+        _ => {}
+    }
+    return true
+}
+
+// ---- Keys ----
+
+fn key(w: *kit.Window, h: *const TextArea, e: *const kit.AreaEvent) -> bool {
+    let s = h.state
+    let v = &s.view
+    let shift = (e.mods & strip.COMMAND_SHIFT) != 0
+    let ctrl = (e.mods & strip.COMMAND_CTRL) != 0
+    if (e.mods & strip.COMMAND_ALT) != 0 { return false }
+    var sym = e.sym
+    // The number block without Num Lock.
+    let pad = [0xff50u32,0xff51,0xff52,0xff53,0xff54,0xff55,0xff56,0xff57]
+    if sym >= 0xff95 && sym <= 0xff9c { sym = pad[sym as i64-0xff95] }
+    if sym == 0xff9f { sym = 0xffff }
+    match sym {
+        0xff51,0xff53 => { text_side(s,sym == 0xff53,shift,ctrl) }
+        0xff52,0xff54 => {
+            if ctrl { return false }
+            var n = 1
+            if sym == 0xff52 { n = -1 }
+            text_vertical(s,n,shift)
+        }
+        0xff55,0xff56 => { if ctrl { return false }; text_page(s,sym == 0xff56,shift) }
+        0xff50 => { if ctrl { text_move(s,EditMotion.Home,shift) } else { text_row_end(s,false,shift) } }
+        0xff57 => { if ctrl { text_move(s,EditMotion.End,shift) } else { text_row_end(s,true,shift) } }
+        0xff67,0xffc7 => {
+            if sym == 0xffc7 && !shift { return false }
+            if e.repeat { return true }
+            v.follow = true
+            scrolled(w,h)
+            let b = caret_box(s)
+            w.drag.spot = input.screen(w,b)
+            menu(w,h)
+            return true
+        }
+        0xff08,0xffff,0xff0d,0xff8d,0xff09 => {
+            // Shift and Tab always go on, Tab only where it cannot be written.
+            if sym == 0xff09 && (ctrl || shift || h.spec.read_only) { return false }
+            if h.spec.read_only { return sym != 0xff0d && sym != 0xff8d }
+            var ok: bool
+            if sym == 0xff09 { ok = text_type(s,"\t"[..]) }
+            else if sym == 0xff0d || sym == 0xff8d { ok = text_new_line(s) }
+            else { ok = text_delete(s,sym == 0xff08,ctrl) }
+            if ok { edited(w,h) }
+            return true
+        }
+        _ => {
+            if !ctrl { return false }
+            var c = sym
+            if c >= 'A' && c <= 'Z' { c += 32 }
+            match c {
+                'z' => { if shift { return command(w,h,EditCommand.Redo) }; return command(w,h,EditCommand.Undo) }
+                'y' => { return command(w,h,EditCommand.Redo) }
+                'a' => { return command(w,h,EditCommand.SelectAll) }
+                'x' => { return e.repeat || command(w,h,EditCommand.Cut) }
+                'c' => { return e.repeat || command(w,h,EditCommand.Copy) }
+                'v' => { return e.repeat || command(w,h,EditCommand.Paste) }
+                _ => { return false }
+            }
+        }
+    }
+    if shift { offer(w,s) }
+    moved(w)
+    return true
+}
+// Also for an application with menus or buttons of its own.
+fn command(w: *kit.Window, h: *const TextArea, c: i64) -> bool {
+    let s = h.state
+    let writes = !h.spec.read_only
+    match c {
+        EditCommand.Undo => { if writes && text_undo(s) { edited(w,h) } }
+        EditCommand.Redo => { if writes && text_redo(s) { edited(w,h) } }
+        EditCommand.Cut => { if writes && copy(w,s,false) && text_delete(s,true,false) { edited(w,h) } }
+        EditCommand.Copy => { copy(w,s,false) }
+        EditCommand.Paste => { if writes { surface.paste_into(w,kit.key(h.id,1),false) } }
+        EditCommand.SelectAll => { text_select_all(s); s.view.follow = false; offer(w,s); moved(w) }
+        _ => {}
+    }
+    return true
+}
+// False when nothing was copied, so Cut keeps the text.
+fn copy(w: *kit.Window, s: *const TextState, primary: bool) -> bool {
+    var n: i64
+    let p = text_copy(s,&n)
+    if p == null { return false }
+    defer heap_free(p)
+    if primary { return surface.offer(w,p[..n]) }
+    return surface.copy(w,p[..n])
+}
+fn offer(w: *kit.Window, s: *const TextState) {
+    if s.anchor != s.caret && selection_end(s)-selection_start(s) <= PRIMARY_MAX { copy(w,s,true) }
+}
+// The clipboard answered.
+fn pasted(w: *kit.Window, k: ControlKey, text: []const u8) {
+    let q = find(w,k)
+    if q == null || q.spec.read_only || q.spec.reason != null { return }
+    let h = *q
+    if text_paste(h.state,text) { edited(w,&h) }
+}
+
+// ---- Menu ----
+
+fn menu(w: *kit.Window, h: *const TextArea) {
+    // The menu of a field asks for these alone.
+    var f: fields.FieldFrame
+    var m: EditModel
+    let s = h.state
+    f.spec.key = kit.key(h.id,1)
+    if !h.spec.read_only {
+        m.past = text_can_undo(s) as i64
+        m.future = text_can_redo(s) as i64
+    }
+    m.line.anchor = 0
+    m.line.caret = (s.anchor != s.caret) as i64
+    m.line.text.len = min_i64(1,text_size(s))
+    let labels = surface.edit_labels()
+    var items = edit_items(&f,&m,&labels,surface.has_clipboard(w))
+    if h.spec.read_only { for i in [3,5] { items[i].reason = "Read only" } }
+    // Without Clear: nobody clears a whole file by mistake.
+    input.want_menu(w,kit.key(h.id,1),true,items[..8])
+}
+// A row of this menu. False when it belongs to the application.
+fn choose(w: *kit.Window, k: ControlKey) -> bool {
+    var own = k
+    own.part = 0
+    if k.part < 2 || k.part > 2+EditCommand.SelectAll as i64 { return false }
+    let q = find(w,own)
+    if q == null { return false }
+    let h = *q
+    command(w,&h,k.part-2)
+    return true
+}
+
+// ---- Pointer ----
+
+fn device(v: *const TextView, n: i64, from: i64) -> i64 { return (n+from)*v.view.percent/100 }
+fn down(w: *kit.Window, h: *const TextArea, e: *const kit.AreaEvent) {
+    let s = h.state
+    let v = &s.view
+    if h.spec.reason != null { return }
+    let px = device(v,e.x,v.outer.logical.x)
+    let py = device(v,e.y,v.outer.logical.y)
+    v.drag = TextDrag.None
+    v.pending_size = 0
+    v.px = px
+    v.py = py
+    if e.button == 1 && press_bar(w,h,px,py) { return }
+    let p = view_hit(s,px,py)
+    match e.button {
+        1 => {
+            v.grain = (e.count-1)%3
+            v.drag = TextDrag.Text
+            if v.grain == 0 { text_place(s,p,(e.mods & strip.COMMAND_SHIFT) != 0) }
+            else {
+                v.from = grain_at(s,p.at)
+                select_to(s,p)
+            }
+            v.follow = false
+        }
+        2 => {
+            if h.spec.read_only { return }
+            text_place(s,p,false)
+            v.follow = false
+            surface.paste_into(w,kit.key(h.id,1),true)
+        }
+        3 => {
+            if p.at < selection_start(s) || p.at > selection_end(s) || s.anchor == s.caret { text_place(s,p,false); v.follow = false }
+            menu(w,h)
+        }
+        _ => { return }
+    }
+    moved(w)
+}
+fn press_bar(w: *kit.Window, h: *const TextArea, px: i64, py: i64) -> bool {
+    let s = h.state
+    let v = &s.view
+    if v.down.enabled && contains(v.down.track.device,px,py) {
+        if contains(v.down.thumb,px,py) { v.bar = v.down; v.drag = TextDrag.Down; return true }
+        var n = max_i64(1,v.fit-1)
+        if py < v.down.thumb.y { n = -n }
+        view_scroll(s,n)
+    } else if v.side.enabled && contains(v.side.track.device,py,px) {
+        if contains(v.side.thumb,py,px) { v.bar = v.side; v.drag = TextDrag.Side; return true }
+        var n = v.body.w*3/4
+        if px < v.side.thumb.y { n = -n }
+        view_scroll_side(s,n)
+    } else { return false }
+    scrolled(w,h)
+    return true
+}
+fn grain_at(s: *const TextState, at: i64) -> TextRange {
+    if s.view.grain == 1 { return text_word_around(s,at) }
+    let l = line_at(&s.store,at)
+    return TextRange { lo:l.start,hi:l.next }
+}
+fn select_to(s: *TextState, p: Place) {
+    let v = &s.view
+    if v.grain == 0 { text_place(s,p,true); return }
+    let r = grain_at(s,p.at)
+    if p.at < v.from.lo { s.anchor = v.from.hi; text_set(s,r.lo,true) }
+    else { s.anchor = v.from.lo; text_set(s,max_i64(r.hi,v.from.hi),true) }
+}
+fn drag(w: *kit.Window, h: *const TextArea, e: *const kit.AreaEvent) {
+    let s = h.state
+    let v = &s.view
+    if v.drag == TextDrag.None { return }
+    if !same_key(w.state.capture,kit.key(h.id,1)) { v.drag = TextDrag.None; return }
+    let px = device(v,e.x,v.outer.logical.x)
+    let py = device(v,e.y,v.outer.logical.y)
+    match v.drag {
+        TextDrag.Down => { view_scroll_to(s,&v.bar,scrolls.scroll_drag(v.bar,v.px,v.py,py,false)); scrolled(w,h) }
+        TextDrag.Side => { v.x = scrolls.scroll_drag(v.bar,v.py,v.px,px,false); scrolled(w,h) }
+        TextDrag.Text => {
+            v.px = px
+            v.py = py
+            reach(w,h)
+        }
+        TextDrag.None => {}
+    }
+}
+fn outside(v: *const TextView) -> i64 {
+    let b = snapped(v.body,v.view.percent)
+    if v.py < b.y { return -1 }
+    if v.py >= b.y+b.h { return 1 }
+    return 0
+}
+fn reach(w: *kit.Window, h: *const TextArea) {
+    let s = h.state
+    let v = &s.view
+    let old = s.caret
+    let b = snapped(v.body,v.view.percent)
+    select_to(s,view_hit(s,v.px,v.py))
+    // Sideways the cursor leads. Up and down the timer does.
+    v.follow = v.px < b.x || v.px >= b.x+b.w
+    if outside(v) != 0 { rounds.after(w,SCROLL_TIMER,SCROLL_MS) }
+    if s.caret != old { moved(w) }
+}
+fn tick(w: *kit.Window) {
+    let k = kit.picture(w)
+    for &p in k.parts[..k.count] {
+        if p.text == null || p.text.state.view.drag != TextDrag.Text || !same_key(w.state.capture,p.key) { continue }
+        let h = *p.text
+        let n = outside(&h.state.view)
+        if n == 0 { return }
+        view_scroll(h.state,n*2)
+        scrolled(w,&h)
+        reach(w,&h)
+        return
+    }
+}

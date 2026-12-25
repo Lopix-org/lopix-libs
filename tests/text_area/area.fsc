@@ -1,0 +1,249 @@
+// The control in a window without a display: keys, pointer, menu, options. With
+// a directory as its argument it also writes screenshots.
+import std.io
+import std.mem
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.rounds as rounds
+import lopix.app.text_area as text_areas
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.commands
+import lopix.ui.edit_menu
+import lopix.ui.push_button
+import lopix.ui.state
+import lopix.ui.text_edit
+import lopix.ui.text_find
+import lopix.ui.text_view
+
+const SHIFT = COMMAND_SHIFT
+const CTRL = COMMAND_CTRL
+struct Model { text: TextState, spec: TextSpec, changes: i64, presses: i64 }
+var model: Model
+var app: kit.App
+var failures: i64
+
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    var room = kit.page(w,w.area)
+    kit.button(w,2,kit.cut_top(w,&room,kit.line(w)),PushButton { name:"Button" },null)
+    kit.cut_top(w,&room,kit.gap(w))
+    kit.text_area(w,1,room,&m.spec,&m.text)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Model
+    if a.kind == kit.ActionKind.Change && a.id == 1 { m.changes += 1 }
+    if a.kind == kit.ActionKind.Press { m.presses += 1 }
+}
+fn same(want: []const u8) -> bool {
+    var got: [4096]u8
+    if text_size(&model.text) != want.len { return false }
+    text_read(&model.text,0,want.len,&got)
+    return mem_cmp_bytes(&got,want.ptr,want.len) == 0
+}
+// Pixels of the window.
+fn mouse(w: *kit.Window, kind: i64, button: u8, x: i64, y: i64, mods: u32, time: u32) {
+    let e = input.Event { kind:kind,button:button,x:x,y:y,rx:x,ry:y,mods:mods,time:time }
+    input.event(w,&e)
+    trial.settle(w)
+}
+fn place_of(at: i64) -> Box { return letter_box(&model.text,at) }
+fn click(w: *kit.Window, at: i64, count: i64, button: u8, mods: u32, time: u32) {
+    let b = place_of(at)
+    for i in 0..count {
+        mouse(w,InputKind.Down,button,b.x,b.y+b.h/2,mods,time+i as u32*50)
+        mouse(w,InputKind.Up,button,b.x,b.y+b.h/2,mods,time+i as u32*50+10)
+    }
+}
+fn keys(w: *kit.Window) {
+    let s = &model.text
+    check(kit.focused(w) == 1,"a text starts with the keyboard")
+    trial.type_text(w,"one"[..])
+    trial.key(w,' ',0)
+    trial.type_text(w,"two"[..])
+    trial.key(w,0xff0d,0)
+    trial.key(w,0xff09,0)
+    trial.type_text(w,"three"[..])
+    check(same("one two\n\tthree"[..]) && model.changes == 6,"typing")
+    trial.key(w,'z',CTRL)
+    check(same("one two\n\t"[..]),"Ctrl+Z")
+    trial.key(w,'y',CTRL)
+    trial.key(w,0xff52,SHIFT)
+    check(s.anchor == 14 && s.caret == 7,"Shift+Up")
+    trial.key(w,0xff50,CTRL)
+    trial.key(w,0xff53,CTRL | SHIFT)
+    trial.key(w,0xffff,0)
+    check(same(" two\n\tthree"[..]),"Delete a selected word")
+    trial.key(w,0xff57,0)
+    trial.key(w,0xff08,CTRL)
+    check(same(" \n\tthree"[..]),"Ctrl+Backspace")
+    trial.key(w,'a',CTRL)
+    check(text_position(s).selected == 8,"Ctrl+A")
+    trial.key(w,'x',CTRL)
+    check(same(" \n\tthree"[..]),"Cut without a clipboard keeps the text")
+    let mark = input.Event { kind:InputKind.KeyDown,sym:0xfe51,compose:true,text:"'"[..] }
+    input.event(w,&mark)
+    check(s.view.pending_size == 1,"unfinished letter")
+    trial.type_text(w,"\xc3\xa9"[..])
+    check(same("\xc3\xa9"[..]) && s.view.pending_size == 0,"finished letter")
+    trial.key(w,0xfe20,SHIFT)
+    check(kit.focused(w) == 2,"Shift+Tab leaves")
+    trial.key(w,0xff09,0)
+    check(kit.focused(w) == 1,"Tab comes back")
+}
+fn pointer(w: *kit.Window) {
+    let s = &model.text
+    text_load(s,"alpha beta gamma\nsecond line here\nthird"[..])
+    kit.refresh(w)
+    trial.settle(w)
+    click(w,8,1,1,0,1000)
+    check(s.caret == 8 && s.anchor == 8,"click")
+    click(w,13,1,1,SHIFT,2000)
+    check(s.caret == 13 && s.anchor == 8,"Shift and click")
+    click(w,8,2,1,0,3000)
+    check(s.anchor == 6 && s.caret == 10,"double click takes a word")
+    click(w,8,3,1,0,4000)
+    check(s.anchor == 0 && s.caret == 17,"triple click takes a line")
+    // By words, forward and back over the first one.
+    let a = place_of(8)
+    let b = place_of(26)
+    let c = place_of(2)
+    mouse(w,InputKind.Down,1,a.x,a.y+2,0,5000)
+    mouse(w,InputKind.Up,1,a.x,a.y+2,0,5010)
+    mouse(w,InputKind.Down,1,a.x,a.y+2,0,5050)
+    mouse(w,InputKind.Move,0,b.x,b.y+2,0,5060)
+    check(s.anchor == 6 && s.caret == 28,"drag by words")
+    mouse(w,InputKind.Move,0,c.x,c.y+2,0,5070)
+    check(s.anchor == 10 && s.caret == 0,"drag back by words")
+    mouse(w,InputKind.Up,1,c.x,c.y+2,0,5080)
+    mouse(w,InputKind.Move,0,b.x,b.y+2,0,5090)
+    check(s.caret == 0,"a move without the button")
+    // The menu: a click within the selection keeps it.
+    click(w,3,1,3,0,6000)
+    check(w.popup.kind == input.PopupKind.Menu && s.anchor == 10,"menu")
+    check(w.popup.menu[0].count == 8,"rows of the menu")
+    trial.key(w,0xff57,0)
+    trial.key(w,0xff0d,0)
+    check(w.popup.kind == input.PopupKind.None && text_position(s).selected == 39 && model.presses == 0,"Select all in the menu")
+}
+fn scrolling(w: *kit.Window) {
+    let s = &model.text
+    let v = &s.view
+    var many: [8000]u8
+    for i in 0..8000 { many[i] = 'x'; if i%20 == 19 { many[i] = 10 } }
+    text_load(s,many[..])
+    kit.refresh(w)
+    trial.settle(w)
+    check(v.down.enabled && !v.side.enabled,"scrollbar")
+    let b = v.body
+    mouse(w,InputKind.Down,5,b.x+5,b.y+5,0,1)
+    check(v.top == 60 && s.caret == 0,"wheel moves the text, not the cursor")
+    // The bar to its end.
+    let t = v.down.thumb
+    mouse(w,InputKind.Down,1,t.x+2,t.y+2,0,7000)
+    mouse(w,InputKind.Move,0,t.x+2,t.y+2000,0,7010)
+    check(v.top == v.limit,"bar to the end")
+    mouse(w,InputKind.Up,1,t.x+2,t.y+2000,0,7020)
+    trial.key(w,0xff56,0)
+    check(v.top < 1000 && s.caret > 100,"Page Down from the cursor")
+    // Held below the window the text goes on by the timer.
+    let c = place_of(s.caret)
+    mouse(w,InputKind.Down,1,c.x,c.y+2,0,8000)
+    mouse(w,InputKind.Move,0,c.x,b.y+b.h+40,0,8010)
+    let before = v.top
+    text_areas.tick(w)
+    trial.settle(w)
+    check(v.top > before && selection_end(s) > v.top,"scrolls while held outside")
+    mouse(w,InputKind.Up,1,c.x,b.y+b.h+40,0,8020)
+    rounds.cancel(w,text_areas.SCROLL_TIMER)
+    // Sideways.
+    model.spec.wrap = false
+    text_load(s,many[..19])
+    for i in 0..20 { text_paste(s,many[..19]) }
+    kit.refresh(w)
+    trial.settle(w)
+    check(v.side.enabled && v.x > 0 && caret_box(s).w > 0,"the cursor in a long line")
+    trial.key(w,0xff50,0)
+    check(v.x == 0,"Home scrolls back")
+}
+fn options(w: *kit.Window) {
+    let s = &model.text
+    model.spec.wrap = true
+    model.spec.read_only = true
+    text_load(s,"read this"[..])
+    kit.refresh(w)
+    trial.settle(w)
+    let n = model.changes
+    trial.type_text(w,"x"[..])
+    trial.key(w,0xff08,0)
+    trial.key(w,0xff0d,0)
+    trial.key(w,0xff53,SHIFT)
+    check(same("read this"[..]) && s.caret == 1 && model.changes == n,"read only")
+    trial.key(w,0xff09,0)
+    check(kit.focused(w) == 2,"Tab leaves a text that cannot be written")
+    model.spec.read_only = false
+    model.spec.reason = "Not now"
+    kit.refresh(w)
+    trial.settle(w)
+    click(w,5,1,1,0,9000)
+    check(s.caret == 1 && kit.focused(w) == 2,"disabled")
+    model.spec.reason = null
+}
+
+// ---- Pictures ----
+
+fn picture(dir: *const u8, name: *const u8, light: bool, percent: i64) {
+    model = Model {}
+    var style: kit.Style
+    resolve(Appearance { light:light,scale:percent },&style.theme)
+    let p = kit.Program { id:"test.area",name:"Text",view:view,act:act,style:&style }
+    let w = trial.open(&app,&p,&model,620*percent/100,400*percent/100)
+    if w == null { check(false,"picture window"); return }
+    let s = &model.text
+    model.spec = TextSpec { name:"Text",wrap:true,numbers:true }
+    text_load(s,"A text with several lines. This one is longer than the window is wide, so it goes on in the next row and keeps one number.\n\nfn main() {\n\tlet a = 1\n\tprint(a)\n}\n\n\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d abc \xd7\xa2\xd7\x95\xd7\x9c\xd7\x9d\nEnglish with \xd8\xa7\xd9\x84\xd8\xb9\xd8\xb1\xd8\xa8\xd9\x8a\xd8\xa9 inside\nBroken: \xff\xfe and \xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbb.\nThe end of the text"[..])
+    text_search(s,"text"[..],false)
+    text_select(s,130,157)
+    s.view.top = 0
+    kit.refresh(w)
+    trial.settle(w)
+    var path: [512]u8
+    let n = str_len(dir)
+    mem_copy_bytes(&path,dir,n)
+    mem_copy_bytes(&path[n],name,str_len(name)+1)
+    check(trial.picture(w,&path),"picture")
+    trial.close(w)
+    text_close(s)
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    var style: kit.Style
+    resolve(Appearance { scale:100 },&style.theme)
+    if argc > 1 {
+        picture(argv[1],"/graphite-100.png",false,100)
+        picture(argv[1],"/graphite-200.png",false,200)
+        picture(argv[1],"/silver-100.png",true,100)
+        picture(argv[1],"/silver-200.png",true,200)
+        return failures
+    }
+    model.spec = TextSpec { name:"Text",wrap:true }
+    let p = kit.Program { id:"test.area",name:"Text",view:view,act:act,style:&style }
+    let w = trial.open(&app,&p,&model,400,300)
+    check(w != null,"window")
+    if w == null { return 1 }
+    keys(w)
+    pointer(w)
+    scrolling(w)
+    options(w)
+    trial.close(w)
+    text_close(&model.text)
+    if failures > 0 { return 1 }
+    return 0
+}

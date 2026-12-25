@@ -1,6 +1,7 @@
 # Every test that calls the code directly, in one run: make -f quick.mk quick
 # One line in tests/quick.tsv is one test. No display.
 include Makefile
+COMPILE += -I tests
 
 QUICK_TESTS := $(shell sed '/^[^a-z]/d' tests/quick.tsv)
 # ONLY=app/run runs that one.

@@ -1,0 +1,71 @@
+// A settings portal for tests. It answers ReadAll with what the test set, and
+// can keep quiet. Only the raw bus is shared with the kit.
+import lopix.service.bus
+import std.mem
+
+extern "libsystemd.so.0" fn sd_bus_request_name(bus: *void, name: *const u8, flags: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_is_method_call(m: *void, interface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_method_return(m: *void, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_signal(bus: *void, out: **void, path: *const u8, interface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_flush(bus: *void) -> i32
+
+const SETTINGS = "org.freedesktop.portal.Settings"
+struct Mock { bus: *void, quiet: bool, asked: i64, scheme: u32, contrast: u32, accent: [3]f64, font: *const u8 }
+
+fn open(m: *Mock) -> bool { return sd_bus_open_user(&m.bus) >= 0 && sd_bus_request_name(m.bus,"org.freedesktop.portal.Desktop",2) > 0 }
+fn close(m: *Mock) { sd_bus_close_unref(m.bus); m.bus = null }
+fn pump(m: *Mock) -> bool {
+    for i in 0..100 {
+        var q: *void
+        let rc = sd_bus_process(m.bus,&q)
+        if rc < 0 { return false }
+        if rc == 0 { return true }
+        if q == null { continue }
+        if sd_bus_message_is_method_call(q,SETTINGS,"ReadAll") > 0 {
+            m.asked += 1
+            if !m.quiet && !answer(m,q) { return false }
+        }
+        sd_bus_message_unref(q)
+    }
+    return true
+}
+fn tell(m: *Mock) -> bool {
+    var s: *void
+    if sd_bus_message_new_signal(m.bus,&s,"/org/freedesktop/portal/desktop",SETTINGS,"SettingChanged") < 0 { return false }
+    defer sd_bus_message_unref(s)
+    let space = "org.freedesktop.appearance"
+    let key = "color-scheme"
+    return sd_bus_message_append_basic(s,'s',space as *const void) >= 0 && sd_bus_message_append_basic(s,'s',key as *const void) >= 0 &&
+        plain(s,"u",'u',&m.scheme) && sd_bus_send(m.bus,s,null) >= 0 && sd_bus_flush(m.bus) >= 0
+}
+fn plain(r: *void, kinds: *const u8, kind: u8, value: *const void) -> bool {
+    return sd_bus_message_open_container(r,'v',kinds) >= 0 && sd_bus_message_append_basic(r,kind,value) >= 0 && sd_bus_message_close_container(r) >= 0
+}
+fn begin(r: *void, key: *const u8) -> bool {
+    return sd_bus_message_open_container(r,'e',"sv") >= 0 && sd_bus_message_append_basic(r,'s',key as *const void) >= 0
+}
+fn space(r: *void, name: *const u8) -> bool {
+    return sd_bus_message_open_container(r,'e',"sa{sv}") >= 0 && sd_bus_message_append_basic(r,'s',name as *const void) >= 0 &&
+        sd_bus_message_open_container(r,'a',"{sv}") >= 0
+}
+fn end(r: *void) -> bool { return sd_bus_message_close_container(r) >= 0 }
+fn answer(m: *Mock, q: *void) -> bool {
+    var r: *void
+    if sd_bus_message_new_method_return(q,&r) < 0 { return false }
+    defer sd_bus_message_unref(r)
+    let odd = "of another kind"
+    if sd_bus_message_open_container(r,'a',"{sa{sv}}") < 0 || !space(r,"org.freedesktop.appearance") { return false }
+    if !begin(r,"color-scheme") || !plain(r,"u",'u',&m.scheme) || !end(r) { return false }
+    if !begin(r,"contrast") || !plain(r,"u",'u',&m.contrast) || !end(r) { return false }
+    // Something from the future, and a known name with an unknown kind.
+    if !begin(r,"corner-shape") || !plain(r,"s",'s',odd as *const void) || !end(r) { return false }
+    if !begin(r,"reduced-motion") || !plain(r,"s",'s',odd as *const void) || !end(r) { return false }
+    if !begin(r,"accent-color") || sd_bus_message_open_container(r,'v',"(ddd)") < 0 || sd_bus_message_open_container(r,'r',"ddd") < 0 { return false }
+    for &c in m.accent { if sd_bus_message_append_basic(r,'d',c) < 0 { return false } }
+    if !end(r) || !end(r) || !end(r) || !end(r) || !end(r) { return false }
+    if m.font != null {
+        if !space(r,"org.gnome.desktop.interface") || !begin(r,"font-name") || !plain(r,"s",'s',m.font as *const void) || !end(r) || !end(r) || !end(r) { return false }
+    }
+    return end(r) && sd_bus_send(m.bus,r,null) >= 0 && sd_bus_flush(m.bus) >= 0
+}
