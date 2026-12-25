@@ -1,0 +1,275 @@
+// Fractions of a wheel step without a server: the answer about a device and the motions of
+// XInput 2 as bytes, then what every control makes of a distance.
+import std.io
+import std.mem
+import lopix.app.grid as grid
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.stage as stages
+import lopix.app.trial as trial
+import lopix.ui.cells as cl
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.long_rows
+import lopix.ui.numeric
+import lopix.ui.state
+import lopix.ui.text_edit
+import lopix.x11.events as ev
+import lopix.x11.wheels
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+fn near(a: f64, b: f64) -> bool { return a-b < 0.00001 && b-a < 0.00001 }
+
+// ---- The protocol ----
+
+fn put16(b: []u8, at: i64, v: i64) { b[at] = (v & 255) as u8; b[at+1] = (v >> 8 & 255) as u8 }
+fn put32(b: []u8, at: i64, v: i64) { put16(b,at,v & 65535); put16(b,at+2,v >> 16 & 65535) }
+// A touchpad: buttons, axis 2 across and 3 down, whose increments are 10 and -20.
+fn answer(b: []u8) -> i64 {
+    put16(b,8,1)
+    put16(b,32,11)
+    put16(b,38,3)
+    put16(b,40,5)
+    var at = 32+12+8
+    put16(b,at,1)
+    put16(b,at+2,3)
+    at += 12
+    for i in 0..2 {
+        put16(b,at,3)
+        put16(b,at+2,6)
+        put16(b,at+6,2+i)
+        put16(b,at+8,2-i)
+        put32(b,at+16,10-30*i)
+        at += 24
+    }
+    return at
+}
+// A motion of device 11 with these values in axes 2 and 3. Four words of buttons.
+fn motion(time: u32, mask: u32, x: f64, y: f64) -> ev.Event {
+    var e = ev.Event { kind:35,detail:131 }
+    e.raw.shorts[4] = 6
+    e.raw.words[3] = time
+    e.raw.words[6] = 77
+    e.more[0] = 300u32 << 16
+    e.more[2] = 100u32 << 16 | 0x8000
+    e.more[3] = 0xfffe8000u32
+    e.more[4] = 4 | 2u32 << 16
+    e.more[5] = 11
+    e.more[10] = 5
+    e.more[11] = 1u32 << 24
+    e.more[12] = 2
+    e.more[16] = mask
+    var at = 18
+    for i in 0..4 {
+        if (mask >> i & 1) == 0 { continue }
+        var v = x
+        if i == 3 { v = y }
+        let all = (v*4294967296.0) as i64
+        e.more[at] = (all >> 32) as u32
+        e.more[at+1] = all as u32
+        at += 2
+    }
+    e.more_count = at
+    return e
+}
+fn button(kind: u8, n: u8, time: u32) -> ev.Event { return ev.Event { kind:kind,detail:n,time:time,window:77 } }
+fn protocol() {
+    var b: [160]u8
+    let size = answer(b[..])
+    var s = wheel_read(b[..size],11)
+    check(s.count == 2 && s.axes[0].number == 2 && s.axes[0].across && near(s.axes[0].increment,10.0),"across")
+    check(s.axes[1].number == 3 && !s.axes[1].across && near(s.axes[1].increment,-20.0),"down, and a server that counts backwards")
+    check(wheel_read(b[..size-1],11).count == 1 && wheel_read(b[..40],11).count == 0,"an answer that ends early")
+    put16(b[..],54,0)
+    check(wheel_read(b[..size],11).count == 0,"a class without a length")
+
+    var w = Wheels { opcode:131 }
+    var e = motion(100,3,5.0,0.0)
+    check(!has_more(&e) && is_motion(&w,&e),"only the pointer")
+    e = motion(100,12,1000.0,-500.0)
+    check(has_more(&e),"more than the pointer")
+    var r = wheel_turn(&w,&s,&e)
+    check(r.kind == 6 && r.x == 100 && r.y == -2 && r.root_x == 300 && r.window == 77 && r.time == 100,"the first value is a motion")
+    check(r.state == (5 | 1u16 << 13 | 1u16 << 8),"with its state")
+    e = button(4,5,100)
+    check(!wheel_repeats(&w,&e),"a click right after a break counts")
+    e = motion(110,12,1002.5,-505.0)
+    r = wheel_turn(&w,&s,&e)
+    check(r.kind == ev.SCROLLED && near(r.scroll_x,0.25) && near(r.scroll_y,0.25) && !r.scroll_end,"a quarter both ways")
+    for n in 4..8 { e = button(4,n as u8,110); check(wheel_repeats(&w,&e),"buttons of the same moment") }
+    e = button(5,5,140)
+    check(wheel_repeats(&w,&e) && !wheel_repeats(&w,&e),"and the end of each, once")
+    e = button(4,5,141)
+    check(!wheel_repeats(&w,&e),"a wheel without axes")
+    e = button(4,1,110)
+    check(!wheel_repeats(&w,&e),"another button")
+    e = motion(120,8,0.0,-485.0)
+    r = wheel_turn(&w,&s,&e)
+    check(near(r.scroll_y,-1.0) && r.scroll_x == 0.0,"a whole step back")
+    e = button(4,4,120)
+    check(wheel_repeats(&w,&e),"its button")
+    e = button(4,6,120)
+    check(!wheel_repeats(&w,&e),"not one of the other way")
+    e = motion(130,8,0.0,-485.0)
+    r = wheel_turn(&w,&s,&e)
+    check(r.scroll_end && r.scroll_y == 0.0,"the fingers are up")
+    e = motion(140,8,0.0,900000.0)
+    check(wheel_turn(&w,&s,&e).kind == 6,"a jump is no distance")
+    e = motion(150,8,0.0,900010.0)
+    check(near(wheel_turn(&w,&s,&e).scroll_y,-0.5),"and the next one goes on from there")
+    wheel_break(&w)
+    let kept = wheel_keep(&w,&s)
+    wheel_break(&w)
+    e = motion(160,8,0.0,900020.0)
+    check(wheel_turn(&w,kept,&e).kind == 6,"the pointer was away")
+    w.steps = true
+    e = motion(170,8,0.0,900040.0)
+    check(wheel_turn(&w,kept,&e).kind == 6,"with a menu open")
+    e = button(4,4,170)
+    check(!wheel_repeats(&w,&e),"the buttons count")
+    w.steps = false
+    e = motion(180,8,0.0,900050.0)
+    check(near(wheel_turn(&w,kept,&e).scroll_y,-0.5),"and nothing is lost after it")
+    e.more_count = 19
+    check(wheel_turn(&w,kept,&e).kind == 6,"an event that ends early")
+    var one = ev.Event { kind:ev.SCROLLED,window:1,scroll_y:0.25 }
+    var two = one
+    check(wheel_join(&one,&two) && near(two.scroll_y,0.5),"two in a round")
+    one.scroll_end = true
+    check(!wheel_join(&one,&two),"not over an end")
+}
+
+// ---- The controls ----
+
+enum Id { Page = 1, List, Text, Grid, Pane, Old, Number }
+struct Model {
+    stage: stages.Stage, sx: f64, sy: f64, whole: i64, events: i64, ends: i64,
+    list: LongState, text: TextState, grid: grid.Grid, offset: i64, old: i64, presses: i64, number: FieldState, shown: i64,
+}
+var m: Model
+var app: kit.App
+fn hear(data: *void, w: *kit.Window, e: *const stages.StageEvent) -> bool {
+    if e.kind != stages.StageKind.Wheel { return true }
+    m.sx += e.scroll_x
+    m.sy += e.scroll_y
+    m.whole += e.wheel_y
+    m.events += 1
+    m.ends += e.last as i64
+    return true
+}
+fn name_of(d: *void, i: i64) -> *const u8 { return "Row" }
+fn ask(d: *void, i: i64, r: *LongRow) { r.name = "Row" }
+fn grid_input(data: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool { return grid.input(w,&m.grid,e) }
+fn old_input(data: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    if e.kind == kit.AreaKind.Wheel { m.old += e.wheel }
+    check(e.kind != kit.AreaKind.Scroll,"an area that asked for no fractions")
+    return true
+}
+fn view(data: *void, w: *kit.Window) {
+    var room = w.area
+    match m.shown {
+        Id.Page => { kit.stage(w,Id.Page,room,&m.stage) }
+        Id.List => {
+            let s = LongSpec { name:"Rows",count:1000,ask:ask }
+            kit.long_list(w,Id.List,room,&s,&m.list)
+        }
+        Id.Text => {
+            let s = TextSpec { name:"Text" }
+            kit.text_area(w,Id.Text,room,&s,&m.text)
+        }
+        Id.Grid => { grid.place(w,Id.Grid,room,&m.grid,"Terminal",grid_input) }
+        Id.Old => {
+            let a = kit.Area { name:"Old",input:old_input,keys:kit.Keys.Some }
+            kit.area(w,Id.Old,room,&a)
+        }
+        _ => {
+            kit.begin_scroll(w,Id.Pane,room,"Pane",2000,&m.offset)
+            kit.end_scroll(w)
+        }
+    }
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+fn show(w: *kit.Window, id: i64) { m.shown = id; kit.refresh(w); trial.settle(w) }
+fn controls() -> bool {
+    let p = kit.Program { id:"org.example.Scroll",name:"Scroll",width:400,height:300,view:view,act:act }
+    let w = trial.open(&app,&p,&m,400,300)
+    if w == null { return false }
+    let spec = stages.StageSpec { name:"Page",hear:hear }
+    kit.open_stage(w,&m.stage,&spec)
+    show(w,Id.Page)
+    for i in 0..6 { trial.glide(w,Id.Page,-0.5,0.25) }
+    check(m.events == 6 && near(m.sx,-3.0) && near(m.sy,1.5) && m.whole == 1,"every fraction reaches a surface")
+    trial.glide(w,Id.Page,0.0,0.0)
+    check(m.ends == 1 && m.events == 7,"and the end")
+    var press = input.Event { kind:InputKind.Down,button:5,x:20,y:20,rx:20,ry:20,time:2000 }
+    input.event(w,&press)
+    check(near(m.sy,2.5) && m.whole == 2,"a wheel of the core protocol says the same")
+
+    show(w,Id.List)
+    trial.glide(w,Id.List,0.0,1.0)
+    let step = m.list.offset
+    check(step > 30,"a step of a list")
+    trial.glide(w,Id.List,0.0,-1.0)
+    for i in 0..10 { trial.glide(w,Id.List,0.0,0.1) }
+    check(m.list.offset == step,"ten tenths are the same")
+    trial.glide(w,Id.List,0.0,-0.1)
+    check(m.list.offset < step && m.list.offset > step*8/10,"one is a tenth")
+    trial.glide(w,Id.List,1.0,0.0)
+    check(m.list.offset > step*8/10,"sideways is nothing")
+
+    var many: [4000]u8
+    for i in 0..4000 { many[i] = 'x'; if i%20 == 19 { many[i] = 10 } }
+    text_load(&m.text,many[..])
+    show(w,Id.Text)
+    trial.glide(w,Id.Text,0.0,0.25)
+    check(m.text.view.top == 0,"less than a row")
+    trial.glide(w,Id.Text,0.0,0.25)
+    check(m.text.view.top == 20,"a row of a text")
+    trial.glide(w,Id.Text,0.0,0.5)
+    check(m.text.view.top == 60,"three to a step")
+
+    grid.open(&m.grid,0)
+    show(w,Id.Grid)
+    for i in 0..200 { cl.print(&m.grid.cells,"line\r\n"[..],cl.Style {}) }
+    trial.glide(w,Id.Grid,0.0,-0.5)
+    check(m.grid.cells.offset == 0,"a grid that did not ask waits for a whole step")
+    trial.glide(w,Id.Grid,0.0,-0.5)
+    check(m.grid.cells.offset == 3,"and looks back three lines then")
+    m.grid.smooth = true
+    show(w,Id.Grid)
+    trial.glide(w,Id.Grid,0.0,0.4)
+    check(m.grid.cells.offset == 2,"one that asked goes by lines")
+    grid.close(&m.grid)
+
+    show(w,Id.Old)
+    for i in 0..5 { trial.glide(w,Id.Old,0.0,0.5) }
+    check(m.old == 2,"whole steps for an old area")
+    trial.glide(w,Id.Old,0.0,0.0)
+    trial.glide(w,Id.Old,0.0,0.5)
+    check(m.old == 2,"the rest goes with the fingers")
+
+    show(w,Id.Pane)
+    trial.glide(w,Id.Pane,0.0,0.1)
+    let little = m.offset
+    check(little > 5 && little < 15,"a pane")
+    let items = [kit.Question { title:"Really?",body:"Yes.",buttons:(["No","Yes"])[..] }]
+    kit.ask(w,9,&items[0])
+    trial.settle(w)
+    trial.glide(w,Id.Pane,0.0,3.0)
+    check(m.offset == little && trial.question(w) != null,"nothing moves behind a question")
+    trial.close(w)
+    text_close(&m.text)
+    long_close(&m.list)
+    return true
+}
+fn main() -> i64 {
+    protocol()
+    if !controls() { return 1 }
+    if failures > 0 { return 1 }
+    return 0
+}

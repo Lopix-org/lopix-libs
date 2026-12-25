@@ -1,0 +1,154 @@
+// The whole way of a fraction: a touchpad of a real Xorg, XInput 2, the kit, and then a
+// surface and a list. The server turns the same distance into buttons, which must not count.
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import lopix.app.kit as kit
+import lopix.app.stage as stages
+import lopix.ui.layout
+import lopix.ui.long_rows
+import lopix.x11.wheels
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libc.so.6" fn alarm(seconds: u32) -> u32
+
+enum Id { Page = 1, List }
+struct Model { stage: stages.Stage, list: LongState, across: f64, down: f64, whole: i64, events: i64, ends: i64 }
+var m: Model
+var app: kit.App
+var other: *void
+var pad: i64
+// How far one step of the wheel is on this device.
+var increment: f64
+
+// What the driver inputtest reads from its socket. 64 axes are those of XLibre 25.1.
+struct Hello { length: u32, kind: u32, major: u16, minor: u16 }
+struct Movement { length: u32, kind: u32, absolute: u32, gap: u32, raw: u32, mask: [8]u8, gap2: u32, values: [64]f64, plain: [64]f64 }
+
+fn hear(data: *void, w: *kit.Window, e: *const stages.StageEvent) -> bool {
+    if e.kind != stages.StageKind.Wheel { return true }
+    m.across += e.scroll_x
+    m.down += e.scroll_y
+    m.whole += e.wheel_y
+    m.events += 1
+    m.ends += e.last as i64
+    return true
+}
+fn ask(d: *void, i: i64, r: *LongRow) { r.name = "Row" }
+fn view(data: *void, w: *kit.Window) {
+    var room = w.area
+    kit.stage(w,Id.Page,kit.cut_top(w,&room,200),&m.stage)
+    let s = LongSpec { name:"Rows",count:1000,ask:ask }
+    kit.long_list(w,Id.List,room,&s,&m.list)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+fn turns(n: i64) { for i in 0..n { kit.turn(&app,false); os_sleep_ms(1) } }
+fn fail(name: *const u8) -> bool {
+    io_eprint("FAIL scroll: "); io_eprintln(name)
+    io_print_f64(m.across,4); io_print(" "); io_print_f64(m.down,4); io_print(" whole "); io_print_i64(m.whole)
+    io_print(" events "); io_print_i64(m.events); io_print(" ends "); io_print_i64(m.ends); io_print(" list "); io_print_i64(m.list.offset); io_println("")
+    return false
+}
+fn near(a: f64, b: f64) -> bool { return a-b < 0.0001 && b-a < 0.0001 }
+// Steps of the wheel. Both zero: the axis is named and does not move.
+fn slide(dx: f64, dy: f64) {
+    var e = Movement { length:sizeof(Movement) as u32,kind:2 }
+    if dx != 0.0 { e.mask[0] |= 4; e.values[2] = dx*increment }
+    if dy != 0.0 || dx == 0.0 { e.mask[0] |= 8; e.values[3] = dy*increment }
+    if @syscall(1,pad,&e,sizeof(Movement)) != sizeof(Movement) { io_eprintln("FAIL scroll: the socket of the pad") }
+    turns(15)
+}
+fn point(w: *kit.Window, x: i64, y: i64) {
+    XTestFakeMotionEvent(other,-1,(w.native.client.x+x) as i32,(w.native.client.y+y) as i32,0)
+    XSync(other,0)
+    turns(30)
+}
+fn plug() -> bool {
+    var name: [110]u8
+    name[0] = 1
+    mem_copy_bytes(&name[2],"/tmp/pad",8)
+    pad = @syscall(41,1,1,0)
+    if @syscall(42,pad,&name,110) != 0 { return fail("no socket of the pad") }
+    let e = Hello { length:sizeof(Hello) as u32,kind:0,major:1,minor:0 }
+    var answer: [12]u8
+    if @syscall(1,pad,&e,sizeof(Hello)) != sizeof(Hello) || @syscall(0,pad,&answer,12) != 12 { return fail("the pad does not answer") }
+    return true
+}
+fn window() -> bool {
+    let p = kit.Program { id:"org.example.Scroll",name:"Scroll",width:400,height:400,view:view,act:act,forget:true,many:true }
+    let spec = stages.StageSpec { name:"Page",hear:hear }
+    if kit.start(&app,&p,&m,(null as **const u8)[0..0]) != 0 { return fail("start") }
+    defer kit.stop(&app)
+    let w = app.windows[0]
+    if !kit.open_stage(w,&m.stage,&spec) { return fail("open") }
+    kit.refresh(w)
+    for i in 0..500 { turns(1); if w.native.mapped { break } }
+    turns(50)
+    if !plug() { return false }
+    point(w,200,100)
+    // The first only says where the axes are.
+    increment = 1.0
+    slide(1.0,1.0)
+    for &s in app.native.wheels.sources { for &a in s.axes[..s.count] { if a.number == 3 && a.increment > 1.0 { increment = a.increment } } }
+    if increment == 1.0 { return fail("the axes of the pad") }
+    io_print("scroll: one step is "); io_print_f64(increment,1); io_println("")
+    m.across = 0.0; m.down = 0.0; m.whole = 0; m.events = 0; m.ends = 0
+    for i in 0..10 { slide(0.0,0.25) }
+    if !near(m.down,2.5) || m.across != 0.0 || m.events != 10 || m.whole != 2 { return fail("ten quarters down") }
+    for i in 0..4 { slide(-0.5,-0.125) }
+    if !near(m.down,2.0) || !near(m.across,-2.0) || m.events != 14 || m.ends != 0 { return fail("both ways at once") }
+    slide(0.0,0.0)
+    if m.ends != 1 || !near(m.down,2.0) { return fail("the fingers are up") }
+
+    // The list below. The pointer goes there with another device, the one of XTest.
+    let was = m.events
+    point(w,200,300)
+    slide(0.0,0.25)
+    slide(0.0,1.0)
+    let step = m.list.offset
+    if step < 30 || m.events != was { return fail("a step of the list") }
+    slide(0.0,0.25)
+    if m.list.offset <= step || m.list.offset > step+step/3 { return fail("a quarter of it") }
+
+    // An ordinary wheel, whose axes are known by now or not: each click once.
+    point(w,200,100)
+    m.down = 0.0
+    for i in 0..3 {
+        XTestFakeButtonEvent(other,5,1,0)
+        XTestFakeButtonEvent(other,5,0,0)
+        XSync(other,0)
+        turns(15)
+    }
+    if !near(m.down,3.0) { return fail("an ordinary wheel") }
+    slide(0.0,0.25)
+    m.down = 0.0
+    slide(0.0,0.25)
+    if !near(m.down,0.25) { return fail("and back to the pad") }
+    return !app.failed || fail("no complaint")
+}
+fn main() -> i64 {
+    alarm(30)
+    let args = ["/Xorg",":99","-nolisten","tcp","-novtswitch","-sharevts","-logfile","/tmp/x.log"]
+    let vars = [ProcEnvPair { key:"LD_PRELOAD",val:"/suite/tests/scroll/drain.so" }]
+    let options = ProcOpts { env_overrides:vars[..] }
+    let server = proc_spawn(args[..],&options)
+    if server == null { return 1 }
+    for i in 0..400 {
+        if proc_try_wait(server,null) != 0 { break }
+        other = XOpenDisplay(null)
+        if other != null { break }
+        os_sleep_ms(25)
+    }
+    var ok = false
+    if other == null { let _ = fail("no server") } else { ok = window(); long_close(&m.list) }
+    proc_kill(server)
+    let _ = proc_wait(server,null)
+    if !ok { return 2 }
+    io_println("PASS scroll")
+    return 0
+}
