@@ -28,16 +28,20 @@ import lopix.ui.control
 import lopix.ui.layout
 import lopix.ui.paint as style
 import lopix.ui.state
+import lopix.files.pictures as images
+import lopix.draw.paths as paths
 import lopix.x11.core as x
 import lopix.x11.cursors as cursors
 import lopix.x11.events as ev
 import lopix.x11.graphics as graphics
 import lopix.x11.pace as pace
 import lopix.x11.pixmap as pixmap
+import lopix.x11.rounding as rounding
 import lopix.x11.shm as shm
 
 extern "libcairo.so.2" fn cairo_surface_flush(surface: *void)
 extern "libcairo.so.2" fn cairo_surface_mark_dirty(surface: *void)
+extern "libcairo.so.2" fn cairo_set_fill_rule(cr: *void, rule: i32)
 extern "libxcb.so.1" fn xcb_create_window(c: *void, depth: u8, id: u32, parent: u32, x: i16, y: i16, w: u16, h: u16,
     border: u16, kind: u16, visual: u32, mask: u32, values: *const u32) -> u32
 extern "libxcb.so.1" fn xcb_change_window_attributes(c: *void, id: u32, mask: u32, values: *const u32) -> u32
@@ -97,6 +101,8 @@ struct StageSpec {
     name: *const u8, role: at.NativeRole,
     // Where there is no picture.
     background: u32,
+    // Round corners, in logical units. None on a full screen.
+    radius: i64,
     // Everything that happens. Never null.
     hear: Hear,
     // Optional. Hears each pressed key before the surface. True: it was the application's.
@@ -121,6 +127,9 @@ struct Stage {
 struct Host {
     id: u32, window: *kit.Window, control: i64, stage: *Stage, box: Box, off_x: i64, off_y: i64,
     ink: Damage, keep: bool, cursor: u32, bare: bool,
+    // The size of the whole surface. Round corners in pixels, their windows, which are
+    // away below a veil, and a bit for each that has to be painted again.
+    wide: i64, high: i64, round: i64, corners: [rounding.CORNERS]u32, due: u32,
     // The server still reads for this one. Again: more was sent since it was asked.
     busy: bool, again: bool, pace: pace.Pace, reads: *Stage,
     // A copy with what lies above the surface, such as a question.
@@ -142,6 +151,7 @@ struct Stages {
     // Graphics memory: the application wants it, the opcode of Present, what the server
     // offers, and that it refused a picture it had taken.
     allowed: bool, present: u8, offer: memory.GraphicsOffer, broken: bool,
+    rounding: rounding.Rounding,
 }
 
 // ---- What an application calls ----
@@ -190,6 +200,7 @@ fn stop(a: *kit.App) {
         for &h in l.hosts { if h.busy { pace.pace_forget(&h.pace,d) } }
         for s in l.shapes[..l.shape_count] { if s.id != 0 { cursors.free_cursor(d,s.id) } }
         if l.gc != 0 { shm.xcb_free_gc(d.conn,l.gc) }
+        rounding.rounding_free(d,&l.rounding)
     }
     if l.strip != null { heap_free(l.strip) }
     *l = Stages {}
@@ -268,6 +279,11 @@ fn background(s: *Stage, rgb: u32) {
     if h != null { cover(h) }
     s.window.repaint = true
 }
+fn radius(s: *Stage, units: i64) {
+    if s.window == null || s.spec.radius == units { return }
+    s.spec.radius = units
+    s.window.repaint = true
+}
 fn shape_name(s: *Stage, name: *const u8) {
     var n = 0
     if name != null { n = min_i64(SHAPE_BYTES-1,str_len(name)) }
@@ -293,7 +309,20 @@ fn place(w: *kit.Window, id: i64, box: Box, s: *Stage) {
 // Below the inner window, so that nothing else flashes when it moves.
 fn ground(data: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) {
     let s = a.data as *const Stage
-    if s.window == w { fill(c,a.box,0,s.spec.background) }
+    if s.window != w { return }
+    let b = snapped(a.box,a.percent)
+    // Nothing in the corners, where the window around shows.
+    let n = round_of(w,s,b)
+    device_fill(c,Box { x:b.x,y:b.y+n,w:b.w,h:b.h-2*n },a.percent,s.spec.background)
+    if n == 0 { return }
+    device_fill(c,Box { x:b.x+n,y:b.y,w:b.w-2*n,h:n },a.percent,s.spec.background)
+    device_fill(c,Box { x:b.x+n,y:b.y+b.h-n,w:b.w-2*n,h:n },a.percent,s.spec.background)
+}
+// The corners in pixels. All is the whole surface in the window.
+fn round_of(w: *const kit.Window, s: *const Stage, all: Box) -> i64 {
+    if s.spec.radius <= 0 { return 0 }
+    if w.native.whole && all.x <= 0 && all.y <= 0 && all.x+all.w >= w.native.client.w && all.y+all.h >= w.native.client.h { return 0 }
+    return max_i64(0,min_i64(min_i64(all.w,all.h)/2,snap_edge(min_i64(s.spec.radius,rounding.CORNER_LIMIT),w.view.percent)))
 }
 fn part_of(s: *const Stage) -> *parts.Part {
     if s.window == null || s.id == 0 { return null }
@@ -725,12 +754,80 @@ fn sync(w: *kit.Window) {
         let veil = veiled(w,p,b)
         if veil || h.veiled { cover(h) }
         if h.veiled && !veil { backing_close(&h.veil) }
+        shape_corners(w,h,all,veil)
         h.veiled = veil && backing_configure(&h.veil,d,h.id,b.w,b.h,w.view.percent) == 0
         // In the same breath as the new size, also while the server still reads.
         draw(a,h)
         point(s)
     }
     for &h in l.hosts { if h.id != 0 && h.window == w && !h.keep { retire(a,h) } }
+}
+// The windows of the corners, as many as there shall be, at their places.
+fn shape_corners(w: *kit.Window, h: *Host, all: Box, veil: bool) {
+    let l = &w.app.stages
+    let d = &w.app.native.display
+    var n = round_of(w,h.stage,all)
+    if n > 0 && !rounding.rounding_ready(d,&l.rounding,n) { n = 0 }
+    let here = Box { x:-h.off_x,y:-h.off_y,w:all.w,h:all.h }
+    let there = h.corners[0] != 0
+    if there && (veil || n != h.round) { rounding.corner_end(d,h.corners[..]); cover(h) }
+    if n > 0 && !veil {
+        if h.corners[0] == 0 { rounding.corner_windows(d,h.id,here,n,h.corners[..]); h.due = 15 }
+        else { rounding.corner_places(d,here,n,h.corners[..]) }
+        // What the window has around them was painted again.
+        let b = &w.native.backing
+        for q in b.ink.boxes[..b.ink.count] { if intersect_device(q,h.box).w > 0 { h.due = 15 } }
+    }
+    if all.w != h.wide || all.h != h.high { h.due = 15 }
+    h.round = n
+    h.wide = all.w
+    h.high = all.h
+}
+// Whether the pixels of the window around are all there now.
+fn painted(w: *const kit.Window) -> bool {
+    let b = &w.native.backing
+    return b.storage.id != 0 && (b.painting || b.ink.count == 0)
+}
+fn corner_of(h: *const Host, i: i64) -> Box { return rounding.corner_box(i,Box { w:h.wide,h:h.high },h.round) }
+// Only these small pieces are put together before they show. The picture itself goes
+// straight into its window as ever.
+fn draw_corners(a: *kit.App, h: *Host, from: *const shm.ShmPicture, card: u32) {
+    let l = &a.stages
+    let d = &a.native.display
+    let r = &h.stage.reel
+    let around = &h.window.native.backing
+    let due = h.due
+    h.due = 0
+    if !rounding.rounding_ready(d,&l.rounding,h.round) { return }
+    cairo_surface_flush(around.canvas.surface)
+    let page = l.rounding.page.id
+    for i in 0..rounding.CORNERS {
+        if (due & (1u32 << i)) == 0 { continue }
+        let b = corner_of(h,i)
+        let p = reels.reel_pieces(b,r.width,r.height)
+        let q = p.picture
+        shm.fill_box(d,page,l.gc,h.stage.spec.background,p.right.x-b.x,p.right.y-b.y,p.right.w,p.right.h)
+        shm.fill_box(d,page,l.gc,h.stage.spec.background,p.below.x-b.x,p.below.y-b.y,p.below.w,p.below.h)
+        if q.w > 0 && card != 0 { pixmap.xcb_copy_area(d.conn,card,page,l.gc,q.x as i16,q.y as i16,0,0,q.w as u16,q.h as u16) }
+        else if q.w > 0 && r.front != 0 { shm.shm_put(d,page,l.gc,from,q.x,q.y,q.w,q.h,0,0,l.strip) }
+        rounding.corner_show(d,&l.rounding,i,h.corners[i],l.gc,around.storage.id,h.box.x-h.off_x+b.x,h.box.y-h.off_y+b.y)
+    }
+}
+// Below a question there are no such windows, so the copy gets the pixels of the window
+// around, which have the question, too.
+fn veil_corners(h: *const Host, c: *const Canvas) {
+    let b = &h.window.native.backing
+    if h.round == 0 || !painted(h.window) { return }
+    cairo_save(c.cr)
+    paths.cairo_identity_matrix(c.cr)
+    let x = (h.box.x-h.off_x) as f64
+    let y = (h.box.y-h.off_y) as f64
+    round_path(c,x,y,h.wide as f64,h.high as f64,h.round as f64)
+    cairo_rectangle(c.cr,x,y,h.wide as f64,h.high as f64)
+    cairo_set_fill_rule(c.cr,1)
+    images.cairo_set_source_surface(c.cr,b.canvas.surface,0.0,0.0)
+    cairo_fill(c.cr)
+    cairo_restore(c.cr)
 }
 fn clip_ink(h: *Host) {
     let old = h.ink
@@ -740,7 +837,18 @@ fn clip_ink(h: *Host) {
 // All that is damaged, from the front picture and the background.
 fn draw(a: *kit.App, h: *Host) -> bool {
     let s = h.stage
-    if h.id == 0 || s == null || h.ink.count == 0 || !h.window.native.mapped { return false }
+    if h.id == 0 || s == null || !h.window.native.mapped { return false }
+    let corners = h.corners[0] != 0
+    if corners && h.ink.count > 0 {
+        for i in 0..rounding.CORNERS {
+            var b = corner_of(h,i)
+            b.x -= h.off_x
+            b.y -= h.off_y
+            for q in h.ink.boxes[..h.ink.count] { if intersect_device(b,q).w > 0 { h.due |= 1u32 << i } }
+        }
+    }
+    let around = corners && h.due != 0 && painted(h.window)
+    if h.ink.count == 0 && !around { return false }
     let d = &a.native.display
     let l = &a.stages
     let r = &s.reel
@@ -759,8 +867,8 @@ fn draw(a: *kit.App, h: *Host) -> bool {
         cairo_surface_flush(h.veil.canvas.surface)
     }
     // At the next refresh, once for each picture. What has to be shown again is copied.
-    let fly = card != 0 && h.fresh && !h.veiled && !h.flying && !l.broken && l.present != 0
-    h.fresh = false
+    let fly = h.ink.count > 0 && card != 0 && h.fresh && !h.veiled && !h.flying && !l.broken && l.present != 0
+    if h.ink.count > 0 { h.fresh = false }
     var rects: [DAMAGE_LIMIT]pixmap.Rectangle
     var count: i64
     for b in h.ink.boxes[..h.ink.count] {
@@ -779,6 +887,7 @@ fn draw(a: *kit.App, h: *Host) -> bool {
         shm.fill_box(d,to,l.gc,s.spec.background,p.below.x,p.below.y,p.below.w,p.below.h)
     }
     if count > 0 { present(a,h,card,rects[..count]) }
+    if around { draw_corners(a,h,&from,card) }
     if h.veiled {
         let sheet = h.veil.canvas.surface
         cairo_surface_mark_dirty(sheet)
@@ -787,6 +896,7 @@ fn draw(a: *kit.App, h: *Host) -> bool {
         if c != null && q != null {
             style.cairo_surface_set_device_offset(sheet,(-h.box.x) as f64,(-h.box.y) as f64)
             paint_above(h.window,c,q)
+            veil_corners(h,c)
             style.cairo_surface_set_device_offset(sheet,0.0,0.0)
         }
         if backing_submit(&h.veil) == Submission.Failed { h.veiled = false }
@@ -893,7 +1003,9 @@ fn event(a: *kit.App, e: *const ev.Event) -> bool {
     }
     if e.kind != 12 { return false }
     for &h in l.hosts {
-        if h.id == 0 || h.id != e.window { continue }
+        if h.id == 0 { continue }
+        for i, id in h.corners { if id != 0 && id == e.window { h.due |= 1u32 << i; return true } }
+        if h.id != e.window { continue }
         damage_add(&h.ink,h.box.w,h.box.h,Box { x:e.raw.shorts[4] as i64,y:e.raw.shorts[5] as i64,w:e.width as i64,h:e.height as i64 })
         return true
     }

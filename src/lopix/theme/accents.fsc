@@ -1,0 +1,135 @@
+// The look that one window may have of its own: another accent, and bars that have a
+// little of it. Also the seven accents to choose from, and a look between two others.
+// No X11 and no window here.
+import std.math
+import lopix.theme.index
+import lopix.theme.published as published
+import lopix.theme.roles
+
+// Zero follows the desktop. The others are Accent, one higher.
+enum WindowAccent { Desktop, Amber, Coral, Orchid, Iris, Sky, Lagoon, Leaf }
+struct WindowLook {
+    accent: WindowAccent,
+    // Bars and side get some of the accent. Without an accent of its own it does nothing.
+    tinted: bool,
+}
+// How much of the key is in tinted bars, in percent.
+const BAR_TINT = 11
+const TEXT = 4.5
+const SYMBOL = 3.0
+
+// ---- The seven ----
+
+const ACCENTS = 8
+struct AccentColor { accent: WindowAccent, name: *const u8, color: u32 }
+
+// What a file or an action says. A number that is none of them is the desktop's.
+fn window_accent(n: i64) -> WindowAccent {
+    if n < 0 || n >= ACCENTS { return WindowAccent.Desktop }
+    return n as WindowAccent
+}
+fn accent_name(a: WindowAccent) -> *const u8 {
+    let names = ["As the desktop","Amber","Coral","Orchid","Iris","Sky","Lagoon","Leaf"]
+    return names[a as i64]
+}
+// The desktop's own comes first. T is its theme, without the look of a window.
+fn accent_colors(t: *const Theme) -> [ACCENTS]AccentColor {
+    var all: [ACCENTS]AccentColor
+    for i, &q in all {
+        var own = *t
+        let a = i as WindowAccent
+        window_theme(&own,WindowLook { accent:a },false)
+        // High contrast marks in ink, but fills with the accent.
+        *q = AccentColor { accent:a,name:accent_name(a),color:own.action }
+    }
+    return all
+}
+
+// ---- Colors that can be read ----
+
+// The color as it is, or moved towards the ink until it can be told from all of
+// the grounds.
+fn readable_on(color: u32, grounds: []const u32, ink: u32, least: f64) -> u32 {
+    for step in 0..16 {
+        let c = tint(color,ink,(step*17) as u32)
+        var good = true
+        for g in grounds { if contrast(c,g) < least { good = false } }
+        if good { return c }
+    }
+    return ink
+}
+// Key marks, action fills. Both and what stands on them follow from these colors.
+// On_control is the least contrast of the key on a button.
+fn give_accent(t: *Theme, key: u32, action: u32, on_control: f64) {
+    let grounds = [t.base,t.face,t.deep,t.control]
+    // High contrast marks in ink and keeps the accent for fills.
+    if t.key != t.ink { t.key = readable_on(readable_on(key,grounds[..3],t.ink,TEXT),grounds[3..],t.ink,on_control) }
+    t.action = readable_on(action,grounds[..],t.ink,SYMBOL)
+    t.on_action = readable_ink(t.action,t.on_action)
+    t.tint = wash(t,t.base,Wash.Tint)
+    t.on_tint = readable_ink(t.tint,t.ink)
+}
+
+fn mix_colors(a: u32, b: u32, part: i64, whole: i64) -> u32 {
+    var rgb: u32
+    for shift in 0..24 by 8 {
+        let x = (a >> shift) as i64 & 255
+        let y = (b >> shift) as i64 & 255
+        rgb |= (((x*(whole-part)+y*part+whole/2)/whole) as u32) << shift
+    }
+    return rgb
+}
+
+// ---- One window ----
+
+// T is the theme of the desktop, after private_look for a private window. Its bars stay.
+fn window_theme(t: *Theme, look: WindowLook, private: bool) {
+    if look.accent == WindowAccent.Desktop { return }
+    let i = look.accent as i64-1
+    let contrasts = t.frame == t.ink
+    var key = DARK_KEYS[i]
+    var action = DARK_ACTIONS[i]
+    if light_theme(t) { key = LIGHT_KEYS[i]; action = LIGHT_ACTIONS[i]; t.on_action = 0xffffff }
+    else { t.on_action = 0x241108 }
+    if look.tinted && !private && !contrasts {
+        t.face = mix_colors(t.face,key,BAR_TINT,100)
+        t.panel = mix_colors(t.panel,key,BAR_TINT,100)
+    }
+    give_accent(t,key,action,SYMBOL)
+    if !look.tinted || private || contrasts { return }
+    // Paler words were chosen for bars without color. They stand on rows, too.
+    var grounds: [10]u32
+    for j, g in [t.face,t.panel] {
+        grounds[5*j] = g
+        for k, kind in [Wash.Hover,Wash.Press,Wash.Tint] { grounds[5*j+1+k] = wash(t,g,kind) }
+        grounds[5*j+4] = t.base
+    }
+    let bars = [t.face,t.panel,t.base]
+    t.sub = readable_on(t.sub,grounds[..],t.ink,TEXT)
+    t.disabled_ink = readable_on(t.disabled_ink,bars[..],t.ink,TEXT)
+    t.error = readable_on(t.error,bars[..],t.ink,TEXT)
+    t.warning = readable_on(t.warning,bars[..],t.ink,TEXT)
+    t.ok = readable_on(t.ok,bars[..],t.ink,TEXT)
+    t.field_edge = readable_on(t.field_edge,bars[..],t.ink,SYMBOL)
+}
+
+// ---- Between two looks ----
+
+// Zero is a, one is b. Colors go along with the share, all sizes, the font and the scale
+// are those of b as soon as it begins. For two looks of the same brightness: halfway from
+// dark to light no ink can be read.
+fn mix_themes(a: *const Theme, b: *const Theme, share: f64) -> Theme {
+    if !(share > 0.0) { return *a }
+    if share >= 1.0 { return *b }
+    var from = *a
+    var out = *b
+    let part = (share*256.0+0.5) as i64
+    let old = published.theme_entries(&from)
+    for i, e in published.theme_entries(&out) {
+        if e.kind == published.EntryKind.Number { continue }
+        *e.color = mix_colors(*old[i].color,*e.color,part,256)
+    }
+    out.on_action = readable_ink(out.action,out.on_action)
+    out.on_tint = readable_ink(out.tint,out.on_tint)
+    return out
+}

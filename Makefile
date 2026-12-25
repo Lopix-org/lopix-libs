@@ -9,10 +9,11 @@ COMPILE = $(FICSHC) -I src -I examples -I $(FICSH_ROOT) $(FLAGS) $(AUDIT)
 SOURCES := $(wildcard src/lopix/*/*.fsc) examples/scene.fsc
 PROGRAMS := examples/gallery tests/contracts/values tests/widgets/states tests/contracts/live tests/private
 unexport DISPLAY XAUTHORITY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
+# Nothing moves in the tests, so that pictures are the same each time.
 ISOLATE = bwrap --die-with-parent --unshare-all --clearenv --ro-bind /usr /usr --ro-bind /etc /etc \
 	--ro-bind /lib /lib --ro-bind /lib64 /lib64 --dev /dev --proc /proc --tmpfs /tmp \
 	--dir /tmp/home --setenv HOME /tmp/home --setenv XDG_CONFIG_HOME /tmp/home \
-	--setenv XDG_CACHE_HOME /tmp/home --setenv LOPIX_ISOLATED 1 --ro-bind $(abspath $(BUILD)) /suite
+	--setenv XDG_CACHE_HOME /tmp/home --setenv LOPIX_ISOLATED 1 --setenv LOPIX_APP_MOTION 0 --ro-bind $(abspath $(BUILD)) /suite
 
 .PHONY: all check test gallery smoke strict full clean $(addprefix check-,$(PROGRAMS))
 all: $(BUILD)/examples/gallery
