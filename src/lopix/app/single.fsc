@@ -1,0 +1,223 @@
+// One running copy, and the size and place of a window for next time. Files of
+// this user only, no display and no bus.
+import std.env
+import std.math
+import std.mem
+import std.os
+import lopix.app.rules as rules
+
+// Linux x86-64. A path of a socket has at most 107 bytes.
+struct Address { family: u16, path: [108]u8 }
+struct Peer { pid: i32, uid: u32, gid: u32 }
+struct Wait { fd: i32, events: i16, returned: i16 }
+struct Copy {
+    lock: i64, socket: i64, client: i64, due: i64, address: Address, request: rules.Request,
+}
+const PATIENCE_MS = 2000
+
+fn reset(s: *Copy) { s.lock = -1; s.socket = -1; s.client = -1 }
+fn now() -> i64 { return os_clock_ns()/1000000 }
+// It names files, so no slash and no hidden name.
+fn valid_id(id: *const u8) -> bool {
+    let n = str_len(id)
+    if n == 0 || n > 80 || id[0] == '.' { return false }
+    for ch in id[..n] {
+        if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+            ch == '.' || ch == '-' || ch == '_') { return false }
+    }
+    return true
+}
+fn join(out: []u8, n: *i64, s: *const u8) -> bool {
+    let size = str_len(s)
+    if *n+size+1 > out.len { return false }
+    mem_copy_bytes(&out[*n],s,size+1)
+    *n += size
+    return true
+}
+
+// ---- The running copy ----
+
+// "RUNTIME/ID-DISPLAY". Each display has a copy of its own.
+fn meeting(id: *const u8, out: []u8) -> bool {
+    var folder: [108]u8
+    var display: [64]u8
+    let size = env_get("XDG_RUNTIME_DIR",folder[..])
+    let shown = env_get("DISPLAY",display[..])
+    if size <= 0 || size >= 108 || folder[0] != '/' || shown <= 0 || shown >= 64 { return false }
+    for i in 0..shown { if display[i] == '/' { display[i] = '_' } }
+    var n: i64
+    return join(out,&n,&folder) && join(out,&n,"/") && join(out,&n,id) && join(out,&n,"-") && join(out,&n,&display)
+}
+// True when another copy took the files. Without a place to meet, this copy
+// runs like one that is alone.
+fn claim(s: *Copy, id: *const u8, names: []const *const u8) -> bool {
+    var path: [108]u8
+    var lock: [120]u8
+    if !meeting(id,path[..]) { return false }
+    var n: i64
+    if !join(lock[..],&n,&path) || !join(lock[..],&n,".lock") { return false }
+    s.address = Address { family:1 }
+    mem_copy_bytes(&s.address.path,&path,108)
+    // Create, read and write, close on exec, no symbolic link.
+    let fd = @syscall(2,&lock,0xa0042,0x180)
+    if fd < 0 { return false }
+    if @syscall(73,fd,6) == 0 {
+        s.lock = fd
+        listen(s)
+        return false
+    }
+    @syscall(3,fd)
+    return send(s,names)
+}
+fn listen(s: *Copy) {
+    // Only the owner of the lock gets here, so an old socket is a dead one.
+    @syscall(87,&s.address.path)
+    let fd = @syscall(41,1,0x80801,0)
+    if fd < 0 { return }
+    if @syscall(49,fd,&s.address,110) != 0 || @syscall(90,&s.address.path,0x180) != 0 || @syscall(50,fd,8) != 0 {
+        @syscall(3,fd)
+        return
+    }
+    s.socket = fd
+}
+fn same_user(fd: i64) -> bool {
+    var peer: Peer
+    var size = 12u32
+    return @syscall(55,fd,1,17,&peer,&size) == 0 && peer.uid as i64 == @syscall(102)
+}
+fn send(s: *Copy, names: []const *const u8) -> bool {
+    let r = &s.request
+    r.count = 0
+    var startup: [256]u8
+    let size = env_get("DESKTOP_STARTUP_ID",startup[..])
+    if size <= 0 || size >= 256 { startup[0] = 0 }
+    if !rules.request_add(r,rules.REQUEST_HEAD) || !rules.request_add(r,&startup) { return false }
+    var folder: [4096]u8
+    var path: [4096]u8
+    if @syscall(79,&folder,4096) < 0 { folder[0] = 0 }
+    for name in names {
+        // Too many files for the other copy: this one opens them all.
+        if rules.whole_path(&folder,name,path[..]) && !rules.request_add(r,&path) { return false }
+    }
+    let end = now()+PATIENCE_MS
+    let fd = @syscall(41,1,0x80001,0)
+    if fd < 0 { return false }
+    defer @syscall(3,fd)
+    // The other copy may have the lock and not listen yet.
+    while @syscall(42,fd,&s.address,110) != 0 {
+        if now() >= end { return false }
+        os_sleep_ms(20)
+    }
+    if !same_user(fd) { return false }
+    var done: i64
+    while done < r.count {
+        // No signal when the other side is gone.
+        let sent = @syscall(44,fd,&r.bytes[done],r.count-done,0x4000,0,0)
+        if sent <= 0 { return false }
+        done += sent
+    }
+    @syscall(48,fd,1)
+    var w = Wait { fd:fd as i32,events:1 }
+    if @syscall(7,&w,1,max_i64(0,end-now())) <= 0 { return false }
+    var reply: [1]u8
+    return @syscall(0,fd,&reply,1) == 1 && reply[0] == '1'
+}
+fn hang_up(s: *Copy) {
+    if s.client >= 0 { @syscall(3,s.client) }
+    s.client = -1
+    s.due = 0
+}
+fn deadline(s: *const Copy) -> i64 { return s.due }
+// Never waits. True when request is complete. Then call answer.
+fn serve(s: *Copy, time: i64) -> bool {
+    if s.client >= 0 && time >= s.due { hang_up(s) }
+    if s.client < 0 && s.socket >= 0 {
+        let fd = @syscall(288,s.socket,0,0,0x80800)
+        if fd < 0 { return false }
+        if !same_user(fd) { @syscall(3,fd); return false }
+        s.client = fd
+        s.due = time+PATIENCE_MS
+        s.request.count = 0
+    }
+    if s.client < 0 { return false }
+    let r = &s.request
+    loop {
+        if r.count == rules.REQUEST_MAX {
+            var more: [1]u8
+            if @syscall(0,s.client,&more,1) == 0 { return true }
+            hang_up(s)
+            return false
+        }
+        let n = @syscall(0,s.client,&r.bytes[r.count],rules.REQUEST_MAX-r.count)
+        if n == 0 { return true }
+        // Not everything is there yet.
+        if n == -11 || n == -4 { return false }
+        if n < 0 { hang_up(s); return false }
+        r.count += n
+    }
+    return false
+}
+fn answer(s: *Copy) {
+    let one = "1"
+    @syscall(44,s.client,one,1,0x4000,0,0)
+    hang_up(s)
+}
+fn release(s: *Copy) {
+    hang_up(s)
+    if s.socket >= 0 { @syscall(87,&s.address.path); @syscall(3,s.socket) }
+    if s.lock >= 0 { @syscall(3,s.lock) }
+    reset(s)
+}
+
+// ---- Size and place ----
+
+fn state_folder(id: *const u8, out: []u8, make: bool) -> bool {
+    var n: i64
+    let size = env_get("XDG_STATE_HOME",out)
+    if size > 0 && size < out.len && out[0] == '/' { n = size }
+    else {
+        n = env_get("HOME",out)
+        if n <= 0 || n >= out.len || out[0] != '/' || !join(out,&n,"/.local/state") { return false }
+    }
+    if !join(out,&n,"/") || !join(out,&n,id) { return false }
+    if make {
+        for i in 1..n {
+            if out[i] != '/' { continue }
+            out[i] = 0
+            @syscall(83,out.ptr,0x1c0)
+            out[i] = '/'
+        }
+        @syscall(83,out.ptr,0x1c0)
+    }
+    return true
+}
+fn place_load(id: *const u8, out: *rules.Place) -> bool {
+    var path: [4096]u8
+    if !state_folder(id,path[..],false) { return false }
+    var n = str_len(&path)
+    if !join(path[..],&n,"/window") { return false }
+    let fd = @syscall(2,&path,0x80000,0)
+    if fd < 0 { return false }
+    defer @syscall(3,fd)
+    var buf: [128]u8
+    let size = @syscall(0,fd,&buf,128)
+    return size > 0 && rules.place_read(buf[..size],out)
+}
+fn place_save(id: *const u8, p: *const rules.Place) -> bool {
+    var path: [4096]u8
+    var fresh: [4096]u8
+    if !state_folder(id,path[..],true) { return false }
+    var n = str_len(&path)
+    if !join(path[..],&n,"/window") { return false }
+    var m: i64
+    if !join(fresh[..],&m,&path) || !join(fresh[..],&m,".new") { return false }
+    var buf: [128]u8
+    let size = rules.place_write(p,buf[..])
+    // Write only, create, empty, close on exec. Then replace in one step.
+    let fd = @syscall(2,&fresh,0x80241,0x180)
+    if fd < 0 { return false }
+    let ok = size > 0 && @syscall(1,fd,&buf,size) == size
+    @syscall(3,fd)
+    if !ok { @syscall(87,&fresh); return false }
+    return @syscall(82,&fresh,&path) == 0
+}

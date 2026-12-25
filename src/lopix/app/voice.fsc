@@ -1,0 +1,493 @@
+// The screen reader. Every full repaint collects what the window shows, compares
+// it with the time before and tells the bridge. The words are copies.
+import std.mem
+import std.math
+import std.io
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.memory as memory
+import lopix.app.parts as parts
+import lopix.app.rules as rules
+import lopix.app.surface as surface
+import lopix.access.bridge as at
+import lopix.access.combo_rows
+import lopix.access.menu_rows
+import lopix.access.text as tx
+import lopix.draw.canvas
+import lopix.ui.choice
+import lopix.ui.collection
+import lopix.ui.combo
+import lopix.ui.commands as strip
+import lopix.ui.dialog as dialogs
+import lopix.ui.edit
+import lopix.ui.fields as fields
+import lopix.ui.layout
+import lopix.ui.menu as menus
+import lopix.ui.numeric
+import lopix.ui.popup
+import lopix.ui.scroll as scrolls
+import lopix.ui.splitter
+import lopix.ui.state
+
+const SLOTS = 1024
+const ITEMS = 900
+enum Extra { Rows = 90, Group = 92, Wrong }
+// Up is the index of the parent in this list, or -1 for the window.
+struct Item { p: at.Publication, up: i64, children: i64, field: *const parts.Part }
+struct Voice {
+    bridge: at.Bridge, slots: *at.Node, online: bool, revision: i64,
+    memory: [2]memory.Memory, bank: i64, items: []Item, count: i64,
+    keys: [ITEMS]ControlKey, known: i64,
+}
+
+fn open(w: *kit.Window) {
+    let v = &w.voice
+    var address: [512]u8
+    if surface.reader_address(w.app,address[..]) == 0 { return }
+    v.slots = heap_alloc_zeroed(SLOTS*sizeof(at.Node)) as *at.Node
+    if v.slots == null { return }
+    var name = w.program.name
+    if name == null { name = w.program.id }
+    v.online = at.open_keyed(&v.bridge,&address,name,v.slots[..SLOTS],request,w as *void)
+    if v.online && !at.enable_clipboard(&v.bridge,clipboard) { offline(w) }
+}
+fn offline(w: *kit.Window) {
+    if w.voice.online { at.close(&w.voice.bridge) }
+    w.voice.online = false
+}
+fn close(w: *kit.Window) {
+    let v = &w.voice
+    offline(w)
+    if v.slots != null { heap_free(v.slots as *u8); v.slots = null }
+    for &m in v.memory { memory.memory_close(m) }
+}
+// True when there was something to do.
+fn pump(w: *kit.Window) -> bool {
+    var busy = false
+    for i in 0..16 {
+        if !w.voice.online { break }
+        let n = at.pump(&w.voice.bridge)
+        if n < 0 {
+            // The window goes on without a reader.
+            offline(w)
+            io_eprintln("lopix.app: screen reader connection lost")
+            break
+        }
+        if n == 0 { break }
+        busy = true
+    }
+    return busy
+}
+
+// ---- Collecting ----
+
+fn words(w: *kit.Window, s: *const u8) -> *const u8 { return memory.memory_copy(&w.voice.memory[w.voice.bank],s) }
+fn push(w: *kit.Window, up: i64, p: at.Publication) -> i64 {
+    let v = &w.voice
+    if !p.state.visible || v.count == ITEMS { return -2 }
+    let i = &v.items[v.count]
+    *i = Item { p:p,up:up }
+    if up >= 0 { i.p.parent = v.items[up].p.key }
+    i.p.name = words(w,p.name)
+    // The bridge refuses a control without a name, and then all of them.
+    if p.name == null || p.name[0] == 0 { i.p.name = "Unnamed" }
+    i.p.value = words(w,p.value)
+    i.p.reason = words(w,p.reason)
+    i.p.error = words(w,p.error)
+    i.p.shortcut = words(w,p.shortcut)
+    v.count += 1
+    return v.count-1
+}
+fn seen(key: ControlKey, role: at.NativeRole, name: *const u8, box: Box) -> at.Publication {
+    return at.Publication { key:key,role:role,name:name,device:box,state:InputSemantics { visible:true,enabled:true } }
+}
+fn extra(k: ControlKey, part: Extra) -> ControlKey {
+    var r = k
+    r.part = part as i64
+    return r
+}
+fn state_of(w: *kit.Window, k: ControlKey) -> InputSemantics { return describe_input(&w.state,kit.nodes(w),k) }
+// Value.Text is "18 pixels", the unit of the interface "px".
+fn quantity(w: *kit.Window, p: at.Publication, low: i64, high: i64, n: i64, step: i64, unit: *const u8) -> at.Publication {
+    var out = p
+    var buf: [64]u8
+    var at_byte: i64
+    rules.add_number(buf[..24],&at_byte,n)
+    var long = unit
+    if unit == null { long = "" }
+    if str_equal(long,"px") { long = "pixels" }
+    let size = min_i64(38,str_len(long))
+    mem_copy_bytes(&buf[at_byte],long,size)
+    if size == 0 { at_byte -= 1 }
+    buf[at_byte+size] = 0
+    out.value = words(w,&buf)
+    var short = unit
+    if short == null { short = "" }
+    out.adjustment = at.Adjustment { minimum:low,maximum:high,current:n,step:max_i64(1,step),unit:words(w,short),
+        revision:w.voice.revision,dispatch:adjust,separate_description:true }
+    return out
+}
+fn bar(w: *kit.Window, up: i64, k: ControlKey, name: *const u8, v: scrolls.ScrollView) {
+    if !v.enabled { return }
+    push(w,up,quantity(w,at.Publication { key:k,name:name,role:at.NativeRole.Slider,device:v.track.device,state:state_of(w,k) },
+        0,v.limit,v.offset,1,"px"))
+}
+fn opens(w: *kit.Window, k: ControlKey) -> bool {
+    let c = kit.picture(w)
+    for &p in c.parts[..c.count] { if p.kind == parts.Kind.Opens && same_key(p.key,k) { return true } }
+    return false
+}
+fn is_open(w: *kit.Window, k: ControlKey) -> bool { return w.stack.count > 0 && same_key(w.stack.entries[0].request.anchor,k) }
+fn command(w: *kit.Window, v: *const strip.CommandView, i: i64) {
+    let k = v.nodes[i].key
+    let d = strip.describe_command(v,&w.state,k)
+    if d.overflow { return }
+    var role = at.NativeRole.Command
+    if d.role == strip.CommandRole.Heading { role = at.NativeRole.Heading }
+    if d.role == strip.CommandRole.Status { role = at.NativeRole.Status }
+    if d.role == strip.CommandRole.PageTab { role = at.NativeRole.Tab }
+    let menu = d.role == strip.CommandRole.MenuButton || opens(w,k)
+    if menu { role = at.NativeRole.MenuButton }
+    var p = at.Publication { key:k,name:d.name,reason:d.reason,role:role,state:d.state,device:d.bounds,
+        primary:d.primary,expandable:menu,expanded:menu && is_open(w,k) }
+    var key: [64]u8
+    if d.shortcut != null {
+        let n = str_len(d.shortcut)
+        if n < 60 {
+            // Mnemonic, path and shortcut in one text.
+            key[0] = ';'
+            key[1] = ';'
+            mem_copy_bytes(&key[2],d.shortcut,n+1)
+            p.shortcut = &key
+        }
+    }
+    push(w,-1,p)
+}
+fn number(w: *kit.Window, q: *const parts.Part) {
+    let nodes = kit.nodes(w)
+    let d = describe_spin(parts.spin_of(q),q.edit,&w.state,nodes)
+    let spec = d.spec
+    var wrong = q.wrong
+    if wrong == null && !d.value.valid && !q.edit.edit.composing { wrong = spec.error }
+    var n = d.value.number
+    var p = at.Publication { key:spec.key,labelled_by:q.label,role:at.NativeRole.SpinButton,state:state_of(w,spec.key),
+        name:spec.name,device:d.bounds,reason:spec.reason,error:wrong }
+    if !d.value.valid {
+        // The last number that made sense.
+        n = spec.minimum as i64
+        let old = at.access_find_key(&w.voice.bridge,spec.key)
+        if old != null { n = old.native.adjustment.current }
+        p.state.actionable = false
+    }
+    n = layout_clamp(n,spec.minimum as i64,spec.maximum as i64)
+    let up = push(w,-1,quantity(w,p,spec.minimum as i64,spec.maximum as i64,n,spec.step as i64,spec.unit))
+    if up < 0 { return }
+    let names = [spec.less,spec.more]
+    let limits = ["This is the least","This is the most"]
+    for i in 0..2 {
+        var part = at.Publication { key:spin_key(spec,i),role:at.NativeRole.Command,name:names[i],
+            device:d.parts[i].device,state:d.buttons[i] }
+        if !part.state.enabled {
+            part.reason = limits[i]
+            if !d.value.valid { part.reason = "Finish the number first" }
+            if wrong != null { part.reason = wrong }
+        }
+        push(w,up,part)
+    }
+    if wrong != null { push(w,up,seen(extra(spec.key,Extra.Wrong),at.NativeRole.Label,wrong,d.bounds)) }
+}
+fn choices(w: *kit.Window, q: *const parts.Part) {
+    let g = parts.choices_of(q)
+    var up = -1
+    if g.role != ChoiceRole.Check {
+        var group = seen(extra(q.key,Extra.Group),at.NativeRole.Group,g.name,q.box.device)
+        group.labelled_by = q.label
+        up = push(w,-1,group)
+        if up < 0 { return }
+    }
+    for i in 0..g.count {
+        let d = describe_choice(g,&w.state,kit.nodes(w),i)
+        var role = at.NativeRole.Radio
+        if g.role == ChoiceRole.Check { role = at.NativeRole.Check }
+        push(w,up,at.Publication { key:d.option.key,role:role,name:d.option.name,state:d.state,device:d.bounds,reason:d.option.reason })
+    }
+}
+fn list(w: *kit.Window, q: *const parts.Part) {
+    let a = parts.list_of(q)
+    var role = at.NativeRole.List
+    var row_role = at.NativeRole.Item
+    if a.tree { role = at.NativeRole.Tree; row_role = at.NativeRole.TreeItem }
+    let root = push(w,-1,seen(extra(q.key,Extra.Rows),role,q.name,q.box.device))
+    if root < 0 { return }
+    let start = w.voice.count
+    for i in 0..a.rows.len {
+        let row = &a.rows[i]
+        let d = describe_collection(a,&w.state,row.item.key)
+        if !d.state.visible { continue }
+        var up = root
+        for j in start..w.voice.count { if same_key(w.voice.items[j].p.key,d.parent) { up = j } }
+        push(w,up,at.Publication { key:d.key,role:row_role,name:d.name,value:row.item.note,device:d.bounds,state:d.state,
+            reason:d.reason,expandable:row.item.group,expanded:d.expanded })
+    }
+    // "Scroll pages" for the list "Pages".
+    var name: [80]u8
+    let n = min_i64(72,str_len(q.name))
+    mem_copy_bytes(&name,"Scroll ",7)
+    mem_copy_bytes(&name[7],q.name,n)
+    name[7] = rules.lower_sym(name[7] as u32) as u8
+    name[7+n] = 0
+    bar(w,-1,parts.track_key(q),&name,a.scroll)
+}
+fn collect(w: *kit.Window, q: *const parts.Part) {
+    match q.kind {
+        parts.Kind.Commands => { for i in q.first..q.first+q.count { command(w,parts.commands_of(q),i) } }
+        parts.Kind.Button => {
+            push(w,-1,at.Publication { key:q.key,role:at.NativeRole.Command,name:q.button.name,reason:q.reason,
+                primary:q.button.primary,device:q.box.device,state:state_of(w,q.key) })
+        }
+        parts.Kind.Field => { field(w,q) }
+        parts.Kind.Spin => { number(w,q) }
+        parts.Kind.Combo => {
+            let c = parts.combo_of(q)
+            let d = describe_combo(c,&w.state,kit.nodes(w),&w.stack,&w.popup.list)
+            var p = at.Publication { key:d.key,name:d.name,role:at.NativeRole.Combo,labelled_by:q.label,state:d.state,
+                value:d.value,reason:d.reason,device:d.bounds,expandable:true,expanded:is_open(w,d.key) }
+            // With a label, the name is the choice.
+            if valid_key(q.label) && d.value != null { p.name = d.value; p.combo_value_name = true }
+            if d.plain { p.role = at.NativeRole.Label; p.expandable = false; p.expanded = false; p.combo_value_name = false }
+            push(w,-1,p)
+        }
+        parts.Kind.Choices => { choices(w,q) }
+        parts.Kind.List => { list(w,q) }
+        parts.Kind.Split => {
+            let s = parts.split_of(q)
+            push(w,-1,quantity(w,at.Publication { key:q.key,role:at.NativeRole.SplitPane,name:q.name,device:s.handle.device,
+                state:state_of(w,q.key) },s.limits.minimum,s.ceiling,s.width,8,"px"))
+        }
+        parts.Kind.Scroll => { bar(w,-1,q.key,q.name,*parts.scroll_of(q)) }
+        parts.Kind.Area => {
+            var role = q.area.role
+            if role as i64 == 0 { role = at.NativeRole.Group }
+            push(w,-1,at.Publication { key:q.key,role:role,name:q.area.name,value:q.area.value,reason:q.reason,
+                device:q.box.device,state:state_of(w,q.key) })
+        }
+        parts.Kind.Spoken => {
+            let p = q.view as *const at.Publication
+            var up = -1
+            if valid_key(p.parent) {
+                up = -2
+                for j in 0..w.voice.count { if same_key(w.voice.items[j].p.key,p.parent) { up = j } }
+            }
+            if up != -2 { push(w,up,*p) }
+        }
+        _ => {}
+    }
+}
+// The bridge keeps pointers to the names, so the frame is a copy, too.
+fn field(w: *kit.Window, q: *const parts.Part) {
+    let f = memory.memory_take(&w.voice.memory[w.voice.bank],sizeof(fields.FieldFrame)) as *fields.FieldFrame
+    if f == null { return }
+    *f = *parts.field_of(q)
+    f.spec.name = words(w,f.spec.name)
+    f.spec.reason = words(w,f.spec.reason)
+    f.spec.error = words(w,f.spec.error)
+    f.spec.placeholder = words(w,f.spec.placeholder)
+    let copy = memory.memory_take(&w.voice.memory[w.voice.bank],sizeof(parts.Part)) as *parts.Part
+    *copy = *q
+    copy.view = f as *void
+    let i = push(w,-1,at.Publication { key:q.key,role:at.NativeRole.Entry,name:f.spec.name,device:q.box.device,state:state_of(w,q.key) })
+    if i >= 0 { w.voice.items[i].field = copy }
+}
+
+fn moved(w: *kit.Window, b: Box) -> Box {
+    var r = b
+    r.x += w.popup.bounds.x-surface_x(w)
+    r.y += w.popup.bounds.y-surface_y(w)
+    return r
+}
+fn surface_x(w: *kit.Window) -> i64 { return w.native.client.x }
+fn surface_y(w: *kit.Window) -> i64 { return w.native.client.y }
+fn popup_items(w: *kit.Window) {
+    let q = &w.popup
+    if q.kind == input.PopupKind.None { return }
+    let box = moved(w,Box { w:q.bounds.w,h:q.bounds.h })
+    let key = input.question_key(q.token,8)
+    if q.kind == input.PopupKind.Question {
+        var root = seen(key,at.NativeRole.Dialog,q.prompt.spec.title,box)
+        root.modal = true
+        root.value = q.prompt.spec.body
+        let up = push(w,-1,root)
+        for n in q.prompt.strip.nodes[..q.prompt.strip.count] {
+            let d = strip.describe_command(&q.prompt.strip,&w.state,n.key)
+            push(w,up,at.Publication { key:n.key,role:at.NativeRole.Command,name:d.name,reason:d.reason,primary:d.primary,
+                state:d.state,device:moved(w,d.bounds) })
+        }
+        return
+    }
+    var up = -1
+    for j in 0..w.voice.count { if same_key(w.voice.items[j].p.key,q.anchor) { up = j } }
+    if q.kind == input.PopupKind.Combo {
+        up = push(w,up,seen(key,at.NativeRole.List,q.combo.model.name,box))
+        if up < 0 { return }
+        for i in 0..q.list.list.count { push(w,up,combo_publication(&q.list,&w.state,i,key,box)) }
+        return
+    }
+    var name = "Menu"
+    if up >= 0 { name = w.voice.items[up].p.name }
+    up = push(w,up,seen(key,at.NativeRole.Menu,name,box))
+    if up < 0 { return }
+    let v = &q.menu[0]
+    for i in 0..v.count {
+        if v.rows[i].item.role == menus.MenuRole.Separator { continue }
+        push(w,up,menu_publication(v,&w.state,v.nodes[i].key,ControlKey {},key,box))
+    }
+}
+
+// ---- Telling ----
+
+fn publish(w: *kit.Window) {
+    let v = &w.voice
+    if !v.online { return }
+    v.bank = 1-v.bank
+    v.revision += 1
+    let m = &v.memory[v.bank]
+    memory.memory_clear(m)
+    let items = memory.memory_take(m,ITEMS*sizeof(Item)) as *Item
+    if items == null { return }
+    v.items = items[..ITEMS]
+    v.count = 0
+    let c = kit.picture(w)
+    for &q in c.parts[..c.count] { collect(w,q) }
+    popup_items(w)
+    if !tell(w) {
+        io_eprintln("lopix.app: a control could not be described to the screen reader")
+        v.bridge.failed = true
+    }
+}
+fn tell(w: *kit.Window) -> bool {
+    let v = &w.voice
+    let b = &v.bridge
+    let c = w.native.client
+    let items = v.items[..v.count]
+    if !at.geometry(b,c.x,c.y,w.view.percent as f64/100.0) ||
+        !at.frame(b,&w.title,c.w,c.h,w.native.active && w.native.mapped,w.native.mapped) { return false }
+    for k in v.keys[..v.known] {
+        var keep = false
+        for &i in items { if same_key(i.p.key,k) { keep = true; break } }
+        if !keep && at.access_find_key(b,k) != null && !at.remove_key(b,k) { return false }
+    }
+    v.known = v.count
+    for j, &i in items { v.keys[j] = i.p.key }
+    var first = 0
+    for &i in items {
+        // New controls go between the others. Only a changed order takes some away.
+        var owner = at.content(b)
+        var index = first
+        if i.up >= 0 {
+            owner = at.access_find_key(b,i.p.parent)
+            index = items[i.up].children
+            items[i.up].children += 1
+        } else { first += 1 }
+        if owner == null { return false }
+        let old = at.access_find_key(b,i.p.key)
+        if old != null && (old.parent != owner || old.native.role != i.p.role) && !at.remove_key(b,i.p.key) { return false }
+        let known = at.access_find_key(b,i.p.key) != null
+        if !known { at.insert_at(b,index) }
+        while known && owner.count > index {
+            let child = at.child(b,owner,index)
+            if child == null { return false }
+            if same_key(child.native.key,i.p.key) { break }
+            if !at.remove_key(b,child.native.key) { return false }
+        }
+        if !same_key(i.p.labelled_by,ControlKey {}) {
+            let label = at.access_find_key(b,i.p.labelled_by)
+            if label == null || label.native.role != at.NativeRole.Label { i.p.labelled_by = ControlKey {} }
+        }
+        // A control that appears with the focus says nothing. So it gets it after.
+        if i.p.state.focused && at.access_find_key(b,i.p.key) == null {
+            if i.field != null {
+                let focus = w.state.focus
+                w.state.focus = ControlKey {}
+                let ok = surface.say_field(w,b,i.field,character,mutate)
+                w.state.focus = focus
+                if !ok { return false }
+            } else {
+                var quiet = i.p
+                quiet.state.focused = false
+                quiet.state.selected = false
+                if !at.publish_key(b,quiet) { return false }
+            }
+        }
+        if i.field != null { if !surface.say_field(w,b,i.field,character,mutate) { return false } }
+        else if !at.publish_key(b,i.p) { return false }
+    }
+    return surface.say_menu(w,b)
+}
+
+// ---- What a reader asks for ----
+
+fn settle(w: *kit.Window) -> bool {
+    w.repaint = true
+    input.follow(w)
+    if !w.done && !surface.paint(w) { w.app.failed = true }
+    return !w.app.failed && !w.voice.bridge.failed
+}
+fn character(ctx: *void, k: ControlKey, i: i64, out: *Box) -> bool {
+    let w = ctx as *kit.Window
+    let p = parts.of(w,k)
+    return p != null && p.kind == parts.Kind.Field && surface.letter_box(w,p,k,i,out)
+}
+fn mutate(ctx: *void, k: ControlKey, r: *const tx.TextRequest) -> bool {
+    let w = ctx as *kit.Window
+    if !surface.change_text(w,k,r) { return false }
+    input.field_changed(w,k)
+    return settle(w)
+}
+fn clipboard(ctx: *void, phase: tx.ClipboardPhase, r: *const tx.ClipboardRequest, out: *EditText) -> tx.ClipboardResult {
+    return surface.reader_clipboard(ctx as *kit.Window,phase,r,out)
+}
+fn adjust(ctx: *void, k: ControlKey, revision: i64, n: i64) -> bool {
+    let w = ctx as *kit.Window
+    let p = parts.of(w,k)
+    if p == null || revision != w.voice.revision || valid_key(w.state.capture) ||
+        input_target(&w.state,kit.nodes(w),k) < 0 { return false }
+    match p.kind {
+        parts.Kind.Spin => {
+            let spec = parts.spin_of(p).spec
+            if !spin_value(spec,p.edit).valid || n < spec.minimum as i64 || n > spec.maximum as i64 ||
+                !spin_write(p.edit,n as i32) { return false }
+            parts.number_changed(w,p)
+        }
+        parts.Kind.Split => {
+            let s = parts.split_of(p)
+            if !s.enabled || n < s.limits.minimum || n > s.ceiling { return false }
+            *p.number = n
+            w.rebuild = true
+        }
+        parts.Kind.Scroll,parts.Kind.List => {
+            let v = parts.bar_of(p)
+            if !v.enabled || n < 0 || n > v.limit { return false }
+            parts.scroll_to(w,p,n)
+        }
+        _ => { return false }
+    }
+    return settle(w)
+}
+fn request(ctx: *void, k: ControlKey, r: at.Request) -> bool {
+    let w = ctx as *kit.Window
+    if surface.editor_open(w) {
+        let ok = surface.menu_request(w,k,r)
+        if ok { input.field_changed(w,w.native.editing) }
+        return ok && settle(w)
+    }
+    if valid_key(w.state.capture) || input_target(&w.state,kit.nodes(w),k) < 0 { return false }
+    if r == at.Request.Activate { return input.invoke(w,k) && settle(w) }
+    if r == at.Request.Focus {
+        if !focus_input(&w.state,kit.nodes(w),k) { return false }
+        w.reveal = true
+    } else if r != at.Request.Reveal { return false }
+    if w.popup.kind == input.PopupKind.Combo { collection_reveal(&w.popup.list.list,k) }
+    else if w.popup.kind == input.PopupKind.Menu { menus.menu_reveal(&w.popup.menu[0],k) }
+    else { parts.reveal(w,k) }
+    return settle(w)
+}

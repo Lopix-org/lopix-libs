@@ -1,0 +1,564 @@
+// Everything an application calls. Import it as kit.
+// The kit owns every address here. An application keeps only the pointer to its
+// window, from Start until Stop.
+import std.mem
+import std.math
+import std.os
+import lopix.app.input as input
+import lopix.app.rounds as rounds
+import lopix.app.memory as memory
+import lopix.app.parts as parts
+import lopix.app.rules as rules
+import lopix.app.single as single
+import lopix.app.surface as surface
+import lopix.app.voice as voice
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.draw.text as text_draw
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.choice
+import lopix.ui.collection
+import lopix.ui.combo
+import lopix.ui.commands as strip
+import lopix.ui.dialog as dialogs
+import lopix.ui.fields as fields
+import lopix.ui.layout
+import lopix.ui.menu as menus
+import lopix.ui.numeric
+import lopix.ui.popup
+import lopix.ui.push_button as push
+import lopix.ui.scroll as scrolls
+import lopix.ui.splitter
+import lopix.ui.state
+
+// ---- What an application gives ----
+
+type View = fn(*void, *Window)
+type Act = fn(*void, *Window, *const Action)
+struct Program {
+    // Reverse domain name: window class, remembered place, running copy.
+    id: *const u8,
+    // For the screen reader and, without a title, for the title bar.
+    name: *const u8, title: *const u8,
+    // Logical units. Below the least size the scale goes down, not under 75 percent.
+    width: i64, height: i64, least_width: i64, least_height: i64,
+    view: View, act: Act,
+    // Optional. True lets the window close. Replaces the question of the kit.
+    closing: fn(*void, *Window) -> bool,
+    // Graphite at 100 percent without a style.
+    style: *const Style,
+    // Several copies may run. Do not remember size and place.
+    many: bool, forget: bool,
+    // Other window class than id, "instance\0Class\0".
+    class: []const u8,
+}
+struct Style { theme: Theme, compact: bool, rtl: bool }
+
+enum ActionKind { Start, Stop, Press, Context, Change, Toggle, Submit, Answer, Open, Save, Paste, Timer, Ready, Message, Escape }
+struct Action {
+    kind: ActionKind, id: i64, row: i64, value: i64, text: []const u8, data: *void,
+    // The whole key, for controls that the application arranged itself.
+    key: ControlKey,
+}
+struct Message { id: i64, value: i64, data: *void }
+
+// A place that the application draws.
+enum Keys { None, Some, All }
+enum AreaKind { Move, Down, Up, Wheel, Key, Text, Compose, Focus, Blur, Leave }
+struct AreaEvent {
+    kind: AreaKind, x: i64, y: i64, button: i64, count: i64, wheel: i64,
+    // COMMAND_CTRL, COMMAND_ALT and COMMAND_SHIFT. Text is valid during the call.
+    mods: u32, sym: u32, repeat: bool, text: []const u8, time: u32,
+}
+struct AreaView {
+    box: Box, dirty: Box, theme: *const Theme, percent: i64, focused: bool, active: bool,
+    // As given with the area.
+    data: *void,
+}
+type Draw = fn(*void, *Window, *const Canvas, *const AreaView)
+type Input = fn(*void, *Window, *const AreaEvent) -> bool
+struct Area {
+    name: *const u8, draw: Draw, input: Input, keys: Keys,
+    // For the screen reader. Zero is a group. Value is what stands there.
+    role: at.NativeRole, value: *const u8, reason: *const u8,
+    // For draw. It may come from take.
+    data: *void,
+}
+
+struct Question {
+    title: *const u8, body: *const u8,
+    // The first is Cancel. The last of several is the main one.
+    buttons: []const *const u8,
+    // Why the last button cannot be chosen now, or null.
+    reason: *const u8,
+}
+
+// ---- What the kit keeps. Read area, view, theme, compact, canvas and app. ----
+
+const PART_LIMIT = 512
+const CONTROL_LIMIT = INPUT_LIMIT
+const FIELD_LIMIT = 64
+// One arranged picture. Its memory and text layouts live until the next one.
+struct Picture {
+    memory: memory.Memory, parts: [PART_LIMIT]parts.Part, count: i64,
+    nodes: [CONTROL_LIMIT]InputNode, node_count: i64,
+    layouts: [FIELD_LIMIT]*fields.FieldFrame, layout_count: i64, full: bool,
+}
+struct Window {
+    app: *App, data: *void, program: Program,
+    area: Box, view: Viewport, theme: Theme, compact: bool, canvas: *const Canvas,
+    pictures: [2]Picture, bank: i64, arranged: bool,
+    scope: i64, group: i64, scroll: i64, panel_home: bool,
+    state: InputState, stack: PopupStack, token: i64,
+    popup: input.Popup, want: input.Want, panel: input.Panel, drag: input.Drag,
+    closing: rules.Closing, normal: rules.Place,
+    rebuild: bool, repaint: bool, reveal: bool, done: bool, started: bool,
+    refocus: ControlKey, touched: Box, area_focus: ControlKey, paste_id: i64,
+    title: [512]u8, native: surface.Native, voice: voice.Voice,
+}
+const WINDOW_LIMIT = 16
+struct App {
+    windows: [WINDOW_LIMIT]*Window, count: i64, style: Style, failed: bool,
+    native: surface.Connection, rounds: rounds.Rounds, single: single.Copy,
+}
+
+fn now() -> i64 { return os_clock_ns()/1000000 }
+fn picture(w: *Window) -> *Picture { return &w.pictures[w.bank] }
+fn nodes(w: *Window) -> []InputNode {
+    let p = picture(w)
+    return p.nodes[..p.node_count]
+}
+
+// ---- Running ----
+
+// Files as the command line gave them, without the program's name.
+fn files(argc: i64, argv: **u8) -> []const *const u8 {
+    if argc < 2 { return (argv as **const u8)[0..0] }
+    return (argv as **const u8)[1..argc]
+}
+// Returns when the last window is closed. 0 is a normal end.
+fn run(p: *const Program, data: *void, names: []const *const u8) -> i64 {
+    let a = heap_alloc_zeroed(sizeof(App)) as *App
+    if a == null { return 1 }
+    defer heap_free(a as *u8)
+    let rc = start(a,p,data,names)
+    if rc != 0 {
+        stop(a)
+        // Another copy took the files.
+        if rc < 0 { return 0 }
+        return rc
+    }
+    while a.count > 0 && turn(a,true) {}
+    let bad = a.failed
+    stop(a)
+    if bad { return 6 }
+    return 0
+}
+// The parts of run, for a program with its own loop and for tests.
+fn start(a: *App, p: *const Program, data: *void, names: []const *const u8) -> i64 {
+    return rounds.start(a,p,data,names)
+}
+fn turn(a: *App, block: bool) -> bool { return rounds.turn(a,block) }
+fn stop(a: *App) { rounds.stop(a) }
+
+// Null when the window cannot be made. The program text is borrowed.
+fn open_window(a: *App, p: *const Program, data: *void) -> *Window { return surface.open(a,p,data) }
+
+// ---- Window ----
+
+// Something in the model changed outside of act.
+fn refresh(w: *Window) { w.rebuild = true }
+// Only pixels of this area changed. Logical, from the area's corner. An empty
+// box is the whole area. Does not call view.
+fn redraw(w: *Window, id: i64, box: Box) { parts.touch(w,id,box) }
+// Works from the next picture on, so the control may be new.
+fn focus(w: *Window, id: i64) { focus_key(w,key(id,1)) }
+fn focus_key(w: *Window, k: ControlKey) { w.refocus = k }
+// Whether the control is in the last picture.
+fn has(w: *Window, id: i64) -> bool { return parts.of(w,key(id,1)) != null }
+fn focused(w: *Window) -> i64 { return w.state.focus.name }
+fn title(w: *Window, name: *const u8) { surface.title(w,name) }
+// As if the person had closed it, with the question. close_now has none.
+fn close(w: *Window) { input.leave(w) }
+fn close_now(w: *Window) { w.done = true }
+fn unsaved(w: *Window, yes: bool) {
+    if rules.saved_state(&w.closing,yes) == rules.Leave.Close { w.done = true }
+}
+fn is_unsaved(w: *const Window) -> bool { return w.closing.unsaved }
+// Used for every window from the next picture on. The theme's scale is the
+// wanted one. A small window takes less.
+fn set_theme(a: *App, s: *const Style) {
+    a.style = *s
+    for w in a.windows[..a.count] { surface.restyle(w) }
+}
+
+// ---- Questions, menus, panels ----
+
+// Words are copied. The answer is an action with this id.
+fn ask(w: *Window, id: i64, q: *const Question) { input.want_question(w,id,q) }
+// Below the control with this id, or at the pointer when id is zero. A row
+// arrives as Press with the id and row of its target.
+fn menu(w: *Window, id: i64, items: []const menus.MenuItem) { input.want_menu(w,key(max_i64(1,id),1),id == 0,items) }
+// A panel over the window. View places its contents between panel and
+// end_panel. It starts with the focus on first and closes with Escape.
+fn open_panel(w: *Window, id: i64, opener: i64, first: i64) { input.want_panel(w,id,key(opener,1),key(first,1)) }
+fn close_panel(w: *Window) { if w.panel.id != 0 { input.dismiss(w) } }
+fn panel_open(w: *const Window, id: i64) -> bool { return w.panel.id == id && id != 0 }
+
+// ---- Clipboard ----
+
+// False when the text is not UTF-8 or longer than 65536 bytes.
+fn copy(w: *Window, s: []const u8) -> bool { return surface.copy(w,s) }
+// The text arrives as Paste with this id.
+fn paste(w: *Window, id: i64) { surface.paste(w,id) }
+
+// ---- Timers, descriptors, threads ----
+
+// One time, after ms milliseconds. The same id starts again.
+fn after(w: *Window, id: i64, ms: i64) -> bool { return rounds.after(w,id,ms) }
+fn cancel(w: *Window, id: i64) { rounds.cancel(w,id) }
+// Ready comes each time fd has input or is at its end. Unwatch before closing it.
+fn watch(w: *Window, id: i64, fd: i64) -> bool { return rounds.watch(w,id,fd) }
+fn unwatch(w: *Window, id: i64) { rounds.unwatch(w,id) }
+// From any thread. The first window gets it, unless one is named.
+fn post(a: *App, m: *const Message) -> bool { return rounds.post(a,null,m) }
+fn post_to(w: *Window, m: *const Message) -> bool { return rounds.post(w.app,w,m) }
+
+// ---- Memory of this picture ----
+
+fn take[T](w: *Window) -> *T { return memory.memory_take(&picture(w).memory,sizeof(T)) as *T }
+fn many[T](w: *Window, n: i64) -> []T {
+    return (memory.memory_take(&picture(w).memory,n*sizeof(T)) as *T)[..n]
+}
+fn text(w: *Window, s: []const u8) -> *const u8 { return memory.memory_text(&picture(w).memory,s) }
+
+// ---- Room ----
+
+fn key(id: i64, row: i64) -> ControlKey {
+    return ControlKey { surface:1,page:1,generation:1,name:id,object:row }
+}
+// Height of a control, and the gap between two.
+fn line(w: *Window) -> i64 { return native_metrics(&w.theme,0,w.compact).field_height }
+fn gap(w: *Window) -> i64 { return native_metrics(&w.theme,0,w.compact).inline_gap }
+fn cut_top(w: *Window, b: *Box, h: i64) -> Box {
+    let n = layout_clamp(h,0,b.h)
+    let r = Box { x:b.x,y:b.y,w:b.w,h:n }
+    b.y += n
+    b.h -= n
+    return r
+}
+fn cut_bottom(w: *Window, b: *Box, h: i64) -> Box {
+    let n = layout_clamp(h,0,b.h)
+    b.h -= n
+    return Box { x:b.x,y:b.y+b.h,w:b.w,h:n }
+}
+fn cut_start(w: *Window, b: *Box, size: i64) -> Box {
+    let n = layout_clamp(size,0,b.w)
+    let r = leading_part(w.view,*b,0,b.y,n,b.h).logical
+    b.w -= n
+    if !w.view.rtl { b.x += n }
+    return r
+}
+fn cut_end(w: *Window, b: *Box, size: i64) -> Box {
+    let n = layout_clamp(size,0,b.w)
+    let r = leading_part(w.view,*b,b.w-n,b.y,n,b.h).logical
+    b.w -= n
+    if w.view.rtl { b.x += n }
+    return r
+}
+
+// The room inside the usual margin of a page.
+fn page(w: *Window, box: Box) -> Box {
+    let n = native_metrics(&w.theme,0,w.compact).small_inset
+    return Box { x:box.x+n,y:box.y+n,w:max_i64(0,box.w-2*n),h:max_i64(0,box.h-2*n) }
+}
+// Takes one line off the room, with its name at the start. Returns the place
+// for the control. The control's own name is what a screen reader says.
+fn row(w: *Window, room: *Box, name: *const u8) -> Box {
+    let m = native_metrics(&w.theme,0,w.compact)
+    var r = cut_top(w,room,m.field_height)
+    cut_top(w,room,m.form_pitch-m.field_height)
+    let p = parts.add(w,parts.Kind.Words,ControlKey {})
+    let area = cut_start(w,&r,min_i64(max_i64(r.w/3,72),200))
+    if p != null {
+        p.name = name
+        p.style = TypeRole.Body as i64
+        p.box = place_box(w.view,area)
+    }
+    return r
+}
+fn form_row(w: *Window, box: Box) -> PropertyRow {
+    let r = text_draw.measure_text(w.canvas,"Ag",text_style(&w.theme,TypeRole.Body),text_draw.TextOptions {})
+    let up = ascent_of(r)
+    return PropertyRow { editor:place_box(w.view,box),baseline:box.y+(box.h-up-descent_of(r))/2+up }
+}
+
+// ---- Controls ----
+
+// Title, buttons and tabs at the top, buttons at the bottom. Returns the room
+// between. Commands without room go into the More menu, which needs one Command
+// with CommandPart.More.
+fn commands(w: *Window, items: []const strip.Command) -> Box { return commands_in(w,w.area,items) }
+fn commands_in(w: *Window, box: Box, items: []const strip.Command) -> Box {
+    let v = take[strip.CommandView](w)
+    if !strip.arrange_commands(w.canvas,&w.theme,w.view,box,w.compact,w.scope,items,v) { return box }
+    place_commands(w,v,0,v.count)
+    return v.content.logical
+}
+fn button(w: *Window, id: i64, box: Box, b: push.PushButton, reason: *const u8) {
+    let p = parts.add(w,parts.Kind.Button,key(id,1))
+    if p == null { return }
+    p.button = b
+    p.box = place_box(w.view,box)
+    p.reason = reason
+    parts.ready(w,p)
+}
+fn button_width(w: *Window, b: push.PushButton) -> i64 { return push.push_button_width(w.canvas,&w.theme,w.view.rtl,b) }
+fn field(w: *Window, id: i64, box: Box, name: *const u8, s: *fields.FieldState) {
+    field_as(w,box,fields.FieldSpec { key:key(id,1),name:name,compact:w.compact },s)
+}
+// Search, placeholder, error and reason. The key may stay empty but for name.
+fn field_as(w: *Window, box: Box, spec: fields.FieldSpec, s: *fields.FieldState) {
+    let f = take[fields.FieldFrame](w)
+    if fields.arrange_field(w.canvas,&w.theme,w.view,box,spec,s,f) { place_field(w,f,s) }
+}
+fn number(w: *Window, box: Box, spec: SpinSpec, s: *fields.FieldState) {
+    let f = take[SpinFrame](w)
+    let row = form_row(w,box)
+    if arrange_spin(w.canvas,&w.theme,w.view,row,spec,s,f) { place_spin(w,f,s) }
+    else { place_layout(w,&f.field) }
+}
+fn check(w: *Window, id: i64, box: Box, name: *const u8, on: bool) {
+    let one = [Choice { key:key(id,1),name:name,checked:on }]
+    options(w,box,ChoiceRole.Check,name,one[..])
+}
+// Radio buttons, color swatches or checks in one group.
+fn options(w: *Window, box: Box, role: ChoiceRole, name: *const u8, items: []const Choice) {
+    let g = take[ChoiceGroup](w)
+    let row = form_row(w,box)
+    if measure_choices(w.canvas,&w.theme,w.view,w.compact,role,name,items,g) && arrange_choices(g,row) {
+        place_choices(w,g,ControlKey {})
+    }
+}
+// A dropdown. One item is checked. Its keys need not be set. Change has the
+// number of the choice in value.
+fn dropdown(w: *Window, id: i64, box: Box, name: *const u8, items: []const CollectionItem) {
+    let f = take[ComboField](w)
+    let own = many[CollectionItem](w,items.len)
+    for i, item in items {
+        own[i] = item
+        own[i].key = key(id,i+1)
+        own[i].key.part = 80
+    }
+    let m = ComboModel { key:key(id,1),revision:1,name:name,items:own }
+    if measure_combo(w.canvas,&w.theme,w.view,w.compact,w.scope,m,f) && arrange_combo(f,w.view,box) {
+        place_combo(w,f,ControlKey {})
+    }
+}
+// Rows or, with depth and groups, a tree. The offset is the model's.
+// The list as the parent of a described text.
+fn rows_key(id: i64) -> ControlKey { var k = key(id,1); k.part = 90; return k }
+fn list(w: *Window, id: i64, box: Box, name: *const u8, items: []const CollectionItem,
+        selected: ControlKey, offset: *i64) {
+    let n = items.len
+    let a = take[Collection](w)
+    let old = last(w,id) as *const Collection
+    if !arrange_collection(w.canvas,&w.theme,w.view,box,w.compact,w.scope,items,many[CollectionRow](w,n),
+        many[InputNode](w,n),many[i64](w,n),old,a) { return }
+    collection_select(a,selected)
+    if old == null {
+        collection_entry(a,selected)
+        collection_window(a,*offset)
+    }
+    place_list(w,key(id,1),name,a,offset)
+}
+fn label(w: *Window, id: i64, box: Box, s: *const u8) { words(w,id,box,s,at.NativeRole.Label,TypeRole.Body) }
+fn heading(w: *Window, id: i64, box: Box, s: *const u8) { words(w,id,box,s,at.NativeRole.Heading,TypeRole.Emphasis) }
+fn words(w: *Window, id: i64, box: Box, s: *const u8, role: at.NativeRole, style: TypeRole) {
+    let p = parts.add(w,parts.Kind.Words,key(id,1))
+    if p == null || s == null || s[0] == 0 { return }
+    p.name = s
+    p.style = style as i64
+    p.box = place_box(w.view,box)
+    describe(w,at.Publication { key:key(id,1),role:role,name:s,device:p.box.device })
+}
+fn area(w: *Window, id: i64, box: Box, a: *const Area) {
+    let p = parts.add(w,parts.Kind.Area,key(id,1))
+    if p == null { return }
+    p.area = *a
+    p.reason = a.reason
+    p.box = place_box(w.view,box)
+    parts.ready(w,p)
+}
+// Decoration in the same order as the controls. Only pixels, for nobody to hear.
+fn drawing(w: *Window, box: Box, draw: Draw, d: *void) {
+    let p = parts.add(w,parts.Kind.Drawing,ControlKey {})
+    if p == null { return }
+    p.area.draw = draw
+    p.area.data = d
+    p.box = place_box(w.view,box)
+}
+// Two panes. Returns the first and leaves the second in box. The width is the
+// model's. Without room for both the first is empty.
+fn split(w: *Window, id: i64, box: *Box, name: *const u8, limits: SplitLimits, width: *i64) -> Box {
+    let s = take[SplitView](w)
+    if *width == 0 { *width = limits.initial }
+    *s = arrange_split(w.view,*box,native_metrics(&w.theme,0,w.compact),limits,*width,false)
+    if !s.ok || s.collapsed { return Box { x:box.x,y:box.y } }
+    place_split(w,key(id,1),name,s,width)
+    *box = s.content.logical
+    return s.pane.logical
+}
+// Contents of this height scroll in box. Place them in the returned box, which
+// has the whole height, and call end_scroll.
+fn begin_scroll(w: *Window, id: i64, box: Box, name: *const u8, height: i64, offset: *i64) -> Box {
+    let m = native_metrics(&w.theme,0,w.compact)
+    let v = take[scrolls.ScrollView](w)
+    let rail = leading_part(w.view,box,box.w-m.inline_gap,box.y,m.inline_gap,box.h).logical
+    *v = scrolls.arrange_scroll(w.view,rail,height,*offset,m.min_target,false)
+    place_scroll(w,key(id,1),name,v,box,offset)
+    var r = box
+    if v.enabled {
+        r.w -= m.inline_gap
+        if w.view.rtl { r.x += m.inline_gap }
+    }
+    r.y -= v.offset
+    r.h = max_i64(height,box.h)
+    return r
+}
+fn end_scroll(w: *Window) { w.scroll = 0 }
+// Press with this id. A letter without Ctrl or Alt works outside of text only.
+fn shortcut(w: *Window, id: i64, sym: u32, mods: u32) {
+    let p = parts.add(w,parts.Kind.Shortcut,key(id,1))
+    if p != null { p.sym = sym; p.mods = mods }
+}
+// This command opens a panel or a menu. Only the screen reader needs to know.
+fn opens(w: *Window, id: i64) { let _ = parts.add(w,parts.Kind.Opens,key(id,1)) }
+fn pane(w: *Window) { w.group += 1 }
+// True while the panel is open. Then place its contents and call end_panel.
+fn panel(w: *Window, id: i64, box: Box) -> bool {
+    if w.panel.id != id || id == 0 { return false }
+    w.scope = w.panel.token
+    w.group += 1
+    w.panel.box = place_box(w.view,box)
+    let p = parts.add(w,parts.Kind.Panel,ControlKey {})
+    if p != null { p.box = w.panel.box }
+    return true
+}
+fn end_panel(w: *Window) { w.scope = 0; w.group += 1 }
+
+// ---- Controls that the application arranged with lopix.ui ----
+// The view must come from take, or be part of something that does.
+
+// The view this control had in the last picture, to keep what a person scrolled.
+fn last(w: *Window, id: i64) -> *void { return parts.last(w,key(id,1)) }
+// Count commands from first on. Twice for one view puts others between them.
+fn place_commands(w: *Window, v: *const strip.CommandView, first: i64, count: i64) {
+    let p = parts.add(w,parts.Kind.Commands,ControlKey {})
+    if p == null { return }
+    p.view = v as *void
+    p.first = first
+    p.count = count
+    parts.ready(w,p)
+}
+fn place_field(w: *Window, f: *fields.FieldFrame, s: *fields.FieldState) {
+    place_layout(w,f)
+    let p = parts.add(w,parts.Kind.Field,f.spec.key)
+    if p == null { return }
+    p.view = f as *void
+    p.edit = s
+    p.name = f.spec.name
+    p.box = f.geo.outer
+    parts.ready(w,p)
+}
+// The kit closes the text layout, also of a control that did not fit.
+fn place_layout(w: *Window, f: *fields.FieldFrame) {
+    let k = picture(w)
+    if f.layout == null { return }
+    if k.layout_count == FIELD_LIMIT { fields.close_field(f); k.full = true; return }
+    k.layouts[k.layout_count] = f
+    k.layout_count += 1
+}
+fn place_spin(w: *Window, f: *SpinFrame, s: *fields.FieldState) { place_spin_as(w,f,s,ControlKey {},null) }
+// Label is the key of a described text. Error is what is wrong now, or null.
+fn place_spin_as(w: *Window, f: *SpinFrame, s: *fields.FieldState, by: ControlKey, wrong: *const u8) {
+    place_layout(w,&f.field)
+    let p = parts.add(w,parts.Kind.Spin,f.spec.key)
+    if p == null { return }
+    p.view = f as *void
+    p.edit = s
+    p.label = by
+    p.wrong = wrong
+    p.box = f.outer
+    parts.ready(w,p)
+}
+// Label is the key of a described text, or empty.
+fn place_combo(w: *Window, f: *ComboField, by: ControlKey) {
+    let p = parts.add(w,parts.Kind.Combo,f.node.key)
+    if p == null { return }
+    p.view = f as *void
+    p.label = by
+    p.box = f.box
+    parts.ready(w,p)
+}
+fn place_choices(w: *Window, g: *ChoiceGroup, by: ControlKey) {
+    let p = parts.add(w,parts.Kind.Choices,g.items[0].model.key)
+    if p == null { return }
+    p.view = g as *void
+    p.label = by
+    var b = g.items[0].outer.logical
+    for i in 1..g.count {
+        let r = g.items[i].outer.logical
+        let right = max_i64(b.x+b.w,r.x+r.w)
+        let bottom = max_i64(b.y+b.h,r.y+r.h)
+        b.x = min_i64(b.x,r.x)
+        b.y = min_i64(b.y,r.y)
+        b.w = right-b.x
+        b.h = bottom-b.y
+    }
+    p.box = place_box(g.view,b)
+    parts.ready(w,p)
+}
+fn place_list(w: *Window, k: ControlKey, name: *const u8, a: *Collection, offset: *i64) {
+    let p = parts.add(w,parts.Kind.List,k)
+    if p == null { return }
+    p.view = a as *void
+    p.number = offset
+    p.name = name
+    p.box = place_box(a.view,a.body)
+    *offset = a.scroll.preferred
+    parts.ready(w,p)
+}
+fn place_split(w: *Window, k: ControlKey, name: *const u8, s: *SplitView, width: *i64) {
+    if s.collapsed { return }
+    let p = parts.add(w,parts.Kind.Split,k)
+    if p == null { return }
+    p.view = s as *void
+    p.number = width
+    p.name = name
+    p.box = s.handle
+    parts.ready(w,p)
+}
+// What follows until end_scroll lies in clip and moves with the offset.
+fn place_scroll(w: *Window, k: ControlKey, name: *const u8, v: *scrolls.ScrollView, clip: Box, offset: *i64) {
+    let p = parts.add(w,parts.Kind.Scroll,k)
+    if p == null { return }
+    p.view = v as *void
+    p.number = offset
+    p.name = name
+    p.box = place_box(w.view,clip)
+    parts.ready(w,p)
+    w.scroll = picture(w).count
+}
+// More for the screen reader: a text, group or picture that is not a control.
+// Controls need no description.
+fn describe(w: *Window, q: at.Publication) {
+    let p = parts.add(w,parts.Kind.Spoken,q.key)
+    if p == null { return }
+    let copy_of = take[at.Publication](w)
+    *copy_of = q
+    if q.state.visible == false { copy_of.state = InputSemantics { visible:true,enabled:true } }
+    p.view = copy_of as *void
+}

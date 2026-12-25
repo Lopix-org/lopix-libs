@@ -1,0 +1,757 @@
+// The only file of the kit with X11: connection, window, events, pixels, popup
+// windows, grabs, text input and clipboard.
+import std.env
+import std.mem
+import std.math
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.rules as rules
+import lopix.app.single as single
+import lopix.app.rounds as rounds
+import lopix.app.voice as voice
+import lopix.access.bridge as at
+import lopix.access.text as tx
+import lopix.draw.backing
+import lopix.draw.canvas
+import lopix.draw.damage
+import lopix.draw.paths as path
+import lopix.platform.accessible_selection as ax
+import lopix.platform.editor as ed
+import lopix.platform.field_input as fi
+import lopix.platform.field_selection as field
+import lopix.ui.combo
+import lopix.ui.commands as strip
+import lopix.ui.control
+import lopix.ui.dialog as dialogs
+import lopix.ui.edit
+import lopix.ui.edit_menu
+import lopix.ui.fields as fields
+import lopix.ui.image_view as images
+import lopix.ui.layout
+import lopix.ui.menu as menus
+import lopix.ui.numeric
+import lopix.ui.paint as style
+import lopix.ui.popup
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.grabs
+import lopix.x11.keyboard as kb
+import lopix.x11.monitors as monitors
+import lopix.x11.properties as prop
+import lopix.x11.selection as clip
+import lopix.x11.windows as win
+
+const FOCUS_CHANGE = 0x200000u32
+
+struct Connection {
+    display: x.Display, keymap: kb.Keyboard, exchange: clip.Exchange, open: bool,
+    protocols: u32, delete: u32, utf8: u32, name: u32, state: u32, wide: u32, tall: u32, activate: u32,
+    // Of the last key or button, for the clipboard.
+    time: u32,
+}
+struct Native {
+    id: u32, client: Box, work: Box, backing: Backing, active: bool, mapped: bool, full: bool,
+    // Number of nodes without those of a popup.
+    base: i64,
+    child: u32, overlay: Backing, lease: ActiveGrabs,
+    editor: ed.Editor, editing: ControlKey, number: field.Transfer, counting: ControlKey, paste: i64,
+    // The control that had the focus before the window became too small for it.
+    resized: bool, lost: ControlKey, stand_in: ControlKey,
+    before: rules.Place, moved: i64,
+}
+
+// ---- Connection ----
+
+fn connect(a: *kit.App) -> bool {
+    let c = &a.native
+    if !x.connect(null,&c.display) { return false }
+    let d = &c.display
+    c.open = true
+    if !clip.open_exchange(&c.exchange,d) { return false }
+    var locale: [64]u8
+    var name = "en_US.UTF-8"
+    for key in ["LC_ALL","LC_CTYPE","LANG"] {
+        let n = env_get(key,locale[..])
+        if n > 0 && n < 64 { name = &locale; break }
+    }
+    if !kb.open(d,name,&c.keymap) { return false }
+    c.protocols = prop.atom(d,"WM_PROTOCOLS"[..])
+    c.delete = prop.atom(d,"WM_DELETE_WINDOW"[..])
+    c.utf8 = prop.atom(d,"UTF8_STRING"[..])
+    c.name = prop.atom(d,"_NET_WM_NAME"[..])
+    c.state = prop.atom(d,"_NET_WM_STATE"[..])
+    c.wide = prop.atom(d,"_NET_WM_STATE_MAXIMIZED_HORZ"[..])
+    c.tall = prop.atom(d,"_NET_WM_STATE_MAXIMIZED_VERT"[..])
+    c.activate = prop.atom(d,"_NET_ACTIVE_WINDOW"[..])
+    return true
+}
+fn disconnect(a: *kit.App) {
+    let c = &a.native
+    if !c.open { return }
+    kb.close(&c.keymap)
+    clip.close_exchange(&c.exchange)
+    x.disconnect(&c.display)
+    c.open = false
+}
+fn descriptor(a: *const kit.App) -> i32 { return x.xcb_get_file_descriptor(a.native.display.conn) }
+fn deadline(a: *const kit.App) -> i64 { return clip.deadline(&a.native.exchange) }
+// The bus of the screen readers. Zero when there is none.
+fn reader_address(a: *kit.App, out: []u8) -> i64 {
+    let n = env_get("AT_SPI_BUS_ADDRESS",out)
+    if n > 0 && n < out.len { return n }
+    let d = &a.native.display
+    let size = prop.get8(d,d.screen.root,prop.atom(d,"AT_SPI_BUS"[..]),31,out[..out.len-1])
+    if size <= 0 { return 0 }
+    out[size] = 0
+    return size
+}
+
+// ---- Window ----
+
+fn scaled(n: i64, percent: i64) -> i64 { return snap_edge(n,percent) }
+fn open(a: *kit.App, p: *const kit.Program, data: *void) -> *kit.Window {
+    if a.count == kit.WINDOW_LIMIT || p.view == null || p.act == null || p.id == null { return null }
+    let w = heap_alloc_zeroed(sizeof(kit.Window)) as *kit.Window
+    if w == null { return null }
+    w.app = a
+    w.data = data
+    w.program = *p
+    if w.program.width <= 0 { w.program.width = 800 }
+    if w.program.height <= 0 { w.program.height = 600 }
+    w.stack = PopupStack { owner:1,generation:1 }
+    w.native.editor.stream = fi.Stream { keys:&a.native.keymap,exchange:&a.native.exchange }
+    a.windows[a.count] = w
+    a.count += 1
+    if !create(w) { close(w,false); return null }
+    w.started = true
+    parts.act(w,kit.Action { kind:kit.ActionKind.Start })
+    input.follow(w)
+    if !x.map_window(&a.native.display,w.native.id) || !paint(w) { close(w,true); return null }
+    return w
+}
+fn create(w: *kit.Window) -> bool {
+    let c = &w.app.native
+    let d = &c.display
+    let n = &w.native
+    let p = &w.program
+    let wanted = (w.app.style.theme.scale*100.0+0.5) as i64
+    var place = rules.Place { w:p.width,h:p.height }
+    let known = !p.forget && single.place_load(p.id,&place)
+    w.normal = place
+    var layout: monitors.Layout
+    monitors.screen_layout(d,&layout)
+    let width = min_i64(d.screen.width as i64,scaled(place.w,wanted))
+    let height = min_i64(d.screen.height as i64,scaled(place.h,wanted))
+    var px = 0
+    var py = 0
+    var hints: [18]u32
+    hints[0] = 16
+    hints[5] = scaled(max_i64(100,p.least_width),75) as u32
+    hints[6] = scaled(max_i64(100,p.least_height),75) as u32
+    // Several windows of one program must not lie exactly on each other.
+    if known && place.placed && w.app.count == 1 {
+        for m in layout.items[..layout.count] {
+            if !rules.place_shows(place.x,place.y,width,m.x as i64,m.y as i64,m.width as i64,m.height as i64) { continue }
+            px = place.x
+            py = place.y
+            // PPosition and a static gravity: this is the place of the contents.
+            hints[0] = 532u32
+            hints[1] = px as i32 as u32
+            hints[2] = py as i32 as u32
+            hints[17] = 10
+            break
+        }
+    }
+    n.id = x.window(d,d.screen.root,px as i16,py as i16,width as u16,height as u16,w.app.style.theme.base,
+        ev.KEYBOARD|ev.POINTER|ev.STRUCTURE|ev.EXPOSURE|ev.PROPERTY|FOCUS_CHANGE,false)
+    if n.id == 0 { return false }
+    n.client = Box { x:px,y:py }
+    var class: [256]u8
+    var class_name = p.class
+    if class_name.len == 0 {
+        let size = str_len(p.id)+1
+        if 2*size > 256 { return false }
+        mem_copy_bytes(&class,p.id,size)
+        mem_copy_bytes(&class[size],p.id,size)
+        class_name = class[..2*size]
+    }
+    let atoms = [c.delete]
+    let wm = [1u32,1,0,0,0,0,0,0,0]
+    if !prop.put8(d,n.id,67,31,class_name) || !prop.put32(d,n.id,40,41,hints[..]) ||
+        !prop.put32(d,n.id,35,35,wm[..]) || !prop.put32(d,n.id,c.protocols,4,atoms[..]) { return false }
+    if known && place.full {
+        let full = [c.wide,c.tall]
+        prop.put32(d,n.id,c.state,4,full[..])
+    }
+    var startup: [256]u8
+    let length = env_get("DESKTOP_STARTUP_ID",startup[..])
+    if length > 0 && length < 256 && w.app.count == 1 {
+        prop.put8(d,n.id,prop.atom(d,"_NET_STARTUP_ID"[..]),c.utf8,startup[..length])
+        env_unset("DESKTOP_STARTUP_ID")
+    }
+    if p.title != null { title(w,p.title) } else { title(w,p.name) }
+    if !resize(w,width,height) { return false }
+    voice.open(w)
+    return true
+}
+// Stop, unless the window never came up. Leaves no pointer to it.
+fn close(w: *kit.Window, tell: bool) {
+    let a = w.app
+    let d = &a.native.display
+    let n = &w.native
+    if tell && w.started {
+        rounds.messages(a)
+        if !w.program.forget { remember(w) }
+        let last = kit.Action { kind:kit.ActionKind.Stop }
+        w.program.act(w.data,w,&last)
+    }
+    voice.close(w)
+    hide_popup(w)
+    retire_editor(w)
+    field.retire(&a.native.exchange,&n.number)
+    if n.paste != 0 { clip.discard(&a.native.exchange,a.native.exchange.clipboard.atom,n.paste) }
+    release_grabs(d,&n.lease)
+    for &k in w.pictures { input.release(k); w_memory(k) }
+    input.close_popups(w)
+    rounds.forget(w)
+    backing_close(&n.backing)
+    if n.id != 0 { x.destroy(d,n.id) }
+    var to = 0
+    for i in 0..a.count {
+        if a.windows[i] != w { a.windows[to] = a.windows[i]; to += 1 }
+    }
+    a.count = to
+    a.windows[to] = null
+    heap_free(w as *u8)
+}
+fn w_memory(k: *kit.Picture) { input.close_memory(&k.memory) }
+fn remember(w: *kit.Window) {
+    w.normal.full = w.native.full
+    single.place_save(w.program.id,&w.normal)
+}
+fn title(w: *kit.Window, name: *const u8) {
+    if name == null { return }
+    let n = min_i64(511,str_len(name))
+    if n == str_len(&w.title) && mem_cmp_bytes(&w.title,name,n) == 0 { return }
+    mem_copy_bytes(&w.title,name,n)
+    // Never end within a letter.
+    var end = n
+    if n == 511 { while end > 0 && (name[end] & 192) == 128 { end -= 1 } }
+    w.title[end] = 0
+    let c = &w.app.native
+    if !c.open { return }
+    prop.put8(&c.display,w.native.id,39,31,w.title[..end])
+    prop.put8(&c.display,w.native.id,c.name,c.utf8,w.title[..end])
+    w.repaint = true
+}
+fn activate(w: *kit.Window, time: u32) {
+    let c = &w.app.native
+    let m = ev.Message { window:w.native.id,atom:c.activate,data:[1,time,0,0,0] }
+    ev.send_message(&c.display,c.display.screen.root,ev.REDIRECT|ev.SUBSTRUCTURE,&m)
+}
+
+// ---- Size, scale and theme ----
+
+fn fit(w: *kit.Window) -> bool {
+    let s = &w.app.style
+    let n = &w.native
+    let p = rules.fit_percent((s.theme.scale*100.0+0.5) as i64,n.client.w,n.client.h,w.program.least_width,w.program.least_height)
+    w.view.percent = p
+    w.view.rtl = s.rtl
+    w.view.clip = Box { w:(100*n.client.w+p/2)/p,h:(100*n.client.h+p/2)/p }
+    w.area = w.view.clip
+    w.compact = s.compact
+    w.theme = s.theme
+    w.theme.scale = p as f64/100.0
+    w.rebuild = true
+    if !w.app.native.open { return true }
+    return backing_configure(&n.backing,&w.app.native.display,n.id,n.client.w,n.client.h,p) == 0
+}
+fn restyle(w: *kit.Window) {
+    let before = w.view
+    let text = w.theme.text_size
+    let dense = w.compact
+    if !fit(w) { w.app.failed = true }
+    // Other colors leave everything where it is.
+    if before.percent != w.view.percent || before.rtl != w.view.rtl || dense != w.compact || text != w.theme.text_size { unsettle(w) }
+    else { input.dismiss_light(w) }
+    input.replace_question(w)
+}
+// Everything will be somewhere else.
+fn unsettle(w: *kit.Window) {
+    if w.popup.kind != input.PopupKind.Question { input.dismiss(w) }
+    if !valid_key(w.refocus) { w.refocus = w.state.focus }
+    retire_editor(w)
+    cancel_input(&w.state)
+    w.native.resized = true
+}
+fn resize(w: *kit.Window, width: i64, height: i64) -> bool {
+    let first = w.native.client.w == 0
+    if !first { unsettle(w) }
+    w.native.client.w = width
+    w.native.client.h = height
+    return fit(w)
+}
+fn paper(w: *kit.Window) -> *const Canvas { return &w.native.backing.canvas }
+fn root_place(w: *kit.Window) {
+    let d = &w.app.native.display
+    var id = w.native.id
+    var px = 0
+    var py = 0
+    for i in 0..12 {
+        var shape: win.Geometry
+        var tree: win.Tree
+        var children: [64]u32
+        if win.geometry(d,id,&shape) != 0 { return }
+        let rc = win.query_tree(d,id,children[..],&tree)
+        // Too many children do not matter, only the parent does.
+        if rc != 0 && rc != -2 { return }
+        px += shape.x as i64+shape.border as i64
+        py += shape.y as i64+shape.border as i64
+        if tree.parent == d.screen.root { break }
+        id = tree.parent
+    }
+    let c = &w.native.client
+    c.x = px
+    c.y = py
+}
+fn locate(w: *kit.Window) {
+    root_place(w)
+    let c = w.native.client
+    let d = &w.app.native.display
+    var layout: monitors.Layout
+    w.native.work = Box { w:d.screen.width as i64,h:d.screen.height as i64 }
+    if !monitors.screen_layout(d,&layout) { return }
+    var best = 0
+    for m in layout.items[..layout.count] {
+        let b = Box { x:m.x as i64,y:m.y as i64,w:m.width as i64,h:m.height as i64 }
+        let part = intersect_device(b,c)
+        if part.w*part.h > best { best = part.w*part.h; w.native.work = b }
+    }
+}
+fn read_state(w: *kit.Window) {
+    let c = &w.app.native
+    var atoms: [32]u32
+    let n = prop.get32(&c.display,w.native.id,c.state,4,atoms[..])
+    var found = 0
+    for i in 0..n { if atoms[i] == c.wide || atoms[i] == c.tall { found += 1 } }
+    let full = found == 2
+    // Some window managers resize first and tell the state afterwards.
+    if full && !w.native.full && kit.now()-w.native.moved < 500 && w.native.before.w > 0 { w.normal = w.native.before }
+    w.native.full = full
+}
+fn note_place(w: *kit.Window) {
+    read_state(w)
+    if w.native.full { return }
+    let c = w.native.client
+    let p = (w.app.style.theme.scale*100.0+0.5) as i64
+    let now = rules.Place { w:(100*c.w+p/2)/p,h:(100*c.h+p/2)/p,x:c.x,y:c.y,placed:true }
+    if now.w == w.normal.w && now.h == w.normal.h && now.x == w.normal.x && now.y == w.normal.y { return }
+    w.native.before = w.normal
+    w.normal = now
+    w.native.moved = kit.now()
+}
+
+// ---- Pixels ----
+
+fn paint_question(w: *kit.Window, c: *const Canvas) {
+    let p = w.view.percent
+    let m = snap_edge(style.POPUP_MARGIN,p)
+    let q = &w.popup
+    style.paint_scrim(c,&w.theme,w.view.clip)
+    var d: Canvas
+    if !canvas.begin(ed.cairo_surface_create_similar(c.surface,0x3000,(q.bounds.w+2*m) as i32,(q.bounds.h+2*m) as i32),w.theme.scale,&d) { return }
+    defer canvas.finish(&d)
+    style.cairo_surface_set_device_offset(d.surface,m as f64,m as f64)
+    dialogs.paint_raised_dialog(&d,&w.theme,&q.prompt,&w.state)
+    style.cairo_surface_set_device_offset(d.surface,0.0,0.0)
+    cairo_save(c.cr)
+    path.cairo_identity_matrix(c.cr)
+    images.cairo_set_source_surface(c.cr,d.surface,(q.bounds.x-w.native.client.x-m) as f64,(q.bounds.y-w.native.client.y-m) as f64)
+    cairo_paint(c.cr)
+    cairo_restore(c.cr)
+}
+fn paint_popup(w: *kit.Window) -> bool {
+    let b = &w.native.overlay
+    backing_damage(b,Box {},Box { w:w.popup.bounds.w,h:w.popup.bounds.h })
+    let c = backing_begin(b)
+    if c == null { return false }
+    if w.popup.kind == input.PopupKind.Combo { paint_combo_list(c,&w.theme,&w.popup.list,&w.state) }
+    else { menus.paint_menu(c,&w.theme,&w.popup.menu[0],&w.state,ControlKey {}) }
+    return true
+}
+// Everything after a change, or only the pixels that kit.redraw named.
+fn paint(w: *kit.Window) -> bool {
+    let n = &w.native
+    if w.touched.w > 0 && w.popup.kind == input.PopupKind.Question { w.repaint = true }
+    let whole = w.repaint
+    if whole { w.touched = Box { w:n.client.w,h:n.client.h } }
+    if w.touched.w > 0 {
+        backing_damage(&n.backing,Box {},w.touched)
+        if whole { w.touched = Box {} }
+        let c = backing_begin(&n.backing)
+        if c == null { return false }
+        parts.paint(w,c)
+        if w.popup.kind == input.PopupKind.Question { paint_question(w,c) }
+        w.touched = Box {}
+    }
+    if whole {
+        if n.child != 0 && !paint_popup(w) { return false }
+        if n.editor.popup != 0 && !ed.paint(&n.editor,&w.theme,&w.state) { return false }
+    }
+    if backing_submit(&n.backing) == Submission.Failed ||
+        (n.child != 0 && backing_submit(&n.overlay) == Submission.Failed) { return false }
+    w.repaint = false
+    if whole { voice.publish(w) }
+    return true
+}
+
+// ---- Popup windows ----
+
+fn show_popup(w: *kit.Window, b: Box) -> bool {
+    let d = &w.app.native.display
+    let n = &w.native
+    if !w.app.native.open { return true }
+    n.child = x.window(d,d.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,w.theme.base,ev.EXPOSURE|ev.POINTER,true)
+    return n.child != 0 && prop.put32(d,n.child,68,33,(&n.id)[..1]) &&
+        backing_configure(&n.overlay,d,n.child,b.w,b.h,w.view.percent) == 0 && x.map_window(d,n.child)
+}
+fn grab(w: *kit.Window) -> bool {
+    return !w.app.native.open || acquire_grabs(&w.app.native.display,&w.native.lease,w.native.id,0)
+}
+fn hide_popup(w: *kit.Window) {
+    if w.native.child == 0 { return }
+    backing_close(&w.native.overlay)
+    x.destroy(&w.app.native.display,w.native.child)
+    w.native.child = 0
+}
+fn popups_changed(w: *kit.Window, r: PopupChange) {
+    if !w.app.native.open { return }
+    if !ed.apply_owned(&w.native.editor,owner(w),r) { w.app.failed = true }
+}
+
+// ---- Text fields ----
+// One editor serves the field with the focus. It moves on before another field
+// gets keys, so an unfinished letter never lands in the wrong place.
+
+fn owner(w: *kit.Window) -> ed.Owner { return ed.Owner { stack:&w.stack,grabs:&w.native.lease } }
+fn target(w: *kit.Window, p: *const parts.Part) -> field.Target {
+    var frame = p.view as *const fields.FieldFrame
+    if p.kind == parts.Kind.Spin { frame = &parts.spin_of(p).field }
+    return field.Target { frame:frame,state:p.edit,input:&w.state,nodes:kit.nodes(w),generation:1 }
+}
+fn field_part(w: *kit.Window) -> *parts.Part {
+    let p = parts.of(w,w.native.editing)
+    if p == null || p.kind != parts.Kind.Field { return null }
+    return p
+}
+fn site(w: *kit.Window) -> fi.Site {
+    let p = field_part(w)
+    if p == null { return fi.Site {} }
+    return ed.site(&w.native.editor,w.native.id,target(w,p))
+}
+fn editor_nodes(w: *kit.Window) -> []const InputNode { return ed.menu_nodes(&w.native.editor) }
+fn editor_open(w: *const kit.Window) -> bool { return w.native.editor.popup != 0 }
+fn close_editor_menu(w: *kit.Window) {
+    if !editor_open(w) { return }
+    input.changed(w,close_popup(&w.stack,&w.state,kit.nodes(w),w.native.editor.views[0].request.token))
+}
+fn retire_editor(w: *kit.Window) {
+    let n = &w.native
+    if !valid_key(n.editing) || !w.app.native.open { return }
+    close_editor_menu(w)
+    let s = site(w)
+    if s.window != 0 {
+        if !ed.retire_owned(&n.editor,owner(w),s) { w.app.failed = true }
+    } else {
+        // The field is gone, and perhaps its text as well.
+        ax.cancel(&w.app.native.exchange,&n.editor.job)
+        field.retire(&w.app.native.exchange,&n.editor.transfer)
+        fi.reset(&n.editor.stream)
+        n.editor.stream.window = 0
+    }
+    n.editing = ControlKey {}
+}
+fn follow_editor(w: *kit.Window) {
+    let n = &w.native
+    if !w.app.native.open { return }
+    let p = parts.of(w,w.state.focus)
+    if editor_open(w) {
+        if field_part(w) == null { retire_editor(w) }
+    } else {
+        var want: ControlKey
+        if p != null && p.kind == parts.Kind.Field { want = p.key }
+        if !same_key(want,n.editing) { retire_editor(w); n.editing = want }
+    }
+    let s = site(w)
+    if s.window != 0 {
+        let had = editor_open(w)
+        ed.reconcile_owned(&n.editor,owner(w),s,1,1)
+        if had && !editor_open(w) { input.sync_popup(w) }
+        if same_key(w.state.focus,n.editing) && !fi.focused(&n.editor.stream,site(w)) { fi.bind(&n.editor.stream,site(w)) }
+    }
+    var count: ControlKey
+    if p != null && p.kind == parts.Kind.Spin { count = p.key }
+    if !same_key(count,n.counting) { field.retire(&w.app.native.exchange,&n.number); n.counting = count }
+    if valid_key(count) { field.reconcile(&w.app.native.exchange,&n.number,target(w,p)) }
+}
+fn field_result(w: *kit.Window, k: ControlKey, r: *const fields.FieldResult) {
+    if r.changed { input.field_changed(w,k) }
+    else if r.selection || r.composition { w.rebuild = true }
+    if r.action == fields.FieldAction.Submit { parts.act(w,kit.Action { kind:kit.ActionKind.Submit,key:k }) }
+}
+fn open_editor_menu(w: *kit.Window, anchor: Box, keyboard: bool) {
+    let labels = EditLabels { names:["Undo","Redo","Cut","Copy","Paste","Select all","Clear"],
+        shortcuts:["Ctrl+Z","Ctrl+Y","Ctrl+X","Ctrl+C","Ctrl+V","Ctrl+A","Esc"],
+        no_history:"No history",no_selection:"No selection",no_text:"No text",no_clipboard:"Clipboard empty" }
+    w.token += 1
+    let k = kit.picture(w)
+    if ed.open_owned(&w.native.editor,owner(w),site(w),paper(w),&w.theme,&labels,
+        input.measure(w,input.screen(w,anchor),w.native.work),w.token,keyboard,k.nodes[..]) { input.sync_popup(w) }
+}
+
+// The same for a screen reader.
+fn say_field(w: *kit.Window, b: *at.Bridge, p: *const parts.Part, box: at.CharacterBox, change: tx.TextDispatch) -> bool {
+    return ed.publish(b,target(w,p),box,change)
+}
+fn say_menu(w: *kit.Window, b: *at.Bridge) -> bool {
+    let s = site(w)
+    return s.window == 0 || ed.publish_menu(&w.native.editor,b,s.target,"Edit")
+}
+fn letter_box(w: *kit.Window, p: *const parts.Part, k: ControlKey, i: i64, out: *Box) -> bool {
+    return ed.character(target(w,p),k,i,out)
+}
+fn change_text(w: *kit.Window, k: ControlKey, r: *const tx.TextRequest) -> bool {
+    let s = site(w)
+    return s.window != 0 && ed.mutate(&w.native.editor,s,k,r)
+}
+fn reader_clipboard(w: *kit.Window, phase: tx.ClipboardPhase, r: *const tx.ClipboardRequest, out: *EditText) -> tx.ClipboardResult {
+    let s = site(w)
+    if s.window == 0 { return tx.ClipboardResult.Failed }
+    return ed.clipboard(&w.native.editor,s,phase,r,out)
+}
+fn menu_request(w: *kit.Window, k: ControlKey, r: at.Request) -> bool {
+    let s = site(w)
+    let ok = s.window != 0 && ed.menu_request(&w.native.editor,owner(w),s,k,r,kit.now())
+    input.sync_popup(w)
+    return ok
+}
+fn reset_keys(w: *kit.Window) { if w.app.native.open { kb.reset(&w.app.native.keymap) } }
+
+// ---- Clipboard ----
+
+fn copy(w: *kit.Window, s: []const u8) -> bool {
+    let c = &w.app.native
+    return c.open && clip.copy_text(&c.exchange,c.exchange.clipboard.atom,c.time,s)
+}
+fn paste(w: *kit.Window, id: i64) {
+    let c = &w.app.native
+    if w.native.paste != 0 { return }
+    w.paste_id = id
+    if c.open { w.native.paste = clip.paste(&c.exchange,c.exchange.clipboard.atom,c.time,kit.now()) }
+    if w.native.paste == 0 { w.native.paste = -1 }
+}
+fn number_clipboard(w: *kit.Window, p: *parts.Part, f: fields.FieldEvent) -> bool {
+    let c = &w.app.native
+    if !c.open { return false }
+    w.rebuild = true
+    return field.dispatch(&c.exchange,&w.native.number,target(w,p),f,c.time,kit.now()).changed
+}
+// Text that arrived since the last call.
+fn complete(w: *kit.Window) -> bool {
+    let c = &w.app.native
+    let n = &w.native
+    let now = kit.now()
+    var busy = false
+    let s = site(w)
+    if s.window != 0 {
+        let r = ed.complete(&n.editor,s,now)
+        if r.handled { field_result(w,n.editing,&r); w.rebuild = true; busy = true }
+    }
+    let p = parts.of(w,n.counting)
+    if p != null && p.kind == parts.Kind.Spin {
+        let r = field.complete(&c.exchange,&n.number,target(w,p),now)
+        if r.handled { busy = true; w.rebuild = true }
+        if r.changed { parts.number_changed(w,p) }
+    }
+    if n.paste == 0 { return busy }
+    var text = ""[..]
+    if n.paste > 0 {
+        let status = clip.result(&c.exchange,c.exchange.clipboard.atom,n.paste,&text)
+        if status == clip.Paste.Pending { return busy }
+    }
+    let serial = n.paste
+    n.paste = 0
+    parts.act(w,kit.Action { kind:kit.ActionKind.Paste,id:w.paste_id,text:text })
+    if serial > 0 { clip.discard(&c.exchange,c.exchange.clipboard.atom,serial) }
+    return true
+}
+
+// ---- Events ----
+
+fn window_of(a: *kit.App, id: u32) -> *kit.Window {
+    for w in a.windows[..a.count] {
+        if id != 0 && (w.native.id == id || w.native.child == id || w.native.editor.popup == id) { return w }
+    }
+    return null
+}
+// Everything that waits, up to a limit. False when the connection is gone.
+fn pump(a: *kit.App, busy: *bool) -> bool {
+    let c = &a.native
+    var queue: [49]ev.Event
+    var count = 0
+    // A release may be half of a repeated key, so look at what follows it.
+    while count < 48 || (count == 48 && queue[47].kind == 3) {
+        let n = ev.next(&c.display,false,&queue[count])
+        if n < 0 { return false }
+        if n == 0 { break }
+        count += 1
+    }
+    var repeated = false
+    for i in 0..count {
+        let e = &queue[i]
+        *busy = true
+        if i+1 < count {
+            // Only the last of several moves or sizes in a row counts.
+            let next = &queue[i+1]
+            if (e.kind == 6 || e.kind == 22) && next.kind == e.kind && next.window == e.window && next.state == e.state &&
+                !e.synthetic && !next.synthetic { continue }
+        }
+        // The server repeats a key as release and press of the same moment.
+        let pair = e.kind == 3 && i+1 < count && queue[i+1].kind == 2 &&
+            queue[i+1].detail == e.detail && queue[i+1].time == e.time && queue[i+1].window == e.window
+        var w = window_of(a,e.window)
+        // The clipboard has windows of its own. The kit hears it through any one.
+        if w == null && a.count > 0 { w = a.windows[0] }
+        if w != null && !w.done {
+            event(w,e,pair || repeated)
+            if !w.done { input.follow(w) }
+        }
+        repeated = pair
+    }
+    return !a.failed
+}
+fn pick_field(w: *kit.Window, px: i64, py: i64) {
+    let p = parts.of(w,parts.hit(w,px,py))
+    if p == null || p.kind != parts.Kind.Field || same_key(p.key,w.native.editing) { return }
+    let k = p.key
+    retire_editor(w)
+    w.native.editing = k
+}
+fn window_event(w: *kit.Window, e: *const ev.Event, old: ControlKey) {
+    let c = &w.app.native
+    let n = &w.native
+    match e.kind {
+        21,22 => {
+            let before = n.client
+            locate(w)
+            if e.kind == 22 && (e.width as i64 != n.client.w || e.height as i64 != n.client.h) {
+                if !resize(w,e.width as i64,e.height as i64) { w.app.failed = true }
+            } else if before.x != n.client.x || before.y != n.client.y {
+                if w.popup.kind != input.PopupKind.Question { input.dismiss(w) }
+            }
+            input.replace_question(w)
+            note_place(w)
+            w.repaint = true
+        }
+        33 => {
+            if e.detail == 32 && e.atom == c.protocols && e.raw.words[3] == c.delete && w.popup.kind != input.PopupKind.Question {
+                input.dismiss(w)
+                input.leave(w)
+            }
+        }
+        28 => { if e.atom == c.state { read_state(w) } }
+        17 => { n.id = 0; w.done = true }
+        19 => { n.mapped = true; w.repaint = true; locate(w) }
+        18 => {
+            n.mapped = false
+            if w.popup.kind != input.PopupKind.Question { input.dismiss(w) }
+            cancel_input(&w.state)
+            w.repaint = true
+        }
+        9,10 => {
+            // Grabs of a popup do not change who has the keyboard.
+            if e.state == 1 || e.state == 2 { return }
+            n.active = e.kind == 9
+            if !n.active {
+                if w.popup.kind != input.PopupKind.Question { input.dismiss(w) }
+                cancel_input(&w.state)
+                w.state.hover = ControlKey {}
+                if !valid_key(w.state.focus) { w.state.focus = old }
+            }
+            w.repaint = true
+        }
+        8 => {
+            if valid_key(w.state.capture) { return }
+            input.pointer_left(w)
+        }
+        _ => {}
+    }
+}
+fn event(w: *kit.Window, e: *const ev.Event, repeat: bool) {
+    let c = &w.app.native
+    let n = &w.native
+    // Protocol errors come as events. The call that failed has reported it.
+    if e.kind == 0 { return }
+    if e.kind >= 2 && e.kind <= 5 && !e.synthetic { c.time = e.time }
+    let old = w.state.focus
+    let mine = e.window == n.id
+    var px = e.root_x as i64-n.client.x
+    var py = e.root_y as i64-n.client.y
+    if mine { px = e.x as i64; py = e.y as i64 }
+    let popup = w.popup.kind != input.PopupKind.None
+    if e.kind == 4 && mine && !e.synthetic && !popup && !editor_open(w) && !valid_key(w.state.capture) && e.detail < 4 {
+        pick_field(w,px,py)
+    }
+    let menu = editor_open(w)
+    let s = site(w)
+    let editing = n.editing
+    var turn: fi.Turn
+    if s.window != 0 { turn = ed.dispatch_owned(&n.editor,owner(w),s,e,popup,repeat,kit.now()) }
+    else { turn = fi.dispatch(&n.editor.stream,fi.Site {},e,true,repeat,kit.now()) }
+    if menu && !editor_open(w) { input.sync_popup(w) }
+    let r = turn.result
+    field_result(w,editing,&r)
+    if e.kind == 12 {
+        let b = Box { x:e.raw.shorts[4] as i64,y:e.raw.shorts[5] as i64,w:e.width as i64,h:e.height as i64 }
+        if mine { backing_expose(&n.backing,b) }
+        else if n.child != 0 && e.window == n.child { backing_expose(&n.overlay,b) }
+        else if menu && e.window == n.editor.popup { w.repaint = true }
+        return
+    }
+    if mine { window_event(w,e,old) }
+    if e.kind < 2 || e.kind > 6 || e.synthetic || (!mine && (n.child == 0 || e.window != n.child)) { return }
+    if e.kind == 2 || e.kind == 4 { rules.leave_continue(&w.closing) }
+    if r.action == fields.FieldAction.Context { open_editor_menu(w,r.anchor,e.kind == 2); return }
+    if r.handled || menu {
+        w.repaint = true
+        if !same_key(old,w.state.focus) && e.kind <= 3 { w.reveal = true }
+        return
+    }
+    if e.kind <= 3 && !turn.resolved { return }
+    let kinds = [InputKind.KeyDown,InputKind.KeyUp,InputKind.Down,InputKind.Up,InputKind.Move]
+    var a = input.Event { kind:kinds[e.kind-2],sym:turn.key.sym,mods:e.state as u32 & 13,repeat:repeat,
+        x:px,y:py,rx:e.root_x as i64,ry:e.root_y as i64,button:e.detail,time:e.time }
+    if e.kind == 2 {
+        let p = parts.of(w,w.state.focus)
+        if !popup && p != null && p.kind == parts.Kind.Area && (e.state & (4u16 | 8 | 64)) == 0 { compose(w,e,&turn.key,&a) }
+        else if a.mods < 4 && turn.key.len == 0 {
+            let count = kb.xkb_keysym_to_utf8(turn.key.sym,&turn.key.text,128)
+            if count > 1 { turn.key.len = count as i64-1 }
+        }
+        if a.text.len == 0 && !a.compose { a.text = turn.key.text[..turn.key.len] }
+    }
+    input.event(w,&a)
+}
+// Dead keys and Compose for a drawn area.
+fn compose(w: *kit.Window, e: *const ev.Event, k: *kb.Key, out: *input.Event) {
+    if !kb.press(&w.app.native.keymap,e,k) { return }
+    if k.status == kb.CANCELLED { out.compose = true; k.len = 0; return }
+    if k.status != kb.COMPOSING { return }
+    out.compose = true
+    out.text = "…"[..]
+    if k.sym == 0xfe51 { out.text = "´"[..] }
+    if k.sym >= 32 && k.sym < 127 { k.text[0] = k.sym as u8; out.text = k.text[..1] }
+}

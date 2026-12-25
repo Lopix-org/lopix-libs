@@ -1,0 +1,518 @@
+// One entry per placed control. Everything that differs between the kinds of
+// controls is here, but for the words of the screen reader in voice.fsc.
+import std.math
+import lopix.app.kit as kit
+import lopix.app.input as input
+import lopix.app.rules as rules
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.draw.text as text_draw
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.choice
+import lopix.ui.collection
+import lopix.ui.combo
+import lopix.ui.commands as strip
+import lopix.ui.control
+import lopix.ui.fields as fields
+import lopix.ui.layout
+import lopix.ui.numeric
+import lopix.ui.push_button as push
+import lopix.ui.scroll as scrolls
+import lopix.ui.splitter
+import lopix.ui.state
+
+enum Kind { Drawing, Words, Spoken, Shortcut, Opens, Panel, Commands, Button, Field, Spin, Combo, Choices, List, Split, Scroll, Area }
+struct Part {
+    kind: Kind, key: ControlKey, scope: i64, group: i64,
+    // One more than the index of the scroll part around it.
+    scroll: i64,
+    // Its range in the picture's nodes, and in a command view.
+    node: i64, nodes: i64, first: i64, count: i64,
+    view: *void, edit: *fields.FieldState, number: *i64, box: Placement,
+    name: *const u8, reason: *const u8, wrong: *const u8, label: ControlKey, style: i64,
+    button: push.PushButton, area: kit.Area, sym: u32, mods: u32,
+}
+
+fn add(w: *kit.Window, kind: Kind, key: ControlKey) -> *Part {
+    let k = kit.picture(w)
+    if k.count == kit.PART_LIMIT { k.full = true; return null }
+    let p = &k.parts[k.count]
+    k.count += 1
+    *p = Part { kind:kind,key:key,scope:w.scope,group:w.group,scroll:w.scroll,node:k.node_count }
+    return p
+}
+// Kinds with a view return it. The kind says which type is right.
+fn commands_of(p: *const Part) -> *strip.CommandView { return p.view as *strip.CommandView }
+fn field_of(p: *const Part) -> *fields.FieldFrame { return p.view as *fields.FieldFrame }
+fn spin_of(p: *const Part) -> *SpinFrame { return p.view as *SpinFrame }
+fn combo_of(p: *const Part) -> *ComboField { return p.view as *ComboField }
+fn choices_of(p: *const Part) -> *ChoiceGroup { return p.view as *ChoiceGroup }
+fn list_of(p: *const Part) -> *Collection { return p.view as *Collection }
+fn split_of(p: *const Part) -> *SplitView { return p.view as *SplitView }
+fn scroll_of(p: *const Part) -> *scrolls.ScrollView { return p.view as *scrolls.ScrollView }
+
+fn node_count(p: *const Part) -> i64 {
+    match p.kind {
+        Kind.Commands => { return p.count }
+        Kind.Field => { return 2 }
+        Kind.Spin => { return 3 }
+        Kind.Choices => { return choices_of(p).count }
+        Kind.List => { return list_of(p).nodes.len+1 }
+        Kind.Button,Kind.Combo,Kind.Split,Kind.Scroll,Kind.Area => { return 1 }
+        _ => { return 0 }
+    }
+}
+// The scrollbar of a list is a control of its own beside the rows.
+fn track_key(p: *const Part) -> ControlKey {
+    var k = p.key
+    k.part = 91
+    return k
+}
+fn ready(w: *kit.Window, p: *Part) {
+    let k = kit.picture(w)
+    let n = node_count(p)
+    if k.node_count+n+2 > kit.CONTROL_LIMIT { k.full = true; k.count -= 1; return }
+    p.nodes = n
+    k.node_count += n
+    write_nodes(w,p)
+}
+// Again after a control changed itself, such as a list that moved its Tab stop.
+fn write_nodes(w: *kit.Window, p: *const Part) {
+    let k = kit.picture(w)
+    if p.nodes == 0 { return }
+    let out = k.nodes[p.node..p.node+p.nodes]
+    match p.kind {
+        Kind.Commands => {
+            let v = commands_of(p)
+            for i in 0..p.count { out[i] = v.nodes[p.first+i] }
+        }
+        Kind.Button => { out[0] = InputNode { key:p.key,scope:p.scope,disabled:p.reason != null,space:true,enter:true } }
+        Kind.Field => {
+            let n = fields.field_nodes(field_of(p),p.scope)
+            out[0] = n[0]
+            out[1] = n[1]
+        }
+        Kind.Spin => {
+            let n = spin_nodes(spin_of(p),p.edit,p.scope)
+            for i in 0..3 { out[i] = n[i] }
+        }
+        Kind.Combo => { out[0] = combo_of(p).node }
+        Kind.Choices => {
+            let g = choices_of(p)
+            choice_nodes(g,w.state.focus,p.scope,out)
+            if p.scroll > 0 { choice_stops(g,w.state.focus,out) }
+        }
+        Kind.List => {
+            let a = list_of(p)
+            for i, node in a.nodes { out[i] = node }
+            out[p.nodes-1] = InputNode { key:track_key(p),scope:p.scope,skip_tab:true,hidden:!a.scroll.enabled }
+        }
+        Kind.Split => { out[0] = InputNode { key:p.key,scope:p.scope,disabled:!split_of(p).enabled } }
+        Kind.Scroll => { out[0] = InputNode { key:p.key,scope:p.scope,skip_tab:true,hidden:!scroll_of(p).enabled } }
+        Kind.Area => { out[0] = InputNode { key:p.key,scope:p.scope,disabled:p.reason != null,skip_tab:p.area.keys == kit.Keys.None } }
+        _ => {}
+    }
+    // Scrolling a control out of sight does not take it out of the Tab order.
+    // Focus brings it back into view.
+    if p.scroll > 0 && p.kind != Kind.Commands && p.kind != Kind.Field {
+        for i in 0..p.nodes { if p.kind != Kind.List { out[i].hidden = false } }
+    }
+    if p.scroll > 0 && p.kind == Kind.Field { out[0].hidden = false }
+}
+fn choice_stops(g: *const ChoiceGroup, focus: ControlKey, out: []InputNode) {
+    if g.role == ChoiceRole.Check { return }
+    var stop = -1
+    for i, &n in out {
+        n.skip_tab = true
+        if n.disabled { continue }
+        if stop < 0 || same_key(focus,n.key) || (n.checked && !same_key(focus,out[stop].key)) { stop = i }
+    }
+    if stop >= 0 { out[stop].skip_tab = false }
+}
+fn owns(p: *const Part, nodes: []const InputNode, key: ControlKey) -> bool {
+    for i in p.node..p.node+p.nodes { if same_key(nodes[i].key,key) { return true } }
+    return false
+}
+// The part with this node, or null.
+fn of(w: *kit.Window, key: ControlKey) -> *Part {
+    let k = kit.picture(w)
+    if !valid_key(key) { return null }
+    for &p in k.parts[..k.count] { if owns(p,k.nodes[..k.node_count],key) { return p } }
+    return null
+}
+fn last(w: *kit.Window, key: ControlKey) -> *void {
+    if !w.arranged { return null }
+    let k = &w.pictures[1-w.bank]
+    for &p in k.parts[..k.count] { if same_key(p.key,key) && p.view != null && p.kind != Kind.Spoken { return p.view } }
+    return null
+}
+
+// ---- Pointer ----
+
+fn inside_scroll(w: *kit.Window, p: *const Part, x: i64, y: i64) -> bool {
+    return p.scroll == 0 || contains(kit.picture(w).parts[p.scroll-1].box.device,x,y)
+}
+fn hit_part(p: *const Part, x: i64, y: i64) -> ControlKey {
+    match p.kind {
+        Kind.Commands => {
+            let v = commands_of(p)
+            let k = strip.command_hit(v,x,y)
+            for i in p.first..p.first+p.count { if same_key(v.nodes[i].key,k) { return k } }
+        }
+        Kind.Field => { return fields.field_target(field_of(p),x,y) }
+        Kind.Spin => { return spin_hit(spin_of(p),x,y) }
+        Kind.Combo => { return combo_hit(combo_of(p),x,y) }
+        Kind.Choices => { return choice_hit(choices_of(p),x,y) }
+        Kind.List => {
+            let a = list_of(p)
+            if a.scroll.enabled && contains(a.scroll.track.device,x,y) { return track_key(p) }
+            return collection_hit(a,x,y)
+        }
+        Kind.Scroll => {
+            let v = scroll_of(p)
+            if v.enabled && contains(v.track.device,x,y) { return p.key }
+        }
+        Kind.Button,Kind.Split,Kind.Area => { if contains(p.box.device,x,y) { return p.key } }
+        _ => {}
+    }
+    return ControlKey {}
+}
+// Dividers first, since they reach over their neighbors, then the last placed.
+fn hit(w: *kit.Window, x: i64, y: i64) -> ControlKey {
+    let k = kit.picture(w)
+    for pass in 0..2 {
+        for i in 0..k.count rev {
+            let p = &k.parts[i]
+            if (p.kind == Kind.Split) != (pass == 0) || p.scope != w.state.scope || !inside_scroll(w,p,x,y) { continue }
+            let key = hit_part(p,x,y)
+            if valid_key(key) { return key }
+        }
+    }
+    return ControlKey {}
+}
+// What the wheel moves here: a list, an area, or the scrolled contents.
+fn under(w: *kit.Window, x: i64, y: i64) -> *Part {
+    let k = kit.picture(w)
+    for i in 0..k.count rev {
+        let p = &k.parts[i]
+        if p.scope != w.state.scope || !inside_scroll(w,p,x,y) { continue }
+        if p.kind == Kind.List {
+            let a = list_of(p)
+            if a.scroll.enabled && contains(snapped(a.area,a.view.percent),x,y) { return p }
+        }
+        if (p.kind == Kind.Area || (p.kind == Kind.Scroll && scroll_of(p).enabled)) && contains(p.box.device,x,y) { return p }
+    }
+    return null
+}
+
+// ---- Scrolling ----
+
+fn scroll_to(w: *kit.Window, p: *Part, offset: i64) {
+    if p.kind == Kind.List {
+        let a = list_of(p)
+        collection_window(a,offset)
+        *p.number = a.scroll.preferred
+        write_nodes(w,p)
+        w.repaint = true
+    } else {
+        *p.number = offset
+        w.rebuild = true
+    }
+}
+fn bar_of(p: *const Part) -> scrolls.ScrollView {
+    if p.kind == Kind.List { return list_of(p).scroll }
+    return *scroll_of(p)
+}
+// Bring the control with the focus into sight.
+fn reveal(w: *kit.Window, key: ControlKey) {
+    let p = of(w,key)
+    if p == null { return }
+    if p.kind == Kind.List && !same_key(key,track_key(p)) {
+        let a = list_of(p)
+        collection_follow(a,&w.state,true)
+        collection_reveal(a,key)
+        *p.number = a.scroll.preferred
+        write_nodes(w,p)
+        w.repaint = true
+    }
+    if p.scroll == 0 { return }
+    let outer = &kit.picture(w).parts[p.scroll-1]
+    let v = scroll_of(outer)
+    var b = p.box.logical
+    if p.kind == Kind.Choices {
+        for item in choices_of(p).items[..choices_of(p).count] {
+            if same_key(item.model.key,key) { b = item.outer.logical }
+        }
+    }
+    let margin = 4
+    let move = scrolls.scroll_reveal(*v,b.y-outer.box.logical.y+v.offset-margin,b.h+2*margin)
+    if move.consumed { scroll_to(w,outer,move.preferred) }
+}
+
+// ---- Drawing ----
+
+fn paint_area(w: *kit.Window, c: *const Canvas, p: *const Part) {
+    if p.area.draw == null { return }
+    let v = w.view
+    var dirty = p.box.device
+    let ink = w.touched
+    if ink.w > 0 { dirty = intersect_device(dirty,ink) }
+    if dirty.w <= 0 || dirty.h <= 0 { return }
+    device_clip(c,dirty,v.percent)
+    defer restore(c)
+    let b = p.box.logical
+    // Logical units that cover every touched pixel.
+    var part = Box { x:dirty.x*100/v.percent-b.x,y:dirty.y*100/v.percent-b.y }
+    part.w = min_i64(b.w-part.x,((dirty.x+dirty.w)*100+v.percent-1)/v.percent-b.x-part.x)
+    part.h = min_i64(b.h-part.y,((dirty.y+dirty.h)*100+v.percent-1)/v.percent-b.y-part.y)
+    let a = kit.AreaView { box:b,dirty:part,theme:&w.theme,percent:v.percent,active:w.native.active,data:p.area.data,
+        focused:p.kind == Kind.Area && same_key(w.state.focus,p.key) }
+    p.area.draw(w.data,w,c,&a)
+}
+fn paint_part(w: *kit.Window, c: *const Canvas, p: *const Part) {
+    let t = &w.theme
+    let s = &w.state
+    let nodes = kit.nodes(w)
+    match p.kind {
+        Kind.Drawing,Kind.Area => { paint_area(w,c,p) }
+        Kind.Words => {
+            let style = text_style(t,p.style)
+            text_draw.paint_text_centered(c,p.box.logical,p.box.logical.x,p.name,style,
+                text_draw.TextOptions { width:p.box.logical.w,rtl:w.view.rtl },t.ink)
+        }
+        Kind.Panel => {
+            device_fill(c,inset(p.box.device,-1),w.view.percent,t.field_edge)
+            device_fill(c,p.box.device,w.view.percent,t.face)
+        }
+        Kind.Commands => { if p.first == 0 { strip.paint_commands(c,t,commands_of(p),s) } }
+        Kind.Button => { push.paint_push_button(c,t,w.view,p.box,p.button,describe_input(s,nodes,p.key),t.base) }
+        Kind.Field => { fields.paint_field(c,t,field_of(p),p.edit,s) }
+        Kind.Spin => { paint_spin(c,t,spin_of(p),p.edit,s,nodes) }
+        Kind.Combo => {
+            paint_combo(c,t,combo_of(p),s,nodes,w.popup.kind == input.PopupKind.Combo && same_key(w.popup.anchor,p.key))
+        }
+        Kind.Choices => { paint_choices(c,t,choices_of(p),s,nodes) }
+        Kind.List => { paint_collection(c,t,list_of(p),s) }
+        Kind.Split => { paint_splitter(c,t,*split_of(p),same_key(s.focus,p.key)) }
+        Kind.Scroll => { if scroll_of(p).enabled { scrolls.paint_scroll(c,t,*scroll_of(p),same_key(s.focus,p.key)) } }
+        _ => {}
+    }
+}
+// The whole window, clipped to what changed. A panel lies above the rest.
+fn paint(w: *kit.Window, c: *const Canvas) {
+    let k = kit.picture(w)
+    clear(c,w.theme.base)
+    for above in 0..2 {
+        for pass in 0..2 {
+            for &p in k.parts[..k.count] {
+                if (p.kind == Kind.Split) != (pass == 1) || (p.scope != 0) != (above == 1) { continue }
+                if p.scroll > 0 { device_clip(c,k.parts[p.scroll-1].box.device,w.view.percent) }
+                paint_part(w,c,p)
+                if p.scroll > 0 { restore(c) }
+            }
+        }
+    }
+}
+fn touch(w: *kit.Window, id: i64, box: Box) {
+    let k = kit.picture(w)
+    for &p in k.parts[..k.count] {
+        if p.kind != Kind.Area || p.key.name != id { continue }
+        var b = p.box.logical
+        if box.w > 0 && box.h > 0 {
+            b = Box { x:b.x+box.x,y:b.y+box.y,w:box.w,h:box.h }
+        }
+        // One more pixel on each side for letters that reach over their cell.
+        var d = intersect_device(inset(snapped(b,w.view.percent),-1),p.box.device)
+        if p.scroll > 0 { d = intersect_device(d,k.parts[p.scroll-1].box.device) }
+        if d.w <= 0 || d.h <= 0 { return }
+        if w.touched.w == 0 { w.touched = d; return }
+        let x = min_i64(w.touched.x,d.x)
+        let y = min_i64(w.touched.y,d.y)
+        w.touched = Box { x:x,y:y,w:max_i64(w.touched.x+w.touched.w,d.x+d.w)-x,h:max_i64(w.touched.y+w.touched.h,d.y+d.h)-y }
+        return
+    }
+}
+
+// ---- What an input means ----
+
+fn act(w: *kit.Window, a: kit.Action) {
+    var out = a
+    if out.id == 0 { out.id = a.key.name; out.row = a.key.object }
+    w.program.act(w.data,w,&out)
+    w.rebuild = true
+}
+fn press(w: *kit.Window, k: ControlKey) { act(w,kit.Action { kind:kit.ActionKind.Press,key:k }) }
+fn number_changed(w: *kit.Window, p: *Part) {
+    let n = spin_value(spin_of(p).spec,p.edit)
+    var a = kit.Action { kind:kit.ActionKind.Change,key:p.key,value:n.number }
+    if !n.valid { a.row = -1; a.id = p.key.name }
+    act(w,a)
+}
+fn choose(w: *kit.Window, a: ChoiceIntent) {
+    if a.action == ChoiceAction.None { return }
+    var value = a.value
+    if a.action == ChoiceAction.Toggle { value = a.checked as i64 }
+    act(w,kit.Action { kind:kit.ActionKind.Change,key:a.input.target,value:value })
+}
+// The result of dispatch_input. False when nothing happened.
+fn reduce(w: *kit.Window, r: InputIntent) -> bool {
+    let nodes = kit.nodes(w)
+    if !current_input(&w.state,nodes,r) { return false }
+    let p = of(w,r.target)
+    if p == null { return false }
+    match p.kind {
+        Kind.Commands => {
+            let v = commands_of(p)
+            let info = strip.describe_command(v,&w.state,r.target)
+            if info.role == strip.CommandRole.MenuButton && command_part(v,r.target) == strip.CommandPart.More {
+                input.open_overflow(w,v,r.target)
+            } else { press(w,r.target) }
+        }
+        Kind.Button => { press(w,r.target) }
+        Kind.Combo => { input.open_combo(w,p) }
+        Kind.Choices => { choose(w,choice_intent(choices_of(p),&w.state,nodes,r)) }
+        Kind.Spin => {
+            if spin_button(spin_of(p),p.edit,&w.state,nodes,r).action != SpinAction.Propose { return false }
+            number_changed(w,p)
+        }
+        Kind.List => {
+            let a = list_of(p)
+            let i = collection_action(a,&w.state,r)
+            *p.number = a.scroll.preferred
+            write_nodes(w,p)
+            if i.kind == IntentKind.Invoke { press(w,i.target) }
+            else { toggled(w,p,r.target) }
+        }
+        _ => { return false }
+    }
+    return true
+}
+fn command_part(v: *const strip.CommandView, k: ControlKey) -> i64 {
+    let i = input_index(v.nodes[..v.count],k)
+    if i < 0 { return -1 }
+    return v.cells[i].item.part
+}
+fn toggled(w: *kit.Window, p: *Part, k: ControlKey) {
+    let a = list_of(p)
+    let i = input_index(a.nodes,k)
+    if i < 0 || !a.rows[i].item.group { return }
+    act(w,kit.Action { kind:kit.ActionKind.Toggle,key:k,value:a.rows[i].item.collapsed as i64 })
+}
+
+// Keys that a control understands beyond Space and Enter. True when used.
+fn control_key(w: *kit.Window, p: *Part, e: InputEvent, mods: u32, text: []const u8) -> bool {
+    let nodes = kit.nodes(w)
+    let sym = e.sym
+    match p.kind {
+        Kind.List => {
+            if mods != 0 { return false }
+            let a = list_of(p)
+            let k = w.state.focus
+            let i = input_index(a.nodes,k)
+            if i < 0 { return false }
+            let was = a.rows[i].item.collapsed
+            if collection_move(a,&w.state,sym,false) {
+                *p.number = a.scroll.preferred
+                write_nodes(w,p)
+                reconcile_input(&w.state,kit.nodes(w))
+                if a.rows[i].item.collapsed != was { toggled(w,p,k) }
+                w.repaint = true
+                return true
+            }
+            if text.len > 0 && text[0] > 32 && text[0] != 127 && collection_type(a,&w.state,text,true) {
+                *p.number = a.scroll.preferred
+                write_nodes(w,p)
+                return true
+            }
+        }
+        Kind.Choices => {
+            if mods != 0 { return false }
+            let a = choice_arrow(choices_of(p),&w.state,nodes,sym)
+            if a.action == ChoiceAction.Choose { choose(w,a); return true }
+        }
+        Kind.Split => {
+            if mods != 0 { return false }
+            var cmd = -1
+            match sym {
+                0xff51 => { cmd = SplitCommand.Left }
+                0xff53 => { cmd = SplitCommand.Right }
+                0xff50 => { cmd = SplitCommand.Home }
+                0xff57 => { cmd = SplitCommand.End }
+                0xff0d => { cmd = SplitCommand.Default }
+                _ => { return false }
+            }
+            *p.number = split_key(*split_of(p),cmd,8)
+            w.rebuild = true
+            return true
+        }
+        _ => {}
+    }
+    return false
+}
+
+// Shortcuts of commands and of kit.shortcut in the scope with the focus.
+struct Found { ok: bool, part: *Part, key: ControlKey }
+fn find_shortcut(w: *kit.Window, sym: u32, mods: u32, typing: bool) -> Found {
+    let k = kit.picture(w)
+    let nodes = kit.nodes(w)
+    if typing && rules.types_text(sym,mods) { return Found {} }
+    for &p in k.parts[..k.count] {
+        if p.scope != w.state.scope && p.kind != Kind.Shortcut { continue }
+        if p.kind == Kind.Shortcut && rules.same_shortcut(sym,mods,p.sym,p.mods) { return Found { ok:true,part:p,key:p.key } }
+        if p.kind != Kind.Commands { continue }
+        let v = commands_of(p)
+        for i in p.first..p.first+p.count {
+            let a = v.cells[i].item
+            if !rules.same_shortcut(sym,mods,a.sym,a.modifiers) { continue }
+            // One in the More menu works as well.
+            let n = v.nodes[i]
+            if n.disabled || (n.hidden && !v.cells[i].overflow) { continue }
+            return Found { ok:true,part:p,key:n.key }
+        }
+    }
+    return Found {}
+}
+fn typing_in(p: *const Part) -> bool { return p != null && (p.kind == Kind.Field || p.kind == Kind.Spin) }
+
+// The first Tab stop of the group before or after the one with the focus.
+fn next_group(w: *kit.Window, back: bool) -> bool {
+    let k = kit.picture(w)
+    let nodes = kit.nodes(w)
+    let from = of(w,w.state.focus)
+    var now = -1
+    if from != null { now = from.group }
+    var best = -1
+    // Twice: the nearest in that direction, else around the end.
+    for round in 0..2 {
+        for &p in k.parts[..k.count] {
+            if p.scope != w.state.scope || stop_of(nodes,p) < 0 || p.group == now { continue }
+            if round == 0 && now >= 0 && (p.group < now) != back { continue }
+            if best < 0 || (p.group < best) != back { best = p.group }
+        }
+        if best >= 0 { break }
+    }
+    if best < 0 { return false }
+    for &p in k.parts[..k.count] {
+        if p.scope != w.state.scope || p.group != best { continue }
+        let i = stop_of(nodes,p)
+        if i >= 0 { return focus_input(&w.state,nodes,nodes[i].key) }
+    }
+    return false
+}
+fn stop_of(nodes: []const InputNode, p: *const Part) -> i64 {
+    for i in p.node..p.node+p.nodes {
+        let n = nodes[i]
+        if !n.skip_tab && !n.hidden && !n.disabled { return i }
+    }
+    return -1
+}
+fn after(w: *kit.Window, p: *const Part, kind: Kind) -> *Part {
+    let k = kit.picture(w)
+    var seen = false
+    for &q in k.parts[..k.count] {
+        if seen && q.kind == kind && q.scope == p.scope { return q }
+        if same_key(q.key,p.key) && q.kind == p.kind { seen = true }
+    }
+    return null
+}

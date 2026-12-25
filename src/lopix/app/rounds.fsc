@@ -1,0 +1,258 @@
+// The event loop: the display, screen readers, timers, descriptors of the
+// application, messages from threads and files from a second start.
+import std.env
+import std.math
+import std.mem
+import std.sync
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.rules as rules
+import lopix.app.single as single
+import lopix.app.surface as surface
+import lopix.app.voice as voice
+import lopix.access.bridge as at
+import lopix.theme.index
+
+const TIMER_LIMIT = 64
+const WATCH_LIMIT = 32
+const MESSAGE_LIMIT = 1024
+struct Timer { window: *kit.Window, id: i64, due: i64 }
+struct Watch { window: *kit.Window, id: i64, fd: i64 }
+struct Envelope { to: *kit.Window, message: kit.Message }
+struct Rounds {
+    timers: [TIMER_LIMIT]Timer, watches: [WATCH_LIMIT]Watch,
+    // Other threads touch only what follows.
+    lock: Mutex, wake: i64, open: bool, first: i64, count: i64, ring: [MESSAGE_LIMIT]Envelope,
+}
+// Linux x86-64 poll(2).
+struct PollFd { fd: i32, events: i16, returned: i16 }
+
+fn start(a: *kit.App, p: *const kit.Program, data: *void, names: []const *const u8) -> i64 {
+    // Allocations of the application's threads need this from the start on.
+    mem_enable_mt()
+    a.rounds.wake = -1
+    single.reset(&a.single)
+    if p == null || p.id == null || !single.valid_id(p.id) { return 2 }
+    if p.style != null { a.style = *p.style }
+    else if !resolve(Appearance { scale:100 },&a.style.theme) { return 2 }
+    if !p.many && single.claim(&a.single,p.id,names) { return -1 }
+    // Close on exec, no waiting.
+    a.rounds.wake = @syscall(290,0,0x80800)
+    if a.rounds.wake < 0 { return 2 }
+    a.rounds.open = true
+    if !surface.connect(a) { return 3 }
+    let w = surface.open(a,p,data)
+    if w == null { return 4 }
+    var path: [4096]u8
+    var folder: [4096]u8
+    if @syscall(79,&folder,4096) < 0 { folder[0] = 0 }
+    for name in names {
+        if rules.whole_path(&folder,name,path[..]) { give(w,&path) }
+    }
+    return 0
+}
+// One file from the command line or a second start.
+fn give(w: *kit.Window, path: *const u8) {
+    parts.act(w,kit.Action { kind:kit.ActionKind.Open,text:path[..str_len(path)] })
+}
+fn stop(a: *kit.App) {
+    while a.count > 0 { surface.close(a.windows[a.count-1],true) }
+    let l = &a.rounds
+    mutex_lock(&l.lock)
+    l.open = false
+    mutex_unlock(&l.lock)
+    if l.wake >= 0 { @syscall(3,l.wake) }
+    l.wake = -1
+    single.release(&a.single)
+    surface.disconnect(a)
+}
+
+fn after(w: *kit.Window, id: i64, ms: i64) -> bool {
+    let l = &w.app.rounds
+    var free = -1
+    for i, &t in l.timers {
+        if t.window == w && t.id == id { free = i; break }
+        if t.window == null && free < 0 { free = i }
+    }
+    if free < 0 { return false }
+    l.timers[free] = Timer { window:w,id:id,due:kit.now()+max_i64(0,ms) }
+    return true
+}
+fn cancel(w: *kit.Window, id: i64) {
+    for &t in w.app.rounds.timers { if t.window == w && t.id == id { *t = Timer {} } }
+}
+fn watch(w: *kit.Window, id: i64, fd: i64) -> bool {
+    if fd < 0 { return false }
+    let l = &w.app.rounds
+    var free = -1
+    for i, &t in l.watches {
+        if t.window == w && t.id == id { free = i; break }
+        if t.window == null && free < 0 { free = i }
+    }
+    if free < 0 { return false }
+    l.watches[free] = Watch { window:w,id:id,fd:fd }
+    return true
+}
+fn unwatch(w: *kit.Window, id: i64) {
+    for &t in w.app.rounds.watches { if t.window == w && t.id == id { *t = Watch {} } }
+}
+// Nothing may point to a closed window.
+fn forget(w: *kit.Window) {
+    let l = &w.app.rounds
+    for &t in l.timers { if t.window == w { *t = Timer {} } }
+    for &t in l.watches { if t.window == w { *t = Watch {} } }
+}
+
+fn post(a: *kit.App, to: *kit.Window, m: *const kit.Message) -> bool {
+    let l = &a.rounds
+    mutex_lock(&l.lock)
+    let ok = l.open && l.count < MESSAGE_LIMIT
+    if ok {
+        l.ring[(l.first+l.count)%MESSAGE_LIMIT] = Envelope { to:to,message:*m }
+        l.count += 1
+        var one = 1u64
+        @syscall(1,l.wake,&one,8)
+    }
+    mutex_unlock(&l.lock)
+    return ok
+}
+fn live(a: *kit.App, w: *kit.Window) -> bool {
+    for q in a.windows[..a.count] { if q == w && !q.done { return true } }
+    return false
+}
+// Gives out what waits now, not what arrives meanwhile.
+fn messages(a: *kit.App) -> bool {
+    let l = &a.rounds
+    mutex_lock(&l.lock)
+    let n = l.count
+    mutex_unlock(&l.lock)
+    for i in 0..n {
+        mutex_lock(&l.lock)
+        let e = l.ring[l.first]
+        l.first = (l.first+1)%MESSAGE_LIMIT
+        l.count -= 1
+        mutex_unlock(&l.lock)
+        var w = e.to
+        if w == null || !known(a,w) { if a.count == 0 { continue }; w = a.windows[0] }
+        parts.act(w,kit.Action { kind:kit.ActionKind.Message,id:e.message.id,value:e.message.value,data:e.message.data })
+    }
+    return n > 0
+}
+fn known(a: *kit.App, w: *kit.Window) -> bool {
+    for q in a.windows[..a.count] { if q == w { return true } }
+    return false
+}
+fn timers(a: *kit.App) -> bool {
+    let now = kit.now()
+    var busy = false
+    for i in 0..TIMER_LIMIT {
+        let t = a.rounds.timers[i]
+        if t.window == null || t.due > now { continue }
+        a.rounds.timers[i] = Timer {}
+        busy = true
+        if !t.window.done { parts.act(t.window,kit.Action { kind:kit.ActionKind.Timer,id:t.id }) }
+    }
+    return busy
+}
+fn settle(a: *kit.App) {
+    // Act may open or close windows, so the list can change meanwhile.
+    for i in 0..kit.WINDOW_LIMIT {
+        if i >= a.count { break }
+        let w = a.windows[i]
+        if w.done { continue }
+        input.follow(w)
+        if !w.done && !surface.paint(w) { a.failed = true }
+    }
+    var i = 0
+    while i < a.count {
+        if a.windows[i].done { surface.close(a.windows[i],true) } else { i += 1 }
+    }
+}
+fn earliest(old: i64, due: i64) -> i64 {
+    if due > 0 && (old == 0 || due < old) { return due }
+    return old
+}
+
+// Handles what waits. Then, with block, waits for more. False at the end.
+fn turn(a: *kit.App, block: bool) -> bool {
+    if a.failed || a.count == 0 { return false }
+    var busy = false
+    if !surface.pump(a,&busy) { a.failed = true; return false }
+    for w in a.windows[..a.count] { if !w.done && surface.complete(w) { busy = true } }
+    if timers(a) { busy = true }
+    settle(a)
+    for w in a.windows[..a.count] { if voice.pump(w) { busy = true } }
+    settle(a)
+    if a.failed || a.count == 0 { return false }
+    return wait(a,block && !busy)
+}
+fn wait(a: *kit.App, block: bool) -> bool {
+    let l = &a.rounds
+    var fds: [WATCH_LIMIT+kit.WINDOW_LIMIT+4]PollFd
+    var asked: [WATCH_LIMIT]Watch
+    var n = 0
+    for i, t in l.watches {
+        asked[i] = t
+        fds[n] = PollFd { fd:-1,events:1 }
+        if t.window != null { fds[n].fd = t.fd as i32 }
+        n += 1
+    }
+    fds[n] = PollFd { fd:surface.descriptor(a),events:1 }
+    fds[n+1] = PollFd { fd:l.wake as i32,events:1 }
+    fds[n+2] = PollFd { fd:a.single.socket as i32,events:1 }
+    fds[n+3] = PollFd { fd:a.single.client as i32,events:1 }
+    let wake = n+1
+    n += 4
+    var due = earliest(surface.deadline(a),single.deadline(&a.single))
+    for t in l.timers { if t.window != null { due = earliest(due,max_i64(1,t.due)) } }
+    for w in a.windows[..a.count] {
+        if !w.voice.online { continue }
+        var q = at.Interest { fd:-1 }
+        if !at.interest(&w.voice.bridge,&q) { w.voice.bridge.failed = true; block_not(&due); continue }
+        fds[n] = PollFd { fd:q.fd,events:q.events }
+        n += 1
+        if q.deadline_us != 0xffffffffffffffffu64 { due = earliest(due,max_i64(1,(q.deadline_us as i64+999)/1000)) }
+    }
+    var timeout = 0
+    if block {
+        timeout = -1
+        if due != 0 { timeout = max_i64(0,min_i64(3600000,due-kit.now())) }
+    }
+    let rc = @syscall(7,&fds,n,timeout)
+    if rc == -4 { return true }
+    if rc < 0 { a.failed = true; return false }
+    if fds[wake].returned != 0 {
+        var count: u64
+        @syscall(0,l.wake,&count,8)
+        messages(a)
+    }
+    if single.serve(&a.single,kit.now()) { opened(a) }
+    for i, t in asked {
+        if t.window == null || fds[i].returned == 0 { continue }
+        // An earlier action may have ended it or put another in its place.
+        let now = l.watches[i]
+        if now.window != t.window || now.id != t.id || now.fd != t.fd || t.window.done { continue }
+        // The descriptor is closed: report it once and never spin.
+        if (fds[i].returned & 32) != 0 { l.watches[i] = Watch {} }
+        parts.act(t.window,kit.Action { kind:kit.ActionKind.Ready,id:t.id,value:t.fd })
+    }
+    settle(a)
+    return !a.failed && a.count > 0
+}
+fn block_not(due: *i64) { *due = 1 }
+fn opened(a: *kit.App) {
+    let r = &a.single.request
+    var at_byte: i64
+    if a.count > 0 && rules.request_valid(r,&at_byte) {
+        let w = a.windows[0]
+        let startup = rules.request_next(r,&at_byte)
+        loop {
+            let path = rules.request_next(r,&at_byte)
+            if path == null { break }
+            if path[0] == '/' { give(w,path) }
+        }
+        surface.activate(w,rules.startup_time(startup))
+    }
+    single.answer(&a.single)
+}

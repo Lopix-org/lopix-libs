@@ -1,0 +1,197 @@
+// What an application window decides. No display, no files, no clock.
+import std.mem
+import std.math
+
+// ---- Scale ----
+
+// The greatest scale up to the wanted one at which the smallest layout still
+// fits. Never below 75: then the window shows only a part.
+fn fit_percent(wanted: i64, w: i64, h: i64, least_w: i64, least_h: i64) -> i64 {
+    let top = max_i64(75,min_i64(400,wanted))
+    for p in 75..(top+1) rev {
+        if least_w*p <= w*100 && (least_h*p+50)/100 <= h { return p }
+    }
+    return 75
+}
+
+// ---- Keys ----
+
+const SHIFT = 1u32
+fn lower_sym(sym: u32) -> u32 {
+    if sym >= 'A' && sym <= 'Z' { return sym+32 }
+    return sym
+}
+// Shift is part of a letter's shortcut, but not of a sign such as / or +,
+// which needs Shift on some keyboards only.
+fn same_shortcut(sym: u32, mods: u32, want: u32, want_mods: u32) -> bool {
+    if want == 0 || lower_sym(sym) != lower_sym(want) { return false }
+    if mods == want_mods { return true }
+    let sign = want > 32 && want < 127 && !(lower_sym(want) >= 'a' && lower_sym(want) <= 'z')
+    return sign && (mods & ~SHIFT) == want_mods
+}
+// A key that writes. As a shortcut it never takes a letter from a text field.
+fn types_text(sym: u32, mods: u32) -> bool {
+    return (mods & ~SHIFT) == 0 && ((sym >= 32 && sym < 127) || (sym >= 160 && sym < 0xfe00) || sym >= 0x1000000)
+}
+
+// ---- Closing ----
+
+struct Closing { unsaved: bool, asked: bool, waiting: bool }
+enum Leave { Stay, Ask, Close }
+// The window should close.
+fn leave_window(c: *Closing) -> Leave {
+    if !c.unsaved { return Leave.Close }
+    c.waiting = false
+    if c.asked { return Leave.Stay }
+    c.asked = true
+    return Leave.Ask
+}
+// Button 0 is Cancel, 1 is Don't save, 2 is Save. For Save the caller tells the
+// application after this. It closes the window with saved_state.
+fn leave_answer(c: *Closing, button: i64) -> Leave {
+    c.asked = false
+    c.waiting = button == 2
+    if button == 1 { c.unsaved = false; return Leave.Close }
+    return Leave.Stay
+}
+// The application reports whether something is unsaved.
+fn saved_state(c: *Closing, unsaved: bool) -> Leave {
+    c.unsaved = unsaved
+    if unsaved || !c.waiting { return Leave.Stay }
+    c.waiting = false
+    return Leave.Close
+}
+// A new press or key: the person went on, so a later save must not close.
+fn leave_continue(c: *Closing) { c.waiting = false }
+
+// ---- Size and place for next time ----
+
+// Logical size, device place of the contents.
+struct Place { w: i64, h: i64, x: i64, y: i64, placed: bool, full: bool }
+
+fn number_at(s: []const u8, at: *i64, out: *i64) -> bool {
+    while *at < s.len && s[*at] == ' ' { *at += 1 }
+    let negative = *at < s.len && s[*at] == '-'
+    if negative { *at += 1 }
+    var n: i64
+    var digits: i64
+    while *at < s.len && s[*at] >= '0' && s[*at] <= '9' {
+        if digits == 9 { return false }
+        n = n*10+s[*at] as i64-48
+        digits += 1
+        *at += 1
+    }
+    if digits == 0 { return false }
+    if negative { n = -n }
+    *out = n
+    return true
+}
+fn add_number(out: []u8, n: *i64, value: i64) -> bool {
+    var buf: [21]u8
+    var at = 21
+    var left = abs_i64(value)
+    loop {
+        at -= 1
+        buf[at] = (48+left%10) as u8
+        left /= 10
+        if left == 0 { break }
+    }
+    if value < 0 { at -= 1; buf[at] = '-' }
+    if *n+22-at > out.len { return false }
+    for i in at..21 { out[*n] = buf[i]; *n += 1 }
+    out[*n] = ' '
+    *n += 1
+    return true
+}
+fn place_write(p: *const Place, out: []u8) -> i64 {
+    var n: i64
+    var flags: i64
+    if p.placed { flags += 1 }
+    if p.full { flags += 2 }
+    let head = "place1 "
+    if out.len < 8 { return 0 }
+    mem_copy_bytes(out.ptr,head,7)
+    n = 7
+    for v in [p.w,p.h,p.x,p.y,flags] { if !add_number(out,&n,v) { return 0 } }
+    out[n-1] = '\n'
+    return n
+}
+fn place_read(s: []const u8, out: *Place) -> bool {
+    if s.len < 8 || mem_cmp_bytes(s.ptr,"place1 ",7) != 0 { return false }
+    var at = 7
+    var v: [5]i64
+    for i in 0..5 { if !number_at(s,&at,&v[i]) { return false } }
+    if at >= s.len || s[at] != '\n' || v[0] < 1 || v[1] < 1 || v[0] > 32767 || v[1] > 32767 ||
+        v[2] < -32768 || v[2] > 32767 || v[3] < -32768 || v[3] > 32767 || v[4] < 0 || v[4] > 3 { return false }
+    *out = Place { w:v[0],h:v[1],x:v[2],y:v[3],placed:(v[4] & 1) != 0,full:(v[4] & 2) != 0 }
+    return true
+}
+// Whether enough of the window's top edge is on this monitor to take hold of it.
+fn place_shows(x: i64, y: i64, w: i64, mx: i64, my: i64, mw: i64, mh: i64) -> bool {
+    let left = max_i64(x,mx)
+    let right = min_i64(x+w,mx+mw)
+    return right-left >= min_i64(w,64) && y >= my && y <= my+mh-48
+}
+
+// ---- Files from the command line and from a second start ----
+
+// The whole path, without following links. False when it does not fit.
+fn whole_path(folder: *const u8, name: *const u8, out: []u8) -> bool {
+    var n: i64
+    if name == null || name[0] == 0 { return false }
+    if name[0] != '/' {
+        let f = str_len(folder)
+        if f == 0 || folder[0] != '/' || f+2 > out.len { return false }
+        mem_copy_bytes(out.ptr,folder,f)
+        n = f
+        if out[n-1] != '/' { out[n] = '/'; n += 1 }
+    }
+    let size = str_len(name)
+    if n+size+1 > out.len { return false }
+    mem_copy_bytes(&out[n],name,size+1)
+    return true
+}
+
+// A second start sends: head, startup id, then the files, each ending in zero.
+const REQUEST_HEAD = "lopix-open-1"
+const REQUEST_MAX = 65536
+struct Request { bytes: [REQUEST_MAX]u8, count: i64 }
+fn request_add(r: *Request, s: *const u8) -> bool {
+    let n = str_len(s)+1
+    if r.count+n > REQUEST_MAX { return false }
+    mem_copy_bytes(&r.bytes[r.count],s,n)
+    r.count += n
+    return true
+}
+// The next text, or null at the end or when the last one is cut off.
+fn request_next(r: *const Request, at: *i64) -> *const u8 {
+    let start = *at
+    for i in start..r.count {
+        if r.bytes[i] == 0 { *at = i+1; return &r.bytes[start] }
+    }
+    return null
+}
+// Leaves at behind the head.
+fn request_valid(r: *const Request, at: *i64) -> bool {
+    *at = 0
+    if r.count < 14 || r.bytes[r.count-1] != 0 { return false }
+    let head = request_next(r,at)
+    return head != null && str_equal(head,REQUEST_HEAD)
+}
+
+// The X time at the end of a startup id, NAME_TIME123. Zero when it has none.
+fn startup_time(id: *const u8) -> u32 {
+    if id == null { return 0 }
+    let n = str_len(id)
+    for i in 0..n-4 rev {
+        if mem_cmp_bytes(&id[i],"_TIME",5) != 0 { continue }
+        var value: i64
+        for ch in id[i+5..n] {
+            if ch < '0' || ch > '9' || value > 0xffffffff { return 0 }
+            value = value*10+ch as i64-48
+        }
+        if value > 0xffffffff { return 0 }
+        return value as u32
+    }
+    return 0
+}

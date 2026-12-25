@@ -1,0 +1,877 @@
+// Focus, keys, pointer, popups and questions of one window. Knows no display:
+// surface.fsc feeds it and does what it asks for with windows and grabs.
+import std.mem
+import std.math
+import std.io
+import lopix.app.kit as kit
+import lopix.app.memory as memory
+import lopix.app.parts as parts
+import lopix.app.rules as rules
+import lopix.app.surface as surface
+import lopix.draw.canvas
+import lopix.ui.collection
+import lopix.ui.combo
+import lopix.ui.commands as strip
+import lopix.ui.control
+import lopix.ui.cue
+import lopix.ui.dialog as dialogs
+import lopix.ui.edit
+import lopix.ui.fields as fields
+import lopix.ui.layout
+import lopix.ui.menu as menus
+import lopix.ui.numeric
+import lopix.ui.popup
+import lopix.ui.scroll as scrolls
+import lopix.ui.splitter
+import lopix.ui.state
+
+// The window itself, an anchor that is always there. Its own ids are far away
+// from those of an application.
+const HOME = 4611686018427387904
+const PRIVATE = 4611686018427387905
+
+enum PopupKind { None, Combo, Menu, Question }
+// The open list, menu or question. Its words are copies, so a new picture does
+// not touch them. Only one at a time.
+struct Popup {
+    kind: PopupKind, token: i64, anchor: ControlKey, id: i64, leaving: bool,
+    memory: memory.Memory, bounds: Box,
+    combo: ComboField, list: ComboList, menu: [1]menus.MenuView,
+    prompt: dialogs.DialogView, decision: dialogs.DialogState,
+    title: *const u8, body: *const u8, names: [3]*const u8, count: i64, reason: *const u8,
+}
+// What the application asked for. It opens after the next picture.
+struct Want {
+    kind: PopupKind, panel: bool, id: i64, leaving: bool, memory: memory.Memory, anchor: ControlKey, first: ControlKey,
+    pointer: bool, items: []menus.MenuItem,
+    title: *const u8, body: *const u8, names: [3]*const u8, count: i64, reason: *const u8,
+}
+struct Panel { id: i64, token: i64, box: Placement, first: ControlKey, anchor: ControlKey }
+struct Drag {
+    split: SplitView, bar: scrolls.ScrollView, dx: i64, dy: i64,
+    clicked: u32, clicks: i64, cx: i64, cy: i64, target: ControlKey,
+    // Where a menu without a control opens, in root pixels.
+    spot: Box, known: bool, rx: i64, ry: i64,
+}
+// One key or pointer event in device pixels. Client is relative to the window.
+struct Event {
+    kind: i64, target: ControlKey, sym: u32, mods: u32, repeat: bool, text: []const u8, compose: bool,
+    x: i64, y: i64, rx: i64, ry: i64, button: u8, time: u32,
+}
+
+fn home(scope: i64) -> ControlKey { return kit.key(HOME,scope+1) }
+fn client(w: *kit.Window) -> Box { return w.native.client }
+fn popup_nodes(w: *kit.Window) -> []const InputNode {
+    let q = &w.popup
+    if q.kind == PopupKind.Combo { return q.list.list.nodes }
+    if q.kind == PopupKind.Menu { return q.menu[0].nodes[..q.menu[0].node_count] }
+    if q.kind == PopupKind.Question { return q.prompt.strip.nodes[..q.prompt.strip.count] }
+    return surface.editor_nodes(w)
+}
+// Behind the nodes of the picture. Again after each change of an open popup.
+fn sync_popup(w: *kit.Window) {
+    let k = kit.picture(w)
+    let extra = popup_nodes(w)
+    k.node_count = w.native.base
+    if k.node_count+extra.len > kit.CONTROL_LIMIT { return }
+    for n in extra { k.nodes[k.node_count] = n; k.node_count += 1 }
+}
+
+// ---- A new picture ----
+
+fn arrange(w: *kit.Window) {
+    let old = kit.picture(w)
+    w.bank = 1-w.bank
+    let k = kit.picture(w)
+    k.count = 0
+    k.node_count = 0
+    k.full = false
+    w.rebuild = false
+    w.scope = 0
+    w.group = 0
+    w.scroll = 0
+    k.nodes[0] = InputNode { key:home(0),skip_tab:true }
+    k.node_count = 1
+    w.canvas = surface.paper(w)
+    w.program.view(w.data,w)
+    if w.panel.id != 0 {
+        k.nodes[k.node_count] = InputNode { key:home(w.panel.token),scope:w.panel.token,skip_tab:true }
+        k.node_count += 1
+    }
+    w.native.base = k.node_count
+    if k.full { io_eprintln("lopix.app: too many controls in one window") }
+    if old.node_count != k.node_count { report_twins(k) }
+    sync_popup(w)
+    release(old)
+    w.arranged = true
+    w.repaint = true
+    w.touched = Box {}
+    // The control under a resting pointer may be another one now.
+    if w.drag.known && w.popup.kind == PopupKind.None && !valid_key(w.state.capture) && w.native.active {
+        dispatch_input(&w.state,kit.nodes(w),InputEvent { kind:InputKind.Move,
+            target:parts.hit(w,w.drag.rx-client(w).x,w.drag.ry-client(w).y) })
+    }
+}
+fn release(k: *kit.Picture) {
+    for f in k.layouts[..k.layout_count] { fields.close_field(f) }
+    k.layout_count = 0
+    memory.memory_clear(&k.memory)
+    k.count = 0
+}
+// Two controls with one id do not react at all. Say so while developing.
+fn report_twins(k: *const kit.Picture) {
+    if k.node_count > 512 { return }
+    for i in 1..k.node_count {
+        for j in 0..i {
+            if !same_key(k.nodes[i].key,k.nodes[j].key) { continue }
+            io_eprint("lopix.app: two controls have the id "); io_print_error(k.nodes[i].key.name)
+            return
+        }
+    }
+}
+fn io_print_error(n: i64) {
+    var buf: [24]u8
+    var at: i64
+    rules.add_number(buf[..23],&at,n)
+    io_eprintln(&buf)
+}
+
+// Everything that follows from a change, until nothing changes any more.
+fn follow(w: *kit.Window) {
+    if w.rebuild { arrange(w) }
+    changed(w,reconcile_popups(&w.stack,&w.state,kit.nodes(w),1,1,1))
+    if w.popup.kind == PopupKind.Combo && !same_choices(w) { dismiss(w) }
+    if w.popup.kind == PopupKind.Question {
+        dialogs.refresh_dialog(&w.popup.prompt,&w.popup.decision,&w.stack,&w.state,kit.nodes(w))
+    }
+    if w.rebuild { arrange(w) }
+    open_wanted(w)
+    if valid_key(w.refocus) {
+        let k = w.refocus
+        w.refocus = ControlKey {}
+        if focus_input(&w.state,kit.nodes(w),k) { w.reveal = true }
+        else if parts.of(w,k) == null && w.native.resized && !valid_key(w.state.focus) {
+            // No room for it now. Come back when there is.
+            w.native.lost = k
+            traverse_input(&w.state,kit.nodes(w),false)
+            w.native.stand_in = w.state.focus
+        }
+    }
+    if valid_key(w.native.lost) && parts.of(w,w.native.lost) != null {
+        if same_key(w.state.focus,w.native.stand_in) { focus_input(&w.state,kit.nodes(w),w.native.lost); w.reveal = true }
+        w.native.lost = ControlKey {}
+    }
+    w.native.resized = false
+    // A terminal or editor starts with the keyboard.
+    if !valid_key(w.state.focus) && w.popup.kind == PopupKind.None && w.stack.count == 0 { first_area(w) }
+    if w.reveal { w.reveal = false; parts.reveal(w,w.state.focus) }
+    if w.rebuild { arrange(w) }
+    let at = parts.of(w,w.state.focus)
+    if at != null && at.kind == parts.Kind.List && !same_key(w.state.focus,parts.track_key(at)) {
+        collection_follow(parts.list_of(at),&w.state,false)
+        parts.write_nodes(w,at)
+    }
+    let k = kit.picture(w)
+    for &p in k.parts[..k.count] { if p.kind == parts.Kind.Choices { parts.write_nodes(w,p) } }
+    area_focus(w)
+    surface.follow_editor(w)
+}
+fn first_area(w: *kit.Window) {
+    let k = kit.picture(w)
+    for &p in k.parts[..k.count] {
+        if p.kind == parts.Kind.Area && p.area.keys != kit.Keys.None && p.scope == 0 && p.reason == null {
+            focus_input(&w.state,kit.nodes(w),p.key)
+            return
+        }
+    }
+}
+fn area_focus(w: *kit.Window) {
+    var now: ControlKey
+    let p = parts.of(w,w.state.focus)
+    if p != null && p.kind == parts.Kind.Area && w.native.active { now = p.key }
+    if same_key(now,w.area_focus) || (!valid_key(now) && !valid_key(w.area_focus)) { return }
+    let before = parts.of(w,w.area_focus)
+    w.area_focus = now
+    surface.reset_keys(w)
+    if before != null { area_send(w,before,kit.AreaEvent { kind:kit.AreaKind.Blur }) }
+    if valid_key(now) { area_send(w,p,kit.AreaEvent { kind:kit.AreaKind.Focus }) }
+}
+
+// ---- Opening ----
+
+fn screen(w: *kit.Window, b: Box) -> Box {
+    return Box { x:b.x+client(w).x,y:b.y+client(w).y,w:b.w,h:b.h }
+}
+fn measure(w: *kit.Window, anchor: Box, work: Box) -> PopupMeasure {
+    return PopupMeasure { monitor:1,topology:1,work:work,anchor:anchor,rtl:w.view.rtl }
+}
+fn copy_words(m: *memory.Memory, s: *const u8) -> *const u8 { return memory.memory_copy(m,s) }
+
+fn open_combo(w: *kit.Window, p: *parts.Part) {
+    if w.stack.draining || w.popup.kind != PopupKind.None { return }
+    let q = &w.popup
+    let f = parts.combo_of(p)
+    let n = f.model.items.len
+    if f.plain { return }
+    clear_popup(q)
+    let items = (memory.memory_take(&q.memory,n*sizeof(CollectionItem)) as *CollectionItem)[..n]
+    q.combo = *f
+    for i, item in f.model.items {
+        items[i] = item
+        items[i].name = copy_words(&q.memory,item.name)
+        items[i].reason = copy_words(&q.memory,item.reason)
+        items[i].note = copy_words(&q.memory,item.note)
+        if item.checked { q.combo.value = items[i].name }
+    }
+    q.combo.model.items = items
+    q.combo.model.name = copy_words(&q.memory,f.model.name)
+    q.combo.model.reason = null
+    w.token += 1
+    let rows = (memory.memory_take(&q.memory,n*sizeof(CollectionRow)) as *CollectionRow)[..n]
+    let nodes = (memory.memory_take(&q.memory,n*sizeof(InputNode)) as *InputNode)[..n]
+    let order = (memory.memory_take(&q.memory,n*sizeof(i64)) as *i64)[..n]
+    let c = client(w)
+    if !arrange_combo_list(surface.paper(w),&w.theme,&q.combo,w.token,measure(w,screen(w,f.box.device),w.native.work),
+        c.x,c.y,rows,nodes,order,&q.list) { return }
+    q.kind = PopupKind.Combo
+    q.token = w.token
+    q.anchor = p.key
+    mount(w,q.list.request)
+}
+fn open_menu(w: *kit.Window, anchor: ControlKey, at: Box, items: []const menus.MenuItem, keyboard: bool) {
+    if w.stack.draining || w.popup.kind != PopupKind.None { return }
+    let q = &w.popup
+    clear_popup(q)
+    let copy = (memory.memory_take(&q.memory,items.len*sizeof(menus.MenuItem)) as *menus.MenuItem)[..items.len]
+    copy_items(&q.memory,items,copy)
+    w.token += 1
+    let r = PopupRequest { token:w.token,anchor:anchor,measure:measure(w,at,w.native.work) }
+    if !menus.arrange_menu(surface.paper(w),&w.theme,w.view.percent,w.compact,r,copy,keyboard,&q.menu[0]) { return }
+    q.kind = PopupKind.Menu
+    q.token = w.token
+    q.anchor = anchor
+    mount(w,q.menu[0].request)
+}
+fn copy_items(m: *memory.Memory, from: []const menus.MenuItem, to: []menus.MenuItem) {
+    for i, a in from {
+        to[i] = a
+        to[i].name = copy_words(m,a.name)
+        to[i].reason = copy_words(m,a.reason)
+        to[i].shortcut = copy_words(m,a.shortcut)
+        to[i].mnemonic = copy_words(m,a.mnemonic)
+        // Separators and headings need a key, but no one asks for it.
+        if !valid_key(a.target) { to[i].target = kit.key(PRIVATE,i+1) }
+    }
+}
+fn open_overflow(w: *kit.Window, v: *const strip.CommandView, k: ControlKey) {
+    var items: [strip.COMMAND_LIMIT]menus.MenuItem
+    let n = menus.menu_overflow(v,items[..])
+    if n == 0 { return }
+    open_menu(w,k,screen(w,strip.describe_command(v,&w.state,k).bounds),items[..n],true)
+}
+// Combo or menu: a window of its own with grabs.
+fn mount(w: *kit.Window, r: PopupRequest) {
+    sync_popup(w)
+    let change = open_popup(&w.stack,&w.state,kit.nodes(w),1,r)
+    if !change.opened { clear_popup(&w.popup); sync_popup(w); return }
+    w.popup.bounds = w.stack.entries[w.stack.count-1].placement.bounds
+    let ok = surface.show_popup(w,w.popup.bounds)
+    if change.acquire {
+        changed(w,popup_acquired(&w.stack,&w.state,kit.nodes(w),w.popup.token,ok && surface.grab(w)))
+    } else if !ok { dismiss(w) }
+    w.repaint = true
+}
+fn clear_popup(q: *Popup) {
+    memory.memory_clear(&q.memory)
+    q.kind = PopupKind.None
+    q.token = 0
+    q.anchor = ControlKey {}
+    q.decision = dialogs.DialogState {}
+}
+
+fn want_question(w: *kit.Window, id: i64, q: *const kit.Question) {
+    let t = &w.want
+    begin_want(t)
+    t.kind = PopupKind.Question
+    t.id = id
+    t.leaving = false
+    t.title = copy_words(&t.memory,q.title)
+    t.body = copy_words(&t.memory,q.body)
+    t.reason = copy_words(&t.memory,q.reason)
+    t.count = min_i64(3,q.buttons.len)
+    for i in 0..t.count { t.names[i] = copy_words(&t.memory,q.buttons[i]) }
+}
+fn want_menu(w: *kit.Window, anchor: ControlKey, pointer: bool, items: []const menus.MenuItem) {
+    let t = &w.want
+    begin_want(t)
+    t.kind = PopupKind.Menu
+    t.anchor = anchor
+    t.pointer = pointer
+    t.items = (memory.memory_take(&t.memory,items.len*sizeof(menus.MenuItem)) as *menus.MenuItem)[..items.len]
+    copy_items(&t.memory,items,t.items)
+}
+fn want_panel(w: *kit.Window, id: i64, opener: ControlKey, first: ControlKey) {
+    if w.panel.id == id { w.refocus = first; return }
+    let t = &w.want
+    begin_want(t)
+    t.panel = true
+    t.id = id
+    t.anchor = opener
+    t.first = first
+}
+fn begin_want(t: *Want) {
+    memory.memory_clear(&t.memory)
+    t.kind = PopupKind.None
+    t.panel = false
+    t.leaving = false
+}
+fn open_wanted(w: *kit.Window) {
+    let t = &w.want
+    if (t.kind == PopupKind.None && !t.panel) || w.stack.draining || w.stack.pending { return }
+    if w.popup.kind != PopupKind.None && w.popup.kind != PopupKind.Question { dismiss(w) }
+    if w.popup.kind != PopupKind.None || surface.editor_open(w) || w.stack.draining { return }
+    let kind = t.kind
+    t.kind = PopupKind.None
+    if t.panel {
+        t.panel = false
+        open_panel_now(w,t)
+    } else if kind == PopupKind.Menu {
+        var at = w.drag.spot
+        var anchor = home(w.state.scope)
+        if !t.pointer {
+            anchor = t.anchor
+            let p = parts.of(w,anchor)
+            if p == null { return }
+            at = screen(w,part_box(w,p,anchor))
+        }
+        open_menu(w,anchor,at,t.items,focus_shown())
+    } else { open_question(w,t) }
+}
+fn part_box(w: *kit.Window, p: *parts.Part, k: ControlKey) -> Box {
+    if p.kind == parts.Kind.Commands { return strip.describe_command(parts.commands_of(p),&w.state,k).bounds }
+    if p.kind == parts.Kind.List {
+        let a = parts.list_of(p)
+        return collection_place(a,input_index(a.nodes,k)).device
+    }
+    return p.box.device
+}
+fn open_panel_now(w: *kit.Window, t: *Want) {
+    if w.stack.count > 0 { dismiss(w) }
+    w.token += 1
+    w.panel = Panel { id:t.id,token:w.token,first:t.first,anchor:t.anchor }
+    arrange(w)
+    var anchor = t.anchor
+    if input_target(&w.state,kit.nodes(w),anchor) < 0 { anchor = home(0) }
+    var m = measure(w,Box { x:client(w).x,y:client(w).y,w:1,h:1 },client(w))
+    let box = screen(w,w.panel.box.device)
+    m.width = box.w
+    m.height = box.h
+    var first = t.first
+    if input_index(kit.nodes(w),first) < 0 { first = home(w.token) }
+    let r = PopupRequest { token:w.token,policy:PopupPolicy.Modal,anchor:anchor,initial:first,measure:m }
+    if open_popup(&w.stack,&w.state,kit.nodes(w),1,r).opened { w.stack.entries[w.stack.count-1].placement.bounds = box }
+    else { w.panel = Panel {} }
+    w.rebuild = true
+    w.reveal = true
+}
+fn question_key(token: i64, i: i64) -> ControlKey {
+    var k = kit.key(PRIVATE,i+1)
+    k.surface = token
+    return k
+}
+fn arrange_question(w: *kit.Window) -> bool {
+    let q = &w.popup
+    let spec = dialogs.DialogSpec { token:q.token,key:question_key(q.token,8),title:q.title,body:q.body }
+    var buttons: [3]dialogs.DialogButton
+    for i in 0..q.count {
+        buttons[i] = dialogs.DialogButton { key:question_key(q.token,i),name:q.names[i],action:dialogs.DialogAction.Choose }
+    }
+    buttons[0].action = dialogs.DialogAction.Cancel
+    if q.count > 1 { buttons[q.count-1].primary = true; buttons[q.count-1].reason = q.reason }
+    let c = client(w)
+    let p = w.view.percent
+    let limit = Viewport { percent:p,rtl:w.view.rtl,clip:Box { w:min_i64(440,c.w*100/p),h:c.h*100/p } }
+    return dialogs.preferred_dialog(surface.paper(w),&w.theme,limit,w.compact,spec,buttons[..q.count],&q.prompt)
+}
+fn open_question(w: *kit.Window, t: *Want) {
+    let q = &w.popup
+    clear_popup(q)
+    w.token += 1
+    q.kind = PopupKind.Question
+    q.token = w.token
+    q.id = t.id
+    q.leaving = t.leaving
+    q.title = copy_words(&q.memory,t.title)
+    q.body = copy_words(&q.memory,t.body)
+    q.reason = copy_words(&q.memory,t.reason)
+    q.count = t.count
+    for i in 0..t.count { q.names[i] = copy_words(&q.memory,t.names[i]) }
+    q.anchor = home(w.state.scope)
+    let c = client(w)
+    if t.count > 0 && arrange_question(w) {
+        sync_popup(w)
+        let change = dialogs.open_owned_dialog(&q.prompt,&w.stack,&w.state,kit.nodes(w),1,q.anchor,measure(w,c,c),c)
+        if change.opened {
+            q.bounds = w.stack.entries[w.stack.count-1].placement.bounds
+            w.repaint = true
+            return
+        }
+    }
+    // Never lose the question without an answer.
+    io_eprintln("lopix.app: no room for the question")
+    let leaving = q.leaving
+    let id = q.id
+    clear_popup(q)
+    sync_popup(w)
+    answer(w,leaving,id,0)
+}
+// The window moved or has another size or theme.
+fn replace_question(w: *kit.Window) {
+    let q = &w.popup
+    if q.kind != PopupKind.Question { return }
+    if !arrange_question(w) || !dialogs.reflow_dialog(&q.prompt,&w.stack,&w.state,1,client(w)) { return }
+    q.bounds = w.stack.entries[w.stack.count-1].placement.bounds
+    sync_popup(w)
+    w.repaint = true
+}
+
+// ---- Closing ----
+
+fn answer(w: *kit.Window, leaving: bool, id: i64, button: i64) {
+    if !leaving { parts.act(w,kit.Action { kind:kit.ActionKind.Answer,id:id,value:button }); return }
+    if rules.leave_answer(&w.closing,button) == rules.Leave.Close { w.done = true; return }
+    if button == 2 { parts.act(w,kit.Action { kind:kit.ActionKind.Save }) }
+}
+fn leave(w: *kit.Window) {
+    if w.program.closing != null {
+        if w.program.closing(w.data,w) { w.done = true }
+        w.rebuild = true
+        return
+    }
+    match rules.leave_window(&w.closing) {
+        rules.Leave.Close => { w.done = true }
+        rules.Leave.Ask => {
+            let names = ["Cancel","Don't save","Save"]
+            let q = kit.Question { title:"Save your changes?",body:"Changes that you do not save are lost.",buttons:names[..] }
+            want_question(w,0,&q)
+            w.want.leaving = true
+        }
+        rules.Leave.Stay => {}
+    }
+}
+
+// Windows and grabs after the stack of popups changed.
+fn changed(w: *kit.Window, r: PopupChange) {
+    if r.count == 0 && !r.release && !r.release_keyboard { return }
+    for token in r.closed[..r.count] {
+        if token == w.popup.token {
+            if w.popup.kind != PopupKind.Question { surface.hide_popup(w) }
+            clear_popup(&w.popup)
+        } else if token == w.panel.token {
+            w.panel = Panel {}
+            surface.retire_editor(w)
+            w.rebuild = true
+        }
+    }
+    surface.popups_changed(w,r)
+    sync_popup(w)
+    w.repaint = true
+}
+// The lowest popup and with it all others. A question gets its answer: Cancel.
+fn dismiss(w: *kit.Window) {
+    if w.stack.count == 0 { return }
+    let asked = w.popup.kind == PopupKind.Question
+    let leaving = w.popup.leaving
+    let id = w.popup.id
+    changed(w,close_popup(&w.stack,&w.state,kit.nodes(w),w.stack.entries[0].request.token))
+    if asked { answer(w,leaving,id,0) }
+}
+// Lists and menus go when the window loses the keyboard or moves. Questions stay.
+fn dismiss_light(w: *kit.Window) {
+    if w.popup.kind == PopupKind.Combo || w.popup.kind == PopupKind.Menu {
+        changed(w,close_popup(&w.stack,&w.state,kit.nodes(w),w.popup.token))
+    }
+    surface.close_editor_menu(w)
+}
+fn same_text(a: *const u8, b: *const u8) -> bool {
+    if a == null || b == null { return a == b }
+    return str_equal(a,b)
+}
+fn same_choices(w: *kit.Window) -> bool {
+    let p = parts.of(w,w.popup.anchor)
+    if p == null || p.kind != parts.Kind.Combo { return false }
+    let a = parts.combo_of(p).model.items
+    let b = w.popup.combo.model.items
+    if a.len != b.len || w.popup.combo.view.percent != w.view.percent { return false }
+    for i, item in a {
+        if !same_key(item.key,b[i].key) || item.checked != b[i].checked ||
+            !same_text(item.name,b[i].name) || !same_text(item.reason,b[i].reason) { return false }
+    }
+    return true
+}
+
+// ---- One event ----
+
+// Popups first. True when they used it.
+fn popup_event(w: *kit.Window, e: *const Event) -> bool {
+    let q = &w.popup
+    if q.kind == PopupKind.None { return false }
+    let nodes = kit.nodes(w)
+    var a = plain(e)
+    if q.kind == PopupKind.Combo {
+        let r = dispatch_combo(&q.list,&w.stack,&w.state,nodes,a,e.mods,e.rx,e.ry,e.button,e.text,e.time)
+        if current_combo(&q.list,&w.state,nodes,q.combo.model,r) {
+            let i = input_index(q.list.list.nodes,r.intent.target)
+            var out = kit.Action { kind:kit.ActionKind.Change,key:r.intent.target,value:i,id:q.anchor.name,row:r.intent.target.object }
+            changed(w,r.change)
+            dismiss_light(w)
+            parts.act(w,out)
+            return true
+        }
+        changed(w,r.change)
+        sync_popup(w)
+        return true
+    }
+    if q.kind == PopupKind.Menu {
+        let r = menus.dispatch_menu(&w.stack,&w.state,nodes,q.menu[..],a,e.mods,e.rx,e.ry,e.button,kit.now())
+        take_menu(w,r)
+        return true
+    }
+    if a.kind <= InputKind.Up { a.target = strip.command_hit(&q.prompt.strip,e.rx-q.bounds.x,e.ry-q.bounds.y) }
+    let leaving = q.leaving
+    let id = q.id
+    let r = dialogs.dispatch_dialog(&q.prompt,&q.decision,&w.stack,&w.state,nodes,a,e.mods,e.rx,e.ry,e.button)
+    changed(w,r.change)
+    if r.action == dialogs.DialogAction.Cancel { answer(w,leaving,id,0); return true }
+    if r.request.serial == 0 { return true }
+    let button = r.request.target.object-1
+    let end = dialogs.finish_dialog(&q.prompt,&q.decision,&w.stack,&w.state,nodes,r.request,true)
+    changed(w,end.change)
+    if end.action == dialogs.DialogAction.Choose { answer(w,leaving,id,button) }
+    return true
+}
+fn take_menu(w: *kit.Window, r: menus.MenuResult) {
+    let accept = menus.current_menu(&w.popup.menu[0],&w.state,kit.nodes(w),r) && r.action == menus.MenuAction.Invoke
+    let target = r.target
+    changed(w,r.change)
+    if accept {
+        dismiss_light(w)
+        parts.act(w,kit.Action { kind:kit.ActionKind.Press,key:target })
+    } else { sync_popup(w) }
+}
+fn plain(e: *const Event) -> InputEvent {
+    return InputEvent { kind:e.kind,target:e.target,sym:e.sym,repeat:e.repeat,backwards:(e.mods & strip.COMMAND_SHIFT) != 0 }
+}
+
+// As a click, for the screen reader.
+fn invoke(w: *kit.Window, k: ControlKey) -> bool {
+    rules.leave_continue(&w.closing)
+    let e = Event { kind:InputKind.Invoke,target:k }
+    if popup_event(w,&e) { return true }
+    return parts.reduce(w,dispatch_input(&w.state,kit.nodes(w),plain(&e)))
+}
+fn pointer_left(w: *kit.Window) {
+    let p = parts.of(w,w.state.hover)
+    if p != null && p.kind == parts.Kind.Area { area_send(w,p,kit.AreaEvent { kind:kit.AreaKind.Leave }) }
+    w.drag.known = false
+    w.state.hover = ControlKey {}
+    w.repaint = true
+}
+fn close_popups(w: *kit.Window) {
+    close_memory(&w.popup.memory)
+    close_memory(&w.want.memory)
+}
+fn close_memory(m: *memory.Memory) { memory.memory_close(m) }
+
+// Every key and pointer event that the text editor did not use.
+fn event(w: *kit.Window, e: *const Event) {
+    let pointer_kind = e.kind <= InputKind.Up
+    if pointer_kind { w.drag.known = true; w.drag.rx = e.rx; w.drag.ry = e.ry }
+    if e.kind == InputKind.Down || e.kind == InputKind.KeyDown { rules.leave_continue(&w.closing) }
+    let old = w.state.focus
+    w.repaint = true
+    if !popup_event(w,e) {
+        let a = plain(e)
+        if e.kind == InputKind.KeyDown && e.sym == 0xff1b && w.stack.count > 0 && clear_search(w) { return }
+        let r = route_popup(&w.stack,&w.state,kit.nodes(w),a,e.rx,e.ry,e.button)
+        changed(w,r)
+        if r.consumed {
+            // A press beside the panel closes it.
+            if w.panel.id != 0 && e.kind == InputKind.Down && !w.stack.draining { dismiss(w) }
+        } else if pointer_kind { pointer(w,e) }
+        else { key(w,e) }
+    }
+    if !same_key(old,w.state.focus) && !pointer_kind { w.reveal = true }
+}
+// Escape first empties a search in this scope.
+fn clear_search(w: *kit.Window) -> bool {
+    let k = kit.picture(w)
+    for &p in k.parts[..k.count] {
+        if p.kind != parts.Kind.Field || p.scope != w.state.scope { continue }
+        if parts.field_of(p).spec.role != fields.FieldRole.Search || p.edit.edit.line.text.len == 0 { continue }
+        edit_delete(&p.edit.edit,EditDelete.Clear)
+        field_changed(w,p.key)
+        return true
+    }
+    return false
+}
+fn field_changed(w: *kit.Window, k: ControlKey) { parts.act(w,kit.Action { kind:kit.ActionKind.Change,key:k }) }
+
+// ---- Pointer ----
+
+fn count_click(w: *kit.Window, e: *const Event, target: ControlKey) {
+    let d = &w.drag
+    let again = d.clicked != 0 && e.time >= d.clicked && e.time-d.clicked < 400 && same_key(target,d.target) &&
+        abs_i64(e.rx-d.cx) <= 5 && abs_i64(e.ry-d.cy) <= 5
+    if again { d.clicks += 1 } else { d.clicks = 1 }
+    d.clicked = max_i64(1,e.time as i64) as u32
+    d.target = target
+    d.cx = e.rx
+    d.cy = e.ry
+}
+fn pointer(w: *kit.Window, e: *const Event) {
+    let down = e.kind == InputKind.Down
+    let busy = valid_key(w.state.capture)
+    let nodes = kit.nodes(w)
+    let d = &w.drag
+    var a = plain(e)
+    a.target = parts.hit(w,e.x,e.y)
+    let over = parts.of(w,w.state.hover)
+    if down && !busy && e.button >= 4 && e.button <= 7 { wheel(w,e); return }
+    var target = a.target
+    if busy { target = w.state.capture }
+    let p = parts.of(w,target)
+    if over != null && over.kind == parts.Kind.Area && over != p { area_send(w,over,kit.AreaEvent { kind:kit.AreaKind.Leave }) }
+    if p != null && p.kind == parts.Kind.Area {
+        if down { count_click(w,e,target) }
+        if down && p.area.keys != kit.Keys.None { focus_input(&w.state,nodes,p.key) }
+        if e.kind == InputKind.Move || e.button == 1 { dispatch_input(&w.state,kit.nodes(w),a) }
+        area_pointer(w,p,e)
+        return
+    }
+    if down && !busy && e.button == 3 && p != null {
+        count_click(w,e,target)
+        d.spot = Box { x:e.rx,y:e.ry,w:1,h:1 }
+        context(w,p,target)
+        return
+    }
+    if e.kind != InputKind.Move && e.button != 1 {
+        if down && (e.button == 8 || e.button == 9) { side_button(w,e.button) }
+        return
+    }
+    if p != null && p.kind == parts.Kind.Spin {
+        var f = fields.FieldEvent { kind:fields.FieldEventKind.Move,x:e.x,y:e.y,shift:(e.mods & strip.COMMAND_SHIFT) != 0 }
+        if down { f.kind = fields.FieldEventKind.Down }
+        if e.kind == InputKind.Up { f.kind = fields.FieldEventKind.Up }
+        let r = spin_pointer(parts.spin_of(p),p.edit,&w.state,nodes,f)
+        if r.field.changed { parts.number_changed(w,p) }
+        if r.field.selection { w.rebuild = true }
+        return
+    }
+    if down && !busy {
+        count_click(w,e,target)
+        d.dx = e.x
+        d.dy = e.y
+        d.bar = scrolls.ScrollView {}
+        d.split = SplitView {}
+        if p != null && p.kind == parts.Kind.Split {
+            d.split = *parts.split_of(p)
+            if d.clicks > 1 {
+                *p.number = d.split.limits.initial
+                w.rebuild = true
+                d.split = SplitView {}
+                d.clicked = 0
+            }
+        }
+        if p != null && (p.kind == parts.Kind.Scroll || same_key(target,parts.track_key(p))) {
+            d.bar = parts.bar_of(p)
+            if !contains(d.bar.thumb,e.x,e.y) {
+                var step = d.bar.page
+                if e.y < d.bar.thumb.y { step = -step }
+                parts.scroll_to(w,p,scrolls.scroll_by(d.bar,step).preferred)
+                d.bar = scrolls.ScrollView {}
+            }
+        }
+    } else if busy && e.kind == InputKind.Move && p != null {
+        if d.split.enabled && p.kind == parts.Kind.Split {
+            *p.number = split_drag(d.split,d.dx,d.dy,e.x,false)
+            d.clicked = 0
+            w.rebuild = true
+        }
+        if d.bar.enabled { parts.scroll_to(w,p,scrolls.scroll_drag(d.bar,d.dx,d.dy,e.y,false)) }
+    }
+    parts.reduce(w,dispatch_input(&w.state,kit.nodes(w),a))
+}
+// Right button or Menu key. The application may answer with kit.menu(w,0,items).
+fn context(w: *kit.Window, p: *parts.Part, k: ControlKey) {
+    if p.kind == parts.Kind.Scroll || p.kind == parts.Kind.Split || same_key(k,parts.track_key(p)) { return }
+    if p.kind == parts.Kind.List { focus_input(&w.state,kit.nodes(w),k); w.reveal = true }
+    parts.act(w,kit.Action { kind:kit.ActionKind.Context,key:k })
+}
+fn side_button(w: *kit.Window, button: u8) {
+    var sym = 0xff51u32
+    if button == 9 { sym = 0xff53 }
+    let f = parts.find_shortcut(w,sym,strip.COMMAND_ALT,false)
+    if f.ok { parts.press(w,f.key) }
+}
+fn wheel(w: *kit.Window, e: *const Event) {
+    let up = e.button == 4 || e.button == 6
+    let at = parts.of(w,w.state.focus)
+    if at != null && at.kind == parts.Kind.Spin &&
+        spin_wheel(parts.spin_of(at),at.edit,&w.state,kit.nodes(w),e.x,e.y,up).field.handled {
+        parts.number_changed(w,at)
+        return
+    }
+    let p = parts.under(w,e.x,e.y)
+    if p == null { return }
+    var n = 1
+    if up { n = -1 }
+    if p.kind == parts.Kind.Area {
+        var a = area_event(w,p,e,kit.AreaKind.Wheel)
+        a.wheel = n
+        area_send(w,p,a)
+        return
+    }
+    if e.button > 5 { return }
+    parts.scroll_to(w,p,scrolls.scroll_by(parts.bar_of(p),n*3*kit.line(w)).preferred)
+}
+fn area_event(w: *kit.Window, p: *const parts.Part, e: *const Event, kind: kit.AreaKind) -> kit.AreaEvent {
+    let s = w.view.percent
+    return kit.AreaEvent { kind:kind,x:floor_div(e.x*100,s)-p.box.logical.x,y:floor_div(e.y*100,s)-p.box.logical.y,
+        button:e.button as i64,count:w.drag.clicks,mods:e.mods,sym:e.sym,repeat:e.repeat,text:e.text,time:e.time }
+}
+fn floor_div(a: i64, b: i64) -> i64 {
+    if a >= 0 { return a/b }
+    return -((b-1-a)/b)
+}
+fn area_pointer(w: *kit.Window, p: *parts.Part, e: *const Event) {
+    var kind = kit.AreaKind.Move
+    if e.kind == InputKind.Down { kind = kit.AreaKind.Down; w.drag.spot = Box { x:e.rx,y:e.ry,w:1,h:1 } }
+    if e.kind == InputKind.Up { kind = kit.AreaKind.Up }
+    area_send(w,p,area_event(w,p,e,kind))
+}
+fn area_send(w: *kit.Window, p: *const parts.Part, a: kit.AreaEvent) -> bool {
+    if p.area.input == null { return false }
+    // The pointer to the part dies with the next picture, its functions do not.
+    let input_fn = p.area.input
+    return input_fn(w.data,w,&a)
+}
+
+// ---- Keys ----
+
+fn page_scroll(w: *kit.Window, up: bool) -> bool {
+    let k = kit.picture(w)
+    let at = parts.of(w,w.state.focus)
+    for i, &p in k.parts[..k.count] {
+        if p.kind != parts.Kind.Scroll || p.scope != w.state.scope || !parts.scroll_of(p).enabled { continue }
+        // Inside another scrolled part, only that one moves.
+        if at != null && at.scroll > 0 && at.scroll != i+1 { continue }
+        let v = *parts.scroll_of(p)
+        var delta = v.page
+        if up { delta = -delta }
+        parts.scroll_to(w,p,scrolls.scroll_by(v,delta).preferred)
+        return true
+    }
+    return false
+}
+fn cancel_drag(w: *kit.Window) {
+    let p = parts.of(w,w.state.capture)
+    let d = &w.drag
+    if p == null { return }
+    if d.split.enabled && p.kind == parts.Kind.Split { *p.number = split_drag(d.split,d.dx,d.dy,d.dx,true); w.rebuild = true }
+    if d.bar.enabled { parts.scroll_to(w,p,d.bar.preferred) }
+    d.split = SplitView {}
+    d.bar = scrolls.ScrollView {}
+}
+fn key(w: *kit.Window, e: *const Event) {
+    let down = e.kind == InputKind.KeyDown
+    let busy = valid_key(w.state.capture)
+    let p = parts.of(w,w.state.focus)
+    let sym = e.sym
+    let area = p != null && p.kind == parts.Kind.Area && p.area.keys != kit.Keys.None
+    if down && busy && sym == 0xff1b { cancel_drag(w) }
+    if down && !busy {
+        if area && e.compose { area_send(w,p,area_event(w,p,e,kit.AreaKind.Compose)); return }
+        // Shortcuts that the application declared come before everything.
+        let typing = parts.typing_in(p) || area
+        let f = parts.find_shortcut(w,sym,e.mods,typing)
+        if f.ok {
+            if !e.repeat { cue_key(sym); parts.press(w,f.key) }
+            return
+        }
+        if sym == 0xffc3 && !(area && p.area.keys == kit.Keys.All && e.mods != strip.COMMAND_SHIFT) {
+            if !e.repeat { cue_key(sym); parts.next_group(w,e.mods == strip.COMMAND_SHIFT) }
+            return
+        }
+        if area {
+            var kind = kit.AreaKind.Key
+            if e.text.len > 0 && (e.text[0] >= 32 && e.text[0] != 127) &&
+                (e.mods & (strip.COMMAND_CTRL | strip.COMMAND_ALT)) == 0 { kind = kit.AreaKind.Text }
+            if area_send(w,p,area_event(w,p,e,kind)) || p.area.keys == kit.Keys.All { return }
+        }
+        if sym == 0xff1b && clear_search(w) { return }
+        let spot = menus.menu_context(plain(e),e.mods,0,0,0,Box { w:1,h:1 })
+        if spot.w > 0 && p != null {
+            w.drag.spot = screen(w,part_box(w,p,w.state.focus))
+            context(w,p,w.state.focus)
+            return
+        }
+        if p != null && special_key(w,p,e) { return }
+        if e.mods == 0 && (sym == 0xff55 || sym == 0xff56) && page_scroll(w,sym == 0xff55) { return }
+    } else if area && !busy { return }
+    var a = plain(e)
+    var mods = e.mods
+    if p != null && p.kind == parts.Kind.Combo { a = combo_shortcut(parts.combo_of(p),&w.state,kit.nodes(w),a,mods,true) }
+    var r: InputIntent
+    let tab = sym == 0xff09 || sym == 0xfe20
+    if a.kind == InputKind.Invoke || busy || mods == 0 || (tab && mods == strip.COMMAND_SHIFT) || !down {
+        r = dispatch_input(&w.state,kit.nodes(w),a)
+    } else if tab && (mods & strip.COMMAND_CTRL) != 0 { r = cycle_tabs(w,a,mods) }
+    if r.kind == IntentKind.Cancel { parts.act(w,kit.Action { kind:kit.ActionKind.Escape }) }
+    else { w.drag.clicks = 0; parts.reduce(w,r) }
+}
+fn cycle_tabs(w: *kit.Window, a: InputEvent, mods: u32) -> InputIntent {
+    let k = kit.picture(w)
+    for &p in k.parts[..k.count] {
+        if p.kind != parts.Kind.Commands || p.scope != w.state.scope { continue }
+        let v = parts.commands_of(p)
+        for cell in v.cells[p.first..p.first+p.count] {
+            if cell.item.part == strip.CommandPart.Tab { return strip.dispatch_surface_command(v,&w.state,kit.nodes(w),a,mods) }
+        }
+    }
+    return InputIntent {}
+}
+// Keys with a meaning for this kind of control.
+fn special_key(w: *kit.Window, p: *parts.Part, e: *const Event) -> bool {
+    if p.kind == parts.Kind.Spin && (e.mods & strip.COMMAND_ALT) == 0 { return spin_event(w,p,e) }
+    if p.kind == parts.Kind.Field && e.sym == 0xff54 && e.mods == 0 && parts.field_of(p).spec.role == fields.FieldRole.Search {
+        return first_row(w,p)
+    }
+    // Arrows and letters in a tab row belong to the row.
+    if p.kind == parts.Kind.Commands && e.mods == 0 && (e.sym == 0xff51 || e.sym == 0xff53) {
+        let v = parts.commands_of(p)
+        if parts.command_part(v,w.state.focus) != strip.CommandPart.Tab { return false }
+        return parts.reduce(w,strip.dispatch_surface_command(v,&w.state,kit.nodes(w),plain(e),0))
+    }
+    return parts.control_key(w,p,plain(e),e.mods,e.text)
+}
+fn first_row(w: *kit.Window, p: *const parts.Part) -> bool {
+    let q = parts.after(w,p,parts.Kind.List)
+    if q == null { return false }
+    w.reveal = true
+    return focus_input(&w.state,kit.nodes(w),parts.list_of(q).entry)
+}
+fn spin_event(w: *kit.Window, p: *parts.Part, e: *const Event) -> bool {
+    var f = fields.FieldEvent { kind:fields.FieldEventKind.Key,sym:e.sym,shift:(e.mods & strip.COMMAND_SHIFT) != 0,
+        ctrl:(e.mods & strip.COMMAND_CTRL) != 0,repeat:e.repeat }
+    if !f.ctrl && e.text.len > 0 && e.text[0] >= 32 && e.text[0] != 127 { f.kind = fields.FieldEventKind.Insert; f.bytes = e.text }
+    if f.ctrl && (e.sym == 'c' || e.sym == 'x' || e.sym == 'v') {
+        if surface.number_clipboard(w,p,f) { parts.number_changed(w,p) }
+        return true
+    }
+    let r = dispatch_spin(parts.spin_of(p),p.edit,&w.state,kit.nodes(w),f)
+    if !r.field.handled { return false }
+    if r.field.changed { parts.number_changed(w,p) }
+    w.rebuild = true
+    return true
+}

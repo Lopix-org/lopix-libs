@@ -1,0 +1,123 @@
+// A window without a display, for quick tests of an application. It lays out,
+// paints into memory and takes keys and clicks as a real one does. Text fields
+// take text from type_text. No clipboard, no screen reader, no other program.
+import std.mem
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.rounds as rounds
+import lopix.app.surface as surface
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.fields as fields
+import lopix.ui.popup
+import lopix.ui.state
+
+// The size is in pixels. Close it with close.
+fn open(a: *kit.App, p: *const kit.Program, data: *void, w: i64, h: i64) -> *kit.Window {
+    if a.count == 0 {
+        a.rounds.wake = -1
+        a.rounds.open = true
+        if p.style != null { a.style = *p.style }
+        else if !resolve(Appearance { scale:100 },&a.style.theme) { return null }
+    }
+    if a.count == kit.WINDOW_LIMIT { return null }
+    let q = heap_alloc_zeroed(sizeof(kit.Window)) as *kit.Window
+    if q == null { return null }
+    q.app = a
+    q.data = data
+    q.program = *p
+    q.stack = PopupStack { owner:1,generation:1 }
+    q.native.active = true
+    q.native.mapped = true
+    q.native.work = Box { w:4096,h:4096 }
+    a.windows[a.count] = q
+    a.count += 1
+    resize(q,w,h)
+    q.started = true
+    parts.act(q,kit.Action { kind:kit.ActionKind.Start })
+    settle(q)
+    return q
+}
+fn close(w: *kit.Window) {
+    let a = w.app
+    let last = kit.Action { kind:kit.ActionKind.Stop }
+    w.program.act(w.data,w,&last)
+    for &k in w.pictures { input.release(k); input.close_memory(&k.memory) }
+    input.close_popups(w)
+    rounds.forget(w)
+    finish(&w.native.backing.canvas)
+    var to = 0
+    for i in 0..a.count {
+        if a.windows[i] != w { a.windows[to] = a.windows[i]; to += 1 }
+    }
+    a.count = to
+    a.windows[to] = null
+    heap_free(w as *u8)
+}
+// What the event loop does after each event. False when the window closed.
+fn settle(w: *kit.Window) -> bool {
+    if w.done { return false }
+    input.follow(w)
+    if w.repaint || w.touched.w > 0 {
+        if w.repaint { w.touched = Box {} }
+        parts.paint(w,&w.native.backing.canvas)
+    }
+    w.repaint = false
+    w.touched = Box {}
+    return !w.done
+}
+fn resize(w: *kit.Window, width: i64, height: i64) -> bool {
+    surface.resize(w,width,height)
+    finish(&w.native.backing.canvas)
+    if !image(width as i32,height as i32,w.theme.scale,&w.native.backing.canvas) { return false }
+    input.replace_question(w)
+    return !w.started || settle(w)
+}
+// Press and release. Sym is an X keysym, mods are COMMAND_*.
+fn key(w: *kit.Window, sym: u32, mods: u32) -> bool {
+    var text: [1]u8
+    var e = input.Event { kind:InputKind.KeyDown,sym:sym,mods:mods }
+    if sym >= 32 && sym < 127 && mods < 2 { text[0] = sym as u8; e.text = text[..] }
+    input.event(w,&e)
+    if !settle(w) { return false }
+    e.kind = InputKind.KeyUp
+    input.event(w,&e)
+    return settle(w)
+}
+// The middle of a control, in pixels of the window.
+fn click(w: *kit.Window, id: i64, row: i64) -> bool {
+    for i in 0..4 {
+        var e = input.Event { kind:InputKind.Move,time:1000 }
+        let nodes = kit.nodes(w)
+        let at = input_index(nodes,kit.key(id,row))
+        let p = parts.of(w,kit.key(id,row))
+        if at < 0 || p == null { return false }
+        let b = input.part_box(w,p,kit.key(id,row))
+        e.x = b.x+b.w/2
+        e.y = b.y+b.h/2
+        e.rx = e.x+w.native.client.x
+        e.ry = e.y+w.native.client.y
+        if i == 1 { e.kind = InputKind.Down; e.button = 1 }
+        if i == 2 { e.kind = InputKind.Up; e.button = 1 }
+        if i == 3 { return true }
+        input.event(w,&e)
+        if !settle(w) { return false }
+    }
+    return true
+}
+// Into the field with the focus.
+fn type_text(w: *kit.Window, s: []const u8) -> bool {
+    let p = parts.of(w,w.state.focus)
+    if p == null || p.kind != parts.Kind.Field { return false }
+    let k = p.key
+    let r = fields.dispatch_field(parts.field_of(p),p.edit,&w.state,
+        fields.FieldEvent { kind:fields.FieldEventKind.Insert,bytes:s })
+    if !r.changed { return false }
+    input.field_changed(w,k)
+    return settle(w)
+}
+// A picture of the window without its lists and menus.
+fn picture(w: *kit.Window, path: *const u8) -> bool {
+    return flush(&w.native.backing.canvas) && cairo_surface_write_to_png(w.native.backing.canvas.surface,path) == 0
+}
