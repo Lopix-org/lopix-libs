@@ -1,0 +1,123 @@
+// One text in each window, and all of them come
+// back after a logout or a crash, also what was never saved. drafts [FILE]...
+// Ctrl+N opens a window, Ctrl+S saves.
+import std.fs
+import std.mem
+import lopix.app.kit as kit
+import lopix.app.notes as notes
+import lopix.config.bytes
+import lopix.config.file
+import lopix.ui.commands
+import lopix.ui.text_edit
+import lopix.ui.text_store
+
+enum Id { Text = 1, New, Save, Where, Opening }
+struct Draft { open: bool, text: TextState, path: [4096]u8, next: [4096]u8, words: *const u8 }
+var drafts: [kit.WINDOW_LIMIT]Draft
+
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Draft
+    let bar = [Command { key:kit.key(Id.New,1),name:"New window",part:CommandPart.Trailing,sym:'n',modifiers:COMMAND_CTRL,shortcut:"Ctrl+N" },
+        Command { key:kit.key(Id.Save,1),name:"Save",part:CommandPart.Trailing,primary:true,sym:'s',modifiers:COMMAND_CTRL,shortcut:"Ctrl+S" }]
+    var room = kit.page(w,kit.commands(w,bar[..]))
+    let below = kit.cut_bottom(w,&room,kit.line(w))
+    kit.cut_bottom(w,&room,kit.gap(w))
+    let spec = TextSpec { name:"Text",wrap:true }
+    kit.text_area(w,Id.Text,room,&spec,&m.text)
+    var words = m.words
+    if words == null { words = "Saved"; if text_unsaved(&m.text) { words = "Not saved" } }
+    kit.label(w,Id.Where,below,words)
+}
+
+// ---- The few lines for coming back ----
+
+fn remember(data: *void, w: *kit.Window, n: *notes.Notes) {
+    let m = data as *Draft
+    kit.note_file(n,"file",&m.path)
+    if text_unsaved(&m.text) { kit.note_text(n,"text",&m.text) }
+    kit.note_number(n,"cursor",m.text.caret)
+    kit.note_number(n,"top",text_top(&m.text))
+}
+fn come_back(m: *Draft, w: *kit.Window) {
+    var n: notes.Note
+    while kit.next_note(w,&n) {
+        if kit.is_note(&n,"file") {
+            load(m,w,n.text.ptr)
+            if n.gone { m.words = "This file is not there any more" } else if n.changed { m.words = "Another program changed this file" }
+        }
+        if kit.is_note(&n,"text") { text_put_back(&m.text,n.text) }
+        if kit.is_note(&n,"cursor") { text_select(&m.text,n.number,n.number) }
+        if kit.is_note(&n,"top") { text_show(&m.text,n.number) }
+    }
+}
+
+// ---- The rest of the program ----
+
+fn load(m: *Draft, w: *kit.Window, path: *const u8) {
+    var b: Bytes
+    defer bytes_close(&b)
+    let long = str_len(path)
+    if long >= 4096 { return }
+    // One that is not there yet begins empty.
+    if !bytes_read(&b,path,true) && fs_exists(path) { m.words = "This file cannot be read"; return }
+    mem_copy_bytes(&m.path,path,long+1)
+    m.words = null
+    kit.title(w,path)
+    text_load(&m.text,bytes_of(&b))
+}
+fn save(m: *Draft, w: *kit.Window, path: *const u8) {
+    var b: Bytes
+    defer bytes_close(&b)
+    let size = text_size(&m.text)
+    if bytes_room(&b,size+1) { text_read(&m.text,0,size,b.data); b.len = size }
+    if b.failed || !atomic_write(path,bytes_of(&b)) { m.words = "This could not be saved"; return }
+    if path != &m.path { mem_copy_bytes(&m.path,path,str_len(path)+1) }
+    m.words = null
+    kit.title(w,&m.path)
+    text_saved(&m.text)
+}
+fn open_window(w: *kit.Window) {
+    for &m in drafts {
+        if m.open { continue }
+        let p = program()
+        kit.open_window(w.app,&p,m as *void)
+        return
+    }
+    kit.notice(w,Id.New,"No more windows",null)
+}
+// A new text in this window, but never over one that is not saved.
+fn open_file(m: *Draft, w: *kit.Window, path: *const u8) {
+    if !text_unsaved(&m.text) { load(m,w,path); return }
+    let size = str_len(path)
+    if size >= 4096 { return }
+    mem_copy_bytes(&m.next,path,size+1)
+    let names = ["Cancel","Open"]
+    let q = kit.Question { title:"Open another text here?",body:"What you did not save in this window is lost.",buttons:names[..] }
+    kit.ask(w,Id.Opening,&q)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Draft
+    match a.kind {
+        kit.ActionKind.Start => { m.open = true; kit.focus(w,Id.Text) }
+        kit.ActionKind.Again => { come_back(m,w) }
+        kit.ActionKind.Window => { open_window(w) }
+        kit.ActionKind.Open => { open_file(m,w,a.text.ptr) }
+        kit.ActionKind.Answer => { if a.id == Id.Opening && a.value == 1 { load(m,w,&m.next) } }
+        kit.ActionKind.Press => { if a.id == Id.New { open_window(w) } }
+        kit.ActionKind.File => { if a.value == kit.FileEnd.Picked as i64 { save(m,w,a.text.ptr) } }
+        kit.ActionKind.Stop => { text_close(&m.text); *m = Draft {}; return }
+        _ => {}
+    }
+    if a.kind == kit.ActionKind.Save || (a.kind == kit.ActionKind.Press && a.id == Id.Save) {
+        if m.path[0] != 0 { save(m,w,&m.path) }
+        else { let f = kit.FileAsk { name:"Draft.txt" }; kit.save_file(w,Id.Save,&f) }
+    }
+    kit.unsaved(w,text_unsaved(&m.text))
+}
+fn program() -> kit.Program {
+    return kit.Program { id:"org.example.Drafts",name:"Drafts",width:560,height:380,view:view,act:act,remember:remember }
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    let p = program()
+    return kit.run(&p,&drafts[0],kit.files(argc,argv))
+}

@@ -1,0 +1,204 @@
+// The end of the session: this program at the session manager, and the question
+// before a logout when something is not saved. Everything goes on in turn, never
+// inside a call of the application.
+import std.mem
+import std.os
+import lopix.app.again as again
+import lopix.app.input as input
+import lopix.app.kept_files as files
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.rules as rules
+import lopix.app.surface as surface
+import lopix.config.bytes
+import lopix.service.session as service
+
+// The id of the question whether to open again what may be the reason of a crash.
+const OPEN_AGAIN = 4611686018427387906
+enum Way { No, Wanted, Asking, Agreed }
+struct Leaving {
+    session: service.Session, way: Way,
+    // Which windows were asked, the one that is asked now, and its answer.
+    at: i64, window: *kit.Window, agreed: bool, refused: bool,
+}
+
+fn begin(a: *kit.App) { service.session_open(&a.leaving.session,bytes_of(&a.again.client)) }
+fn stop(a: *kit.App) { service.session_close(&a.leaving.session) }
+fn poll(a: *const kit.App) -> service.SessionPoll { return service.session_poll(&a.leaving.session) }
+fn deadline(a: *const kit.App) -> i64 {
+    let due = service.session_due(&a.leaving.session)
+    if due == 0 { return 0 }
+    return due/1000000+1
+}
+
+fn turn(a: *kit.App) -> bool {
+    let q = &a.leaving
+    var busy = false
+    loop {
+        let news = service.session_turn(&q.session)
+        if news == service.SessionNews.None { break }
+        busy = true
+        match news {
+            service.SessionNews.Joined => { joined(a) }
+            service.SessionNews.Save => { save(a) }
+            service.SessionNews.Ask => { if q.way == Way.Wanted { q.way = Way.Asking; q.at = 0 } else { service.session_asked(&q.session,false) } }
+            service.SessionNews.Stay,service.SessionNews.Gone => {
+                // It still waits to hear that this program is ready.
+                let waits = q.way == Way.Wanted || q.way == Way.Asking
+                stay(a)
+                if waits { service.session_saved(&q.session,true) }
+            }
+            service.SessionNews.End => { end(a); return true }
+            service.SessionNews.None => {}
+        }
+    }
+    if q.way == Way.Asking && step(a) { busy = true }
+    return busy
+}
+fn joined(a: *kit.App) {
+    let q = &a.leaving
+    let g = &a.again
+    let id = service.client_id(&q.session)
+    if !bytes_same(id,bytes_of(&g.client)) {
+        g.client.len = 0
+        bytes_add(&g.client,id)
+        g.dirty = true
+    }
+    surface.say_client(a)
+    var program: [files.PATH]u8
+    var folder: [files.PATH]u8
+    var word: [64]u8
+    var n = @syscall(89,"/proc/self/exe",&program,files.PATH-1)
+    if n <= 0 { return }
+    // A newer version took its place while it ran.
+    let gone = " (deleted)"
+    if n > 10 && mem_cmp_bytes(&program[n-10],gone,10) == 0 { n -= 10 }
+    program[n] = 0
+    if @syscall(79,&folder,files.PATH) < 0 { folder[0] = 0 }
+    let words = [&program as *const u8,&word]
+    var count = 0
+    if g.on && g.name[0] != 0 {
+        let size = str_len(again.OPTION)
+        mem_copy_bytes(&word,again.OPTION,size)
+        mem_copy_bytes(&word[size],&g.name,files.NAME+1)
+        count = 2
+    }
+    service.session_describe(&q.session,&program,&folder,words[..count])
+}
+fn save(a: *kit.App) {
+    let q = &a.leaving
+    stay(a)
+    again.flush(a)
+    if q.session.may_ask {
+        for w in a.windows[..a.count] {
+            if w.done || !(w.closing.unsaved || w.program.closing != null) { continue }
+            q.way = Way.Wanted
+            service.session_ask(&q.session)
+            return
+        }
+    }
+    service.session_saved(&q.session,true)
+}
+fn end(a: *kit.App) {
+    again.end_session(a)
+    for w in a.windows[..a.count] { w.done = true }
+}
+// The session goes on. What was decided for its end counts no more.
+fn stay(a: *kit.App) {
+    let q = &a.leaving
+    if q.way == Way.No { return }
+    let w = q.window
+    q.way = Way.No
+    q.window = null
+    q.agreed = false
+    q.refused = false
+    if w != null && !w.done && asks(w) { w.want.kind = input.PopupKind.None; if w.popup.kind == input.PopupKind.Question { input.dismiss(w) } }
+    for o in a.windows[..a.count] {
+        if o.done { continue }
+        if o.kept.dropped { o.kept.dropped = false; again.touch(o) }
+        if o.program.closing != null { parts.act(o,kit.Action { kind:kit.ActionKind.Stay }) }
+    }
+}
+
+// ---- One window after the other ----
+
+fn asks(w: *const kit.Window) -> bool { return w.popup.kind == input.PopupKind.Question || w.want.kind == input.PopupKind.Question }
+fn files_open(w: *const kit.Window) -> bool { return w.app.aside.asking && w.app.aside.asker == w }
+fn step(a: *kit.App) -> bool {
+    let q = &a.leaving
+    if q.refused {
+        q.refused = false
+        service.session_asked(&q.session,true)
+        stay(a)
+        service.session_saved(&q.session,true)
+        return true
+    }
+    if q.window != null && !q.agreed { return false }
+    if q.window != null { q.window = null; q.agreed = false; q.at += 1 }
+    while q.at < a.count {
+        let w = a.windows[q.at]
+        if w.done || !(w.closing.unsaved || w.program.closing != null) { q.at += 1; continue }
+        // A question that is open gets its Cancel.
+        if asks(w) { w.want.kind = input.PopupKind.None; if w.popup.kind == input.PopupKind.Question { input.dismiss(w) } }
+        q.window = w
+        q.agreed = false
+        if w.program.closing != null {
+            if w.program.closing(w.data,w) { q.agreed = true }
+            w.rebuild = true
+        } else { input.ask_to_leave(w,"The session ends. Changes that you do not save are lost.") }
+        if !q.agreed { surface.activate(w,a.native.time) }
+        return true
+    }
+    // All have agreed.
+    q.way = Way.Agreed
+    service.session_asked(&q.session,false)
+    again.flush(a)
+    service.session_saved(&q.session,true)
+    return true
+}
+// The answer to the question of the kit. True when it was about the session.
+fn answered(w: *kit.Window, button: i64) -> bool {
+    let q = &w.app.leaving
+    if q.window != w { return false }
+    if button == 0 { q.refused = true; return true }
+    if button == 1 { w.kept.dropped = true; again.touch(w); q.agreed = true; return true }
+    parts.act(w,kit.Action { kind:kit.ActionKind.Save })
+    return true
+}
+// The application would close this window now. True when that only means that the
+// session may end.
+fn agrees(w: *kit.Window) -> bool {
+    let q = &w.app.leaving
+    if q.window != w { return false }
+    if !q.agreed && !q.refused { w.kept.dropped = true; again.touch(w); q.agreed = true }
+    return true
+}
+// Everything is saved.
+fn saved(w: *kit.Window) {
+    let q = &w.app.leaving
+    if q.window == w && w.program.closing == null && !asks(w) && !q.refused { q.agreed = true }
+}
+// After an action of the application.
+fn acted(w: *kit.Window, a: *const kit.Action) {
+    let q = &w.app.leaving
+    if q.window != w || q.agreed || asks(w) || files_open(w) { return }
+    if a.kind == kit.ActionKind.Answer && a.value == 0 { q.refused = true }
+    if a.kind == kit.ActionKind.File && a.value != kit.FileEnd.Picked as i64 { q.refused = true }
+}
+// A key or a press. Without a question the person went on working.
+fn went_on(w: *kit.Window) {
+    rules.leave_continue(&w.closing)
+    let q = &w.app.leaving
+    if q.window == w && !q.agreed && !asks(w) && !files_open(w) { q.refused = true }
+    // What is written from now on was not part of the answer.
+    if q.way == Way.Agreed && w.kept.dropped { w.kept.dropped = false; again.touch(w) }
+}
+// This window is gone.
+fn forget(w: *kit.Window) {
+    let q = &w.app.leaving
+    for i in 0..q.at { if w.app.windows[i] == w { q.at -= 1; break } }
+    if q.window != w { return }
+    q.window = null
+    q.agreed = false
+    q.refused = false
+}
