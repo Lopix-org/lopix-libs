@@ -3,6 +3,7 @@
 import std.mem
 import std.math
 import std.io
+import lopix.app.image as images
 import lopix.app.kit as kit
 import lopix.app.cells as cells
 import lopix.app.dragging as dragging
@@ -31,6 +32,7 @@ import lopix.ui.menu as menus
 import lopix.ui.numeric
 import lopix.ui.popup
 import lopix.ui.scroll as scrolls
+import lopix.ui.slider as sliders
 import lopix.ui.splitter
 import lopix.ui.state
 
@@ -57,7 +59,7 @@ struct Want {
 }
 struct Panel { id: i64, token: i64, box: Placement, first: ControlKey, anchor: ControlKey }
 struct Drag {
-    split: SplitView, bar: scrolls.ScrollView, dx: i64, dy: i64,
+    split: SplitView, bar: scrolls.ScrollView, slide: sliders.SliderDrag, dx: i64, dy: i64,
     clicked: u32, clicks: i64, cx: i64, cy: i64, target: ControlKey,
     // Where a menu without a control opens, in root pixels.
     spot: Box, known: bool, rx: i64, ry: i64,
@@ -712,6 +714,14 @@ fn pointer(w: *kit.Window, e: *const Event) {
         if down && (e.button == 8 || e.button == 9) { side_button(w,e.button) }
         return
     }
+    if p != null && p.kind == parts.Kind.Slider {
+        let origin = d.slide.origin
+        let was = parts.slider_of(p).spec.value
+        let r = sliders.slider_drag(parts.slider_of(p),&d.slide,&w.state,nodes,e.kind,e.x,e.y,true)
+        // Taken and let go without a change is nothing.
+        parts.slid(w,p,r,e.kind == InputKind.Up && (r.value != origin || was != origin))
+        return
+    }
     if p != null && p.kind == parts.Kind.Spin {
         var f = fields.FieldEvent { kind:fields.FieldEventKind.Move,x:e.x,y:e.y,shift:(e.mods & strip.COMMAND_SHIFT) != 0 }
         if down { f.kind = fields.FieldEventKind.Down }
@@ -813,6 +823,7 @@ fn wheel(w: *kit.Window, e: *const Event) {
         parts.number_changed(w,at)
         return
     }
+    if at != null && at.kind == parts.Kind.Slider && parts.slid(w,at,sliders.slider_wheel(parts.slider_of(at),&w.state,kit.nodes(w),e.x,e.y,up),true) { return }
     let p = parts.under(w,e.x,e.y)
     if p == null { return }
     var n = 1
@@ -829,7 +840,23 @@ fn wheel(w: *kit.Window, e: *const Event) {
 fn area_event(w: *kit.Window, p: *const parts.Part, e: *const Event, kind: kit.AreaKind) -> kit.AreaEvent {
     let s = w.view.percent
     return kit.AreaEvent { kind:kind,x:floor_div(e.x*100,s)-p.box.logical.x,y:floor_div(e.y*100,s)-p.box.logical.y,
-        button:e.button as i64,count:w.drag.clicks,mods:e.mods,sym:e.sym,repeat:e.repeat,text:e.text,time:e.time }
+        button:e.button as i64,count:w.drag.clicks,mods:e.mods,sym:e.sym,repeat:e.repeat,text:e.text,time:e.time,
+        px:e.x-p.box.device.x,py:e.y-p.box.device.y }
+}
+// Two fingers on a touchpad. The place is that of the pointer, in the window.
+fn pinch(w: *kit.Window, x: i64, y: i64, scale: f64, first: bool, last: bool) {
+    if w.popup.kind != PopupKind.None || menu.shown(w) || valid_key(w.state.capture) { return }
+    let p = parts.under(w,x,y)
+    if p == null || p.kind != parts.Kind.Area { return }
+    let e = Event { kind:InputKind.Move,x:x,y:y }
+    var a = area_event(w,p,&e,kit.AreaKind.Pinch)
+    a.scale = scale
+    a.first = first
+    a.last = last
+    let before = w.repaint
+    w.quiet = false
+    if area_send(w,p,a) && !w.quiet { w.repaint = true } else { w.repaint = before }
+    w.quiet = false
 }
 fn floor_div(a: i64, b: i64) -> i64 {
     if a >= 0 { return a/b }
@@ -875,6 +902,12 @@ fn cancel_drag(w: *kit.Window) {
     if p.long != null { long_lists.cancel(w,p.long); return }
     if d.split.enabled && p.kind == parts.Kind.Split { *p.number = split_drag(d.split,d.dx,d.dy,d.dx,true); w.rebuild = true }
     if d.bar.enabled { parts.scroll_to(w,p,d.bar.preferred) }
+    if d.slide.active && p.kind == parts.Kind.Slider {
+        let origin = d.slide.origin
+        let k = p.key
+        if parts.slider_of(p).spec.value != origin { parts.act(w,kit.Action { kind:kit.ActionKind.Change,key:k,value:origin }) }
+    }
+    d.slide = sliders.SliderDrag {}
     d.split = SplitView {}
     d.bar = scrolls.ScrollView {}
 }
@@ -887,8 +920,11 @@ fn key(w: *kit.Window, e: *const Event) {
     if down && busy && sym == 0xff1b { cancel_drag(w) }
     if down && !busy {
         if area && e.compose { area_send(w,p,area_event(w,p,e,kit.AreaKind.Compose)); return }
-        // Shortcuts that the application declared come before everything.
-        let typing = parts.typing_in(p) || area
+        if images.takes_key(p,sym,e.mods) && area_send(w,p,area_event(w,p,e,kit.AreaKind.Key)) { return }
+        if p != null && p.kind == parts.Kind.Slider && special_key(w,p,e) { return }
+        // Shortcuts that the application declared come before everything. Nobody types
+        // into a picture, so there letters are shortcuts, too.
+        let typing = parts.typing_in(p) || (area && p.image == null)
         let f = parts.find_shortcut(w,sym,e.mods,typing)
         if f.ok {
             if !e.repeat { cue_key(sym); parts.press(w,f.key) }

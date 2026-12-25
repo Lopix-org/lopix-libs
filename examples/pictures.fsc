@@ -1,0 +1,211 @@
+// Shows the pictures of the command line or of the
+// file window, one after the other, and lets a pen draw over them.
+//   pictures photo.jpg moving.gif drawing.svg
+import std.math
+import std.mem
+import lopix.app.image as images
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.paths as path
+import lopix.ui.commands
+import lopix.ui.menu
+import lopix.ui.slider
+import lopix.ui.state
+
+enum Id { Picture = 1, Open, Back, Onward, Smaller, Larger, Percent, Fit, Whole, More, Copy, Paste, Play, Pen, Draw, Wipe, Leave }
+const POINTS = 8192
+struct Point { x: f64, y: f64, begins: bool }
+struct Viewer {
+    names: [256][4096]u8, count: i64, at: i64, image: images.ImageState,
+    drawing: bool, pen: i64, points: [POINTS]Point, used: i64, down: bool,
+}
+var viewer: Viewer
+
+fn short(name: *const u8) -> *const u8 {
+    var last = 0
+    for i in 0..str_len(name) { if name[i] == '/' { last = i+1 } }
+    return name+last
+}
+fn go(s: *Viewer, w: *kit.Window, at: i64) {
+    if at < 0 || at >= s.count { return }
+    s.at = at
+    s.used = 0
+    kit.show_image(&s.image,&s.names[at])
+    kit.title(w,short(&s.names[at]))
+}
+fn add(s: *Viewer, w: *kit.Window, names: []const *const u8) {
+    let first = s.count
+    for name in names {
+        let n = str_len(name)
+        if s.count == s.names[..].len || n >= 4096 { continue }
+        mem_copy_bytes(&s.names[s.count],name,n+1)
+        s.count += 1
+    }
+    if s.count > first { go(s,w,first) }
+}
+
+// ---- The pen ----
+
+fn paint(data: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) {
+    let s = a.data as *Viewer
+    if s.used == 0 { return }
+    cairo_save(c.cr)
+    color(c,a.theme.action)
+    path.cairo_set_line_cap(c.cr,1)
+    path.cairo_set_line_join(c.cr,1)
+    cairo_set_line_width(c.cr,s.pen as f64*(kit.image_spot(w,&s.image,1.0,0.0).x-kit.image_spot(w,&s.image,0.0,0.0).x))
+    for i in 0..s.used {
+        let p = kit.image_spot(w,&s.image,s.points[i].x,s.points[i].y)
+        let x = p.x+a.box.x as f64
+        let y = p.y+a.box.y as f64
+        if s.points[i].begins { cairo_move_to(c.cr,x,y) }
+        cairo_line_to(c.cr,x,y)
+    }
+    cairo_stroke(c.cr)
+    cairo_restore(c.cr)
+}
+fn pen(data: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    let s = e.data as *Viewer
+    if !s.drawing || !kit.image_info(&s.image).there { return false }
+    if e.kind == kit.AreaKind.Down && e.button == 1 { s.down = true }
+    else if e.kind == kit.AreaKind.Up && s.down { s.down = false; return true }
+    else if e.kind != kit.AreaKind.Move || !s.down { return false }
+    if s.used < POINTS {
+        let d = kit.image_dot(&s.image,e.px,e.py)
+        s.points[s.used] = Point { x:d.x,y:d.y,begins:e.kind == kit.AreaKind.Down }
+        s.used += 1
+    }
+    kit.redraw(w,Id.Picture as i64,Box {})
+    kit.still(w)
+    return true
+}
+
+// ---- The window ----
+
+fn tool(id: Id, part: CommandPart, name: *const u8, n: icons.Icon) -> Command {
+    return Command { key:kit.key(id as i64,1),part:part as i64,name:name,icon:n as i64 }
+}
+fn number(w: *kit.Window, n: i64) -> *const u8 {
+    let out = kit.many[u8](w,24)
+    var v = max_i64(0,n)
+    var at = 22
+    out[at] = '%'
+    loop {
+        at -= 1
+        out[at] = (48+v%10) as u8
+        v /= 10
+        if v == 0 { break }
+    }
+    return &out[at]
+}
+fn view(data: *void, w: *kit.Window) {
+    let s = data as *Viewer
+    let info = kit.image_info(&s.image)
+    var room = w.area
+    let spec = kit.ImageSpec { name:"Picture",empty:"Open a picture, or drop one here.",deep:true,draw:paint,input:pen,data:data }
+    let drops = kit.Drops { files:true }
+    kit.takes(w,0,&drops)
+    kit.shortcut(w,Id.Whole as i64,0xffc8,0)
+    if kit.is_full_screen(w) { kit.image_area(w,Id.Picture as i64,room,&spec,&s.image); return }
+    var none: *const u8
+    if !info.there { none = "There is no picture" }
+    var items = [tool(Id.Open,CommandPart.Leading,"Open",icons.Icon.OpenFolder),
+        tool(Id.Back,CommandPart.Leading,"Previous picture",icons.Icon.Back),
+        tool(Id.Onward,CommandPart.Leading,"Next picture",icons.Icon.Forward),
+        tool(Id.Smaller,CommandPart.Trailing,"Smaller",icons.Icon.Minus),
+        tool(Id.Percent,CommandPart.Trailing,"Actual size",icons.Icon.Missing),
+        tool(Id.Larger,CommandPart.Trailing,"Larger",icons.Icon.Plus),
+        tool(Id.Fit,CommandPart.Trailing,"Fit the window",icons.Icon.Maximize),
+        tool(Id.Whole,CommandPart.Trailing,"Full screen",icons.Icon.Expand),
+        tool(Id.More,CommandPart.Trailing,"More",icons.Icon.Dots)]
+    items[0].sym = 'o'
+    items[0].modifiers = COMMAND_CTRL
+    items[0].shortcut = "Ctrl+O"
+    if s.at == 0 { items[1].reason = "This is the first picture" }
+    if s.at+1 >= s.count { items[2].reason = "This is the last picture" }
+    // The picture takes the arrows while there is more of it than the window shows.
+    items[1].sym = 0xff51
+    items[2].sym = 0xff53
+    items[4].brief = number(w,info.percent)
+    items[6].toggle = true
+    items[6].on = info.there && info.fit
+    items[7].shortcut = "F11"
+    for i in 3..7 { items[i].reason = none }
+    let _ = layouts.toolbar(w,&room,items[..],0)
+    kit.opens(w,Id.More as i64)
+    kit.shortcut(w,Id.Copy as i64,'c',COMMAND_CTRL)
+    kit.shortcut(w,Id.Paste as i64,'v',COMMAND_CTRL)
+    var foot = kit.cut_bottom(w,&room,kit.line(w)+16)
+    foot = Box { x:foot.x+8,y:foot.y+8,w:foot.w-16,h:foot.h-16 }
+    kit.image_area(w,Id.Picture as i64,room,&spec,&s.image)
+    kit.pane(w)
+    kit.toggle(w,Id.Draw as i64,kit.cut_start(w,&foot,min_i64(180,foot.w/2)),"Draw",s.drawing)
+    var line = SliderSpec { name:"Pen",unit:" px",minimum:1,maximum:40,value:s.pen,show_value:true }
+    if !s.drawing { line.reason = "Turn on Draw first" }
+    kit.slider(w,Id.Pen as i64,kit.cut_start(w,&foot,min_i64(280,foot.w)),line)
+}
+fn more(s: *Viewer, w: *kit.Window) {
+    let info = kit.image_info(&s.image)
+    var none: *const u8
+    if !info.there { none = "There is no picture" }
+    var play = "Pause"
+    if !info.playing { play = "Play" }
+    var still: *const u8
+    if !info.moving { still = "This picture does not move" }
+    var clean: *const u8
+    if s.used == 0 { clean = "Nothing is drawn" }
+    let rows = [MenuItem { target:kit.key(Id.Copy as i64,1),name:"Copy picture",shortcut:"Ctrl+C",reason:none,icon:icons.Icon.Copy as i64 },
+        MenuItem { target:kit.key(Id.Paste as i64,1),name:"Paste picture",shortcut:"Ctrl+V",icon:icons.Icon.Paste as i64 },
+        MenuItem { role:MenuRole.Separator },
+        MenuItem { target:kit.key(Id.Play as i64,1),name:play,reason:still,icon:icons.Icon.Play as i64 },
+        MenuItem { target:kit.key(Id.Wipe as i64,1),name:"Remove the drawing",reason:clean,icon:icons.Icon.Trash as i64 }]
+    kit.menu(w,Id.More as i64,rows[..])
+}
+fn press(s: *Viewer, w: *kit.Window, id: i64) {
+    match id {
+        Id.Open => { let f = kit.FileAsk { title:"Open pictures",many:true }; kit.open_file(w,Id.Open as i64,&f) }
+        Id.Back => { go(s,w,s.at-1) }
+        Id.Onward => { go(s,w,s.at+1) }
+        Id.Smaller => { kit.image_zoom(&s.image,kit.ImageZoom.Out) }
+        Id.Larger => { kit.image_zoom(&s.image,kit.ImageZoom.In) }
+        Id.Percent => { kit.image_zoom(&s.image,kit.ImageZoom.Actual) }
+        Id.Fit => { kit.image_zoom(&s.image,kit.ImageZoom.Fit) }
+        Id.Whole => { if !kit.full_screen(w,!kit.is_full_screen(w)) { kit.notice(w,0,"This desktop has no full screen",null) } }
+        Id.More => { more(s,w) }
+        Id.Copy => { kit.copy_image(w,Id.Copy as i64,&s.image) }
+        Id.Paste => { kit.paste_image(w,Id.Picture as i64,&s.image) }
+        Id.Play => { kit.image_play(&s.image,!kit.image_info(&s.image).playing) }
+        Id.Wipe => { s.used = 0 }
+        _ => {}
+    }
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let s = data as *Viewer
+    match a.kind {
+        kit.ActionKind.Start => { s.pen = 6 }
+        kit.ActionKind.Open => { let one = [a.text.ptr]; add(s,w,one[..]) }
+        kit.ActionKind.File => { if a.value == kit.FileEnd.Picked as i64 { add(s,w,a.files) } }
+        kit.ActionKind.Drop => { add(s,w,a.files) }
+        kit.ActionKind.Press => { press(s,w,a.id) }
+        kit.ActionKind.Escape => { if kit.is_full_screen(w) { kit.full_screen(w,false) } }
+        kit.ActionKind.Change => {
+            if a.id == Id.Pen as i64 { s.pen = a.value }
+            if a.id == Id.Draw as i64 { s.drawing = a.value == 1 }
+        }
+        kit.ActionKind.Image => {
+            match a.value {
+                kit.ImageNews.Copied => { kit.notice(w,0,"Picture copied",null) }
+                kit.ImageNews.NotCopied => { kit.notice(w,0,"The picture was not copied",null) }
+                kit.ImageNews.Nothing => { kit.notice(w,0,"There is no picture to paste",null) }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    let p = kit.Program { id:"org.example.Pictures",name:"Pictures",width:900,height:640,least_width:420,least_height:320,view:view,act:act,many:true }
+    return kit.run(&p,&viewer,kit.files(argc,argv))
+}

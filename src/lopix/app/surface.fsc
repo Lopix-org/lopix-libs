@@ -8,6 +8,7 @@ import lopix.app.aside as aside
 import lopix.app.dragging as dragging
 import lopix.app.files as file_board
 import lopix.app.input as input
+import lopix.app.image as image_part
 import lopix.app.kit as kit
 import lopix.app.look as look
 import lopix.app.menu as menu
@@ -52,6 +53,7 @@ import lopix.x11.grabs
 import lopix.x11.keyboard as kb
 import lopix.x11.monitors as monitors
 import lopix.x11.pace as pace
+import lopix.x11.pinch as fingers
 import lopix.x11.properties as prop
 import lopix.x11.selection as clip
 import lopix.x11.settings as desk
@@ -61,7 +63,8 @@ const FOCUS_CHANGE = 0x200000u32
 
 struct Connection {
     display: x.Display, keymap: kb.Keyboard, exchange: clip.Exchange, open: bool,
-    protocols: u32, delete: u32, utf8: u32, name: u32, state: u32, wide: u32, tall: u32, activate: u32,
+    protocols: u32, delete: u32, utf8: u32, name: u32, state: u32, wide: u32, tall: u32, whole: u32, activate: u32,
+    pinch: fingers.PinchWatch,
     // Of the last key or button, for the clipboard.
     time: u32,
     // Sent is a frame without a mark.
@@ -71,6 +74,8 @@ struct Connection {
 }
 struct Native {
     id: u32, client: Box, work: Box, backing: Backing, active: bool, mapped: bool, full: bool,
+    // Without a frame over the whole monitor, and that it was asked for.
+    whole: bool, whole_wanted: bool,
     // Number of nodes without those of a popup.
     base: i64,
     child: u32, overlay: Backing, lease: ActiveGrabs,
@@ -108,12 +113,15 @@ fn connect(a: *kit.App) -> bool {
     c.state = prop.atom(d,"_NET_WM_STATE"[..])
     c.wide = prop.atom(d,"_NET_WM_STATE_MAXIMIZED_HORZ"[..])
     c.tall = prop.atom(d,"_NET_WM_STATE_MAXIMIZED_VERT"[..])
+    c.whole = prop.atom(d,"_NET_WM_STATE_FULLSCREEN"[..])
     c.activate = prop.atom(d,"_NET_ACTIVE_WINDOW"[..])
+    let _ = fingers.pinch_open(&c.pinch,d)
     return true
 }
 fn disconnect(a: *kit.App) {
     let c = &a.native
     if !c.open { return }
+    image_part.stop(a)
     dragging.stop(a)
     tips.stop(a)
     aside.stop(a)
@@ -270,6 +278,7 @@ fn create(w: *kit.Window) -> bool {
         ev.KEYBOARD|ev.POINTER|ev.STRUCTURE|ev.EXPOSURE|ev.PROPERTY|FOCUS_CHANGE,false)
     if n.id == 0 { return false }
     n.client = Box { x:px,y:py }
+    let _ = fingers.pinch_select(&c.pinch,d,n.id)
     let atoms = [c.delete]
     let wm = [1u32,1,0,0,0,0,0,0,0]
     if !prop.put8(d,n.id,67,31,class_name) || !prop.put32(d,n.id,40,41,hints[..]) ||
@@ -294,8 +303,9 @@ fn close(w: *kit.Window, tell: bool) {
     let a = w.app
     let d = &a.native.display
     let n = &w.native
+    if tell && w.started { rounds.messages(a) }
+    image_part.forget(w)
     if tell && w.started {
-        rounds.messages(a)
         if !w.program.forget { remember(w) }
         let last = kit.Action { kind:kit.ActionKind.Stop }
         w.program.act(w.data,w,&last)
@@ -349,6 +359,28 @@ fn activate(w: *kit.Window, time: u32) {
     let c = &w.app.native
     let m = ev.Message { window:w.native.id,atom:c.activate,data:[1,time,0,0,0] }
     ev.send_message(&c.display,c.display.screen.root,ev.REDIRECT|ev.SUBSTRUCTURE,&m)
+}
+
+// False when the window manager does not know it. The state says when it is so.
+fn full_screen(w: *kit.Window, on: bool) -> bool {
+    let c = &w.app.native
+    let n = &w.native
+    if !c.open {
+        if n.whole != on { w.rebuild = true }
+        n.whole = on
+        return true
+    }
+    if on && !supports(&c.display,c.whole) { return false }
+    // From now on size and place are not those to remember.
+    n.whole_wanted = on
+    let m = ev.Message { window:n.id,atom:c.state,data:[on as u32,c.whole,0,1,0] }
+    return ev.send_message(&c.display,c.display.screen.root,ev.REDIRECT|ev.SUBSTRUCTURE,&m) == 0
+}
+fn supports(d: *const x.Display, atom: u32) -> bool {
+    var known: [1024]u32
+    let n = prop.get32(d,d.screen.root,prop.atom(d,"_NET_SUPPORTED"[..]),4,known[..])
+    for i in 0..min_i64(1024,n) { if known[i] == atom { return true } }
+    return false
 }
 
 // ---- Size, scale and theme ----
@@ -493,7 +525,18 @@ fn read_state(w: *kit.Window) {
     var atoms: [32]u32
     let n = prop.get32(&c.display,w.native.id,c.state,4,atoms[..])
     var found = 0
-    for i in 0..n { if atoms[i] == c.wide || atoms[i] == c.tall { found += 1 } }
+    var whole = false
+    for i in 0..n {
+        if atoms[i] == c.wide || atoms[i] == c.tall { found += 1 }
+        if atoms[i] == c.whole { whole = true }
+    }
+    if whole != w.native.whole {
+        // As below, when somebody else asked for it.
+        if whole && !w.native.whole_wanted && kit.now()-w.native.moved < 500 && w.native.before.w > 0 { w.normal = w.native.before }
+        w.native.whole = whole
+        w.native.whole_wanted = whole
+        w.rebuild = true
+    }
     let full = found == 2
     // Some window managers resize first and tell the state afterwards.
     if full && !w.native.full && kit.now()-w.native.moved < 500 && w.native.before.w > 0 { w.normal = w.native.before }
@@ -501,7 +544,7 @@ fn read_state(w: *kit.Window) {
 }
 fn note_place(w: *kit.Window) {
     read_state(w)
-    if w.native.full { return }
+    if w.native.full || w.native.whole || w.native.whole_wanted { return }
     let c = w.native.client
     let p = (w.app.style.theme.scale*100.0+0.5) as i64
     let now = rules.Place { w:(100*c.w+p/2)/p,h:(100*c.h+p/2)/p,x:c.x,y:c.y,placed:true }
@@ -794,12 +837,22 @@ fn pump(a: *kit.App, busy: *bool) -> bool {
     for i in 0..count {
         let e = &queue[i]
         *busy = true
-        if aside.event(a,e) || tips.event(a,e) || file_board.event(a,e) || menu.event(a,e) || dragging.event(a,e) || look_event(a,e) { continue }
+        if aside.event(a,e) || tips.event(a,e) || file_board.event(a,e) || image_part.event(a,e) || menu.event(a,e) || dragging.event(a,e) || look_event(a,e) { continue }
         if i+1 < count {
             // Only the last of several moves or sizes in a row counts.
             let next = &queue[i+1]
+            if more_pinch(a,e,next) { continue }
             if (e.kind == 6 || e.kind == 22) && next.kind == e.kind && next.window == e.window && next.state == e.state &&
                 !e.synthetic && !next.synthetic { continue }
+        }
+        var pinch: fingers.Pinch
+        if fingers.pinch_event(&c.pinch,e,&pinch) {
+            let q = window_of(a,pinch.window)
+            if q != null && !q.done && q.native.id == pinch.window {
+                input.pinch(q,pinch.x as i64,pinch.y as i64,pinch.scale,pinch.phase == fingers.PinchPhase.Begin,pinch.phase == fingers.PinchPhase.End)
+                if !q.done { input.follow(q) }
+            }
+            continue
         }
         // The server repeats a key as release and press of the same moment.
         let pair = e.kind == 3 && i+1 < count && queue[i+1].kind == 2 &&
@@ -814,6 +867,14 @@ fn pump(a: *kit.App, busy: *bool) -> bool {
         repeated = pair
     }
     return !a.failed
+}
+// Each says the whole way since the fingers came down, so the last one is enough.
+fn more_pinch(a: *const kit.App, e: *const ev.Event, next: *const ev.Event) -> bool {
+    var one: fingers.Pinch
+    var two: fingers.Pinch
+    let p = &a.native.pinch
+    return fingers.pinch_event(p,e,&one) && one.phase == fingers.PinchPhase.Update && fingers.pinch_event(p,next,&two) &&
+        two.phase == fingers.PinchPhase.Update && two.window == one.window
 }
 fn shape(w: *kit.Window) {
     let c = &w.app.native

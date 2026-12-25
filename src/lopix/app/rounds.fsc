@@ -7,6 +7,7 @@ import std.sync
 import lopix.app.aside as aside
 import lopix.app.dragging as dragging
 import lopix.app.files as file_board
+import lopix.app.image as images
 import lopix.app.input as input
 import lopix.app.kit as kit
 import lopix.app.long_list as long_lists
@@ -26,6 +27,9 @@ import lopix.theme.index
 const TIMER_LIMIT = 64
 const WATCH_LIMIT = 32
 const MESSAGE_LIMIT = 1024
+// Pictures on their way that wake the loop. More are looked at every so often.
+const PICTURE_LIMIT = 64
+const PICTURE_MS = 30
 // Inner ones are for the tick of an area.
 struct Timer { window: *kit.Window, id: i64, due: i64, inner: bool }
 struct Watch { window: *kit.Window, id: i64, fd: i64 }
@@ -39,6 +43,7 @@ struct Rounds {
 struct PollFd { fd: i32, events: i16, returned: i16 }
 
 fn start(a: *kit.App, p: *const kit.Program, data: *void, names: []const *const u8) -> i64 {
+    images.gate()
     // Allocations of the application's threads need this from the start on.
     mem_enable_mt()
     a.rounds.wake = -1
@@ -212,6 +217,7 @@ fn turn(a: *kit.App, block: bool) -> bool {
     if dragging.tick(a) { busy = true }
     if aside.turn(a) { busy = true }
     if file_board.turn(a) { busy = true }
+    if images.turn(a) { busy = true }
     if look.pump(a) { surface.restyle_all(a); busy = true }
     if settle(a) { busy = true }
     for w in a.windows[..a.count] { if voice.pump(w) { busy = true } }
@@ -224,7 +230,7 @@ fn turn(a: *kit.App, block: bool) -> bool {
 }
 fn wait(a: *kit.App, block: bool) -> bool {
     let l = &a.rounds
-    var fds: [WATCH_LIMIT+kit.WINDOW_LIMIT+6]PollFd
+    var fds: [WATCH_LIMIT+kit.WINDOW_LIMIT+PICTURE_LIMIT+6]PollFd
     var asked: [WATCH_LIMIT]Watch
     var n = 0
     for i, t in l.watches {
@@ -249,7 +255,12 @@ fn wait(a: *kit.App, block: bool) -> bool {
         n += 1
         if q.deadline_us != 0xffffffffffffffffu64 { due = earliest(due,max_i64(1,(q.deadline_us as i64+999)/1000)) }
     }
-    for next in [look.deadline(a),menu.deadline(a),dragging.deadline(a),aside.deadline(a),file_board.deadline(a),tips.deadline(a)] { due = earliest(due,next) }
+    for next in [look.deadline(a),menu.deadline(a),dragging.deadline(a),aside.deadline(a),file_board.deadline(a),images.deadline(a),tips.deadline(a)] { due = earliest(due,next) }
+    var talks: [PICTURE_LIMIT]i64
+    var more = false
+    let pictures = images.waits(a,talks[..],&more)
+    for fd in talks[..pictures] { fds[n] = PollFd { fd:fd as i32,events:1 }; n += 1 }
+    if more { due = earliest(due,kit.now()+PICTURE_MS) }
     var chooser: svc.Interest
     if aside.interest(a,&chooser) {
         fds[n] = PollFd { fd:chooser.fd,events:chooser.events }

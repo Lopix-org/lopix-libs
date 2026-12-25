@@ -1,0 +1,370 @@
+// The picture, slider and switch of the kit in a window without a display: what a person
+// does with wheel, keys, fingers and buttons, and what the application hears.
+import std.io
+import std.math
+import std.mem
+import lopix.app.image as images
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.pictures.kinds
+import lopix.theme.index
+import lopix.ui.commands
+import lopix.ui.layout
+import lopix.ui.slider
+import lopix.ui.state
+import lopix.ui.switch
+import lopix.ui.picture_view as views
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+enum Id { Picture = 1, Small, Pen, Mode, Next, Gone }
+struct Model {
+    image: images.ImageState, small: images.ImageState, only_small: bool, tall: bool,
+    news: [16]i64, texts: [16]bool, count: i64, percent: i64, percents: i64,
+    pen: i64, changes: i64, submits: i64, on: bool, next: i64, contexts: i64, frozen: bool,
+    drawn: i64, taken: i64, takes: bool, dot_x: f64, dot_y: f64,
+}
+var m: Model
+fn over(data: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) { let q = a.data as *Model; q.drawn += 1 }
+fn first(data: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    let q = e.data as *Model
+    if !q.takes || e.kind != kit.AreaKind.Down { return false }
+    let d = kit.image_dot(&q.image,e.px,e.py)
+    q.dot_x = d.x
+    q.dot_y = d.y
+    q.taken += 1
+    return true
+}
+fn view(data: *void, w: *kit.Window) {
+    let q = data as *Model
+    var room = w.area
+    kit.shortcut(w,Id.Next as i64,0xff53,0)
+    kit.shortcut(w,Id.Gone as i64,'g',0)
+    var line = kit.cut_bottom(w,&room,48)
+    let spec = kit.ImageSpec { name:"Picture",empty:"Nothing here",draw:over,input:first,data:data }
+    if !q.only_small { kit.image_area(w,Id.Picture as i64,Box { w:300,h:200 },&spec,&q.image) }
+    let little = kit.ImageSpec { name:"Preview",preview:true }
+    kit.image_area(w,Id.Small as i64,Box { x:320,w:40,h:40 },&little,&q.small)
+    kit.slider(w,Id.Pen as i64,kit.cut_start(w,&line,220),SliderSpec { name:"Pen",minimum:0,maximum:100,step:5,page:20,value:q.pen,show_value:true })
+    kit.toggle(w,Id.Mode as i64,line,"Draw",q.on)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let q = data as *Model
+    if a.kind == kit.ActionKind.Image && q.count < 16 { q.news[q.count] = a.value*10+a.id; q.texts[q.count] = a.text.len > 0; q.count += 1 }
+    if a.kind == kit.ActionKind.Change && a.id == Id.Picture { q.percent = a.value; q.percents += 1 }
+    if a.kind == kit.ActionKind.Change && a.id == Id.Pen { if !q.frozen { q.pen = a.value }; q.changes += 1 }
+    if a.kind == kit.ActionKind.Submit && a.id == Id.Pen { q.submits += 1 }
+    if a.kind == kit.ActionKind.Change && a.id == Id.Mode { q.on = a.value == 1 }
+    if a.kind == kit.ActionKind.Press && a.id == Id.Next { q.next += 1 }
+    if a.kind == kit.ActionKind.Press && a.id == Id.Gone { q.next += 100 }
+    if a.kind == kit.ActionKind.Context { q.contexts += 1 }
+}
+fn heard(news: kit.ImageNews, id: i64) -> bool {
+    if m.count == 0 { return false }
+    return m.news[m.count-1] == news as i64*10+id
+}
+fn dot(w: *kit.Window, x: i64, y: i64) -> u32 {
+    let c = &w.native.backing.canvas
+    let _ = flush(c)
+    let p = cairo_image_surface_get_data(c.surface) as *const u8
+    return *((p+y*cairo_image_surface_get_stride(c.surface) as i64+x*4) as *const u32) & 0xffffff
+}
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u8
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+fn wheel(w: *kit.Window, x: i64, y: i64, button: u8, mods: u32) -> bool {
+    var e = input.Event { kind:InputKind.Move,x:x,y:y,rx:x,ry:y,time:5000 }
+    input.event(w,&e)
+    e.kind = InputKind.Down
+    e.button = button
+    e.mods = mods
+    input.event(w,&e)
+    e.kind = InputKind.Up
+    input.event(w,&e)
+    return trial.settle(w)
+}
+fn hand(w: *kit.Window, kind: i64, x: i64, y: i64, button: u8, time: u32) {
+    let e = input.Event { kind:kind,x:x,y:y,rx:x,ry:y,button:button,time:time }
+    input.event(w,&e)
+    trial.settle(w)
+}
+fn drag(w: *kit.Window, x: i64, y: i64, to_x: i64, to_y: i64) {
+    hand(w,InputKind.Move,x,y,0,9000)
+    hand(w,InputKind.Down,x,y,1,9000)
+    hand(w,InputKind.Move,to_x,to_y,1,9010)
+    hand(w,InputKind.Up,to_x,to_y,1,9020)
+}
+
+// ---- Numbers alone ----
+
+fn numbers() {
+    var v = views.PictureView { wide:1000,high:500 }
+    views.view_begin(&v,40000,30000,1.0)
+    check(v.fit && views.view_whole(&v) && views.view_percent(&v) == 2,"a large picture fits")
+    // The dot under the pointer stays there, through many steps and back.
+    var ok = true
+    views.view_zoom(&v,1.0,250.0,100.0,0,0)
+    let x = views.dot_x_of(&v,250.0)
+    let y = views.dot_y_of(&v,100.0)
+    for i in 0..12 { views.view_zoom(&v,v.zoom*1.25,250.0,100.0,0,0); if abs_f64(views.dot_x_of(&v,250.0)-x) > 1.0 { ok = false } }
+    for i in 0..12 { views.view_zoom(&v,v.zoom/1.25,250.0,100.0,0,0); if abs_f64(views.dot_y_of(&v,100.0)-y) > 1.0 { ok = false } }
+    check(ok && abs_f64(v.zoom-1.0) < 0.0001,"the dot under the pointer stays")
+    // No empty edge, however far one pulls.
+    views.view_move(&v,1000000.0,1000000.0)
+    check(views.view_left(&v) == 0 && views.view_top(&v) == 0,"the corner is the end")
+    views.view_move(&v,-1000000.0,-1000000.0)
+    check(views.view_left(&v) == -39000 && views.view_top(&v) == -29500,"and the other one")
+    views.view_zoom(&v,1000000.0,0.0,0.0,0,0)
+    check(v.zoom == views.ZOOM_MOST,"there is a largest zoom")
+    views.view_zoom(&v,0.0,0.0,0.0,0,0)
+    check(v.zoom > 0.0 && views.view_whole(&v),"and a smallest one")
+    // Halfway through a glide it goes on from where it is.
+    views.view_fit(&v,0,0)
+    views.view_zoom(&v,1.0,500.0,250.0,1000,100)
+    check(views.view_glide(&v,1050,100) && v.zoom > 0.5 && v.zoom < 1.0 && views.view_percent(&v) == 100,"it glides, and knows where to")
+    check(!views.view_glide(&v,1100,100) && v.zoom == 1.0,"it arrives")
+    views.view_fit(&v,0,0)
+    views.view_room(&v,2000,1000)
+    check(v.fit && views.view_whole(&v) && v.zoom > 0.033,"fit goes with the room")
+}
+
+// ---- One picture and the hands ----
+
+var big: [480000]u32
+fn pixels(w: *kit.Window) {
+    // 800 by 600: red in the left half, else blue, and a small green spot.
+    for y in 0..600 { for x in 0..800 {
+        var c = 0xff0000ffu32
+        if x < 400 { c = 0xffff0000 }
+        if x >= 545 && x < 555 && y >= 295 && y < 305 { c = 0xff00ff00 }
+        big[y*800+x] = c
+    } }
+    check(kit.show_pixels(&m.image,&big,800,600) && trial.settle(w),"own dots")
+    let info = kit.image_info(&m.image)
+    check(info.there && info.wide == 800 && info.high == 600 && info.fit && info.percent == 33,"fits its room")
+    check(dot(w,60,100) == 0xff0000 && dot(w,240,100) == 0x0000ff,"both halves show")
+    check(dot(w,5,100) == (w.theme.base & 0xffffff),"beside it is the window")
+    check(m.drawn > 0,"the application draws over it")
+}
+fn zooms(w: *kit.Window) {
+    kit.focus(w,Id.Picture as i64)
+    trial.settle(w)
+    let before = m.percents
+    trial.key(w,'1',0)
+    check(kit.image_info(&m.image).percent == 100 && m.percent == 100 && m.percents == before+1,"1 is its own size, told once")
+    trial.key(w,'+',COMMAND_SHIFT)
+    check(m.percent == 125,"+ is larger")
+    trial.key(w,'-',0)
+    trial.key(w,'-',COMMAND_CTRL)
+    check(m.percent == 80,"- is smaller")
+    trial.key(w,'0',0)
+    check(kit.image_info(&m.image).fit && m.percent == 33,"0 fits")
+    trial.key(w,0xffab,0)
+    check(m.percent == 42 && !kit.image_info(&m.image).fit,"the plus of the number pad")
+    kit.image_zoom(&m.image,kit.ImageZoom.Actual)
+    trial.settle(w)
+    check(m.percent == 100,"a button of the application")
+    kit.image_zoom_to(&m.image,250)
+    trial.settle(w)
+    check(m.percent == 250,"any percent")
+    trial.key(w,'0',0)
+    // The green spot is there and stays there.
+    for i in 0..5 { wheel(w,200,100,4,0) }
+    check(m.percent == 102 && dot(w,200,100) == 0x00ff00,"the wheel zooms where the pointer is")
+    wheel(w,200,100,5,0)
+    check(m.percent == 81,"and back")
+    trial.key(w,'0',0)
+    check(trial.pinch(w,Id.Picture as i64,3.0) && m.percent == 100,"two fingers")
+    check(trial.pinch(w,Id.Picture as i64,0.5) && m.percent == 50,"and together")
+    trial.pinch(w,Id.Small as i64,4.0)
+    check(kit.image_info(&m.small).percent == 100,"a preview stays as it is")
+}
+fn moves(w: *kit.Window) {
+    trial.key(w,'0',0)
+    let next = m.next
+    trial.key(w,0xff53,0)
+    check(m.next == next+1,"with all of it in sight the arrows are the application's")
+    trial.key(w,'1',0)
+    let a = kit.image_spot(w,&m.image,0.0,0.0)
+    trial.key(w,0xff53,0)
+    let b = kit.image_spot(w,&m.image,0.0,0.0)
+    check(m.next == next+1 && b.x < a.x && b.y == a.y,"else they move it")
+    trial.key(w,'g',0)
+    check(m.next == next+101,"letters are shortcuts on a picture")
+    drag(w,100,100,130,80)
+    let c = kit.image_spot(w,&m.image,0.0,0.0)
+    check(c.x == b.x+30.0 && c.y == b.y-20.0,"the button moves it")
+    wheel(w,100,100,6,0)
+    check(kit.image_spot(w,&m.image,0.0,0.0).x > c.x,"and the wheel to the side")
+    // Twice at one place: whole, and in its own size.
+    hand(w,InputKind.Down,150,100,1,20000)
+    hand(w,InputKind.Up,150,100,1,20010)
+    hand(w,InputKind.Down,150,100,1,20100)
+    hand(w,InputKind.Up,150,100,1,20110)
+    check(m.percent == 33,"a double click shows all of it")
+    hand(w,InputKind.Down,150,100,1,30000)
+    hand(w,InputKind.Up,150,100,1,30010)
+    hand(w,InputKind.Down,150,100,1,30100)
+    hand(w,InputKind.Up,150,100,1,30110)
+    check(m.percent == 100,"another its own size")
+    trial.right_click(w,Id.Picture as i64,1)
+    check(m.contexts == 1,"the right button is the application's")
+    // A pen gets the dot below it, also between two logical units.
+    m.takes = true
+    let at = kit.image_spot(w,&m.image,410.0,290.0)
+    hand(w,InputKind.Down,at.x as i64,at.y as i64,1,40000)
+    hand(w,InputKind.Up,at.x as i64,at.y as i64,1,40010)
+    check(m.taken == 1 && abs_f64(m.dot_x-410.0) <= 1.0 && abs_f64(m.dot_y-290.0) <= 1.0,"a pen knows its dot")
+    m.takes = false
+    // New dots, the same view.
+    big[0] = 0xffffffff
+    let percent = kit.image_info(&m.image).percent
+    kit.show_pixels(&m.image,&big,800,600)
+    check(kit.image_info(&m.image).percent == percent,"other dots keep the view")
+}
+
+// ---- Files ----
+
+fn files(w: *kit.Window) {
+    m.count = 0
+    kit.show_image(&m.image,"/pictures/turned.jpg")
+    kit.show_image(&m.small,"/pictures/clear.png")
+    check(kit.image_info(&m.image).loading && kit.image_info(&m.image).there,"the old one stays until the new one is there")
+    check(trial.wait_images(w) && m.count == 2,"both open")
+    let info = kit.image_info(&m.image)
+    check(info.wide == 96 && info.high == 64 && info.format == Format.Jpeg && info.percent == 100,"small ones stay small")
+    check(dot(w,120,80) >> 16 > 240 && dot(w,180,120) == 0xffffff,"in its colors, turned")
+    kit.show_image(&m.image,"/pictures/nothing.png")
+    trial.settle(w)
+    check(heard(kit.ImageNews.Failed,Id.Picture as i64) && m.texts[m.count-1] && !kit.image_info(&m.image).there,"no file, and why")
+    check(kit.image_info(&m.image).why == Why.Missing,"missing")
+    let bad = "GIF89a, but not really a picture at all"
+    kit.show_image_bytes(&m.image,bad[..str_len(bad)])
+    trial.wait_images(w)
+    check(heard(kit.ImageNews.Failed,Id.Picture as i64) && kit.image_info(&m.image).why == Why.Broken,"broken")
+    // Many wishes, one answer: the last.
+    let before = m.count
+    for i in 0..5 { kit.show_image(&m.image,"/pictures/moving.gif") }
+    kit.show_image(&m.image,"/pictures/drawing.svg")
+    trial.wait_images(w)
+    check(m.count == before+1 && kit.image_info(&m.image).format == Format.Svg,"only the last wish counts")
+    // Sharp however large: at 1000 percent the edge between two fields is one pixel wide.
+    kit.focus(w,Id.Picture as i64)
+    kit.image_zoom_to(&m.image,1000)
+    check(trial.wait_images(w),"the finer piece comes")
+    let edge = kit.image_spot(w,&m.image,48.0,32.0)
+    let x = edge.x as i64
+    let y = edge.y as i64-20
+    check(dot(w,x-2,y) == 0xff0000 && dot(w,x+1,y) == 0x00ff00,"a drawing is sharp at any size")
+}
+fn animation(w: *kit.Window) {
+    kit.show_image(&m.image,"/pictures/moving.gif")
+    check(trial.wait_images(w) && kit.image_info(&m.image).playing,"it runs")
+    var seen: [3]bool
+    let end = kit.now()+5000
+    while kit.image_info(&m.image).playing && kit.now() < end {
+        trial.settle(w)
+        let c = dot(w,150,100)
+        if c == 0xff0000 { seen[0] = true }
+        if c == 0x00ff00 { seen[1] = true }
+        if c == 0x0000ff { seen[2] = true }
+        images.rest(w.app,3)
+    }
+    check(seen[0] && seen[1] && seen[2],"all its pictures")
+    check(!kit.image_info(&m.image).playing && dot(w,150,100) == 0x0000ff,"one round, then the last one stays")
+    trial.key(w,' ',0)
+    check(kit.image_info(&m.image).playing,"Space runs it again")
+    trial.key(w,' ',0)
+    let c = dot(w,150,100)
+    let later = kit.now()+150
+    while kit.now() < later { trial.settle(w); images.rest(w.app,5) }
+    check(!kit.image_info(&m.image).playing && dot(w,150,100) == c,"and stops it")
+}
+fn clipboard(w: *kit.Window) {
+    kit.show_image(&m.image,"/pictures/rgb.png")
+    trial.wait_images(w)
+    check(kit.copy_image(w,Id.Picture as i64,&m.image) && trial.wait_images(w) && heard(kit.ImageNews.Copied,Id.Picture as i64),"a file is copied")
+    kit.paste_image(w,Id.Small as i64,&m.small)
+    trial.wait_images(w)
+    check(heard(kit.ImageNews.Opened,Id.Small as i64) && kit.image_info(&m.small).wide == 96,"and pasted")
+    check(kit.copy_pixels(w,Id.Picture as i64,&big,800,600) && trial.wait_images(w),"own dots are copied")
+    kit.paste_image(w,Id.Picture as i64,&m.image)
+    trial.wait_images(w)
+    let info = kit.image_info(&m.image)
+    check(info.wide == 800 && info.high == 600 && info.format == Format.Png,"in their size")
+    check(!kit.copy_image(w,9,&gone),"without a picture there is nothing to copy")
+}
+var gone: images.ImageState
+
+// ---- Slider and switch ----
+
+fn slides(w: *kit.Window) {
+    m.pen = 50
+    kit.refresh(w)
+    kit.focus(w,Id.Pen as i64)
+    trial.settle(w)
+    trial.key(w,0xff53,0)
+    check(m.pen == 55 && m.changes == 1 && m.submits == 1,"an arrow is one step")
+    trial.key(w,0xff55,0)
+    trial.key(w,0xff50,0)
+    check(m.pen == 0,"Home is the least")
+    trial.key(w,0xff57,0)
+    check(m.pen == 100,"End the most")
+    let submits = m.submits
+    let p = parts.of(w,kit.key(Id.Pen as i64,1))
+    let f = parts.slider_of(p)
+    let y = p.box.device.y+p.box.device.h/2
+    let from = f.thumb_x
+    let mid = f.track.x+f.track.w/2
+    hand(w,InputKind.Move,from,y,0,50000)
+    hand(w,InputKind.Down,from,y,1,50000)
+    hand(w,InputKind.Move,mid,y,1,50010)
+    check(m.pen == 50 && m.submits == submits,"while it is dragged it only changes")
+    hand(w,InputKind.Up,mid,y,1,50020)
+    check(m.pen == 50 && m.submits == submits+1,"let go is once Submit")
+    hand(w,InputKind.Down,mid,y,1,60000)
+    hand(w,InputKind.Move,from,y,1,60010)
+    check(m.pen == 100,"on the way")
+    trial.key(w,0xff1b,0)
+    check(m.pen == 50 && !valid_key(w.state.capture),"Escape takes it back")
+    hand(w,InputKind.Up,from,y,1,60020)
+    check(m.pen == 50 && m.submits == submits+1,"and nothing follows")
+    wheel(w,mid,y,4,0)
+    check(m.pen == 55,"the wheel on the one with the keyboard")
+}
+fn switches(w: *kit.Window) {
+    check(trial.click(w,Id.Mode as i64,1) && m.on,"a click turns it on")
+    trial.key(w,' ',0)
+    check(!m.on,"Space turns it off")
+    trial.key(w,0xff0d,0)
+    check(m.on,"Enter on")
+}
+
+fn main() -> i64 {
+    kit.picture_helper()
+    numbers()
+    var style = kit.Style {}
+    check(resolve(Appearance { scale:100,reduced_motion:true },&style.theme),"theme")
+    let p = kit.Program { id:"org.example.Pictures",name:"Pictures",view:view,act:act,many:true,forget:true,style:&style }
+    let w = trial.open(&app,&p,&m,480,320)
+    if w == null { return 1 }
+    pixels(w)
+    zooms(w)
+    moves(w)
+    files(w)
+    animation(w)
+    clipboard(w)
+    slides(w)
+    switches(w)
+    trial.close(w)
+    check(m.image.window == null && !kit.image_info(&m.image).there,"the window took everything with it")
+    if failures == 0 { return 0 }
+    return 1
+}
+var app: kit.App

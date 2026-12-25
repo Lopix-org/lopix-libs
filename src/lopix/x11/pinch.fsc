@@ -1,0 +1,54 @@
+// Two fingers on a touchpad that move apart or together: the pinch of XInput 2.4.
+// Only this is asked for, so all other input stays with the core protocol. Without
+// the extension, or without such a device, there are no pinches, and nothing fails.
+import lopix.x11.core
+import lopix.x11.events
+
+struct Hello { sequence: u32 }
+struct Version { kind: u8, pad: u8, sequence: u16, length: u32, major: u16, minor: u16 }
+struct Mask { device: u16, words: u16, bits: u32 }
+extern "libxcb-xinput.so.0" fn xcb_input_xi_query_version(c: *void, major: u16, minor: u16) -> u32
+extern "libxcb-xinput.so.0" fn xcb_input_xi_query_version_reply(c: *void, seq: u32, error: **void) -> *Version
+extern "libxcb-xinput.so.0" fn xcb_input_xi_select_events_checked(c: *void, window: u32, count: u16, masks: *const Mask) -> u32
+extern "libxcb.so.1" fn xcb_query_extension(c: *void, size: u16, name: *const u8) -> u32
+extern "libxcb.so.1" fn xcb_query_extension_reply(c: *void, seq: u32, error: **void) -> *u8
+
+enum PinchPhase { None, Begin, Update, End }
+// Scale is against the distance at Begin. X and y are in the window.
+struct Pinch { phase: PinchPhase, window: u32, x: f64, y: f64, root_x: f64, root_y: f64, scale: f64, time: u32, cancelled: bool }
+// Opcode zero: not there.
+struct PinchWatch { opcode: u8 }
+
+fn pinch_open(w: *PinchWatch, d: *const Display) -> bool {
+    *w = PinchWatch {}
+    let q = xcb_query_extension_reply(d.conn,xcb_query_extension(d.conn,15,"XInputExtension"),null)
+    if q == null { return false }
+    let there = q[8] != 0
+    let opcode = q[9]
+    d.release(q as *void)
+    if !there { return false }
+    let v = xcb_input_xi_query_version_reply(d.conn,xcb_input_xi_query_version(d.conn,2,4),null)
+    if v == null { return false }
+    let new = v.major > 2 || (v.major == 2 && v.minor >= 4)
+    d.release(v as *void)
+    if new { w.opcode = opcode }
+    return new
+}
+// All pointers that the person moves.
+fn pinch_select(w: *const PinchWatch, d: *const Display, id: u32) -> bool {
+    if w.opcode == 0 { return false }
+    let m = Mask { device:1,words:1,bits:(7 << 27) as u32 }
+    return check(d,xcb_input_xi_select_events_checked(d.conn,id,1,&m)) == 0
+}
+fn part(v: u32) -> f64 { return v as i32 as f64/65536.0 }
+fn pinch_event(w: *const PinchWatch, e: *const Event, out: *Pinch) -> bool {
+    if w.opcode == 0 || e.kind != 35 || e.detail != w.opcode { return false }
+    let kind = e.raw.shorts[4]
+    // More words than every event has.
+    if kind < 27 || kind > 29 || e.more_count < 17 { return false }
+    let m = &e.more
+    let phases = [PinchPhase.Begin,PinchPhase.Update,PinchPhase.End]
+    *out = Pinch { phase:phases[kind as i64-27],time:e.raw.words[3],window:e.raw.words[6],root_x:part(m[0]),root_y:part(m[1]),
+        x:part(m[2]),y:part(m[3]),scale:part(m[8]),cancelled:(m[16] & 1) != 0 }
+    return true
+}

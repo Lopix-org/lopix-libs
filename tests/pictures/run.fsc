@@ -1,0 +1,268 @@
+// Pictures through the helper: every kind, moving ones, back to PNG, and files that are
+// broken or mean harm. The small files are in tests/pictures/files, four fields of red,
+// green, blue and white or nothing.
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.process
+import lopix.pictures.decoder
+import lopix.pictures.fence as fence
+import lopix.pictures.helper as helper
+import lopix.pictures.kinds
+
+const FOLDER = "/pictures/"
+var failures: i64
+fn check(ok: bool, name: *const u8, what: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprint(name); io_eprint(": "); io_eprintln(what)
+    failures += 1
+}
+fn path_of(name: *const u8) -> [256]u8 {
+    var out: [256]u8
+    let a = FOLDER
+    let n = str_len(a)
+    mem_copy_bytes(&out,a,n)
+    mem_copy_bytes(&out[n],name,min_i64(240-n,str_len(name)))
+    return out
+}
+// Until something came or failed.
+fn wait_job(j: *Job) -> i64 {
+    loop {
+        let n = job_look(j)
+        if n == READY || n == FAILED { return n }
+        if !j.busy { return FAILED }
+        var p = [j.talk as i32 as i64 | 1 << 32]
+        @syscall(7,&p,1,50)
+    }
+}
+fn load(fd: i64, zoom: f64, j: *Job, p: *Picture) -> Why {
+    let o = Order { zoom:zoom,wide:200,high:200 }
+    if !job_start(j,fd,&o) { return j.why }
+    if wait_job(j) == FAILED { return j.why }
+    if !job_take(j,p) { return Why.Broken }
+    return Why.None
+}
+fn read(name: *const u8, out: []u8) -> i64 {
+    let path = path_of(name)
+    let fd = @syscall(2,&path,0x80000,0)
+    if fd < 0 { return 0 }
+    let n = @syscall(0,fd,out.ptr,out.len)
+    @syscall(3,fd)
+    return n
+}
+
+// ---- Every kind ----
+
+fn near(a: u32, b: u32) -> bool {
+    for i in 0..4 { if abs_i64(((a >> (8*i)) & 255) as i64-((b >> (8*i)) & 255) as i64) > 4 { return false } }
+    return true
+}
+fn fields(p: *const Picture, want: [4]u32) -> bool {
+    let dots = p.memory as *const u32
+    for i in 0..4 {
+        let x = p.wide/4+(i%2)*p.wide/2
+        let y = p.high/4+(i/2)*p.high/2
+        if !near(dots[y*p.wide+x],want[i]) { return false }
+    }
+    // And the smallest copy says the same.
+    let l = p.levels[p.count-1]
+    return near(dots[l.at+(l.high/4)*l.wide+l.wide/4],want[0])
+}
+const WHOLE: [4]u32 = [0xffff0000,0xff00ff00,0xff0000ff,0xffffffff]
+const CLEAR: [4]u32 = [0xffff0000,0x80008000,0xff0000ff,0]
+fn every_kind() {
+    let names = ["rgb.png","palette.png","lace16.png","plain.jpg","progressive.jpg","cmyk.jpg","turned.jpg","plain.webp","plain.gif",
+        "clear.png","clear.webp","drawing.svg"]
+    for i, name in names {
+        let path = path_of(name)
+        var why: Why
+        let fd = picture_open(&path,&why)
+        check(fd >= 0,name,"is there")
+        if fd < 0 { continue }
+        var want = WHOLE
+        if i == 9 || i == 10 { want = CLEAR }
+        if i == 11 { want[3] = 0 }
+        for zoom in [1.0,0.25] {
+            var j: Job
+            var p: Picture
+            check(load(fd,zoom,&j,&p) == Why.None,name,"opens")
+            if p.memory == null { continue }
+            check(p.whole_wide == 96 && p.whole_high == 64,name,"size")
+            if i != 11 { check(p.step == 1 == (zoom == 1.0),name,"only as fine as needed") }
+            check(fields(&p,want),name,"colors")
+            check(p.clear == (i >= 9) && !p.cut_off && !p.limited,name,"what is known of it")
+            picture_free(&p)
+        }
+        back(name,fd,want)
+        @syscall(3,fd)
+    }
+}
+// To PNG for the clipboard, and that read again.
+fn back(name: *const u8, fd: i64, want: [4]u32) {
+    var j: Job
+    let o = Order { task:Task.Png }
+    var size: i64
+    check(job_start(&j,fd,&o) && wait_job(&j) == READY,name,"becomes a PNG")
+    let file = job_file(&j,&size)
+    check(file >= 0 && size > 60,name,"the PNG is there")
+    if file < 0 { return }
+    var p: Picture
+    check(load(file,1.0,&j,&p) == Why.None && p.format == Format.Png,name,"the PNG opens")
+    @syscall(3,file)
+    if p.memory == null { return }
+    check(p.wide == 96 && p.high == 64 && fields(&p,want),name,"the PNG has the same colors")
+    picture_free(&p)
+}
+fn moving() {
+    for name in ["moving.gif","moving.webp"] {
+        let path = path_of(name)
+        var why: Why
+        let fd = picture_open(&path,&why)
+        var j: Job
+        var p: Picture
+        check(load(fd,1.0,&j,&p) == Why.None && job_open(&j),name,"opens and goes on")
+        @syscall(3,fd)
+        // Around the end and on.
+        let colors = [0xffff0000u32,0xff00ff00,0xff0000ff,0xffff0000,0xff00ff00]
+        for i, color in colors {
+            check(p.memory != null && near((p.memory as *const u32)[0],color),name,"one after the other")
+            check(j.told.delay == 40 && (j.told.last != 0) == (i == 2),name,"time and end")
+            if i == 4 { break }
+            var next: Picture
+            check(job_next(&j) && wait_job(&j) == READY,name,"the next one")
+            // The one before is still whole while the next is made.
+            check(p.memory != null && near((p.memory as *const u32)[96*64-1],color),name,"the old one stays")
+            check(job_take(&j,&next),name,"is taken")
+            picture_free(&p)
+            p = next
+        }
+        job_stop(&j)
+        picture_free(&p)
+    }
+}
+
+// ---- Files that are none, broken ones, and lies ----
+
+var bytes: [65536]u8
+var made: [65536]u8
+// Ends by itself, says why, and never falls over.
+fn survives(name: *const u8, d: []const u8, least_ms: i64) -> Why {
+    let fd = picture_bytes(d.ptr,d.len)
+    if fd < 0 { check(false,name,"no memory for the file"); return Why.None }
+    var j: Job
+    var p: Picture
+    let began = now_ms()
+    let why = load(fd,0.0,&j,&p)
+    @syscall(3,fd)
+    if j.fell { check(false,name,"the helper fell") }
+    if why == Why.NoHelper { check(false,name,"there was no helper") }
+    if now_ms()-began > least_ms { check(false,name,"took too long") }
+    job_stop(&j)
+    picture_free(&p)
+    return why
+}
+fn broken() {
+    let names = ["rgb.png","lace16.png","plain.jpg","progressive.jpg","plain.webp","plain.gif","moving.gif","moving.webp","drawing.svg"]
+    var rng = 7u64
+    for name in names {
+        let n = read(name,bytes[..])
+        check(n > 0,name,"can be read")
+        if n < 8 { continue }
+        for i in 0..24 { let _ = survives(name,bytes[..1+(n-1)*i/24],2000) }
+        for i in 0..24 {
+            mem_copy_bytes(&made,&bytes,n)
+            for _ in 0..1+i%3 {
+                rng = rng*6364136223846793005u64+1442695040888963407u64
+                made[(rng >> 33) as i64%n] = (rng >> 20) as u8
+            }
+            let _ = survives(name,made[..n],2000)
+        }
+    }
+    // Half a photo shows its upper half and says so.
+    let n = read("plain.jpg",bytes[..])
+    let fd = picture_bytes(&bytes,n-60)
+    var j: Job
+    var p: Picture
+    check(load(fd,1.0,&j,&p) == Why.None && p.cut_off,"plain.jpg","a cut off end is told")
+    @syscall(3,fd)
+    picture_free(&p)
+}
+fn put4(at: i64, v: u32) { for i in 0..4 { made[at+i] = (v >> (24-8*i)) as u8 } }
+fn crc(d: []const u8) -> u32 {
+    var c = 0xffffffffu32
+    for b in d { c ^= b as u32; for _ in 0..8 { if (c & 1) != 0 { c = c >> 1 ^ 0xedb88320u32 } else { c = c >> 1 } } }
+    return ~c
+}
+// The files name a size that no computer has, with next to nothing behind it.
+fn lies() {
+    let n = read("rgb.png",bytes[..])
+    for side in [30000u32,65535,1000000,0x7fffffff,0xffffffff,0] {
+        mem_copy_bytes(&made,&bytes,n)
+        put4(16,side)
+        put4(20,side)
+        put4(29,crc(made[12..29]))
+        let _ = survives("a PNG that lies about its size",made[..n],4000)
+    }
+    let g = read("plain.gif",bytes[..])
+    mem_copy_bytes(&made,&bytes,g)
+    for i in 6..10 { made[i] = 255 }
+    let _ = survives("a GIF that lies about its size",made[..g],6000)
+    let k = read("plain.jpg",bytes[..])
+    mem_copy_bytes(&made,&bytes,k)
+    for i in 0..k-9 { if made[i] == 255 && made[i+1] == 0xc0 { for b in 5..9 { made[i+b] = 255 }; break } }
+    let _ = survives("a JPEG that lies about its size",made[..k],6000)
+    let not = "This is a text, and no picture.\n"
+    check(survives("a text",not[..str_len(not)],1000) == Why.Unknown,"a text","is told apart")
+    let bomb = "<!DOCTYPE svg [<!ENTITY a \"aaaaaaaaaa\"><!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;\"><!ENTITY c \"&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;\"><!ENTITY d \"&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;\"><!ENTITY e \"&d;&d;&d;&d;&d;&d;&d;&d;&d;&d;\"><!ENTITY f \"&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;\"><!ENTITY g \"&f;&f;&f;&f;&f;&f;&f;&f;&f;&f;\">]><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\"><text>&g;&g;&g;</text></svg>"
+    let _ = survives("a drawing that swells",bomb[..str_len(bomb)],8000)
+    let wide = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1e30\" height=\"1e30\"><path d=\"M0 0h9v9z\"/></svg>"
+    let _ = survives("a drawing without end",wide[..str_len(wide)],4000)
+    let other = "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"9\" height=\"9\"><image width=\"9\" height=\"9\" xlink:href=\"file:///etc/passwd\"/></svg>"
+    let _ = survives("a drawing that reads another file",other[..str_len(other)],4000)
+}
+fn no_files() {
+    var why: Why
+    check(picture_open("/pictures/none.png",&why) < 0 && why == Why.Missing,"no file","is missing")
+    check(picture_open("/pictures",&why) < 0 && why == Why.NotAFile,"a folder","is no file")
+    check(picture_open("/dev/zero",&why) < 0 && why == Why.NotAFile,"a device","is no file")
+    // Nobody writes into it, and nobody waits for that.
+    check(@syscall(133,"/tmp/home/pipe",0x1180,0) == 0 && picture_open("/tmp/home/pipe",&why) < 0 && why == Why.NotAFile,"a pipe","does not hold us up")
+    let fd = @syscall(2,"/tmp/home/shut",0x80041,0)
+    @syscall(3,fd)
+    if @syscall(102) != 0 { check(picture_open("/tmp/home/shut",&why) < 0 && why == Why.Denied,"a closed file","is denied") }
+}
+
+// ---- The fence ----
+
+// In a process of its own. Zero: nothing got through.
+fn fenced() -> i64 {
+    let room = 1073741824
+    if !fence.fence_memory(room) || !fence.fence(false) { return 9 }
+    if @syscall(2,"/etc/passwd",0,0) >= 0 { return 1 }
+    if @syscall(41,2,1,0) >= 0 { return 2 }
+    return 0
+}
+fn fences(me: *const u8) {
+    let argv = [me,"--fenced" as *const u8]
+    let p = proc_spawn(argv[..],null)
+    if p == null { check(false,"the fence","could not be tried"); return }
+    var st: ProcStatus
+    let _ = proc_wait(p,&st)
+    // Refused, or ended for trying.
+    check(!st.exited || st.exit_code == 0,"the fence","lets something through")
+    if st.exited && st.exit_code == 9 { check(false,"the fence","does not stand") }
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if helper.helper_asked() { return helper.helper_serve() }
+    if argc == 2 { return fenced() }
+    every_kind()
+    moving()
+    no_files()
+    broken()
+    lies()
+    fences(argv[0])
+    decoder_end()
+    if failures == 0 { return 0 }
+    return 1
+}

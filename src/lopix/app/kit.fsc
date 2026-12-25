@@ -7,6 +7,7 @@ import std.os
 import lopix.app.aside as aside
 import lopix.app.dragging as dragging
 import lopix.app.files as file_board
+import lopix.app.image as images
 import lopix.app.input as input
 import lopix.app.layouts as layouts
 import lopix.app.long_list as long_lists
@@ -42,6 +43,8 @@ import lopix.ui.menu as menus
 import lopix.ui.numeric
 import lopix.ui.popup
 import lopix.ui.push_button as push
+import lopix.ui.slider as sliders
+import lopix.ui.switch as switches
 import lopix.ui.scroll as scrolls
 import lopix.ui.splitter
 import lopix.ui.state
@@ -74,7 +77,9 @@ enum ActionKind { Start, Stop, Press, Context, Change, Toggle, Submit, Answer, O
     Undo, Drag, Dragged, Drop, File,
     Sort, Rename,
     // Close and Move are about a tab. Value is its new place, from zero.
-    Close, Move }
+    Close, Move,
+    // Value is one of ImageNews.
+    Image }
 struct Action {
     kind: ActionKind, id: i64, row: i64, value: i64, text: []const u8, data: *void,
     // The whole key, for controls that the application arranged itself.
@@ -99,13 +104,18 @@ struct Message { id: i64, value: i64, data: *void }
 
 // A place that the application draws.
 enum Keys { None, Some, All }
-enum AreaKind { Move, Down, Up, Wheel, Key, Text, Compose, Focus, Blur, Leave }
+enum AreaKind { Move, Down, Up, Wheel, Key, Text, Compose, Focus, Blur, Leave,
+    // Two fingers on a touchpad. Scale is one at first and grows as they part.
+    Pinch }
 struct AreaEvent {
     kind: AreaKind, x: i64, y: i64, button: i64, count: i64, wheel: i64,
     // COMMAND_CTRL, COMMAND_ALT and COMMAND_SHIFT. Text is valid during the call.
     mods: u32, sym: u32, repeat: bool, text: []const u8, time: u32,
     // As given with the area.
     data: *void,
+    // X and y in pixels of the screen, for what is drawn finer than logical units.
+    px: i64, py: i64,
+    scale: f64, first: bool, last: bool,
 }
 struct AreaView {
     box: Box, dirty: Box, theme: *const Theme, percent: i64, focused: bool, active: bool,
@@ -124,6 +134,22 @@ struct Area {
     read: fn(*void, *Window, *pages.Page),
     // After tick_after. Gets data.
     tick: fn(*void, *Window),
+}
+
+// A picture from a file.
+enum ImageZoom { In, Out, Fit, Actual }
+enum ImageNews { Opened, Failed, Copied, NotCopied, Nothing }
+struct ImageSpec {
+    name: *const u8,
+    // Said while there is no picture, or null.
+    empty: *const u8,
+    // Only to look at: always whole, without keyboard, zoom and moving.
+    preview: bool,
+    // On the deep color of the theme, as lists are, not on that of the window.
+    deep: bool,
+    // Draws over the picture, and hears first what a person does. True: this was all.
+    // Both get data. See kit.image_spot and kit.image_dot.
+    draw: Draw, input: Input, data: *void,
 }
 
 struct Question {
@@ -167,7 +193,7 @@ struct App {
     windows: [WINDOW_LIMIT]*Window, count: i64, style: Style, failed: bool,
     native: surface.Connection, rounds: rounds.Rounds, single: single.Copy, look: look.Look,
     menu: menu_part.Shown, aside: aside.Aside, dragging: dragging.Dragging, files: file_board.Files,
-    tip: tips.Tip,
+    tip: tips.Tip, images: images.Images,
 }
 
 fn now() -> i64 { return os_clock_ns()/1000000 }
@@ -202,6 +228,10 @@ fn run(p: *const Program, data: *void, names: []const *const u8) -> i64 {
     if bad { return 6 }
     return 0
 }
+// A program that shows pictures runs a second time to decode them. That ends in here, and
+// kit.run does it by itself. One that does anything before kit.run, such as opening its
+// files, calls this first of all.
+fn picture_helper() { images.gate() }
 // The parts of run, for a program with its own loop and for tests.
 fn start(a: *App, p: *const Program, data: *void, names: []const *const u8) -> i64 {
     return rounds.start(a,p,data,names)
@@ -214,6 +244,10 @@ fn open_window(a: *App, p: *const Program, data: *void) -> *Window { return surf
 
 // ---- Window ----
 
+// Without title bar and panels, or back. False when the window manager has no such thing.
+// View runs again when it is so. Escape is the application's.
+fn full_screen(w: *Window, on: bool) -> bool { return surface.full_screen(w,on) }
+fn is_full_screen(w: *const Window) -> bool { return w.native.whole }
 // Something in the model changed outside of act.
 fn refresh(w: *Window) { w.rebuild = true }
 // Only pixels of this area changed. Logical, from the area's corner. An empty
@@ -290,6 +324,14 @@ fn can_paste(w: *Window) -> bool { return file_board.there(w) }
 fn is_cut(w: *Window, path: *const u8) -> bool { return file_board.is_cut(w,path) }
 // After moving pasted files. They cannot be pasted a second time.
 fn cut_done(w: *Window) { file_board.moved(w) }
+
+// All dots of this picture, however it is shown. The answer is the action Image with
+// this id, Copied or NotCopied. False without a picture.
+fn copy_image(w: *Window, id: i64, s: *const images.ImageState) -> bool { return images.copy(w,id,s) }
+// The same for dots of the application, premultiplied ARGB, without gaps between rows.
+fn copy_pixels(w: *Window, id: i64, dots: *const u32, wide: i64, high: i64) -> bool { return images.copy_dots(w,id,dots,wide,high) }
+// Shows what is on the clipboard. The answer is Image: Opened, Failed or Nothing.
+fn paste_image(w: *Window, id: i64, s: *images.ImageState) { images.paste(w,id,s) }
 
 // ---- Files, dragging and dropping. ----
 
@@ -474,6 +516,41 @@ fn check(w: *Window, id: i64, box: Box, name: *const u8, on: bool) {
     let one = [Choice { key:key(id,1),name:name,checked:on }]
     options(w,box,ChoiceRole.Check,name,one[..])
 }
+// On or off, at once. Change has one or zero in value, as with check.
+fn toggle(w: *Window, id: i64, box: Box, name: *const u8, on: bool) { toggle_as(w,id,box,switches.SwitchSpec { name:name,checked:on }) }
+// With words for both, a reason and so on. Key and compact are the kit's.
+fn toggle_as(w: *Window, id: i64, box: Box, spec: switches.SwitchSpec) {
+    let f = take[switches.SwitchFrame](w)
+    var own = spec
+    own.key = key(id,1)
+    own.compact = w.compact
+    if !switches.arrange_switch(w.canvas,&w.theme,w.view,box,own,f) { return }
+    let p = parts.add(w,parts.Kind.Switch,own.key)
+    if p == null { return }
+    p.view = f as *void
+    p.name = spec.name
+    p.reason = spec.reason
+    p.box = f.outer
+    parts.ready(w,p)
+}
+// A number on a line. Change has it in value, also while it is dragged, and then comes
+// Submit, once, when it stays. Key and compact are the kit's.
+fn slider(w: *Window, id: i64, box: Box, spec: sliders.SliderSpec) {
+    let f = take[sliders.SliderFrame](w)
+    var own = spec
+    own.key = key(id,1)
+    own.compact = w.compact
+    if own.step < 1 { own.step = 1 }
+    if own.page < own.step { own.page = max_i64(own.step,(own.maximum-own.minimum)/10) }
+    if !sliders.arrange_slider(w.canvas,&w.theme,w.view,box,own,f) { return }
+    let p = parts.add(w,parts.Kind.Slider,own.key)
+    if p == null { return }
+    p.view = f as *void
+    p.name = spec.name
+    p.reason = spec.reason
+    p.box = f.outer
+    parts.ready(w,p)
+}
 // Radio buttons, color swatches or checks in one group.
 fn options(w: *Window, box: Box, role: ChoiceRole, name: *const u8, items: []const Choice) {
     let g = take[ChoiceGroup](w)
@@ -533,6 +610,25 @@ fn area(w: *Window, id: i64, box: Box, a: *const Area) {
     p.box = place_box(w.view,box)
     parts.ready(w,p)
 }
+// A picture with zoom and animation. The model owns the state.
+fn image_area(w: *Window, id: i64, box: Box, spec: *const ImageSpec, s: *images.ImageState) { images.place(w,id,box,spec,s) }
+// PNG, JPEG, WebP, GIF or SVG, by what the file holds. Returns at once. The answer is
+// the action Image with the id of the control: Opened, or Failed with why in text.
+fn show_image(s: *images.ImageState, path: *const u8) { images.show(s,path) }
+fn show_image_bytes(s: *images.ImageState, bytes: []const u8) { images.show_bytes(s,bytes) }
+// Dots of the application, premultiplied ARGB, which are copied. Of the same size as
+// before they change only the dots, not zoom and place. False without memory.
+fn show_pixels(s: *images.ImageState, dots: *const u32, wide: i64, high: i64) -> bool { return images.show_dots(s,dots,wide,high) }
+// Before the memory of the state goes while its window stays. Else the kit does it.
+fn close_image(s: *images.ImageState) { images.close(s) }
+fn image_info(s: *const images.ImageState) -> images.ImageInfo { return images.info(s) }
+fn image_zoom(s: *images.ImageState, how: ImageZoom) { images.zoom_by(s,how) }
+fn image_zoom_to(s: *images.ImageState, percent: i64) { images.zoom_to(s,percent) }
+fn image_play(s: *images.ImageState, on: bool) { images.play(s,on) }
+// The dot of the picture at px and py of an area event.
+fn image_dot(s: *const images.ImageState, px: i64, py: i64) -> images.ImageSpot { return images.dot(s,px,py) }
+// Where a dot is, in logical units from the corner of the control.
+fn image_spot(w: *const Window, s: *const images.ImageState, x: f64, y: f64) -> images.ImageSpot { return images.spot(w,s,x,y) }
 // A text with several lines. The model owns it.
 fn text_area(w: *Window, id: i64, box: Box, spec: *const TextSpec, s: *TextState) { text_areas.place(w,id,box,spec,s) }
 // Very many rows, asked for as they come into sight. In actions rows count from

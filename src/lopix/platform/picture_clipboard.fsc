@@ -1,0 +1,308 @@
+// A picture on the clipboard, in both directions and of any size. The bytes are in
+// files without a name, never copied into memory as a whole, and travel in parts. It
+// stands beside the text of lopix.x11.selection and the files of file_clipboard, and
+// works as those do: event for each event, tick when deadline has come. Nothing here
+// waits, and nothing here looks into a picture.
+import std.math
+import std.mem
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+import lopix.x11.selection as clip
+import lopix.x11.windows as win
+
+const PROPERTY = 0x400000u32
+const SENDS = 8
+enum Name { Clipboard, Targets, Timestamp, Multiple, Pairs, Incr, Key, Png, Webp, Jpeg, Gif, Svg, Bmp }
+const NAMES = Name.Bmp+1
+// What is taken first: nothing is lost in it, and it may be clear.
+const FIRST = Name.Png
+const LAST = Name.Svg
+
+// Descriptors are one more than they are, so that zero is none.
+struct Side { kind: u32, file: i64, size: i64 }
+struct Offer { id: u32, time: u32, sides: [2]Side }
+struct Outgoing { id: u32, key: u32, kind: u32, subscribed: bool, file: i64, size: i64, offset: i64, due: i64 }
+struct Incoming { id: u32, time: u32, target: u32, incremental: bool, file: i64, size: i64, due: i64 }
+struct PictureClipboard {
+    display: *const x.Display, atoms: [NAMES]u32, offer: Offer, sends: [SENDS]Outgoing, receive: Incoming,
+    // Read and clear with picture_clipboard_done. File is what came, or zero.
+    arrived: bool, file: i64, size: i64,
+}
+var piece: [clip.PART_MAX]u8
+
+fn picture_clipboard_open(c: *PictureClipboard, d: *const x.Display) -> bool {
+    if c.display != null { return true }
+    for i, name in ["CLIPBOARD","TARGETS","TIMESTAMP","MULTIPLE","ATOM_PAIR","INCR","_LOPIX_PICTURE",
+                    "image/png","image/webp","image/jpeg","image/gif","image/svg+xml","image/bmp"] {
+        c.atoms[i] = prop.atom(d,name[0..str_len(name)])
+        if c.atoms[i] == 0 { return false }
+    }
+    c.display = d
+    return true
+}
+// What was copied is gone after this, as with every program that ends.
+fn picture_clipboard_close(c: *PictureClipboard) {
+    for &s in c.sends { stop_send(c,s) }
+    finish(c)
+    release(c)
+    picture_clipboard_done(c)
+    *c = PictureClipboard {}
+}
+fn drop_file(f: *i64) { if *f > 0 { @syscall(3,*f-1) }; *f = 0 }
+fn twin(f: i64) -> i64 {
+    if f <= 0 { return 0 }
+    let n = @syscall(72,f-1,1030,0)
+    if n < 0 { return 0 }
+    return n+1
+}
+
+// ---- Giving ----
+
+fn release(c: *PictureClipboard) {
+    let o = &c.offer
+    if o.id != 0 && c.display != null { x.destroy(c.display,o.id) }
+    for &s in o.sides { drop_file(&s.file) }
+    *o = Offer {}
+}
+// The descriptors, one more than they are, stay with the caller. Own is the picture as
+// it was, or null as its name. Time is that of the key or button which asked for it:
+// what another program copied since then stays.
+fn picture_clipboard_give(c: *PictureClipboard, png: i64, png_size: i64, own_name: *const u8, own: i64, own_size: i64, time: u32) -> bool {
+    if c.display == null || png <= 0 || png_size < 1 || time == 0 { return false }
+    let d = c.display
+    var o = Offer { time:time }
+    o.sides[0] = Side { kind:c.atoms[Name.Png],file:twin(png),size:png_size }
+    if own_name != null && own > 0 && own_size > 0 {
+        o.sides[1] = Side { kind:prop.atom(d,own_name[0..str_len(own_name)]),file:twin(own),size:own_size }
+    }
+    let name = c.atoms[Name.Clipboard]
+    o.id = x.window(d,d.screen.root,0,0,1,1,0,0,true)
+    var owner: u32
+    let ok = o.id != 0 && o.sides[0].file > 0 && x.check(d,prop.xcb_set_selection_owner_checked(d.conn,o.id,name,time)) == 0 &&
+        prop.owner(d,name,&owner) && owner == o.id
+    if !ok {
+        if o.id != 0 { x.destroy(d,o.id) }
+        for &s in o.sides { drop_file(&s.file) }
+        return false
+    }
+    release(c)
+    c.offer = o
+    return true
+}
+// Without a display, for tests: only this program sees it.
+fn picture_clipboard_keep(c: *PictureClipboard, png: i64, png_size: i64) -> bool {
+    if c.display != null || png <= 0 || png_size < 1 { return false }
+    release(c)
+    c.offer.sides[0] = Side { file:twin(png),size:png_size }
+    return c.offer.sides[0].file > 0
+}
+fn stop_send(c: *PictureClipboard, s: *Outgoing) {
+    if s.id == 0 { return }
+    var a: win.Attributes
+    // Others may still go to the same window.
+    var more = false
+    for &q in c.sends { if q != s && q.id == s.id { more = true; q.subscribed = q.subscribed || s.subscribed } }
+    if s.subscribed && !more && win.attributes(c.display,s.id,&a) == 0 { x.select_events(c.display,s.id,a.your_events & ~PROPERTY) }
+    drop_file(&s.file)
+    *s = Outgoing {}
+}
+fn send_part(c: *PictureClipboard, s: *Outgoing, now: i64) {
+    let d = c.display
+    let r = prop.xcb_get_property_reply(d.conn,prop.xcb_get_property(d.conn,0,s.id,s.key,0,0,0),null)
+    if r == null { stop_send(c,s); return }
+    let busy = r.kind != 0
+    d.release(r as *void)
+    if busy { return }
+    let n = part_of(s.file,s.offset,min_i64(clip.PART_MAX,s.size-s.offset))
+    // An empty part is the end. Less than was promised ends it, too.
+    if n < 0 || !prop.put8(d,s.id,s.key,s.kind,piece[..max_i64(0,n)]) || n == 0 { stop_send(c,s); return }
+    s.offset += n
+    // As long as the other side goes on, it may take any time.
+    s.due = now+clip.LIFETIME_MS
+}
+fn part_of(file: i64, at: i64, want: i64) -> i64 {
+    var n = 0
+    while n < want {
+        let k = @syscall(17,file-1,&piece[n],want-n,at+n)
+        if k == -4 { continue }
+        if k < 0 { return k }
+        if k == 0 { break }
+        n += k
+    }
+    return n
+}
+fn provide(c: *PictureClipboard, id: u32, key: u32, target: u32, now: i64) -> bool {
+    let d = c.display
+    let a = &c.atoms
+    let o = &c.offer
+    var free: *Outgoing
+    if key == 0 || target == 0 { return false }
+    for &s in c.sends {
+        if s.id == id && s.key == key { return false }
+        if s.id == 0 && free == null { free = s }
+    }
+    if target == a[Name.Targets] {
+        let list = [a[Name.Targets],a[Name.Timestamp],a[Name.Multiple],o.sides[0].kind,o.sides[1].kind]
+        var n = 5
+        if o.sides[1].kind == 0 { n = 4 }
+        return prop.put32(d,id,key,4,list[..n])
+    }
+    if target == a[Name.Timestamp] {
+        let stamp = [o.time]
+        return prop.put32(d,id,key,19,stamp[..])
+    }
+    for &side in o.sides {
+        if side.kind != target || side.file == 0 { continue }
+        if side.size <= clip.SMALL {
+            let n = part_of(side.file,0,side.size)
+            return n == side.size && prop.put8(d,id,key,target,piece[..n])
+        }
+        var now_has: win.Attributes
+        if free == null || win.attributes(d,id,&now_has) != 0 { return false }
+        let subscribed = (now_has.your_events & PROPERTY) == 0
+        if subscribed && x.select_events(d,id,now_has.your_events | PROPERTY) != 0 { return false }
+        *free = Outgoing { id:id,key:key,kind:target,subscribed:subscribed,file:twin(side.file),size:side.size,due:now+clip.LIFETIME_MS }
+        let hint = [min_i64(side.size,0x7fffffff) as u32]
+        if free.file > 0 && prop.put32(d,id,key,a[Name.Incr],hint[..]) { return true }
+        stop_send(c,free)
+        return false
+    }
+    return false
+}
+fn answer(c: *PictureClipboard, q: *const ev.Selection, now: i64) -> u32 {
+    if q.time != 0 && (q.time-c.offer.time) as i32 < 0 { return 0 }
+    var key = q.property
+    if q.target != c.atoms[Name.Multiple] {
+        if key == 0 { key = q.target }
+        if provide(c,q.requestor,key,q.target,now) { return key }
+        return 0
+    }
+    var pairs: [32]u32
+    if key == 0 { return 0 }
+    let n = prop.get32(c.display,q.requestor,key,c.atoms[Name.Pairs],pairs[..])
+    if n < 0 || n > 32 || n%2 != 0 { return 0 }
+    for i in 0..n by 2 { if pairs[i+1] == key || !provide(c,q.requestor,pairs[i+1],pairs[i],now) { pairs[i+1] = 0 } }
+    if !prop.put32(c.display,q.requestor,key,c.atoms[Name.Pairs],pairs[..n]) { return 0 }
+    return key
+}
+
+// ---- Taking ----
+
+fn finish(c: *PictureClipboard) {
+    if c.receive.id != 0 { x.destroy(c.display,c.receive.id) }
+    drop_file(&c.receive.file)
+    c.receive = Incoming {}
+}
+fn nothing(c: *PictureClipboard) { finish(c); c.arrived = true }
+fn convert(c: *PictureClipboard, target: u32, now: i64) {
+    let r = &c.receive
+    let d = c.display
+    r.target = target
+    r.due = now+clip.LIFETIME_MS
+    if x.check(d,ev.xcb_convert_selection_checked(d.conn,r.id,c.atoms[Name.Clipboard],target,c.atoms[Name.Key],r.time)) != 0 { nothing(c) }
+}
+// The answer comes with arrived, perhaps at once.
+fn picture_clipboard_ask(c: *PictureClipboard, time: u32, now: i64) {
+    picture_clipboard_done(c)
+    finish(c)
+    let own = &c.offer.sides[0]
+    if own.file > 0 { c.file = twin(own.file); c.size = own.size; c.arrived = true; return }
+    c.arrived = true
+    if c.display == null { return }
+    var owner: u32
+    let d = c.display
+    if !prop.owner(d,c.atoms[Name.Clipboard],&owner) || owner == 0 { return }
+    let id = x.window(d,d.screen.root,0,0,1,1,0,PROPERTY,true)
+    if id == 0 { return }
+    c.arrived = false
+    c.receive = Incoming { id:id,time:time }
+    convert(c,c.atoms[Name.Targets],now)
+}
+fn picture_clipboard_done(c: *PictureClipboard) { c.arrived = false; drop_file(&c.file); c.size = 0 }
+fn keep_part(r: *Incoming, p: *const u8, n: i64) -> bool {
+    if r.file == 0 {
+        let fd = @syscall(319,"lopix-pasted",1)
+        if fd < 0 { return false }
+        r.file = fd+1
+    }
+    var at = 0
+    while at < n {
+        let k = @syscall(1,r.file-1,p+at,n-at)
+        if k == -4 { continue }
+        if k <= 0 { return false }
+        at += k
+    }
+    r.size += n
+    return true
+}
+fn take_property(c: *PictureClipboard, now: i64) {
+    let r = &c.receive
+    let d = c.display
+    let a = &c.atoms
+    // Nobody sends more than this at once: a request has at most 16 MiB.
+    let p = prop.xcb_get_property_reply(d.conn,prop.xcb_get_property(d.conn,1,r.id,a[Name.Key],0,0,16777216),null)
+    if p == null { nothing(c); return }
+    defer d.release(p as *void)
+    let data = (p as *u8)+32
+    let n = p.count as i64
+    if p.remaining != 0 { nothing(c); return }
+    if r.target == a[Name.Targets] {
+        if p.kind != 4 || p.format != 32 { nothing(c); return }
+        let words = data as *u32
+        for want in FIRST as i64..LAST as i64+1 {
+            for i in 0..n { if words[i] == a[want] { convert(c,a[want],now); return } }
+        }
+        nothing(c)
+        return
+    }
+    if !r.incremental && p.kind == a[Name.Incr] {
+        r.incremental = true
+        r.due = now+clip.LIFETIME_MS
+        return
+    }
+    if n > 0 && (p.format != 8 || !keep_part(r,data,n)) { nothing(c); return }
+    if r.incremental && n > 0 { r.due = now+clip.LIFETIME_MS; return }
+    if r.size > 0 { c.file = r.file; c.size = r.size; r.file = 0 }
+    nothing(c)
+}
+
+// ---- The loop ----
+
+// When to call tick, or zero.
+fn picture_clipboard_deadline(c: *const PictureClipboard) -> i64 {
+    var due = 0
+    if c.receive.id != 0 { due = c.receive.due }
+    for &s in c.sends { if s.id != 0 && (due == 0 || s.due < due) { due = s.due } }
+    return due
+}
+// Another program that says nothing any more.
+fn picture_clipboard_tick(c: *PictureClipboard, now: i64) {
+    for &s in c.sends { if s.id != 0 && now >= s.due { stop_send(c,s) } }
+    if c.receive.id != 0 && now >= c.receive.due { nothing(c) }
+}
+// True when the event was only about this.
+fn picture_clipboard_event(c: *PictureClipboard, e: *const ev.Event, now: i64) -> bool {
+    if c.display == null || (e.synthetic && e.kind != 31) { return false }
+    let name = c.atoms[Name.Clipboard]
+    let r = &c.receive
+    if e.kind == 28 && e.window != 0 {
+        if e.state == 1 {
+            for &s in c.sends { if s.id == e.window && s.key == e.atom { send_part(c,s,now); return true } }
+        }
+        if r.id == 0 || e.window != r.id { return false }
+        if e.state == 0 && e.atom == c.atoms[Name.Key] && r.incremental { take_property(c,now) }
+        return true
+    }
+    if e.kind == 29 && c.offer.id != 0 && e.window == c.offer.id && e.atom == name { release(c); return true }
+    var q: ev.Selection
+    if !ev.selection(e,&q) || q.selection != name { return false }
+    if e.kind == 30 && c.offer.id != 0 && q.owner == c.offer.id && q.requestor != 0 {
+        ev.notify_selection(c.display,&q,answer(c,&q,now))
+        return true
+    }
+    if e.kind != 31 || r.id == 0 || q.requestor != r.id { return false }
+    if q.target != r.target || r.incremental { return true }
+    if q.property != 0 { take_property(c,now) } else { nothing(c) }
+    return true
+}

@@ -1,0 +1,830 @@
+// The picture of an application: from the file to the pixels, with zoom, moving,
+// animation and clipboard. The dots come from a helper process,
+// lopix.pictures.decoder; where they go is in lopix.ui.picture_view. Nothing waits.
+import std.math
+import std.mem
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.memory as memory
+import lopix.app.parts as parts
+import lopix.app.rules as rules
+import lopix.app.surface as surface
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.draw.text as text_draw
+import lopix.pictures.decoder as decoder
+import lopix.pictures.helper as helper
+import lopix.pictures.kinds
+import lopix.pictures.sheet as sheets
+import lopix.platform.picture_clipboard
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.commands as strip
+import lopix.ui.cue
+import lopix.ui.layout
+import lopix.ui.picture_view as views
+import lopix.ui.state
+import lopix.x11.events as ev
+
+// Finer dots than are wanted now come at once when they take no more than this.
+const EASY_BYTES = 268435456
+// Helpers that open a picture at the same time.
+const AT_ONCE = 4
+const GLIDE_MS = 120
+// Then it says that it is opening something.
+const PATIENCE_MS = 300
+const STEP_MS = 7
+
+enum Errand { None, First, Finer, Next }
+// One picture. It belongs to the application, begins with zeros, and stays at its
+// place in memory. The kit closes it with its window. Before that, kit.close_image.
+struct ImageState {
+    view: views.PictureView, sheet: views.Sheet, whole: decoder.Picture, part: decoder.Picture,
+    // One brings the picture, the other the finer piece of a drawing.
+    job: decoder.Job, piece: decoder.Job, errand: Errand, want: Errand,
+    // One more than the descriptor, so that zero is none.
+    source: i64, why: Why, lost: bool, began: i64, turned: i64,
+    window: *kit.Window, id: i64, next: *ImageState,
+    // An animation. Ready says that the next picture waits for its time.
+    moving: bool, paused: bool, ready: bool, rounds: i64, due: i64,
+    // What was asked of the drawing last: the same again brings nothing.
+    asked: Box, asked_zoom: f64,
+    // The percent that the application knows.
+    told: i64,
+    pinching: bool, pinch: f64, dragging: bool, px: i64, py: i64,
+}
+// What it is now. Wide and high are the whole picture in its own dots.
+struct ImageInfo {
+    there: bool, loading: bool, why: Why, format: Format, wide: i64, high: i64, percent: i64, fit: bool,
+    // More than one picture, and whether it runs.
+    moving: bool, playing: bool,
+    // The end of the file is missing. Shown coarser than wanted, for want of memory.
+    cut_off: bool, coarse: bool,
+}
+struct ImageSpot { x: f64, y: f64 }
+// One control of the picture that is arranged.
+struct Placed { spec: kit.ImageSpec, state: *ImageState, device: Box }
+// Raw: the file is a PNG already and goes as it is.
+struct Copying { job: decoder.Job, raw: bool, window: *kit.Window, id: i64, time: u32, own: i64, own_size: i64, format: Format }
+struct Images {
+    first: *ImageState, copying: Copying, board: PictureClipboard, tried: bool,
+    asker: *ImageState, ask_window: *kit.Window, ask_id: i64,
+}
+
+// This program again, to decode a picture? Then it does, and never comes back.
+fn gate() {
+    if helper.helper_asked() { let code = helper.helper_serve(); @syscall(231,code) }
+}
+
+// ---- What it shows ----
+
+fn drop_source(s: *ImageState) { if s.source > 0 { @syscall(3,s.source-1) }; s.source = 0 }
+fn halt(s: *ImageState) {
+    decoder.job_stop(&s.job)
+    decoder.job_stop(&s.piece)
+    s.errand = Errand.None
+    s.want = Errand.None
+    s.moving = false
+    s.ready = false
+    s.paused = false
+}
+// The descriptor is the state's from here on. The old picture stays until the new one
+// is there, so nothing flickers.
+fn show_file(s: *ImageState, fd: i64, why: Why) {
+    halt(s)
+    drop_source(s)
+    s.source = fd+1
+    s.why = why
+    s.lost = why != Why.None
+    s.began = kit.now()
+    if why == Why.None { s.want = Errand.First } else { clear_dots(s); drop_source(s) }
+}
+fn show(s: *ImageState, path: *const u8) {
+    var why: Why
+    let fd = decoder.picture_open(path,&why)
+    show_file(s,fd,why)
+}
+fn show_bytes(s: *ImageState, bytes: []const u8) {
+    var why = Why.None
+    if bytes.len < 1 { show_file(s,-1,Why.Broken); return }
+    let fd = decoder.picture_bytes(bytes.ptr,bytes.len)
+    if fd < 0 { why = Why.TooLarge }
+    show_file(s,fd,why)
+}
+fn clear_dots(s: *ImageState) {
+    decoder.picture_free(&s.whole)
+    decoder.picture_free(&s.part)
+    s.asked = Box {}
+    s.asked_zoom = 0.0
+}
+// Dots of the application itself, premultiplied ARGB, which are copied. The same size
+// again changes only the dots: the view stays.
+fn show_dots(s: *ImageState, dots: *const u32, wide: i64, high: i64) -> bool {
+    if dots == null || wide < 1 || high < 1 || wide > (1 << 40)/high { return false }
+    let same = s.whole.format == Format.Dots && s.whole.wide == wide && s.whole.high == high
+    if !same {
+        var p = decoder.Picture { format:Format.Dots,whole_wide:wide,whole_high:high,wide:wide,high:high,step:1 }
+        p.bytes = (sheets.levels_of(wide,high,p.levels[..],&p.count)*4+4095)/4096*4096
+        let got = @syscall(9,0,p.bytes,3,0x22,-1,0)
+        if got < 0 && got > -4096 { return false }
+        p.memory = got as *u8
+        halt(s)
+        drop_source(s)
+        clear_dots(s)
+        s.whole = p
+        s.why = Why.None
+        s.lost = false
+        views.view_begin(&s.view,wide,high,1.0)
+    }
+    let p = &s.whole
+    mem_copy_bytes(p.memory,dots as *const u8,wide*high*4)
+    p.clear = false
+    for i in 0..wide*high { if dots[i] < 0xff000000u32 { p.clear = true; break } }
+    sheets.add_levels(p.memory as *u32,p.levels[..p.count],high)
+    if s.window != null { touch(s) }
+    return true
+}
+// Nothing is left of it, and the memory of the state may go.
+fn close(s: *ImageState) {
+    if s.window != null {
+        let l = &s.window.app.images
+        if l.asker == s { l.asker = null }
+        if l.first == s { l.first = s.next }
+        else {
+            var q = l.first
+            while q != null { if q.next == s { q.next = s.next }; q = q.next }
+        }
+    }
+    halt(s)
+    drop_source(s)
+    clear_dots(s)
+    views.sheet_free(&s.sheet)
+    *s = ImageState {}
+}
+// Before the application hears of the end: it may give the memory away then.
+fn forget(w: *kit.Window) {
+    let l = &w.app.images
+    loop {
+        var s = l.first
+        while s != null && s.window != w { s = s.next }
+        if s == null { break }
+        close(s)
+    }
+    if l.copying.window == w { l.copying.window = null }
+    if l.ask_window == w { l.ask_window = null }
+}
+fn stop(a: *kit.App) {
+    let l = &a.images
+    decoder.job_stop(&l.copying.job)
+    drop_file(&l.copying.own)
+    picture_clipboard_close(&l.board)
+    *l = Images {}
+    decoder.decoder_end()
+}
+
+fn info(s: *const ImageState) -> ImageInfo {
+    let p = &s.whole
+    return ImageInfo { there:p.memory != null,loading:loading(s),why:s.why,format:p.format,wide:p.whole_wide,high:p.whole_high,
+        percent:views.view_percent(&s.view),fit:s.view.fit,moving:s.moving,playing:s.moving && !s.paused,cut_off:p.cut_off,coarse:coarse(s) }
+}
+fn loading(s: *const ImageState) -> bool { return s.want == Errand.First || s.errand == Errand.First }
+fn coarse(s: *const ImageState) -> bool {
+    return s.whole.memory != null && s.whole.limited && s.view.zoom*s.whole.step as f64 > 1.01
+}
+fn why_words(why: Why) -> *const u8 {
+    match why {
+        Why.Missing => { return "This file is not there any more." }
+        Why.Denied => { return "You may not read this file." }
+        Why.NotAFile => { return "This is not a file." }
+        Why.Unknown => { return "This is no picture of a kind that can be shown." }
+        Why.Broken => { return "This picture is damaged." }
+        Why.TooLarge => { return "This picture is too large for the memory of this computer." }
+        Why.TooLong => { return "This picture took too long to open." }
+        Why.NoWebp => { return "WebP pictures need the library libwebp." }
+        Why.NoHelper => { return "The part that opens pictures did not start." }
+        _ => { return null }
+    }
+}
+const COARSE = "Too large for the memory of this computer. Shown with less detail."
+const CUT_OFF = "The end of this picture is missing."
+
+// ---- In the window ----
+
+fn part_of(s: *const ImageState) -> *parts.Part {
+    let p = parts.of(s.window,kit.key(s.id,1))
+    if p == null || p.image != s { return null }
+    return p
+}
+fn seen(s: *const ImageState) -> bool { return s.window.native.mapped && part_of(s) != null }
+fn touch(s: *const ImageState) { parts.touch(s.window,s.id,Box {}) }
+// A drawing at 100 percent is as large as its numbers say, like all else in the
+// window. A photo has one dot for each pixel.
+fn unit_of(w: *const kit.Window, p: *const decoder.Picture) -> f64 {
+    if p.format == Format.Svg { return w.view.percent as f64/100.0 }
+    return 1.0
+}
+fn place(w: *kit.Window, id: i64, box: Box, spec: *const kit.ImageSpec, s: *ImageState) {
+    let q = kit.take[Placed](w)
+    let device = snapped(box,w.view.percent)
+    *q = Placed { spec:*spec,state:s,device:device }
+    if s.window == null { s.next = w.app.images.first; w.app.images.first = s }
+    s.window = w
+    s.id = id
+    let v = &s.view
+    views.view_room(v,device.w,device.h)
+    if s.whole.memory != null {
+        let unit = unit_of(w,&s.whole)
+        if unit != v.unit && v.unit > 0.0 {
+            // Another scale of the window.
+            v.zoom = v.zoom*unit/v.unit
+            v.unit = unit
+            v.gliding = false
+            if v.fit { v.zoom = views.fit_zoom(v) }
+            views.settle(v)
+        }
+    }
+    var a = kit.Area { name:spec.name,draw:draw,input:hear,keys:kit.Keys.Some,role:at.NativeRole.Image,value:words(w,s,spec),data:q as *void }
+    if spec.preview { a.keys = kit.Keys.None }
+    kit.area(w,id,box,&a)
+    let p = parts.of(w,kit.key(id,1))
+    if p != null && p.area.data == q as *void { p.image = s }
+}
+// "1200 by 800, 50 percent", or why there is nothing.
+fn words(w: *kit.Window, s: *const ImageState, spec: *const kit.ImageSpec) -> *const u8 {
+    if loading(s) { return "Opening" }
+    if s.why != Why.None { return why_words(s.why) }
+    if s.whole.memory == null { return spec.empty }
+    let out = kit.many[u8](w,256)
+    var n: i64
+    rules.add_number(out,&n,s.whole.whole_wide)
+    // Add_number leaves a space behind the number.
+    add(out,&n,"by ")
+    rules.add_number(out,&n,s.whole.whole_high)
+    n -= 1
+    if !spec.preview {
+        add(out,&n,", ")
+        rules.add_number(out,&n,views.view_percent(&s.view))
+        add(out,&n,"percent")
+    }
+    if s.moving && s.paused { add(out,&n,", paused") }
+    if s.whole.cut_off { add(out,&n,". "); add(out,&n,CUT_OFF) }
+    else if coarse(s) { add(out,&n,". "); add(out,&n,COARSE) }
+    out[n] = 0
+    return out.ptr
+}
+fn add(out: []u8, n: *i64, s: *const u8) {
+    var i = 0
+    while s[i] != 0 && *n < out.len-1 { out[*n] = s[i]; *n += 1; i += 1 }
+}
+fn draw(data: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) {
+    let q = a.data as *const Placed
+    let s = q.state
+    let t = a.theme
+    var dirty = q.device
+    if w.touched.w > 0 { dirty = intersect_device(dirty,w.touched) }
+    let room = Box { x:dirty.x-q.device.x,y:dirty.y-q.device.y,w:dirty.w,h:dirty.h }
+    if q.spec.deep { device_fill(c,q.device,a.percent,t.deep) }
+    if s.whole.memory != null {
+        views.paint_picture(c,t,&s.view,&s.sheet,q.device.x,q.device.y,room,&s.whole,&s.part)
+        if s.whole.cut_off { strip_below(c,t,a,CUT_OFF) } else if coarse(s) { strip_below(c,t,a,COARSE) }
+    } else {
+        var say = why_words(s.why)
+        if loading(s) { say = null; if kit.now()-s.began >= PATIENCE_MS { say = "Opening the picture…" } }
+        else if s.why == Why.None { say = q.spec.empty }
+        if say != null { paint_words(c,t,a,say) }
+    }
+    if q.spec.draw != null {
+        var own = *a
+        own.data = q.spec.data
+        q.spec.draw(data,w,c,&own)
+    }
+    if a.focused && focus_shown() {
+        let n = max_i64(2,snap_edge(2,a.percent))
+        let b = q.device
+        let ink = indicator_ink(t.base,t.key)
+        for side in [Box { x:b.x,y:b.y,w:b.w,h:n },Box { x:b.x,y:b.y+b.h-n,w:b.w,h:n },
+                     Box { x:b.x,y:b.y,w:n,h:b.h },Box { x:b.x+b.w-n,y:b.y,w:n,h:b.h }] { device_fill(c,side,a.percent,ink) }
+    }
+}
+// In the middle, in as many lines as it takes.
+fn paint_words(c: *const Canvas, t: *const Theme, a: *const kit.AreaView, s: *const u8) {
+    let b = inset(a.box,12)
+    if b.w < 24 || b.h < 12 { return }
+    let style = text_style(t,TypeRole.Body)
+    let o = text_draw.TextOptions { width:b.w,wrap:true,align:text_draw.TextAlign.Center }
+    let m = text_draw.measure_text(c,s,style,o)
+    let high = ascent_of(m)+descent_of(m)
+    text_draw.paint_text(c,b,b.x,b.y+max_i64(0,(b.h-high)/2)+ascent_of(m),s,style,o,t.sub)
+}
+fn strip_below(c: *const Canvas, t: *const Theme, a: *const kit.AreaView, s: *const u8) {
+    let style = text_style(t,TypeRole.Auxiliary)
+    let o = text_draw.TextOptions { width:max_i64(8,a.box.w-24),wrap:true }
+    let m = text_draw.measure_text(c,s,style,o)
+    let high = ascent_of(m)+descent_of(m)+12
+    if high > a.box.h/2 || a.box.w < 120 { return }
+    let b = Box { x:a.box.x,y:a.box.y+a.box.h-high,w:a.box.w,h:high }
+    fill(c,b,0,t.face)
+    text_draw.paint_text(c,b,b.x+12,b.y+6+ascent_of(m),s,style,o,t.ink)
+}
+
+// ---- What a person does with it ----
+
+fn glide_ms(w: *const kit.Window) -> i64 {
+    if w.theme.motion_ms == 0 || !w.app.native.open { return 0 }
+    return GLIDE_MS
+}
+fn zoom_at(s: *ImageState, zoom: f64, px: f64, py: f64, ms: i64) {
+    if s.whole.memory == null { return }
+    views.view_zoom(&s.view,zoom,px,py,kit.now(),ms)
+    touch(s)
+}
+fn zoom_middle(s: *ImageState, zoom: f64) {
+    zoom_at(s,zoom,s.view.wide as f64/2.0,s.view.high as f64/2.0,glide_ms(s.window))
+}
+fn zoom_by(s: *ImageState, how: kit.ImageZoom) {
+    if s.whole.memory == null || s.window == null { return }
+    match how {
+        kit.ImageZoom.In => { zoom_middle(s,views.step_in(views.wished(&s.view))) }
+        kit.ImageZoom.Out => { zoom_middle(s,views.step_out(views.wished(&s.view))) }
+        kit.ImageZoom.Actual => { zoom_middle(s,s.view.unit) }
+        kit.ImageZoom.Fit => { views.view_fit(&s.view,kit.now(),glide_ms(s.window)); touch(s) }
+    }
+}
+fn zoom_to(s: *ImageState, percent: i64) {
+    if s.window != null { zoom_middle(s,s.view.unit*percent as f64/100.0) }
+}
+fn play(s: *ImageState, on: bool) {
+    if !s.moving || s.paused != on { return }
+    s.paused = !on
+    s.due = kit.now()
+    if s.window != null { s.window.rebuild = true }
+}
+// Whether the keyboard moves the picture now, so that arrows are taken.
+fn moves(s: *const ImageState) -> bool { return s.whole.memory != null && !views.view_whole(&s.view) }
+fn arrow(sym: u32) -> bool { return sym >= 0xff51 && sym <= 0xff54 }
+// Before the shortcuts of the application, which may use the arrows for the next picture.
+fn takes_key(p: *const parts.Part, sym: u32, mods: u32) -> bool {
+    return p != null && p.image != null && mods == 0 && arrow(sym) && moves(p.image)
+}
+fn slide(s: *ImageState, dx: f64, dy: f64) { if views.view_move(&s.view,dx,dy) { touch(s) } }
+fn hear(data: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    let q = e.data as *const Placed
+    let s = q.state
+    if q.spec.input != null {
+        var own = *e
+        own.data = q.spec.data
+        if q.spec.input(data,w,&own) { return true }
+    }
+    if e.kind == kit.AreaKind.Down && e.button == 3 {
+        parts.act(w,kit.Action { kind:kit.ActionKind.Context,id:s.id,key:kit.key(s.id,1) })
+        return true
+    }
+    if q.spec.preview { return false }
+    let v = &s.view
+    let line = (w.view.percent*40) as f64/100.0
+    match e.kind {
+        kit.AreaKind.Wheel => {
+            let up = e.button == 4 || e.button == 6
+            kit.still(w)
+            if e.button >= 6 || (e.mods & strip.COMMAND_SHIFT) != 0 {
+                var far = -3.0*line
+                if up { far = -far }
+                slide(s,far,0.0)
+                return true
+            }
+            var to = views.step_out(views.wished(v))
+            if up { to = views.step_in(views.wished(v)) }
+            zoom_at(s,to,e.px as f64,e.py as f64,glide_ms(w))
+            return true
+        }
+        kit.AreaKind.Pinch => {
+            kit.still(w)
+            if e.first || !s.pinching { s.pinching = true; s.pinch = v.zoom }
+            zoom_at(s,s.pinch*e.scale,e.px as f64,e.py as f64,0)
+            if e.last { s.pinching = false }
+            return true
+        }
+        kit.AreaKind.Down => {
+            if e.button == 1 && e.count == 2 {
+                s.dragging = false
+                kit.still(w)
+                if v.fit || views.view_whole(v) { zoom_at(s,v.unit,e.px as f64,e.py as f64,glide_ms(w)) } else { zoom_by(s,kit.ImageZoom.Fit) }
+                return true
+            }
+            if e.button > 2 { return false }
+            s.dragging = moves(s)
+            s.px = e.px
+            s.py = e.py
+            return true
+        }
+        kit.AreaKind.Move => {
+            kit.still(w)
+            if s.dragging { v.gliding = false; slide(s,(e.px-s.px) as f64,(e.py-s.py) as f64); s.px = e.px; s.py = e.py }
+            return true
+        }
+        kit.AreaKind.Up => { kit.still(w); s.dragging = false; return true }
+        kit.AreaKind.Leave => { kit.still(w); return true }
+        kit.AreaKind.Key,kit.AreaKind.Text => { return key(w,s,e) }
+        _ => {}
+    }
+    return false
+}
+fn key(w: *kit.Window, s: *ImageState, e: *const kit.AreaEvent) -> bool {
+    if s.whole.memory == null || (e.mods & ~(strip.COMMAND_CTRL | strip.COMMAND_SHIFT)) != 0 { return false }
+    match e.sym {
+        '+','=',0xffab => { zoom_by(s,kit.ImageZoom.In) }
+        '-',0xffad => { zoom_by(s,kit.ImageZoom.Out) }
+        '0',0xffb0 => { zoom_by(s,kit.ImageZoom.Fit) }
+        '1',0xffb1 => { zoom_by(s,kit.ImageZoom.Actual) }
+        ' ' => {
+            if !s.moving || e.mods != 0 { return false }
+            if !e.repeat { play(s,s.paused) }
+            return true
+        }
+        0xff51,0xff52,0xff53,0xff54 => {
+            if e.mods != 0 || !moves(s) { return false }
+            let x = max_i64(1,s.view.wide/8) as f64
+            let y = max_i64(1,s.view.high/8) as f64
+            if e.sym == 0xff51 { slide(s,x,0.0) }
+            if e.sym == 0xff53 { slide(s,-x,0.0) }
+            if e.sym == 0xff52 { slide(s,0.0,y) }
+            if e.sym == 0xff54 { slide(s,0.0,-y) }
+        }
+        _ => { return false }
+    }
+    if cue_key(e.sym) { w.repaint = true }
+    kit.still(w)
+    return true
+}
+// Between the picture and the control: px and py of an area event to dots, and dots to
+// logical units from the corner of the control, for a drawing on it.
+fn dot(s: *const ImageState, px: i64, py: i64) -> ImageSpot {
+    return ImageSpot { x:views.dot_x_of(&s.view,px as f64),y:views.dot_y_of(&s.view,py as f64) }
+}
+fn spot(w: *const kit.Window, s: *const ImageState, x: f64, y: f64) -> ImageSpot {
+    let v = &s.view
+    let k = 100.0/w.view.percent as f64
+    return ImageSpot { x:(views.view_left(v) as f64+x*v.zoom)*k,y:(views.view_top(v) as f64+y*v.zoom)*k }
+}
+
+// ---- The loop ----
+
+fn busy_jobs(a: *const kit.App) -> i64 {
+    var n = 0
+    var s = a.images.first
+    while s != null { if s.errand == Errand.First || s.errand == Errand.Finer { n += 1 }; s = s.next }
+    return n
+}
+fn may_start(a: *const kit.App, s: *const ImageState) -> bool {
+    return s.want != Errand.None && s.source > 0 && s.view.wide > 0 && s.view.high > 0 && busy_jobs(a) < AT_ONCE
+}
+// The second also means that the application was told something: it may have closed any
+// picture meanwhile.
+enum Step { None, Moved, Told }
+fn news(s: *ImageState, what: kit.ImageNews, text: *const u8) -> Step {
+    var a = kit.Action { kind:kit.ActionKind.Image,id:s.id,value:what as i64,key:kit.key(s.id,1) }
+    if text != null { a.text = text[..str_len(text)] }
+    s.window.rebuild = true
+    parts.act(s.window,a)
+    return Step.Told
+}
+fn failed(s: *ImageState, why: Why) -> Step {
+    halt(s)
+    s.why = why
+    clear_dots(s)
+    return news(s,kit.ImageNews.Failed,why_words(why))
+}
+fn start(s: *ImageState) -> Step {
+    let first = s.want == Errand.First
+    s.want = Errand.None
+    var o = Order { task:Task.Show,wide:s.view.wide,high:s.view.high }
+    if !first {
+        o.zoom = s.view.zoom
+        if s.whole.whole_wide as f64*s.whole.whole_high as f64*5.4 < EASY_BYTES as f64 { o.zoom = 1.0 }
+    }
+    s.errand = Errand.Finer
+    if first { s.errand = Errand.First }
+    if decoder.job_start(&s.job,s.source-1,&o) { return Step.Moved }
+    s.errand = Errand.None
+    if first { return failed(s,s.job.why) }
+    s.whole.limited = true
+    return Step.Moved
+}
+fn arrived(s: *ImageState) -> Step {
+    let first = s.errand == Errand.First
+    var p: decoder.Picture
+    if !decoder.job_take(&s.job,&p) || p.count < 1 {
+        decoder.picture_free(&p)
+        if first { return failed(s,Why.Broken) }
+        s.errand = Errand.None
+        s.whole.limited = true
+        return Step.Moved
+    }
+    clear_dots(s)
+    s.whole = p
+    s.why = Why.None
+    s.turned = s.job.told.turn
+    s.moving = s.job.told.moving != 0
+    s.rounds = 0
+    s.ready = false
+    s.errand = Errand.None
+    if s.moving { s.due = kit.now()+s.job.told.delay; go_on(s) }
+    touch(s)
+    if !first { return Step.Moved }
+    s.dragging = false
+    s.pinching = false
+    views.view_begin(&s.view,p.whole_wide,p.whole_high,unit_of(s.window,&p))
+    s.told = views.view_percent(&s.view)
+    return news(s,kit.ImageNews.Opened,null)
+}
+fn go_on(s: *ImageState) {
+    s.errand = Errand.Next
+    if !decoder.job_next(&s.job) { s.moving = false; s.errand = Errand.None; decoder.job_stop(&s.job) }
+}
+fn next_picture(s: *ImageState, now: i64) -> Step {
+    var p: decoder.Picture
+    s.ready = false
+    if !decoder.job_take(&s.job,&p) { s.moving = false; s.errand = Errand.None; return Step.Moved }
+    let t = &s.job.told
+    decoder.picture_free(&s.whole)
+    s.whole = p
+    if t.last != 0 {
+        s.rounds += 1
+        // The last picture stays. Play begins again.
+        if t.loops > 0 && s.rounds >= t.loops { s.paused = true; s.rounds = 0; s.window.rebuild = true }
+    }
+    s.due = max_i64(now,s.due+t.delay)
+    go_on(s)
+    touch(s)
+    return Step.Moved
+}
+fn job_of(s: *ImageState, now: i64) -> Step {
+    let n = decoder.job_look(&s.job)
+    if n == READY {
+        if s.errand != Errand.Next { return arrived(s) }
+        s.ready = true
+        return Step.Moved
+    }
+    if n != FAILED { return Step.None }
+    if s.errand == Errand.First { return failed(s,s.job.why) }
+    // What is there stays: a coarser one, or the last picture that came.
+    if s.errand == Errand.Finer { s.whole.limited = true }
+    s.errand = Errand.None
+    s.moving = false
+    return Step.Moved
+}
+fn piece_of(s: *ImageState) -> Step {
+    let n = decoder.job_look(&s.piece)
+    if n == READY {
+        var p: decoder.Picture
+        if decoder.job_take(&s.piece,&p) {
+            decoder.picture_free(&s.part)
+            s.part = p
+            touch(s)
+        }
+    }
+    if n != 0 { return Step.Moved }
+    if decoder.job_open(&s.piece) || s.source < 1 { return Step.None }
+    let b = views.part_wanted(&s.view,&s.whole,&s.part)
+    let again = s.asked_zoom == s.view.zoom && s.asked.x == b.x && s.asked.y == b.y && s.asked.w == b.w && s.asked.h == b.h
+    if b.w < 1 || b.h < 1 || again { return Step.None }
+    s.asked = b
+    s.asked_zoom = s.view.zoom
+    let o = Order { task:Task.Show,zoom:s.view.zoom,wide:b.w,high:b.h,x:b.x,y:b.y }
+    let _ = decoder.job_start(&s.piece,s.source-1,&o)
+    return Step.Moved
+}
+fn step(a: *kit.App, s: *ImageState) -> Step {
+    let w = s.window
+    if w.done { return Step.None }
+    let now = kit.now()
+    if s.lost { s.lost = false; return news(s,kit.ImageNews.Failed,why_words(s.why)) }
+    if may_start(a,s) { return start(s) }
+    var r = job_of(s,now)
+    if r != Step.None { return r }
+    if s.whole.memory == null { return Step.None }
+    if s.ready && !s.paused && now >= s.due && seen(s) { return next_picture(s,now) }
+    let v = &s.view
+    if v.gliding && surface.ready(a) {
+        views.view_glide(v,now,glide_ms(w))
+        touch(s)
+        r = Step.Moved
+    }
+    if v.gliding || s.pinching { return r }
+    if s.errand != Errand.Finer && s.want == Errand.None && s.source > 0 && s.whole.format != Format.Svg && views.too_coarse(v,&s.whole) {
+        s.want = Errand.Finer
+        return Step.Moved
+    }
+    if s.whole.format == Format.Svg && !loading(s) {
+        let q = piece_of(s)
+        if q != Step.None { r = q }
+    }
+    let percent = views.view_percent(v)
+    if percent == s.told || loading(s) { return r }
+    s.told = percent
+    w.rebuild = true
+    parts.act(w,kit.Action { kind:kit.ActionKind.Change,id:s.id,value:percent,key:kit.key(s.id,1) })
+    return Step.Told
+}
+// True when there was something to do.
+fn turn(a: *kit.App) -> bool {
+    var busy = false
+    var told = true
+    while told {
+        told = false
+        var s = a.images.first
+        while s != null {
+            let next = s.next
+            let r = step(a,s)
+            if r != Step.None { busy = true }
+            if r == Step.Told { told = true; break }
+            s = next
+        }
+    }
+    if patience(a) { busy = true }
+    if copies(a) { busy = true }
+    if board_turn(a) { busy = true }
+    return busy
+}
+fn earlier(old: i64, due: i64) -> i64 {
+    if due > 0 && (old == 0 || due < old) { return due }
+    return old
+}
+fn deadline(a: *const kit.App) -> i64 {
+    var due = earlier(picture_clipboard_deadline(&a.images.board),decoder.job_deadline(&a.images.copying.job))
+    if a.images.copying.raw { due = 1 }
+    let now = kit.now()
+    var s = a.images.first
+    while s != null {
+        if !s.window.done {
+            due = earlier(earlier(due,decoder.job_deadline(&s.job)),decoder.job_deadline(&s.piece))
+            if s.lost || may_start(a,s) { due = 1 }
+            if s.view.gliding { due = earlier(due,now+STEP_MS) }
+            if s.ready && !s.paused && seen(s) { due = earlier(due,max_i64(1,s.due)) }
+            // Time to say that it is still opening.
+            if loading(s) && s.whole.memory == null && now-s.began < PATIENCE_MS { due = earlier(due,s.began+PATIENCE_MS) }
+        }
+        s = s.next
+    }
+    return due
+}
+// Descriptors that wake the loop. More of them than fit are looked at now and then.
+fn waits(a: *const kit.App, out: []i64, more: *bool) -> i64 {
+    var n = 0
+    if a.images.copying.job.child != null { out[0] = a.images.copying.job.talk; n = 1 }
+    var s = a.images.first
+    while s != null {
+        for j in [&s.job,&s.piece] {
+            if j.child == null || !j.busy { continue }
+            if n < out.len { out[n] = j.talk; n += 1 } else { *more = true }
+        }
+        s = s.next
+    }
+    return n
+}
+// The message that it is opening was due.
+fn patience(a: *kit.App) -> bool {
+    var hit = false
+    var s = a.images.first
+    while s != null {
+        if loading(s) && s.whole.memory == null && s.began > 0 && kit.now()-s.began >= PATIENCE_MS { s.began = -s.began; touch(s); hit = true }
+        s = s.next
+    }
+    return hit
+}
+
+// ---- Clipboard. The formats are in lopix.platform.picture_clipboard ----
+
+fn board(a: *kit.App) -> *PictureClipboard {
+    let l = &a.images
+    if !l.tried && a.native.open { picture_clipboard_open(&l.board,&a.native.display) }
+    l.tried = true
+    return &l.board
+}
+fn length(fd: i64) -> i64 {
+    var st: [18]i64
+    if @syscall(5,fd,&st) != 0 { return 0 }
+    return st[6]
+}
+// The answer is the action Image: Copied or NotCopied. All dots of the picture, however
+// it is shown, as PNG, and its file as it is beside that.
+fn copy(w: *kit.Window, id: i64, s: *const ImageState) -> bool {
+    let p = &s.whole
+    if p.memory == null || loading(s) { return false }
+    if p.format == Format.Dots { return copy_dots(w,id,p.memory as *const u32,p.wide,p.high) }
+    if s.source < 1 { return false }
+    let o = Order { task:Task.Png,zoom:s.view.unit }
+    if p.format == Format.Png && s.turned == 1 && !p.cut_off {
+        let c = begin_copy(w,id,p.format)
+        c.own = twin(s.source)
+        c.own_size = length(s.source-1)
+        c.raw = c.own > 0
+        return c.raw
+    }
+    return copy_as(w,id,s.source-1,&o,p.format)
+}
+fn copy_dots(w: *kit.Window, id: i64, dots: *const u32, wide: i64, high: i64) -> bool {
+    if dots == null || wide < 1 || high < 1 || wide > (1 << 40)/high { return false }
+    let fd = decoder.picture_bytes(dots as *const u8,wide*high*4)
+    if fd < 0 { return false }
+    let o = Order { task:Task.Png,dots_wide:wide,dots_high:high }
+    let ok = copy_as(w,id,fd,&o,Format.Dots)
+    @syscall(3,fd)
+    return ok
+}
+// The last wish counts.
+fn begin_copy(w: *kit.Window, id: i64, format: Format) -> *Copying {
+    let c = &w.app.images.copying
+    let _ = board(w.app)
+    decoder.job_stop(&c.job)
+    drop_file(&c.own)
+    *c = Copying { window:w,id:id,time:w.app.native.time,format:format }
+    return c
+}
+fn copy_as(w: *kit.Window, id: i64, source: i64, o: *const Order, format: Format) -> bool {
+    let c = begin_copy(w,id,format)
+    if format != Format.Png && format != Format.Dots { c.own = twin(source+1); c.own_size = length(source) }
+    return decoder.job_start(&c.job,source,o)
+}
+fn copies(a: *kit.App) -> bool {
+    let c = &a.images.copying
+    var n = decoder.job_look(&c.job)
+    if c.raw { n = READY }
+    if n != READY && n != FAILED { return n != 0 }
+    var ok = false
+    var size = c.own_size
+    if n == READY {
+        var fd = c.own
+        if c.raw { c.own = 0 } else { fd = decoder.job_file(&c.job,&size)+1 }
+        if fd > 0 {
+            if a.native.open { ok = picture_clipboard_give(&a.images.board,fd,size,mime_of(c.format),c.own,c.own_size,c.time) }
+            else { ok = picture_clipboard_keep(&a.images.board,fd,size) }
+            drop_file(&fd)
+        }
+    }
+    decoder.job_stop(&c.job)
+    drop_file(&c.own)
+    c.raw = false
+    let w = c.window
+    let id = c.id
+    let why = c.job.why
+    c.window = null
+    if w == null || w.done { return true }
+    var act = kit.Action { kind:kit.ActionKind.Image,id:id,value:kit.ImageNews.Copied as i64,key:kit.key(id,1) }
+    if !ok {
+        act.value = kit.ImageNews.NotCopied as i64
+        let text = why_words(why)
+        if text != null { act.text = text[..str_len(text)] }
+    }
+    parts.act(w,act)
+    return true
+}
+fn paste(w: *kit.Window, id: i64, s: *ImageState) {
+    let l = &w.app.images
+    l.asker = s
+    l.ask_window = w
+    l.ask_id = id
+    // A state that no view has placed yet is not in the list, where close looks for it.
+    if s.window == null { s.next = l.first; l.first = s; s.window = w; s.id = id }
+    picture_clipboard_ask(board(w.app),w.app.native.time,kit.now())
+}
+fn board_turn(a: *kit.App) -> bool {
+    let l = &a.images
+    if !l.tried { return false }
+    picture_clipboard_tick(&l.board,kit.now())
+    if !l.board.arrived { return false }
+    let s = l.asker
+    let w = l.ask_window
+    l.asker = null
+    l.ask_window = null
+    let fd = twin(l.board.file)
+    picture_clipboard_done(&l.board)
+    if s != null && fd > 0 { show_file(s,fd-1,Why.None); s.window.rebuild = true; return true }
+    if fd > 0 { @syscall(3,fd-1) }
+    if s == null || w == null || w.done { return true }
+    parts.act(w,kit.Action { kind:kit.ActionKind.Image,id:l.ask_id,value:kit.ImageNews.Nothing as i64,key:kit.key(l.ask_id,1) })
+    return true
+}
+fn event(a: *kit.App, e: *const ev.Event) -> bool { return picture_clipboard_event(&a.images.board,e,kit.now()) }
+
+// ---- For tests ----
+
+fn waiting(a: *const kit.App) -> bool {
+    if a.images.copying.raw || decoder.job_open(&a.images.copying.job) || a.images.board.arrived { return true }
+    var s = a.images.first
+    while s != null {
+        if s.want != Errand.None && s.view.wide > 0 || s.errand == Errand.First || s.errand == Errand.Finer || decoder.job_open(&s.piece) { return true }
+        s = s.next
+    }
+    return false
+}
+struct Poll { fd: i32, events: i16, returned: i16 }
+fn rest(a: *const kit.App, ms: i64) {
+    var fds: [8]i64
+    var polls: [8]Poll
+    var more = false
+    let n = waits(a,fds[..],&more)
+    for i in 0..n { polls[i] = Poll { fd:fds[i] as i32,events:1 } }
+    @syscall(7,&polls,n,ms)
+}

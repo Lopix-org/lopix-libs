@@ -4,6 +4,7 @@ import std.math
 import lopix.app.kit as kit
 import lopix.app.dragging as dragging
 import lopix.app.cells as cells
+import lopix.app.image as images
 import lopix.app.input as input
 import lopix.app.layouts as layouts
 import lopix.app.long_list as long_lists
@@ -29,6 +30,8 @@ import lopix.ui.layout
 import lopix.ui.numeric
 import lopix.ui.paint as style
 import lopix.ui.push_button as push
+import lopix.ui.slider as sliders
+import lopix.ui.switch as switches
 import lopix.ui.scroll as scrolls
 import lopix.ui.splitter
 import lopix.ui.state
@@ -36,7 +39,7 @@ import lopix.ui.state
 extern "libcairo.so.2" fn cairo_push_group(cr: *void)
 extern "libcairo.so.2" fn cairo_pop_group_to_source(cr: *void)
 
-enum Kind { Drawing, Words, Spoken, Shortcut, Opens, Drags, Takes, Icon, Panel, Commands, Button, Field, Spin, Combo, Choices, List, Split, Scroll, Area, Bar, Wrong }
+enum Kind { Drawing, Words, Spoken, Shortcut, Opens, Drags, Takes, Icon, Panel, Commands, Button, Field, Spin, Combo, Choices, List, Split, Scroll, Area, Bar, Wrong, Slider, Switch }
 struct Part {
     kind: Kind, key: ControlKey, scope: i64, group: i64,
     // One more than the index of the scroll part around it.
@@ -45,7 +48,7 @@ struct Part {
     node: i64, nodes: i64, first: i64, count: i64,
     view: *void, edit: *fields.FieldState, number: *i64, box: Placement,
     name: *const u8, reason: *const u8, wrong: *const u8, label: ControlKey, style: i64,
-    button: push.PushButton, area: kit.Area, drops: kit.Drops, text: *text_areas.TextArea, long: *long_lists.LongList, sym: u32, mods: u32,
+    button: push.PushButton, area: kit.Area, drops: kit.Drops, text: *text_areas.TextArea, long: *long_lists.LongList, image: *images.ImageState, sym: u32, mods: u32,
     // Tools and find bars, see layouts.fsc. Top lies above the rest of the window.
     // Raised is a panel with the look of a question.
     face: bool, find: bool, top: bool, raised: bool, path: *layouts.PathState,
@@ -68,6 +71,8 @@ fn choices_of(p: *const Part) -> *ChoiceGroup { return p.view as *ChoiceGroup }
 fn list_of(p: *const Part) -> *Collection { return p.view as *Collection }
 fn split_of(p: *const Part) -> *SplitView { return p.view as *SplitView }
 fn cells_of(p: *const Part) -> *bars.Bar { return p.view as *bars.Bar }
+fn slider_of(p: *const Part) -> *sliders.SliderFrame { return p.view as *sliders.SliderFrame }
+fn switch_of(p: *const Part) -> *switches.SwitchFrame { return p.view as *switches.SwitchFrame }
 fn scroll_of(p: *const Part) -> *scrolls.ScrollView { return p.view as *scrolls.ScrollView }
 
 fn node_count(p: *const Part) -> i64 {
@@ -78,7 +83,7 @@ fn node_count(p: *const Part) -> i64 {
         Kind.Choices => { return choices_of(p).count }
         Kind.List => { return list_of(p).nodes.len+1 }
         Kind.Bar => { return cells_of(p).cells.len }
-        Kind.Button,Kind.Combo,Kind.Split,Kind.Scroll,Kind.Area => { return 1 }
+        Kind.Button,Kind.Combo,Kind.Split,Kind.Scroll,Kind.Area,Kind.Slider,Kind.Switch => { return 1 }
         _ => { return 0 }
     }
 }
@@ -117,6 +122,8 @@ fn write_nodes(w: *kit.Window, p: *const Part) {
             for i in 0..3 { out[i] = n[i] }
         }
         Kind.Combo => { out[0] = combo_of(p).node }
+        Kind.Slider => { out[0] = sliders.slider_nodes(slider_of(p),p.scope) }
+        Kind.Switch => { out[0] = switches.switch_nodes(switch_of(p),p.scope) }
         Kind.Choices => {
             let g = choices_of(p)
             choice_nodes(g,w.state.focus,p.scope,out)
@@ -267,6 +274,8 @@ fn hit_part(p: *const Part, x: i64, y: i64) -> ControlKey {
         Kind.Field => { return fields.field_target(field_of(p),x,y) }
         Kind.Spin => { return spin_hit(spin_of(p),x,y) }
         Kind.Combo => { return combo_hit(combo_of(p),x,y) }
+        Kind.Slider => { return sliders.slider_hit(slider_of(p),x,y) }
+        Kind.Switch => { return switches.switch_hit(switch_of(p),x,y) }
         Kind.Bar => { return bars.bar_hit(cells_of(p),x,y) }
         Kind.Choices => { return choice_hit(choices_of(p),x,y) }
         Kind.List => {
@@ -425,6 +434,8 @@ fn paint_part(w: *kit.Window, c: *const Canvas, p: *const Part) {
             paint_combo(c,t,combo_of(p),s,nodes,w.popup.kind == input.PopupKind.Combo && same_key(w.popup.anchor,p.key))
         }
         Kind.Choices => { paint_choices(c,t,choices_of(p),s,nodes) }
+        Kind.Slider => { sliders.paint_slider(c,t,slider_of(p),s,nodes) }
+        Kind.Switch => { switches.paint_switch(c,t,switch_of(p),s,nodes) }
         Kind.List => {
             device_fill(c,p.box.device,w.view.percent,t.deep)
             paint_collection(c,t,list_of(p),s)
@@ -501,6 +512,15 @@ fn number_changed(w: *kit.Window, p: *Part) {
     if !n.valid { a.row = -1; a.id = p.key.name }
     act(w,a)
 }
+// What came of a key, the wheel or the pointer. True when the slider used it.
+fn slid(w: *kit.Window, p: *const Part, i: sliders.SliderIntent, end: bool) -> bool {
+    if !i.handled { return false }
+    let k = p.key
+    let old = slider_of(p).spec.value
+    if i.action != sliders.SliderAction.None && i.value != old { act(w,kit.Action { kind:kit.ActionKind.Change,key:k,value:i.value }) }
+    if end && i.action == sliders.SliderAction.Commit { act(w,kit.Action { kind:kit.ActionKind.Submit,key:k,value:i.value }) }
+    return true
+}
 fn choose(w: *kit.Window, a: ChoiceIntent) {
     if a.action == ChoiceAction.None { return }
     var value = a.value
@@ -525,6 +545,10 @@ fn reduce(w: *kit.Window, r: InputIntent) -> bool {
         Kind.Button => { press(w,r.target) }
         Kind.Bar => { cells.invoke(w,p,r.target) }
         Kind.Combo => { input.open_combo(w,p) }
+        Kind.Switch => {
+            let i = switches.switch_intent(switch_of(p),&w.state,nodes,r)
+            if i.handled { act(w,kit.Action { kind:kit.ActionKind.Change,key:p.key,value:i.checked as i64 }) }
+        }
         Kind.Choices => { choose(w,choice_intent(choices_of(p),&w.state,nodes,r)) }
         Kind.Spin => {
             if spin_button(spin_of(p),p.edit,&w.state,nodes,r).action != SpinAction.Propose { return false }
@@ -559,6 +583,7 @@ fn control_key(w: *kit.Window, p: *Part, e: InputEvent, mods: u32, text: []const
     let nodes = kit.nodes(w)
     let sym = e.sym
     match p.kind {
+        Kind.Slider => { return mods == 0 && slid(w,p,sliders.slider_key(slider_of(p),&w.state,nodes,sym),true) }
         Kind.List => {
             if mods != 0 { return false }
             let a = list_of(p)
