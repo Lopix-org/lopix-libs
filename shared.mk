@@ -15,5 +15,7 @@ xdnd: $(XDND)
 	$(SANDBOX) /usr/bin/timeout 60 /suite/tests/xdnd/run
 xdnd-composite: $(XDND)
 	$(SANDBOX) --ro-bind "$(abspath $(COMPOSITE))" /composite /usr/bin/timeout 60 /suite/tests/xdnd/run composite
+# Without the portal of this computer, which the bus would start.
+portal-client: SANDBOX += --setenv XDG_DATA_HOME /tmp/home/.local/share $(foreach file,$(wildcard /usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service),--ro-bind /dev/null $(file))
 portal-client: $(PORTAL)
 	$(SANDBOX) /usr/bin/timeout 60 /usr/bin/dbus-run-session -- /suite/tests/portal_client/run

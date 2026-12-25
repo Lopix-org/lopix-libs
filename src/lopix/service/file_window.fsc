@@ -4,13 +4,13 @@
 // again within file_window_wait milliseconds.
 import lopix.service.bus as sd
 import lopix.service.client as svc
+import lopix.service.patience as patience
 import lopix.service.portal_client as portal
 import std.mem
 import std.os
 
 extern "libglib-2.0.so.0" fn g_free(p: *void)
 extern "libglib-2.0.so.0" fn g_filename_from_uri(uri: *const u8, host: **u8, error: **void) -> *u8
-extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
 
 enum FileStep { Idle, Wait, Probe, Ask, Open }
 // Missing: this session has no such window, or it went away. TooMany: more files
@@ -23,6 +23,8 @@ struct FileWindow {
     step: FileStep, link: portal.Adapter, request: portal.Request,
     parent: [32]u8, title: [256]u8, name: [256]u8, folder: [FILE_PATH]u8,
     save: bool, many: bool, started: bool, since: i64,
+    // The question to the bus to start the portal, and that it cannot.
+    start: *void, refused: bool,
 }
 // Words are copied.
 struct FileWish {
@@ -42,6 +44,10 @@ fn file_window_asking(f: *const FileWindow) -> bool { return f.step != FileStep.
 fn file_window_stop(f: *FileWindow) {
     if f.step == FileStep.Idle { return }
     f.step = FileStep.Idle
+    file_window_close(f)
+}
+fn file_window_close(f: *FileWindow) {
+    f.start = sd.sd_bus_slot_unref(f.start)
     portal.close(&f.link)
 }
 
@@ -59,6 +65,7 @@ fn file_window_ask(f: *FileWindow, w: *const FileWish) -> bool {
     if !portal.open(&f.link) { return false }
     f.step = FileStep.Wait
     f.started = false
+    f.refused = false
     f.since = file_window_now()
     let digits = "0123456789abcdef"
     mem_copy_bytes(&f.parent,"x11:",4)
@@ -80,7 +87,12 @@ fn file_window_wait(f: *const FileWindow) -> i64 {
 }
 
 // The portal starts on its first use, which nothing in this session may have
-// made yet. No answer is needed: its name appears on the bus.
+// made yet. When it is there, its name appears on the bus. A slow one is waited
+// for, but the bus says at once when it knows none or could not start it.
+fn file_window_woken(m: *void, data: *void, err: *void) -> i32 {
+    if sd.sd_bus_message_get_error(m) != null { (data as *FileWindow).refused = true }
+    return 1
+}
 fn file_window_wake(f: *FileWindow) {
     f.started = true
     let bus = f.link.client.bus
@@ -89,7 +101,8 @@ fn file_window_wake(f: *FileWindow) {
         "org.freedesktop.DBus","StartServiceByName") < 0 { return }
     let flags = 0u32
     if sd.sd_bus_message_append_basic(m,'s',portal.PORTAL_NAME) >= 0 && sd.sd_bus_message_append_basic(m,'u',&flags) >= 0 {
-        sd_bus_send(bus,m,null)
+        // Without a limit of its own: FILE_PATIENCE ends the wait.
+        if sd.sd_bus_call_async(bus,&f.start,m,file_window_woken,f as *void,patience.NEVER_US) < 0 { f.refused = true }
     }
     sd.sd_bus_message_unref(m)
 }
@@ -101,7 +114,7 @@ fn file_window_end(f: *FileWindow, a: FileAnswer) -> FileAnswer {
     // Closing clears everything, so keep what was chosen.
     let r = heap_alloc(sizeof(portal.Result)) as *portal.Result
     if r != null { *r = f.link.result }
-    portal.close(&f.link)
+    file_window_close(f)
     if r == null { return FileAnswer.Missing }
     f.link.result = *r
     heap_free(r as *u8)
@@ -142,7 +155,7 @@ fn file_window_service(f: *FileWindow) -> FileAnswer {
                 if !portal.probe_fc(link) { return file_window_end(f,FileAnswer.Missing) }
                 f.step = FileStep.Probe
             } else if link.client.state == svc.State.Absent && !f.started { file_window_wake(f) }
-            else if file_window_now()-f.since > FILE_PATIENCE { return file_window_end(f,FileAnswer.Missing) }
+            else if f.refused || file_window_now()-f.since > FILE_PATIENCE { return file_window_end(f,FileAnswer.Missing) }
         }
         FileStep.Probe => {
             if !done { return file_window_waiting(f) }
