@@ -13,9 +13,14 @@ import lopix.service.file_window
 import lopix.x11.events as ev
 import lopix.x11.keyboard as kb
 
+// A message with a button that a newer one covers. It comes back afterwards.
+struct Kept { window: *kit.Window, id: i64, text: [512]u8, label: [64]u8 }
+const KEPT = 8
 struct Aside {
     // The message, and who hears of its Undo. Text is what it says, for trial.
     message: PopupMessage, window: *kit.Window, id: i64, shown: bool, text: [512]u8, label: [64]u8,
+    // The oldest first.
+    kept: [KEPT]Kept, kept_count: i64,
     // The question for a file.
     files: FileWindow, asker: *kit.Window, ask_id: i64, asking: bool, refused: bool,
 }
@@ -39,6 +44,42 @@ fn undone(data: *void, token: i64) {
 }
 fn reader(data: *void, out: []u8) -> i64 { return surface.reader_address(data as *kit.App,out) }
 fn notice(w: *kit.Window, id: i64, text: *const u8, label: *const u8) -> bool {
+    let q = &w.app.aside
+    // Its id says what Undo is about, so a newer one about the same takes its place.
+    let button = label != null && label[0] != 0
+    if q.shown && q.label[0] != 0 && !(button && q.window == w && q.id == id) { keep(q) }
+    if button { drop(q,w,id,false) }
+    return show(w,id,text,label)
+}
+fn keep(q: *Aside) {
+    if q.kept_count == KEPT { take_out(q,0) }
+    let k = &q.kept[q.kept_count]
+    k.window = q.window
+    k.id = q.id
+    k.text = q.text
+    k.label = q.label
+    q.kept_count += 1
+}
+fn take_out(q: *Aside, i: i64) {
+    for j in i+1..q.kept_count { q.kept[j-1] = q.kept[j] }
+    q.kept_count -= 1
+}
+// The covered ones of this window, or only those with this id.
+fn drop(q: *Aside, w: *const kit.Window, id: i64, all: bool) {
+    for i in 0..q.kept_count rev { if q.kept[i].window == w && (all || q.kept[i].id == id) { take_out(q,i) } }
+}
+// The last covered one, once nothing is shown. True when it came back.
+fn return_kept(a: *kit.App) -> bool {
+    let q = &a.aside
+    while !q.shown && q.kept_count > 0 {
+        let k = q.kept[q.kept_count-1]
+        q.kept_count -= 1
+        if k.window == null || k.window.done { continue }
+        if show(k.window,k.id,&k.text,&k.label) { return true }
+    }
+    return false
+}
+fn show(w: *kit.Window, id: i64, text: *const u8, label: *const u8) -> bool {
     let a = w.app
     let q = &a.aside
     let c = &a.native
@@ -60,6 +101,7 @@ fn notice(w: *kit.Window, id: i64, text: *const u8, label: *const u8) -> bool {
 }
 fn close_notice(w: *kit.Window) {
     let q = &w.app.aside
+    drop(q,w,0,true)
     if q.window != w || !q.shown { return }
     q.shown = false
     popup_message_close(&q.message,0)
@@ -144,10 +186,10 @@ fn files(a: *kit.App) -> bool {
 // Once per turn, after the events. Due is set when the next one must come.
 fn turn(a: *kit.App) -> bool {
     let q = &a.aside
-    if !a.native.open { return false }
+    if !a.native.open { return return_kept(a) }
     let busy = files(a)
     if q.shown && q.message.token == 0 { q.shown = false }
-    return busy
+    return return_kept(a) || busy
 }
 fn deadline(a: *kit.App) -> i64 {
     let q = &a.aside
@@ -155,6 +197,8 @@ fn deadline(a: *kit.App) -> i64 {
     if !a.native.open { return 0 }
     let ms = popup_message_turn(&q.message) as i64
     if ms >= 0 { due = kit.now()+ms }
+    // It ended just now, and one below it comes back in the next turn.
+    if q.message.token == 0 && q.kept_count > 0 { return kit.now() }
     if !q.asking { return due }
     var next = kit.now()+max_i64(0,file_window_wait(&q.files))
     if q.refused { next = 1 }

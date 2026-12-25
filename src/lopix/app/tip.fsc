@@ -1,0 +1,220 @@
+// The name of a button that shows only its icon, with its key, and why it cannot be
+// used now. After a moment below the pointer, or on the button with the keyboard.
+// One in the program. The words come from the control, so an application does nothing.
+import std.math
+import std.mem
+import lopix.app.dragging as dragging
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.menu as menu
+import lopix.app.parts as parts
+import lopix.app.surface as surface
+import lopix.draw.canvas
+import lopix.draw.xcb as render
+import lopix.theme.index
+import lopix.ui.cue
+import lopix.ui.layout
+import lopix.ui.paint as style
+import lopix.ui.popup
+import lopix.ui.state
+import lopix.ui.tooltip
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.pixmap
+import lopix.x11.popups
+import lopix.x11.shape
+
+const WIDTH = 320
+const GAP = 6
+struct Tip {
+    state: TooltipState, window: *kit.Window, frame: TooltipFrame, title: [256]u8, keys: [64]u8, reason: [512]u8,
+    // On the root, and what is shown there.
+    bounds: Box, shown: i64, id: u32, composited: bool, visual: PopupVisual, asked: bool, shapes: bool,
+    // The control that was pressed. It has no name again until something else was meant.
+    used: ControlKey,
+    // The keyboard went there last, not the pointer.
+    by_keys: bool,
+}
+
+// ---- What is meant ----
+
+// Every key and pointer event of a window.
+fn heard(w: *kit.Window, e: *const input.Event, focus: ControlKey) {
+    let q = &w.app.tip
+    match e.kind {
+        InputKind.Move => { q.by_keys = false }
+        InputKind.Down => { q.by_keys = false; use_up(w,parts.hit(w,e.x,e.y)) }
+        InputKind.KeyDown => {
+            if modifier_key(e.sym) { return }
+            q.by_keys = !same_key(focus,w.state.focus)
+            use_up(w,w.state.focus)
+            if q.by_keys { q.used = ControlKey {} }
+        }
+        _ => {}
+    }
+}
+fn use_up(w: *kit.Window, k: ControlKey) {
+    let q = &w.app.tip
+    q.used = k
+    q.window = w
+    tooltip_dismiss(&q.state,kit.now())
+}
+// Also for a pointer over a text, which the field keeps for itself.
+fn moved(w: *kit.Window, rx: i64, ry: i64) {
+    w.drag.known = true
+    w.drag.rx = rx
+    w.drag.ry = ry
+    w.app.tip.by_keys = false
+}
+fn target(w: *kit.Window) -> ControlKey {
+    let q = &w.app.tip
+    if w.done || !w.native.mapped || w.popup.kind != input.PopupKind.None || menu.shown(w) || valid_key(w.state.capture) ||
+        dragging.active(w.app) { return ControlKey {} }
+    if q.by_keys {
+        if w.native.active && focus_shown() { return w.state.focus }
+        return ControlKey {}
+    }
+    if !w.drag.known { return ControlKey {} }
+    // Not the hover, which leaves out what cannot be used now.
+    return parts.hit(w,w.drag.rx-w.native.client.x,w.drag.ry-w.native.client.y)
+}
+fn put(out: []u8, s: *const u8) -> bool {
+    var from = s
+    if from == null { from = "" }
+    var n = min_i64(out.len-1,str_len(from))
+    while n > 0 && from[n] != 0 && (from[n] & 192) == 128 { n -= 1 }
+    let same = str_len(out.ptr) == n && mem_cmp_bytes(out.ptr,from,n) == 0
+    mem_copy_bytes(out.ptr,from,n)
+    out[n] = 0
+    return !same
+}
+
+// ---- The loop ----
+
+// Once per turn. Now comes from the caller, so that trial need not wait.
+fn turn(a: *kit.App, now: i64) {
+    let q = &a.tip
+    var found = false
+    for w in a.windows[..a.count] {
+        let k = target(w)
+        if !valid_key(k) { continue }
+        found = true
+        if same_key(k,q.used) && q.window == w { tooltip_dismiss(&q.state,now); break }
+        let h = parts.hint(w,k)
+        if h.box.w == 0 { q.used = ControlKey {}; tooltip_dismiss(&q.state,now); break }
+        if q.window != w { tooltip_dismiss(&q.state,now); q.window = w }
+        q.used = ControlKey {}
+        var other = put(q.title[..],h.name)
+        if put(q.keys[..],h.shortcut) { other = true }
+        if put(q.reason[..],h.reason) { other = true }
+        let was = q.state.visible && same_key(q.state.target,k)
+        let place = input.screen(w,h.box)
+        let content = TooltipContent { title:&q.title,shortcut:&q.keys,body:&q.reason }
+        let moved = place.x != q.state.anchor.x || place.y != q.state.anchor.y
+        tooltip_hover(&q.state,now,k,place,content,default_tooltip_timing())
+        if was && (other || moved) { q.state.revision += 1 }
+        break
+    }
+    if !found {
+        // The button is still down, and then the name stays away.
+        if q.window == null || !valid_key(q.window.state.capture) { q.used = ControlKey {} }
+        // Once only, because each call begins the wait anew.
+        if !q.state.hiding { tooltip_leave(&q.state,now,default_tooltip_timing()) }
+    }
+    tooltip_tick(&q.state,now)
+    if !q.state.visible { close(a); q.shown = 0 }
+    else if q.shown != q.state.revision {
+        close(a)
+        // Without room there is no name, and that is all.
+        if !arrange(a) || !open(a) { close(a) }
+        q.shown = q.state.revision
+    }
+}
+fn deadline(a: *const kit.App) -> i64 {
+    let s = &a.tip.state
+    if s.armed { return s.arm_at_ms }
+    if s.visible && s.hiding { return s.hide_at_ms }
+    return 0
+}
+fn forget(w: *kit.Window) {
+    let q = &w.app.tip
+    if q.window != w { return }
+    tooltip_dismiss(&q.state,kit.now())
+    close(w.app)
+    q.window = null
+    q.used = ControlKey {}
+    q.shown = 0
+}
+fn stop(a: *kit.App) {
+    close(a)
+    if a.tip.asked { close_popup_visual(&a.native.display,&a.tip.visual) }
+    a.tip.asked = false
+}
+
+// ---- The window, which takes neither keys nor clicks ----
+
+fn arrange(a: *kit.App) -> bool {
+    let q = &a.tip
+    let w = q.window
+    let p = w.view.percent
+    let work = surface.workarea(w)
+    var v = Viewport { percent:p,rtl:w.view.rtl,clip:Box { w:work.w*100/p,h:work.h*100/p } }
+    let c = surface.paper(w)
+    // Measure first, then place in root pixels and arrange at the origin.
+    if !arrange_tooltip(c,&w.theme,v,1,1,v.clip,Box {},q.state.content,WIDTH,&q.frame) { return false }
+    let size = q.frame.placement.bounds
+    let at = place_popup(PopupMeasure { monitor:1,topology:1,work:work,anchor:q.state.anchor,rtl:w.view.rtl,
+        width:snap_edge(size.w,p),height:snap_edge(size.h,p),edge:PopupEdge.Below,gap:snap_edge(GAP,p) })
+    if !at.ok || at.scroll_x || at.scroll_y { return false }
+    v.clip = Box { w:size.w,h:size.h }
+    q.bounds = at.bounds
+    return arrange_tooltip(c,&w.theme,v,1,1,v.clip,Box {},q.state.content,WIDTH,&q.frame)
+}
+// At the origin of its surface, inside the room for the shadow.
+fn paint(a: *kit.App, c: *const Canvas, composited: bool) {
+    let q = &a.tip
+    let t = &q.window.theme
+    style.popup_begin(c,t,q.bounds,composited,t.face)
+    var f = q.frame
+    if !composited { f.metrics.popup_radius = 0 }
+    paint_tooltip(c,t,&f)
+    style.popup_end(c)
+}
+fn open(a: *kit.App) -> bool {
+    let q = &a.tip
+    let d = &a.native.display
+    let t = &q.window.theme
+    if !a.native.open { return true }
+    if !q.asked { q.asked = true; popup_visual(d,&q.visual); q.shapes = shape_supported(d) }
+    q.composited = q.shapes && popup_composited(d,&q.visual)
+    let b = popup_window(q.bounds,q.window.view.percent,q.composited)
+    q.id = create_popup(d,&q.visual,q.composited,b.x,b.y,b.w,b.h,t.face,ev.EXPOSURE)
+    if q.id == 0 { return false }
+    let none: [1]Rectangle = [Rectangle {}]
+    if q.shapes && input_region(d,q.id,none[..0]) != 0 { return false }
+    return x.map_window(d,q.id) && show(a)
+}
+fn show(a: *kit.App) -> bool {
+    let q = &a.tip
+    let d = &a.native.display
+    let b = popup_window(q.bounds,q.window.view.percent,q.composited)
+    var visual = d.screen.visual
+    if q.composited { visual = q.visual.visual }
+    var c: Canvas
+    if !render.visual_target(d,q.id,visual,b.w as i32,b.h as i32,q.window.theme.scale,&c) { return false }
+    defer finish(&c)
+    paint(a,&c,q.composited)
+    return render.present(d,&c)
+}
+fn close(a: *kit.App) {
+    let q = &a.tip
+    if q.id != 0 { x.destroy(&a.native.display,q.id) }
+    q.id = 0
+}
+// True when the event was only for this window.
+fn event(a: *kit.App, e: *const ev.Event) -> bool {
+    let q = &a.tip
+    if q.id == 0 || e.window != q.id { return false }
+    if e.kind == 12 && !show(a) { close(a) }
+    return true
+}

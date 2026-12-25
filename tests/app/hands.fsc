@@ -1,0 +1,321 @@
+// What a window does by itself around the controls: tooltips, the text of an error,
+// the focus of a button that goes, messages that come back. And the hands of trial.
+// With a folder it also makes pictures of them there: hands FOLDER
+import std.io
+import std.mem
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.parts as parts
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.draw.icons
+import lopix.theme.index
+import lopix.ui.commands
+import lopix.ui.edit
+import lopix.ui.fields
+import lopix.ui.long_rows
+import lopix.ui.menu
+import lopix.ui.numeric
+import lopix.ui.push_button
+import lopix.ui.splitter
+import lopix.ui.state
+
+enum Id { Play = 1, Reset, Remove, More, Name, Minutes, Rows, After, Side, Ask, Tail, Page, Plain, Column, Row }
+struct Model {
+    name: FieldState, minutes: FieldState, rows: LongState, wrong: bool, busy: bool, gone: bool, paged: bool, offset: i64, width: i64,
+    last: kit.Action, count: i64, changes: i64, room: Box, tall: i64,
+}
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+const LONG = "Give it a name of at least three letters that no other timer in this list has already"
+fn ask_row(data: *void, i: i64, out: *LongRow) {
+    let names = ["Tea","Eggs","Bread"]
+    *out = LongRow { name:names[i%3] }
+    out.cells[0] = "4 min"
+}
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    var reason: *const u8
+    if m.busy { reason = "The timer runs" }
+    var play: *const u8
+    if m.gone { play = "Choose a timer first" }
+    let tools = [
+        Command { key:kit.key(Id.Play,1),part:CommandPart.Navigation,name:"Start",icon:Icon.Play as i64,shortcut:"Ctrl+R",sym:'r',modifiers:COMMAND_CTRL,reason:play },
+        Command { key:kit.key(Id.Reset,1),part:CommandPart.Navigation,name:"Reset",icon:Icon.Undo as i64,reason:play },
+        Command { key:kit.key(Id.Remove,1),part:CommandPart.Navigation,name:"Remove",icon:Icon.Trash as i64,shortcut:"Delete",reason:reason },
+        Command { key:kit.key(Id.More,1),part:CommandPart.More,name:"Menu",icon:Icon.Dots as i64 }]
+    var room = w.area
+    layouts.toolbar(w,&room,tools[..],0)
+    kit.pane(w)
+    if m.width == 0 { m.width = 200 }
+    let side = kit.split(w,Id.Side,&room,"Width of the side",SplitLimits { minimum:120,maximum:300,initial:200,content_min:200 },&m.width)
+    kit.button(w,Id.Ask,Box { x:side.x+12,y:side.y+12,w:100,h:kit.line(w) },PushButton { name:"Ask" },reason)
+    var inner = kit.page(w,room)
+    if m.paged { inner = kit.begin_scroll(w,Id.Page,inner,"Page",m.tall,&m.offset) }
+    var error: *const u8
+    if m.wrong { error = LONG }
+    let r = kit.row(w,&inner,"Name")
+    kit.field_as(w,r,FieldSpec { key:kit.key(Id.Name,1),name:"Name",error:error },&m.name)
+    let b = kit.row(w,&inner,"Minutes")
+    kit.number(w,Box { x:b.x,y:b.y,w:min_wide(b.w),h:b.h },SpinSpec { key:kit.key(Id.Minutes,1),name:"Minutes",unit:"min",error:"Enter 1 to 60",
+        minimum:1,maximum:60,step:1,page:5,less:"Fewer",more:"More" },&m.minutes)
+    m.room = inner
+    if m.paged { kit.end_scroll(w); return }
+    kit.label(w,Id.Tail,kit.cut_top(w,&inner,kit.line(w)),"All timers")
+    kit.pane(w)
+    let columns = [LongColumn { name:"Name" },LongColumn { name:"Time",width:80 }]
+    let spec = LongSpec { name:"Timers",count:40,columns:columns[..],ask:ask_row,data:data,single:true }
+    kit.long_list(w,Id.Rows,inner,&spec,&m.rows)
+}
+fn min_wide(n: i64) -> i64 { if n < 160 { return n }; return 160 }
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Model
+    if a.kind == kit.ActionKind.Start || a.kind == kit.ActionKind.Stop { return }
+    m.last = *a
+    m.count += 1
+    if a.kind == kit.ActionKind.Change { m.changes += 1 }
+    if a.kind == kit.ActionKind.Press && a.id == Id.Play as i64 { m.gone = true }
+    if a.kind == kit.ActionKind.Press && a.id == Id.Ask as i64 { question(w) }
+    if a.kind == kit.ActionKind.Press && a.id == Id.More as i64 {
+        let items = [MenuItem { target:kit.key(Id.Reset,1),name:"Reset all" },MenuItem { target:kit.key(Id.Remove,1),name:"Remove",shortcut:"Delete" }]
+        kit.menu(w,Id.More,items[..])
+    }
+}
+fn question(w: *kit.Window) {
+    let names = ["Cancel","Remove"]
+    let q = kit.Question { title:"Remove Tea?",body:"The timer and its time are lost.",buttons:names[..] }
+    kit.ask(w,Id.Ask,&q)
+}
+var app: kit.App
+var model: Model
+var style: kit.Style
+fn window(scale: i64, light: bool, w: i64, h: i64) -> *kit.Window {
+    style = kit.Style {}
+    resolve(Appearance { scale:scale,light:light,reduced_motion:true },&style.theme)
+    model = Model { tall:90 }
+    let _ = edit_splice(&model.minutes.edit,0,0,"4"[..])
+    let p = kit.Program { id:"org.example.Hands",name:"Hands",view:view,act:act,style:&style }
+    let q = trial.open(&app,&p,&model,w,h)
+    check(q != null && !kit.picture(q).full,"window opens")
+    return q
+}
+fn says(s: *const u8, wanted: *const u8) -> bool { return s != null && str_equal(s,wanted) }
+fn is(kind: kit.ActionKind, id: Id) -> bool { return model.last.kind == kind && model.last.id == id as i64 }
+const TAB = 0xff09u32
+const ENTER = 0xff0du32
+const BACK = 0xff08u32
+
+fn tooltips() {
+    let w = window(100,false,900,600)
+    let m = &model
+    check(trial.tip(w).title == null,"no tooltip at first")
+    check(trial.rest(w,Id.Play,1) && says(trial.tip(w).title,"Start") && says(trial.tip(w).shortcut,"Ctrl+R") && says(trial.tip(w).body,""),"name and key of an icon")
+    m.busy = true
+    kit.refresh(w)
+    trial.settle(w)
+    check(trial.rest(w,Id.Remove,1) && says(trial.tip(w).title,"Remove") && says(trial.tip(w).body,"The timer runs"),"why it cannot be used")
+    m.busy = false
+    kit.refresh(w)
+    trial.settle(w)
+    check(says(trial.tip(w).body,""),"the reason goes with it")
+    check(!trial.rest(w,Id.Ask,1) || trial.tip(w).title[0] == 0,"a button with a name has none")
+    trial.rest(w,Id.Reset,1)
+    trial.click(w,Id.Reset,1)
+    check(trial.tip(w).title == null && !trial.wait_tip(w),"a press ends it")
+    trial.click(w,Id.Rows,1)
+    kit.focus(w,Id.Play)
+    trial.settle(w)
+    trial.key(w,0xff53,0)
+    trial.key(w,TAB,0)
+    check(trial.wait_tip(w) && trial.tip(w).title[0] != 0,"also for the keyboard")
+    trial.key(w,'x',COMMAND_CTRL)
+    check(trial.tip(w).title == null,"a key ends it")
+    trial.close(w)
+    long_close(&model.rows)
+}
+fn errors() {
+    let w = window(100,false,900,600)
+    let m = &model
+    let before = m.room.y
+    let field = trial.spot(w,Id.Minutes,1)
+    m.wrong = true
+    kit.refresh(w)
+    trial.settle(w)
+    let down = m.room.y-before
+    check(down > 0 && trial.spot(w,Id.Minutes,1).y == field.y+down,"the text has room, and the rest moves down")
+    let p = wrong_of(w,Id.Name)
+    check(p != null && says(p.name,LONG) && !p.top && p.box.logical.y+p.box.logical.h <= trial.spot(w,Id.Minutes,1).y,"below the field")
+    trial.write(w,Id.Name,"Tea"[..])
+    let n = m.count
+    check(!trial.submit(w,false) && m.count == n,"Enter sends nothing while it is wrong")
+    m.wrong = false
+    kit.refresh(w)
+    trial.settle(w)
+    check(m.room.y == before && wrong_of(w,Id.Name) == null,"and back")
+    check(trial.submit(w,false) && is(kit.ActionKind.Submit,Id.Name),"Enter sends")
+    trial.write(w,Id.Minutes,"90"[..])
+    check(m.last.row == -1 && wrong_of(w,Id.Minutes) != null,"a number says it too")
+    trial.write(w,Id.Minutes,"9"[..])
+    check(m.last.value == 9 && wrong_of(w,Id.Minutes) == null,"until it is right")
+    m.paged = true
+    kit.refresh(w)
+    trial.settle(w)
+    let short = parts.scroll_of(parts.of(w,kit.key(Id.Page,1)) ).limit
+    m.wrong = true
+    trial.resize(w,900,150)
+    let page = parts.of(w,kit.key(Id.Page,1))
+    check(page != null && parts.scroll_of(page).limit > short,"a page grows with it")
+    trial.close(w)
+    long_close(&model.rows)
+}
+fn wrong_of(w: *kit.Window, id: Id) -> *parts.Part {
+    let k = kit.picture(w)
+    for &p in k.parts[..k.count] { if p.kind == parts.Kind.Wrong && p.key.name == id as i64 { return p } }
+    return null
+}
+fn focus() {
+    let w = window(100,false,900,600)
+    kit.focus(w,Id.Play)
+    trial.settle(w)
+    trial.key(w,ENTER,0)
+    check(is(kit.ActionKind.Press,Id.Play) && kit.focused(w) == Id.Remove as i64,"to the next button that can be used")
+    trial.close(w)
+    long_close(&model.rows)
+}
+fn messages() {
+    let w = window(100,false,900,600)
+    kit.notice(w,1,"Tea removed","Undo")
+    kit.notice(w,2,"Eggs are ready",null)
+    check(says(trial.message(w),"Eggs are ready") && !trial.undo(w),"the newer one is shown")
+    kit.notice(w,3,"Bread removed","Undo")
+    kit.notice(w,3,"Milk removed","Undo")
+    check(trial.undo(w) && model.last.id == 3,"the newest Undo first")
+    check(says(trial.message(w),"Tea removed") && trial.undo(w) && model.last.id == 1,"then the one it covered")
+    check(trial.message(w) == null && !trial.undo(w),"each one time")
+    kit.notice(w,1,"Tea removed","Undo")
+    kit.notice(w,2,"Bread removed","Undo")
+    kit.close_notice(w)
+    trial.settle(w)
+    check(trial.message(w) == null,"the application takes back all of them")
+    trial.close(w)
+    long_close(&model.rows)
+}
+fn hands() {
+    let w = window(100,false,900,600)
+    let m = &model
+    trial.write(w,Id.Name,"Green tea"[..])
+    check(kit.focused(w) == Id.Name as i64 && m.changes == 1 && m.name.edit.line.text.len == 9,"a field is written")
+    trial.key(w,BACK,0)
+    check(m.name.edit.line.text.len == 8 && m.changes == 2,"Backspace")
+    trial.key(w,0xff51,0)
+    trial.key(w,'x',0)
+    check(m.name.edit.line.text.bytes[7] == 'x',"arrows and letters")
+    trial.key(w,'a',COMMAND_CTRL)
+    trial.key(w,BACK,0)
+    check(m.name.edit.line.text.len == 0,"Ctrl+A and Backspace empty it")
+    trial.key(w,'z',COMMAND_CTRL)
+    check(m.name.edit.line.text.len == 9,"Ctrl+Z")
+    trial.key(w,'r',COMMAND_CTRL)
+    check(is(kit.ActionKind.Press,Id.Play),"a shortcut works from a field")
+    kit.after(w,Id.After,60000)
+    check(trial.ring(w,Id.After) && is(kit.ActionKind.Timer,Id.After) && !trial.ring(w,Id.After),"a timer rings once")
+    trial.click(w,Id.Ask,1)
+    check(says(trial.question(w),"Remove Tea?") && !trial.answer(w,2) && trial.answer(w,1),"a question")
+    check(is(kit.ActionKind.Answer,Id.Ask) && m.last.value == 1 && trial.question(w) == null && !trial.answer(w,0),"and its answer")
+    check(trial.click(w,Id.Rows,33) && is(kit.ActionKind.Change,Id.Rows) && m.last.row == 33,"a row out of sight")
+    check(!trial.click(w,Id.Rows,41) && !trial.click(w,Id.Rows,0),"no such row")
+    check(kit.has(w,Id.Tail) && kit.has(w,Id.Name) && !kit.has(w,Id.Plain),"has knows a label")
+    trial.close(w)
+    long_close(&model.rows)
+}
+fn edges() {
+    let w = window(100,false,900,600)
+    trial.rest(w,Id.Ask,1)
+    check(!input.across(w),"a button is no edge")
+    trial.rest(w,Id.Side,1)
+    check(input.across(w),"a divider is")
+    trial.rest(w,Id.Ask,1)
+    check(!input.across(w),"and only there")
+    trial.close(w)
+    long_close(&model.rows)
+}
+
+// ---- Pictures ----
+
+var folder: *const u8
+fn save(w: *kit.Window, name: *const u8, tag: *const u8) {
+    var path: [512]u8
+    var n: i64
+    for s in [folder,"/",name,"-",tag,".png"] { mem_copy_bytes(&path[n],s,str_len(s)); n += str_len(s) }
+    path[n] = 0
+    check(trial.picture(w,&path),&path)
+}
+fn scenes(tag: *const u8, scale: i64, light: bool) {
+    let w = window(scale,light,720*scale/100,420*scale/100)
+    let m = &model
+    m.wrong = true
+    trial.write(w,Id.Name,"Te"[..])
+    trial.write(w,Id.Minutes,"90"[..])
+    kit.focus(w,Id.Name)
+    trial.settle(w)
+    save(w,"error-focus",tag)
+    kit.focus(w,Id.Rows)
+    trial.settle(w)
+    save(w,"error",tag)
+    m.wrong = false
+    trial.write(w,Id.Minutes,"9"[..])
+    kit.focus(w,Id.Name)
+    trial.settle(w)
+    save(w,"focus",tag)
+    trial.rest(w,Id.Play,1)
+    save(w,"tooltip",tag)
+    m.busy = true
+    kit.refresh(w)
+    trial.settle(w)
+    trial.rest(w,Id.Remove,1)
+    save(w,"tooltip-reason",tag)
+    m.busy = false
+    kit.refresh(w)
+    trial.settle(w)
+    trial.click(w,Id.More,1)
+    save(w,"menu",tag)
+    trial.key(w,0xff1b,0)
+    kit.notice(w,1,"Tea removed","Undo")
+    trial.settle(w)
+    save(w,"message",tag)
+    trial.undo(w)
+    trial.click(w,Id.Ask,1)
+    save(w,"question",tag)
+    trial.answer(w,0)
+    m.paged = true
+    m.tall = 900
+    kit.refresh(w)
+    trial.settle(w)
+    save(w,"page",tag)
+    trial.close(w)
+    long_close(&model.rows)
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    mem_enable_mt()
+    tooltips()
+    errors()
+    focus()
+    messages()
+    hands()
+    edges()
+    let words = kit.files(argc,argv)
+    if words.len == 1 {
+        folder = words[0]
+        scenes("graphite-100",100,false)
+        scenes("silver-100",100,true)
+        scenes("graphite-200",200,false)
+        scenes("silver-200",200,true)
+    }
+    if failures > 0 { return 1 }
+    return 0
+}

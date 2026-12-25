@@ -19,7 +19,9 @@ import lopix.app.rules as rules
 import lopix.app.single as single
 import lopix.app.surface as surface
 import lopix.app.text_area as text_areas
+import lopix.app.tip as tips
 import lopix.app.voice as voice
+import lopix.app.wrong as wrong
 import lopix.access.bridge as at
 import lopix.access.page as pages
 import lopix.draw.canvas
@@ -154,12 +156,14 @@ struct Window {
     rebuild: bool, repaint: bool, reveal: bool, done: bool, started: bool,
     refocus: ControlKey, neighbour: ControlKey, touched: Box, area_focus: ControlKey, paste_id: i64, quiet: bool,
     title: [512]u8, native: surface.Native, voice: voice.Voice, guest: dragging.Guest,
+    rooms: wrong.Rooms,
 }
 const WINDOW_LIMIT = 16
 struct App {
     windows: [WINDOW_LIMIT]*Window, count: i64, style: Style, failed: bool,
     native: surface.Connection, rounds: rounds.Rounds, single: single.Copy, look: look.Look,
     menu: menu_part.Shown, aside: aside.Aside, dragging: dragging.Dragging, files: file_board.Files,
+    tip: tips.Tip,
 }
 
 fn now() -> i64 { return os_clock_ns()/1000000 }
@@ -248,8 +252,10 @@ fn menu(w: *Window, id: i64, items: []const menus.MenuItem) { input.want_menu(w,
 // The rows behind a row with the role Submenu of the menu asked for just before.
 fn submenu(w: *Window, id: i64, row: i64, items: []const menus.MenuItem) { input.want_submenu(w,key(id,row),items) }
 // A short message at the edge of the screen, which goes by itself. Label is its
-// button, usually "Undo", or null. Pressing it is the action Undo with this id.
+// button, usually "Undo", or null. Pressing it is the action Undo with this id. One
+// with a button comes back after a newer one, unless that has the same id and a button.
 fn notice(w: *Window, id: i64, words_of: *const u8, label_of: *const u8) -> bool { return aside.notice(w,id,words_of,label_of) }
+// All of this window, also those that would come back.
 fn close_notice(w: *Window) { aside.close_notice(w) }
 // Moves the keyboard to its button, for a shortcut.
 fn focus_notice(w: *Window) -> bool { return aside.focus_notice(w) }
@@ -398,7 +404,8 @@ fn page(w: *Window, box: Box) -> Box {
 fn row(w: *Window, room: *Box, name: *const u8) -> Box {
     let m = native_metrics(&w.theme,0,w.compact)
     var r = cut_top(w,room,m.field_height)
-    cut_top(w,room,m.form_pitch-m.field_height)
+    // And for what is wrong with the field, below it.
+    cut_top(w,room,m.form_pitch-m.field_height+wrong.next(w))
     let p = parts.add(w,parts.Kind.Words,ControlKey {})
     let area = cut_start(w,&r,min_i64(max_i64(r.w/3,72),200))
     if p != null {
@@ -406,6 +413,7 @@ fn row(w: *Window, room: *Box, name: *const u8) -> Box {
         p.style = TypeRole.Body as i64
         p.box = place_box(w.view,area)
     }
+    wrong.add_row(w,r)
     return r
 }
 fn form_row(w: *Window, box: Box) -> PropertyRow {
@@ -438,15 +446,24 @@ fn button_width(w: *Window, b: push.PushButton) -> i64 { return push.push_button
 fn field(w: *Window, id: i64, box: Box, name: *const u8, s: *fields.FieldState) {
     field_as(w,box,fields.FieldSpec { key:key(id,1),name:name,compact:w.compact },s)
 }
-// Search, placeholder, error and reason. The key may stay empty but for name.
+// Search, placeholder, error and reason. An error is shown below the field, in kit.row
+// with room of its own, and Enter is no Submit while it is there.
 fn field_as(w: *Window, box: Box, spec: fields.FieldSpec, s: *fields.FieldState) {
     let f = take[fields.FieldFrame](w)
-    if fields.arrange_field(w.canvas,&w.theme,w.view,box,spec,s,f) { place_field(w,f,s) }
+    var own = spec
+    own.alarm = true
+    if !fields.arrange_field(w.canvas,&w.theme,w.view,box,own,s,f) { return }
+    place_field(w,f,s)
+    wrong.place(w,spec.key,f.geo.outer.logical,spec.error,false)
 }
 fn number(w: *Window, box: Box, spec: SpinSpec, s: *fields.FieldState) {
     let f = take[SpinFrame](w)
     let row = form_row(w,box)
-    if arrange_spin(w.canvas,&w.theme,w.view,row,spec,s,f) { place_spin(w,f,s) }
+    if arrange_spin(w.canvas,&w.theme,w.view,row,spec,s,f) {
+        f.field.spec.alarm = true
+        place_spin(w,f,s)
+        if !s.edit.composing && !spin_value(spec,s).valid { wrong.place(w,spec.key,f.outer.logical,spec.error,true) }
+    }
     else { place_layout(w,&f.field) }
 }
 fn check(w: *Window, id: i64, box: Box, name: *const u8, on: bool) {
@@ -546,7 +563,8 @@ fn split(w: *Window, id: i64, box: *Box, name: *const u8, limits: SplitLimits, w
 }
 // Contents of this height scroll in box. Place them in the returned box, which
 // has the whole height, and call end_scroll.
-fn begin_scroll(w: *Window, id: i64, box: Box, name: *const u8, height: i64, offset: *i64) -> Box {
+fn begin_scroll(w: *Window, id: i64, box: Box, name: *const u8, contents: i64, offset: *i64) -> Box {
+    let height = contents+wrong.begin_page(w)
     let m = native_metrics(&w.theme,0,w.compact)
     let v = take[scrolls.ScrollView](w)
     let rail = leading_part(w.view,box,box.w-m.inline_gap,box.y,m.inline_gap,box.h).logical
@@ -561,7 +579,7 @@ fn begin_scroll(w: *Window, id: i64, box: Box, name: *const u8, height: i64, off
     r.h = max_i64(height,box.h)
     return r
 }
-fn end_scroll(w: *Window) { w.scroll = 0 }
+fn end_scroll(w: *Window) { w.scroll = 0; wrong.end_page(w) }
 // Press with this id. A letter without Ctrl or Alt works outside of fields and
 // areas only, Backspace and Delete outside of a text.
 fn shortcut(w: *Window, id: i64, sym: u32, mods: u32) {

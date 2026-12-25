@@ -1,22 +1,36 @@
 // A window without a display, for quick tests of an application. It lays out,
-// paints into memory and takes keys and clicks as a real one does. Text fields
-// take text from type_text. No clipboard, no screen reader, no other program.
+// paints into memory and takes keys and clicks as a real one does. No clipboard, no
+// screen reader, no other program.
+import std.math
 import std.mem
 import lopix.app.aside as aside
 import lopix.app.dragging as dragging
 import lopix.app.files as file_board
 import lopix.app.input as input
 import lopix.app.kit as kit
+import lopix.app.long_list as long_lists
 import lopix.app.menu as menu
 import lopix.app.parts as parts
 import lopix.app.rounds as rounds
 import lopix.app.surface as surface
+import lopix.app.tip as tips
 import lopix.draw.canvas
+import lopix.draw.canvas as sheets
+import lopix.draw.paths as path_of
 import lopix.theme.index
+import lopix.ui.combo
+import lopix.ui.commands as strip
+import lopix.ui.edit
 import lopix.ui.fields as fields
+import lopix.ui.image_view as images
 import lopix.ui.layout
+import lopix.ui.long_rows
+import lopix.ui.menu as menus
+import lopix.ui.paint as style
 import lopix.ui.popup
 import lopix.ui.state
+import lopix.ui.toast
+import lopix.ui.tooltip
 
 // The size is in pixels. Close it with close.
 fn open(a: *kit.App, p: *const kit.Program, data: *void, w: i64, h: i64) -> *kit.Window {
@@ -50,12 +64,14 @@ fn close(w: *kit.Window) {
     w.program.act(w.data,w,&last)
     for &k in w.pictures { input.release(k); input.close_memory(&k.memory) }
     menu.forget(w)
+    aside.drop(&a.aside,w,0,true)
     if a.aside.window == w { a.aside.window = null; a.aside.shown = false }
+    tips.forget(w)
     dragging.forget(w)
     file_board.forget(w)
     input.close_popups(w)
     rounds.forget(w)
-    finish(&w.native.backing.canvas)
+    sheets.finish(&w.native.backing.canvas)
     var to = 0
     for i in 0..a.count {
         if a.windows[i] != w { a.windows[to] = a.windows[i]; to += 1 }
@@ -69,6 +85,7 @@ fn close(w: *kit.Window) {
 fn settle(w: *kit.Window) -> bool {
     if w.done { return false }
     file_board.turn(w.app)
+    aside.turn(w.app)
     input.follow(w)
     if w.repaint || w.touched.w > 0 {
         if w.repaint { w.touched = Box {} }
@@ -82,17 +99,20 @@ fn settle(w: *kit.Window) -> bool {
     }
     w.repaint = false
     w.touched = Box {}
+    tips.turn(w.app,kit.now())
     return !w.done
 }
 fn resize(w: *kit.Window, width: i64, height: i64) -> bool {
     surface.resize(w,width,height)
-    finish(&w.native.backing.canvas)
+    sheets.finish(&w.native.backing.canvas)
     if !image(width as i32,height as i32,w.theme.scale,&w.native.backing.canvas) { return false }
     input.replace_question(w)
     return !w.started || settle(w)
 }
-// Press and release. Sym is an X keysym, mods are COMMAND_*.
+// Press and release. Sym is an X keysym, mods are COMMAND_*. A field with the focus
+// takes letters, arrows, Backspace, Ctrl+A and the like, as on a display.
 fn key(w: *kit.Window, sym: u32, mods: u32) -> bool {
+    if field_key(w,sym,mods) { return settle(w) }
     var text: [1]u8
     var e = input.Event { kind:InputKind.KeyDown,sym:sym,mods:mods }
     if sym >= 32 && sym < 127 && mods < 2 { text[0] = sym as u8; e.text = text[..] }
@@ -102,15 +122,52 @@ fn key(w: *kit.Window, sym: u32, mods: u32) -> bool {
     input.event(w,&e)
     return settle(w)
 }
-// The middle of a control, in pixels of the window.
+// The field first. What it does not know goes on, such as a shortcut.
+fn field_key(w: *kit.Window, sym: u32, mods: u32) -> bool {
+    let p = parts.of(w,w.state.focus)
+    if p == null || p.kind != parts.Kind.Field || w.popup.kind != input.PopupKind.None || menu.shown(w) || (mods & strip.COMMAND_ALT) != 0 { return false }
+    let k = p.key
+    let text = [sym as u8]
+    var e = fields.FieldEvent { kind:fields.FieldEventKind.Key,sym:sym,shift:(mods & strip.COMMAND_SHIFT) != 0,ctrl:(mods & strip.COMMAND_CTRL) != 0 }
+    if sym >= 32 && sym < 127 && !e.ctrl { e.kind = fields.FieldEventKind.Insert; e.bytes = text[..] }
+    let r = fields.dispatch_field(parts.field_of(p),p.edit,&w.state,e)
+    if !r.handled { return false }
+    w.repaint = true
+    if r.action == fields.FieldAction.Context { surface.field_menu(w,p,r.anchor,true) } else { surface.field_result(w,k,&r) }
+    return true
+}
+// Gives this field the keyboard and puts this text in place of what is there, or
+// nothing for an empty one. The application gets one Change.
+fn write(w: *kit.Window, id: i64, s: []const u8) -> bool {
+    let p = parts.of(w,kit.key(id,1))
+    if p == null || p.edit == null || !focus_input(&w.state,kit.nodes(w),kit.key(id,1)) { return false }
+    edit_splice(&p.edit.edit,0,p.edit.edit.line.text.len,s)
+    if p.kind == parts.Kind.Spin { parts.number_changed(w,p) } else { input.field_changed(w,p.key) }
+    return settle(w)
+}
+// Where a control or row is, in pixels of the window. A row of a long list comes into
+// sight first. Rows count from one, as in actions. No width: it is not there.
+fn spot(w: *kit.Window, id: i64, row: i64) -> Box {
+    let h = long_lists.find(w,id)
+    if h != null {
+        if row < 1 || row > h.state.pick.rows { return Box {} }
+        long_reveal(h.state,row-1)
+        w.repaint = true
+        if !settle(w) { return Box {} }
+        return snapped(long_place(h.state,row-1),w.view.percent)
+    }
+    let k = kit.key(id,row)
+    let p = parts.of(w,k)
+    if p == null { return Box {} }
+    return input.part_box(w,p,k)
+}
+// The middle of a control or row. In a long list it chooses the row.
 fn click(w: *kit.Window, id: i64, row: i64) -> bool {
     for i in 0..4 {
         var e = input.Event { kind:InputKind.Move,time:1000 }
-        let nodes = kit.nodes(w)
-        let at = input_index(nodes,kit.key(id,row))
-        let p = parts.of(w,kit.key(id,row))
-        if at < 0 || p == null { return false }
-        let b = input.part_box(w,p,kit.key(id,row))
+        // The press may have moved or removed it.
+        let b = spot(w,id,row)
+        if b.w == 0 { return false }
         e.x = b.x+b.w/2
         e.y = b.y+b.h/2
         e.rx = e.x+w.native.client.x
@@ -126,10 +183,9 @@ fn click(w: *kit.Window, id: i64, row: i64) -> bool {
 // The right button on a control or row, or beside everything with id 0.
 fn right_click(w: *kit.Window, id: i64, row: i64) -> bool {
     var e = input.Event { kind:InputKind.Down,time:1000,button:3,x:w.native.client.w-1,y:w.native.client.h-1 }
-    let p = parts.of(w,kit.key(id,row))
     if id != 0 {
-        if p == null { return false }
-        let b = input.part_box(w,p,kit.key(id,row))
+        let b = spot(w,id,row)
+        if b.w == 0 { return false }
         e.x = b.x+b.w/2
         e.y = b.y+b.h/2
     }
@@ -155,6 +211,59 @@ fn choose(w: *kit.Window, id: i64, row: i64) -> bool {
     }
     return false
 }
+// The title of the open question, or null.
+fn question(w: *kit.Window) -> *const u8 {
+    if w.popup.kind != input.PopupKind.Question { return null }
+    return w.popup.title
+}
+// Presses this button of the question, the first is zero and Cancel. False when there
+// is no question, or the button cannot be chosen.
+fn answer(w: *kit.Window, button: i64) -> bool {
+    if question(w) == null || button < 0 || button >= w.popup.count { return false }
+    let k = input.question_key(w.popup.token,button)
+    if input_target(&w.state,kit.nodes(w),k) < 0 { return false }
+    input.invoke(w,k)
+    settle(w)
+    return true
+}
+// The time of kit.after is up. False when no timer with this id is running.
+fn ring(w: *kit.Window, id: i64) -> bool {
+    for &t in w.app.rounds.timers {
+        if t.window != w || t.id != id || t.inner { continue }
+        *t = rounds.Timer {}
+        parts.act(w,kit.Action { kind:kit.ActionKind.Timer,id:id })
+        settle(w)
+        return true
+    }
+    return false
+}
+// The pointer rests here until the tooltip shows. Without a display it stays.
+fn rest(w: *kit.Window, id: i64, row: i64) -> bool {
+    let b = spot(w,id,row)
+    if b.w == 0 { return false }
+    var e = input.Event { kind:InputKind.Move,time:1000,x:b.x+b.w/2,y:b.y+b.h/2 }
+    e.rx = e.x+w.native.client.x
+    e.ry = e.y+w.native.client.y
+    input.event(w,&e)
+    return settle(w) && wait_tip(w)
+}
+// The same for the control with the keyboard.
+fn wait_tip(w: *kit.Window) -> bool {
+    tips.turn(w.app,kit.now()+default_tooltip_timing().show_delay_ms)
+    return tip(w).title != null
+}
+// What the tooltip says: title, shortcut, and the reason as body. All null without one.
+fn tip(w: *kit.Window) -> TooltipContent {
+    let q = &w.app.tip
+    if q.window != w || !q.state.visible { return TooltipContent {} }
+    return q.state.content
+}
+// What the message at the edge of the screen says, or null.
+fn message(w: *kit.Window) -> *const u8 {
+    let q = &w.app.aside
+    if !q.shown || q.window != w { return null }
+    return &q.text
+}
 // The button of the message that kit.notice shows.
 fn undo(w: *kit.Window) -> bool {
     let q = &w.app.aside
@@ -165,9 +274,8 @@ fn undo(w: *kit.Window) -> bool {
 // Drags this control or row away. True when the application let it go. Then call
 // end_drag.
 fn drag(w: *kit.Window, id: i64, row: i64) -> bool {
-    let p = parts.of(w,kit.key(id,row))
-    if p == null { return false }
-    let b = input.part_box(w,p,kit.key(id,row))
+    let b = spot(w,id,row)
+    if b.w == 0 { return false }
     for i in 0..3 {
         var e = input.Event { kind:InputKind.Move,time:1000,x:b.x+4+20*(i/2),y:b.y+4 }
         e.rx = e.x+w.native.client.x
@@ -266,7 +374,109 @@ fn pull(w: *kit.Window, id: i64, row: i64, tabs: i64, let_go: bool) -> bool {
     }
     return true
 }
-// A picture of the window without its lists and menus.
+// ---- Pictures ----
+
+// The window and whatever is open over it: list, menu, question, message, tooltip.
+// What reaches over the edge of the window makes the picture larger. The message
+// stands at the bottom of the window, for want of a screen.
 fn picture(w: *kit.Window, path: *const u8) -> bool {
-    return flush(&w.native.backing.canvas) && cairo_surface_write_to_png(w.native.backing.canvas.surface,path) == 0
+    let c = w.native.client
+    var frame = Box { w:c.w,h:c.h }
+    let m = &w.app.menu.popup
+    let combo = w.popup.kind == input.PopupKind.Combo
+    if menu.shown(w) { for v in m.views[..m.level_count] { frame = around(w,frame,v.bounds) } }
+    if combo { frame = around(w,frame,w.popup.list.bounds) }
+    if tip(w).title != null { frame = around(w,frame,w.app.tip.bounds) }
+    var out: Canvas
+    if !image(frame.w as i32,frame.h as i32,1.0,&out) { return false }
+    defer sheets.finish(&out)
+    clear(&out,w.theme.deep)
+    lay(&out,&w.native.backing.canvas,-frame.x,-frame.y)
+    if w.popup.kind == input.PopupKind.Question {
+        var under: Canvas
+        if !image(c.w as i32,c.h as i32,w.theme.scale,&under) { return false }
+        defer sheets.finish(&under)
+        lay(&under,&w.native.backing.canvas,0,0)
+        surface.paint_question(w,&under)
+        lay(&out,&under,-frame.x,-frame.y)
+    }
+    if menu.shown(w) {
+        for i in 0..m.level_count {
+            var p: Canvas
+            let b = m.views[i].bounds
+            if !sheet(w,b,w.theme.scale,&p) { return false }
+            var child: ControlKey
+            if i+1 < m.level_count { child = m.levels[i+1].parent }
+            menus.paint_menu_window(&p,&w.theme,&m.views[i],&m.input,child,true)
+            put_down(w,&out,&p,b,frame)
+        }
+    }
+    if combo {
+        var p: Canvas
+        let b = w.popup.list.bounds
+        if !sheet(w,b,w.theme.scale,&p) { return false }
+        paint_combo_window(&p,&w.theme,&w.popup.list,&w.state,true)
+        put_down(w,&out,&p,b,frame)
+    }
+    if message(w) != null && !lay_message(w,&out,frame) { return false }
+    if tip(w).title != null {
+        var p: Canvas
+        let b = w.app.tip.bounds
+        if !sheet(w,b,w.theme.scale,&p) { return false }
+        tips.paint(w.app,&p,true)
+        put_down(w,&out,&p,b,frame)
+    }
+    return flush(&out) && cairo_surface_write_to_png(out.surface,path) == 0
+}
+fn margin(w: *kit.Window) -> i64 { return snap_edge(style.POPUP_MARGIN,w.view.percent) }
+// Bounds are on the root. A popup inside the window changes nothing.
+fn around(w: *kit.Window, frame: Box, bounds: Box) -> Box {
+    let b = Box { x:bounds.x-w.native.client.x,y:bounds.y-w.native.client.y,w:bounds.w,h:bounds.h }
+    if b.x >= frame.x && b.y >= frame.y && b.x+b.w <= frame.x+frame.w && b.y+b.h <= frame.y+frame.h { return frame }
+    let r = inset(b,-margin(w))
+    let x = min_i64(frame.x,r.x)
+    let y = min_i64(frame.y,r.y)
+    return Box { x:x,y:y,w:max_i64(frame.x+frame.w,r.x+r.w)-x,h:max_i64(frame.y+frame.h,r.y+r.h)-y }
+}
+// Clear, with room for the shadow.
+fn sheet(w: *kit.Window, b: Box, scale: f64, out: *Canvas) -> bool {
+    let n = margin(w)
+    return sheets.begin(cairo_image_surface_create(0,(b.w+2*n) as i32,(b.h+2*n) as i32),scale,out)
+}
+fn put_down(w: *kit.Window, out: *const Canvas, p: *Canvas, b: Box, frame: Box) {
+    let n = margin(w)
+    lay(out,p,b.x-w.native.client.x-n-frame.x,b.y-w.native.client.y-n-frame.y)
+    sheets.finish(p)
+}
+fn lay(out: *const Canvas, from: *const Canvas, x: i64, y: i64) {
+    let _ = flush(from)
+    cairo_save(out.cr)
+    path_of.cairo_identity_matrix(out.cr)
+    images.cairo_set_source_surface(out.cr,from.surface,x as f64,y as f64)
+    cairo_paint(out.cr)
+    cairo_restore(out.cr)
+}
+fn lay_message(w: *kit.Window, out: *const Canvas, frame: Box) -> bool {
+    let q = &w.app.aside
+    let n = style.POPUP_MARGIN
+    let p = w.view.percent
+    let c = w.native.client
+    let wide = c.w*100/p
+    var f: MessageFrame
+    var label: *const u8
+    if q.label[0] != 0 { label = &q.label }
+    let spec = MessageSpec { key:kit.key(1,1),text:&q.text,undo:label }
+    let view = Viewport { clip:Box { w:wide+2*n,h:4096 },percent:p,rtl:w.view.rtl }
+    if !arrange_message(&w.native.backing.canvas,&w.theme,view,Box { x:n,y:n,w:wide-32 },spec,&f) { return false }
+    let b = f.outer.device
+    var part: Canvas
+    if !sheets.begin(cairo_image_surface_create(0,(b.w+2*b.x) as i32,(b.h+2*b.y) as i32),w.theme.scale,&part) { return false }
+    defer sheets.finish(&part)
+    var nodes: [2]InputNode
+    let count = message_nodes(&f,1,nodes[..])
+    let none: InputState = InputState { scope:1 }
+    paint_message(&part,&w.theme,&f,&none,nodes[..count],true)
+    let at = place_message(Box { w:c.w,h:c.h },b.w,b.h,p,16)
+    lay(out,&part,at.x-b.x-frame.x,at.y-b.y-frame.y)
+    return true
 }
