@@ -1,6 +1,7 @@
 // Input methods, such as those for Chinese and Japanese: IBus over a bus of its own, with
-// lopix.platform.ime_client. They work in fields, texts with several lines and surfaces that
-// say where their caret is.
+// lopix.platform.ime_client. They work in fields, texts with several lines, and in surfaces and
+// drawn areas that say where their caret is. What is unfinished when the keyboard leaves is in
+// unfinished.fsc.
 //
 // While one of them has the keyboard, each key goes to IBus first. Its answer takes a
 // moment, so this key and all that a person does after it wait here and go on in the same
@@ -17,6 +18,7 @@ import lopix.app.parts as parts
 import lopix.app.single as single
 import lopix.app.stage as stages
 import lopix.app.surface as surface
+import lopix.app.unfinished as unfinished
 import lopix.draw.canvas
 import lopix.platform.field_input as fi
 import lopix.platform.ime_client as ime
@@ -35,7 +37,7 @@ const LONGEST_MS = 60000
 const RELEASE = 1u32 << 30
 
 struct Held { event: ev.Event, pair: bool, repeated: bool }
-enum Target { None, Field, Text, Surface }
+enum Target { None, Field, Text, Surface, Area }
 struct Place { kind: Target, window: *kit.Window, id: u32, key: ControlKey, stage: *stages.Stage }
 struct Methods {
     client: ime.ImeClient, open: bool, asked: bool, retry: i64, fails: i64,
@@ -43,6 +45,8 @@ struct Methods {
     at: Place,
     // A key is with IBus. It is the first one held.
     sent: bool, held: [HELD_LIMIT]Held, first: i64, count: i64,
+    // An area has unfinished letters. What was kept without IBus.
+    drawn: bool, kept: unfinished.Kept,
 }
 
 // ---- The connection ----
@@ -147,7 +151,7 @@ fn send(a: *kit.App) {
     var state = e.state as u32 & 255
     if e.kind == 3 { state |= RELEASE }
     m.sent = ime.ime_process_key(&m.client,key.sym,max_i64(0,e.detail as i64-8) as u32,state) == svc.Error.None
-    if !m.sent { lose(a); let h = take(m); surface.one(a,&h.event,null,h.pair,h.repeated) }
+    if m.sent { unfinished.key_sent(m) } else { lose(a); let h = take(m); surface.one(a,&h.event,null,h.pair,h.repeated) }
 }
 // Everything that waits, up to the next key that IBus has to see.
 fn go_on(a: *kit.App) {
@@ -170,6 +174,7 @@ fn answered(a: *kit.App) {
     if !m.client.has_key_reply { lose(a); return }
     m.sent = false
     m.fails = 0
+    unfinished.key_answered(m)
     let h = take(m)
     let e = &h.event
     if m.client.last_key_handled {
@@ -181,10 +186,20 @@ fn answered(a: *kit.App) {
     if e.kind == 2 && m.client.preedit.visible && there(a,&m.at) { return }
     surface.one(a,e,null,h.pair,h.repeated)
 }
-// A press ends the letters on the way, wherever it is.
+// A press ends the letters on the way, wherever it is, and so does another window.
 fn press(a: *kit.App, e: *const ev.Event) {
     let m = &a.methods
-    if e.kind != 4 || e.detail > 3 || !m.client.preedit.visible { return }
+    if !m.client.preedit.visible { return }
+    // Grabs of a popup do not change who has the keyboard.
+    let away = e.kind == 10 && e.window == m.at.id && e.state != 1 && e.state != 2
+    if !away && (e.kind != 4 || e.detail > 3) { return }
+    let w = m.at.window
+    if unfinished.finish(a) {
+        // The press is meant for the text as it is now.
+        if !w.done { input.follow(w) }
+        return
+    }
+    if away { return }
     ime.ime_reset(&m.client)
     hear(a)
 }
@@ -206,6 +221,8 @@ fn hear(a: *kit.App) -> bool {
     var e: ime.ImeEvent
     while ime.pop_event(&m.client,&e) {
         news = true
+        if e.kind == ime.ImeEventKind.Stage { m.kept.len = 0 }
+        if e.kind == ime.ImeEventKind.Commit && unfinished.twice(m,e.bytes[..e.len]) { continue }
         let at = m.at
         if !there(a,&at) { continue }
         match e.kind {
@@ -235,31 +252,39 @@ fn stage(a: *kit.App, at: *const Place, text: []const u8, caret: i64) {
             else { return }
             field(w,e)
         }
-        Target.Text => { area(w,at,text,caret,kit.AreaKind.Compose) }
+        Target.Text,Target.Area => { area(at,text,caret,kit.AreaKind.Compose) }
         _ => { stages.composition(at.stage,text,caret) }
     }
     if there(a,at) { input.follow(w) }
 }
 fn commit(a: *kit.App, at: *const Place, text: []const u8) {
-    let w = at.window
     if text.len == 0 { return }
+    give(at,text)
+    if there(a,at) { input.follow(at.window) }
+}
+fn give(at: *const Place, text: []const u8) {
     match at.kind {
-        Target.Field => {
-            // A field takes finished letters only in place of unfinished ones.
-            let p = part(at)
-            if !p.edit.edit.composing { field(w,fields.FieldEvent { kind:fields.FieldEventKind.Stage,bytes:text,caret:text.len,anchor:text.len }) }
-            if !field(w,fields.FieldEvent { kind:fields.FieldEventKind.Commit,bytes:text }) { field(w,fields.FieldEvent { kind:fields.FieldEventKind.Cancel }) }
-        }
-        Target.Text => { area(w,at,text,0,kit.AreaKind.Text) }
+        Target.Field => { if !give_field(at,text) { field(at.window,fields.FieldEvent { kind:fields.FieldEventKind.Cancel }) } }
+        Target.Text,Target.Area => { area(at,text,0,kit.AreaKind.Text) }
         _ => { stages.commit(at.stage,text) }
     }
-    if there(a,at) { input.follow(w) }
 }
-fn area(w: *kit.Window, at: *const Place, text: []const u8, caret: i64, kind: kit.AreaKind) {
+fn give_field(at: *const Place, text: []const u8) -> bool {
+    // A field takes finished letters only in place of unfinished ones.
+    let w = at.window
+    if !part(at).edit.edit.composing { field(w,fields.FieldEvent { kind:fields.FieldEventKind.Stage,bytes:text,caret:text.len,anchor:text.len }) }
+    return field(w,fields.FieldEvent { kind:fields.FieldEventKind.Commit,bytes:text })
+}
+fn area(at: *const Place, text: []const u8, caret: i64, kind: kit.AreaKind) {
+    let w = at.window
     let p = part(at)
+    w.app.methods.drawn = kind == kit.AreaKind.Compose && text.len > 0
     let e = input.Event { kind:InputKind.KeyDown,text:text,caret:caret,compose:kind == kit.AreaKind.Compose,time:w.app.native.time }
+    // As in input.event: an area may have changed only its own pixels.
+    w.quiet = false
     input.area_send(w,p,input.area_event(w,p,&e,kind))
-    w.repaint = true
+    if !w.quiet { w.repaint = true }
+    w.quiet = false
 }
 fn field(w: *kit.Window, e: fields.FieldEvent) -> bool {
     let s = surface.site(w)
@@ -285,8 +310,16 @@ fn place_in(w: *kit.Window) -> Place {
         let spec = &parts.field_of(p).spec
         if spec.reason == null && spec.role != fields.FieldRole.Numeric && same_key(w.native.editing,p.key) { out.kind = Target.Field }
     } else if p.kind == parts.Kind.Area && p.text != null && !p.text.spec.read_only && p.text.spec.reason == null { out.kind = Target.Text }
+    else if p.kind == parts.Kind.Area && p.text == null && p.reason == null && area_caret(w,p).h > 0 { out.kind = Target.Area }
     if out.kind != Target.None { out.window = w; out.id = w.native.id; out.key = p.key }
     return out
+}
+// On the window, empty when nobody writes there now.
+fn area_caret(w: *kit.Window, p: *const parts.Part) -> Box {
+    if p.area.caret == null { return Box {} }
+    let b = p.area.caret(p.area.data,w)
+    let d = p.box.device
+    return Box { x:d.x+b.x,y:d.y+b.y,w:b.w,h:b.h }
 }
 fn find(a: *kit.App) -> Place {
     for w in a.windows[..a.count] {
@@ -299,6 +332,7 @@ fn writing(at: *const Place) -> bool {
     match at.kind {
         Target.Field => { return part(at).edit.edit.composing }
         Target.Text => { return part(at).text.state.view.pending_size > 0 }
+        Target.Area => { return at.window.app.methods.drawn }
         _ => { return at.stage.composing }
     }
 }
@@ -307,6 +341,7 @@ fn caret(at: *const Place) -> Box {
     match at.kind {
         Target.Field => { return input.screen(w,parts.field_of(part(at)).geo.caret) }
         Target.Text => { return input.screen(w,texts.writing_box(part(at).text.state)) }
+        Target.Area => { return input.screen(w,area_caret(w,part(at))) }
         _ => { return stages.caret_box(at.stage) }
     }
 }
@@ -329,7 +364,7 @@ fn follow(a: *kit.App) {
             var none: ime.ImeEvent
             while ime.pop_event(&m.client,&none) {}
             // A menu is open there, or the window is not the one in front.
-            if shown && lives(a,&old) && writing(&old) { stage(a,&old,""[..],0) }
+            if shown && unfinished.lives(a,&old) && writing(&old) { stage(a,&old,""[..],0) }
         }
         if want.kind == Target.None || ime.ime_focus_in(&m.client,0) != svc.Error.None { return }
         m.at = want
@@ -345,18 +380,10 @@ fn follow(a: *kit.App) {
     let b = caret(&m.at)
     if b.h > 0 { ime.ime_set_caret(&m.client,ime.CaretRect { x:b.x as i32,y:b.y as i32,w:b.w as i32,h:b.h as i32 }) }
 }
-// Whether the control is still there, with the keyboard or without.
-fn lives(a: *kit.App, at: *const Place) -> bool {
-    for w in a.windows[..a.count] {
-        if w != at.window || w.done || w.native.id != at.id { continue }
-        let p = parts.of(w,at.key)
-        return p != null && p.stage == at.stage && (at.kind != Target.Text || p.text != null) && (at.kind != Target.Field || p.kind == parts.Kind.Field)
-    }
-    return false
-}
 // A window closes. What it did not hear yet, nobody hears.
 fn forget(w: *kit.Window) {
     let m = &w.app.methods
+    if w.started { unfinished.closing(w) }
     if m.at.window == w && m.at.kind != Target.None {
         m.at = Place {}
         if m.open && m.client.has_context { ime.ime_reset(&m.client); ime.ime_focus_out(&m.client) }

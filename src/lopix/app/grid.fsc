@@ -5,6 +5,7 @@ import std.math
 import std.mem
 import lopix.access.bridge as at
 import lopix.access.page as pages
+import lopix.app.grid_draft as drafts
 import lopix.app.input as input_of
 import lopix.app.kit as kit
 import lopix.app.rules as rules
@@ -31,6 +32,8 @@ struct Grid {
     drag: Drag, pick: cl.Pick, anchor: cl.Spot, x: i64, y: i64, start: i64, held: scrolls.ScrollView,
     // Marking with the keyboard.
     marking: bool, spot: cl.Spot,
+    // Unfinished letters at the cursor.
+    draft: drafts.Draft,
     // The bar as it was drawn last.
     offset: i64, kept: i64, rows: i64, lit: bool,
     // When the timer of the grid rings, and what is to be done then: tell the
@@ -91,9 +94,17 @@ fn place(w: *kit.Window, id: i64, box: Box, g: *Grid, name: *const u8, input: ki
     var none: cl.Area
     cl.take_changes(c,&none)
     let a = kit.Area { name:name,draw:draw,input:input,keys:kit.Keys.All,role:at.NativeRole.Terminal,data:g as *void,
-        value:found_words(g),read:read,tick:tick,smooth:g.smooth }
+        value:found_words(g),read:read,tick:tick,smooth:g.smooth,caret:caret }
     kit.area(w,id,box,&a)
     return other
+}
+// Where letters appear, for input methods. Marking with the keyboard takes none.
+fn caret(ctx: *void, w: *kit.Window) -> Box {
+    let g = ctx as *Grid
+    let c = &g.cells
+    if !g.open || g.marking { return Box {} }
+    let p = &g.pen
+    return Box { x:p.side+drafts.caret(&g.draft,c)*p.w,y:p.edge+min_i64(c.rows-1,c.row+c.offset)*p.h,w:1,h:p.h }
 }
 // As wide as the empty edge beside the cells, so it covers none of them.
 fn bar_width(w: *kit.Window) -> i64 { if w.compact { return ink.COMPACT_SIDE }; return ink.SIDE }
@@ -134,7 +145,9 @@ fn draw(ctx: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
     let found = found_colors(t)
     let look = ink.Look { found:found.found,current:found.current,on_current:found.on_current,
         box:g.box.device,dirty:dirty,focused:live && !g.marking,select:select,on_select:readable_ink(select,t.on_tint) }
+    drafts.lay(&g.draft,&g.cells)
     ink.paint_cells(&g.pen,c,t,&g.cells,&look)
+    drafts.lift(&g.draft,&g.cells)
     if g.marking { mark_place(g,c,t,v.percent) }
     if g.rail.enabled {
         var wide = 6
@@ -168,6 +181,7 @@ fn show_for(w: *kit.Window, g: *Grid, ns: i64) {
     let c = &g.cells
     if !g.open || g.id == 0 { return }
     let s = w.view.percent
+    drafts.follow(&g.draft,c)
     if go_on(w,g,ns) { later(w,g,&g.count_at,100) }
     if cl.take_changes(c,&a) {
         let p = &g.pen
@@ -398,7 +412,8 @@ fn put_out(w: *kit.Window, g: *Grid, selected: bool) -> bool {
 // Call it first in the input of the area. True when the grid used the event.
 // Otherwise it is for the program in the grid: keys, text, and the wheel on the
 // second screen. Middle button, Ctrl+Shift+V and Shift+Insert arrive as Paste
-// with the id of the grid.
+// with the id of the grid. Unfinished letters of an input method are drawn here, and the
+// finished ones are a Text like any other.
 fn input(w: *kit.Window, g: *Grid, e: *const kit.AreaEvent) -> bool {
     let c = &g.cells
     if !g.open { return false }
@@ -419,7 +434,14 @@ fn input(w: *kit.Window, g: *Grid, e: *const kit.AreaEvent) -> bool {
             cl.look_back(c,c.offset-lines)
             if g.drag == Drag.Text { follow(g) }
         }
+        kit.AreaKind.Compose => {
+            if g.marking { return true }
+            if e.text.len > 0 { cl.look_back(c,0); cl.unselect(c) }
+            drafts.set(&g.draft,c,e.text,e.caret)
+        }
+        kit.AreaKind.Blur => { drafts.set(&g.draft,c,""[..],0); show(w,g); return false }
         kit.AreaKind.Key,kit.AreaKind.Text => {
+            if !modifier(e.sym) { drafts.set(&g.draft,c,""[..],0) }
             used = key(w,g,e)
             if !used && !modifier(e.sym) { cl.look_back(c,0); cl.unselect(c); show(w,g) }
         }

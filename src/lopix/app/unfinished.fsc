@@ -1,0 +1,94 @@
+// What becomes of unfinished letters when the keyboard leaves them. IBus says it with each
+// of them (UpdatePreeditTextWithMode): most methods drop them, the Korean one keeps the
+// syllable. IBus leaves keeping to the program (ClientCommitPreedit), so it happens here,
+// once, and before anything else happens in that place.
+import std.math
+import std.mem
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.methods as methods
+import lopix.app.parts as parts
+import lopix.platform.ime_client as ime
+import lopix.ui.edit
+import lopix.ui.state
+
+// So long the same text of IBus is the one that is there already.
+const TWICE_MS = 1000
+struct Kept { bytes: [2048]u8, len: i64, until: i64, asked: bool }
+
+// Whether the control is still there, with the keyboard or without. The window may be closing.
+fn lives(a: *kit.App, at: *const methods.Place) -> bool {
+    if at.kind == methods.Target.None { return false }
+    for w in a.windows[..a.count] {
+        if w != at.window { continue }
+        let p = parts.of(w,at.key)
+        if p == null || p.stage != at.stage { return false }
+        match at.kind {
+            methods.Target.Field => { return p.kind == parts.Kind.Field }
+            methods.Target.Text => { return p.text != null }
+            methods.Target.Area => { return p.kind == parts.Kind.Area && p.area.caret != null }
+            _ => { return p.stage != null }
+        }
+    }
+    return false
+}
+fn waiting(m: *const methods.Methods) -> bool { return m.open && m.client.preedit.visible && m.client.preedit.commit }
+
+// Keeps the letters where they are. False when there are none, or IBus wants them dropped.
+fn finish(a: *kit.App) -> bool {
+    let m = &a.methods
+    if !waiting(m) { return false }
+    let at = m.at
+    // Some news may still wait to be shown there.
+    if !lives(a,&at) || (!methods.writing(&at) && m.client.ev_count == 0) { return false }
+    let last = m.client.preedit
+    m.client.preedit = ime.ImePreedit {}
+    var e: ime.ImeEvent
+    while ime.pop_event(&m.client,&e) {
+        if e.kind == ime.ImeEventKind.Commit && lives(a,&at) { put(a,&at,e.bytes[..e.len]) }
+    }
+    m.kept = Kept { bytes:last.bytes,len:last.len,until:kit.now()+TWICE_MS }
+    ime.ime_reset(&m.client)
+    if lives(a,&at) { put(a,&at,last.bytes[..last.len]) }
+    return true
+}
+// Before the window turns to something else.
+fn leaving(w: *kit.Window) {
+    let m = &w.app.methods
+    if !waiting(m) || m.at.window != w { return }
+    let elsewhere = valid_other(w,&m.at) || w.want.panel || w.want.kind != input.PopupKind.None
+    if w.done || elsewhere || !methods.there(w.app,&m.at) { finish(w.app) }
+}
+fn valid_other(w: *const kit.Window, at: *const methods.Place) -> bool {
+    return w.refocus.name != 0 && !same_key(w.refocus,at.key)
+}
+// This window closes, or this part of it.
+fn closing(w: *kit.Window) { if w.app.methods.at.window == w { finish(w.app) } }
+
+// Finished letters for a control that may not have the keyboard any more.
+fn put(a: *kit.App, at: *const methods.Place, text: []const u8) {
+    if at.kind != methods.Target.Field { methods.give(at,text); return }
+    let w = at.window
+    let p = parts.of(w,at.key)
+    if same_key(w.native.editing,at.key) && methods.give_field(at,text) { return }
+    let s = p.edit
+    if !s.edit.composing { edit_stage(&s.edit,text,text.len,text.len) }
+    if !edit_commit(&s.edit,text) { edit_cancel(&s.edit); w.rebuild = true; return }
+    s.weak = false
+    s.anchor_weak = false
+    input.field_changed(w,at.key)
+}
+
+// ---- Engines that finish their letters as well ----
+
+// Whether this text came already. Until the engine has answered the next key, or shows
+// something new: what it sent before it heard of the end is on its way no longer then.
+fn twice(m: *methods.Methods, text: []const u8) -> bool {
+    let k = &m.kept
+    if k.len == 0 { return false }
+    let same = kit.now() < k.until && text.len == k.len && mem_cmp_bytes(text.ptr,&k.bytes,k.len) == 0
+    if same { k.len = 0 }
+    return same
+}
+fn key_sent(m: *methods.Methods) { m.kept.asked = true }
+fn key_answered(m: *methods.Methods) { if m.kept.asked { m.kept.len = 0 } }

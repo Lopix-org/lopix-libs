@@ -6,6 +6,8 @@ import std.math
 import std.mem
 import std.os
 import std.process
+import lopix.app.grid as grid
+import lopix.app.input as input
 import lopix.app.kit as kit
 import lopix.app.methods as methods
 import lopix.app.parts as parts
@@ -13,6 +15,7 @@ import lopix.app.stage as stages
 import lopix.app.trial as trial
 import lopix.draw.canvas
 import lopix.platform.ime_client as ime
+import lopix.ui.cells as cl
 import lopix.ui.fields
 import lopix.ui.push_button
 import lopix.ui.state
@@ -30,9 +33,10 @@ extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: 
 extern "libc.so.6" fn alarm(seconds: u32) -> u32
 extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
 
-enum Id { Name = 1, Second, Text, Page, Go, Quick }
+enum Id { Name = 1, Second, Text, Page, Go, Quick, Grid, Panel, Inner }
 struct Model { name: FieldState, second: FieldState, text: TextState, stage: stages.Stage, changes: i64, quick: i64,
-    composed: [64]u8, caret: i64, committed: [64]u8, keys: i64, sym: u32 }
+    composed: [64]u8, caret: i64, committed: [64]u8, keys: i64, sym: u32,
+    grid: grid.Grid, inner: FieldState, pressed_after: bool, careful: bool }
 var m: Model
 var app: kit.App
 var other: *void
@@ -54,6 +58,7 @@ fn hear(data: *void, q: *kit.Window, e: *const stages.StageEvent) -> bool {
     match e.kind {
         stages.StageKind.Compose => { m.composed = Model {}.composed; mem_copy_bytes(&m.composed,e.text.ptr,min_i64(63,e.text.len)); m.caret = e.caret }
         stages.StageKind.Commit => { m.committed = Model {}.committed; mem_copy_bytes(&m.committed,e.text.ptr,min_i64(63,e.text.len)) }
+        stages.StageKind.Down => { m.pressed_after = m.committed[0] != 0 }
         stages.StageKind.KeyDown => { m.keys += 1; m.sym = e.sym }
         _ => {}
     }
@@ -66,11 +71,24 @@ fn view(data: *void, q: *kit.Window) {
     kit.button(q,Id.Go,kit.cut_top(q,&room,40),PushButton { name:"Go" },null)
     let s = TextSpec { name:"Text" }
     kit.text_area(q,Id.Text,kit.cut_top(q,&room,120),&s,&m.text)
-    kit.stage(q,Id.Page,room,&m.stage)
+    kit.stage(q,Id.Page,kit.cut_top(q,&room,120),&m.stage)
+    grid.place(q,Id.Grid,room,&m.grid,"Terminal",keys)
+    if kit.panel(q,Id.Panel,Box { x:40,y:60,w:300,h:80 }) {
+        kit.field(q,Id.Inner,Box { x:50,y:70,w:200,h:40 },"Inner",&m.inner)
+        kit.end_panel(q)
+    }
     kit.shortcut(q,Id.Quick,'s',4)
 }
+fn keys(data: *void, q: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    if grid.input(q,&m.grid,e) { return true }
+    if e.kind != kit.AreaKind.Text { return false }
+    cl.print(&m.grid.cells,e.text,cl.Style {})
+    grid.show(q,&m.grid)
+    kit.still(q)
+    return true
+}
 fn act(data: *void, q: *kit.Window, a: *const kit.Action) {
-    if a.kind == kit.ActionKind.Change { m.changes += 1 }
+    if a.kind == kit.ActionKind.Change { m.changes += 1; if m.careful { kit.unsaved(q,true) } }
     if a.kind == kit.ActionKind.Press && a.id == Id.Quick { m.quick += 1 }
 }
 fn turns(n: i64) { for i in 0..n { kit.turn(&app,false); os_sleep_ms(1) } }
@@ -303,6 +321,111 @@ fn a_surface() {
     settle()
     check(m.composed[0] == 0 && app.methods.at.kind == methods.Target.None,"no caret any more")
 }
+fn middle(id: i64) { let b = parts.of(w,kit.key(id,1)).box.device; click(b.x+b.w/2,b.y+b.h/2) }
+fn row(want: *const u8) -> bool {
+    var b: [256]u8
+    return same(b[..cl.line_text(&m.grid.cells,cl.screen_line(&m.grid.cells),0,99,b[..])],want)
+}
+// Korean: what is unfinished stays, once, in the place where it was written.
+fn syllables() {
+    var buf: [256]u8
+    trial_clear(&m.name)
+    trial_clear(&m.second)
+    go(Id.Name)
+    m.changes = 0
+    write(";")
+    settle()
+    check(same(unfinished(&m.name),"하") && m.changes == 0,"a syllable")
+    write("4")
+    settle()
+    check(same(typed(&m.name),"하4"),"the next key finishes it")
+    // The engine finishes it as well, after the press.
+    write(";")
+    let p = parts.of(w,kit.key(Id.Name,1)).box.device
+    click(p.x+12,p.y+p.h/2)
+    settle()
+    turns(60)
+    check(same(typed(&m.name),"하4하") && m.changes == 3,"a press beside it keeps it, once")
+    check(m.name.edit.line.caret == 0,"and moves the cursor")
+    write(",")
+    middle(Id.Second)
+    settle()
+    check(same(typed(&m.name),"한하4하") && typed(&m.second).len == 0 && kit.focused(w) == Id.Second,"another field")
+    write(";")
+    settle()
+    go(Id.Name)
+    turns(60)
+    check(same(typed(&m.second),"하") && same(typed(&m.name),"한하4하"),"the program moves the keyboard")
+    go(Id.Second)
+    write(",")
+    settle()
+    XSetInputFocus(other,0,0,0)
+    settle()
+    check(same(typed(&m.second),"하한") && !w.native.active,"another window")
+    XSetInputFocus(other,w.native.id as u64,2,0)
+    settle()
+    go(Id.Text)
+    text_close(&m.text)
+    kit.refresh(w)
+    settle()
+    write(";")
+    middle(Id.Name)
+    settle()
+    turns(60)
+    check(same(whole(buf[..]),"하") && same(typed(&m.name),"한하4하"),"in a text")
+    go(Id.Page)
+    kit.stage_caret(&m.stage,Box { x:30,y:20,w:1,h:18 })
+    settle()
+    m.committed[0] = 0
+    write(",")
+    settle()
+    check(same(m.composed[..3],"한") && m.committed[0] == 0,"in a surface")
+    middle(Id.Page)
+    settle()
+    check(same(m.committed[..str_len(&m.committed)],"한") && m.pressed_after && m.composed[0] == 0,"which hears of it before the press")
+    kit.open_panel(w,Id.Panel,Id.Go,Id.Inner)
+    kit.refresh(w)
+    settle()
+    write(",")
+    settle()
+    check(same(unfinished(&m.inner),"한"),"in a panel")
+    kit.close_panel(w)
+    check(same(typed(&m.inner),"한"),"which closes")
+    settle()
+    check(same(typed(&m.inner),"한") && !kit.panel_open(w,Id.Panel),"once")
+}
+fn a_grid() {
+    go(Id.Grid)
+    let _ = heard()
+    write("4ab")
+    settle()
+    let g = &m.grid
+    let told = place(heard())
+    check(row("4") && g.draft.count == 4 && g.draft.caret == 4,"unfinished in a grid")
+    check(told.x == w.native.client.x+g.box.device.x+g.pen.side+5*g.pen.w && told.h == g.pen.h,"its caret")
+    shot("/output/grid.png")
+    tap(0xff0d)
+    settle()
+    check(row("4愛") && g.draft.count == 0,"finished in a grid")
+    write(";")
+    middle(Id.Name)
+    settle()
+    turns(60)
+    check(row("4愛하") && g.draft.count == 0 && same(typed(&m.name),"한하4하"),"a syllable in a grid")
+}
+// The question comes, because the syllable is a change.
+fn closing() {
+    trial_clear(&m.name)
+    go(Id.Name)
+    check(joined(),"IBus for the end")
+    m.careful = true
+    write(",")
+    settle()
+    check(!kit.is_unsaved(w),"nothing to save yet")
+    kit.close(w)
+    settle()
+    check(same(typed(&m.name),"한") && !w.done && w.popup.kind == input.PopupKind.Question,"a window that closes")
+}
 fn gone(p: *Process) {
     trial_clear(&m.name)
     go(Id.Name)
@@ -341,9 +464,10 @@ fn main() -> i64 {
     alarm(45)
     other = XOpenDisplay(null)
     if other == null { return 1 }
-    let p = kit.Program { id:"org.example.Methods",name:"Methods",width:420,height:420,view:view,act:act,forget:true,many:true }
+    let p = kit.Program { id:"org.example.Methods",name:"Methods",width:420,height:560,view:view,act:act,forget:true,many:true }
     if kit.start(&app,&p,&m,(null as **const u8)[0..0]) != 0 { return 1 }
     w = app.windows[0]
+    if !grid.open(&m.grid,0) { return 1 }
     let spec = stages.StageSpec { name:"Page",hear:hear }
     kit.open_stage(w,&m.stage,&spec)
     kit.refresh(w)
@@ -359,10 +483,17 @@ fn main() -> i64 {
     elsewhere()
     a_text()
     a_surface()
+    syllables()
+    a_grid()
     gone(one)
+    let two = ibus()
+    closing()
+    proc_kill(two)
+    let _ = proc_wait(two,null)
     if app.failed { fail("no complaint") }
     kit.stop(&app)
     text_close(&m.text)
+    grid.close(&m.grid)
     if failures > 0 {
         seen = 0
         let all = heard()

@@ -43,6 +43,8 @@ struct ImePreedit {
     bytes: [2048]u8,
     len: i64,
     caret: i64,
+    // What the engine wants when the keyboard leaves: true finishes the text, false drops it.
+    commit: bool,
 }
 
 struct ImeClient {
@@ -60,6 +62,7 @@ struct ImeClient {
     has_key_reply: bool,
     commit_slot: *void,
     preedit_slot: *void,
+    mode_slot: *void,
     hide_slot: *void,
     forward_slot: *void,
     events: [IME_QUEUE_CAP]ImeEvent,
@@ -123,6 +126,7 @@ fn pop_event(ic: *ImeClient, out: *ImeEvent) -> bool {
 fn clear_slots(ic: *ImeClient) {
     ic.commit_slot = sd_bus_slot_unref(ic.commit_slot)
     ic.preedit_slot = sd_bus_slot_unref(ic.preedit_slot)
+    ic.mode_slot = sd_bus_slot_unref(ic.mode_slot)
     ic.hide_slot = sd_bus_slot_unref(ic.hide_slot)
     ic.forward_slot = sd_bus_slot_unref(ic.forward_slot)
 }
@@ -216,6 +220,7 @@ fn utf8_char_to_byte(buf: *const u8, len: i64, char_idx: i64) -> i64 {
     return pos
 }
 
+// UpdatePreeditText, or UpdatePreeditTextWithMode with one number more.
 fn on_preedit(m: *void, data: *void, err: *void) -> i32 {
     let ic = data as *ImeClient
     if !signal_matches_context(ic, m) { return 0 }
@@ -234,7 +239,9 @@ fn on_preedit(m: *void, data: *void, err: *void) -> i32 {
     }
     // IBus cursor_pos is a Unicode character index; convert to UTF-8 byte offset.
     let cpos = utf8_char_to_byte(&buf[0], n, cursor as i64)
-    ic.preedit = ImePreedit { visible: true, len: n, caret: cpos }
+    var mode: u32
+    if sd_bus_message_read_basic(m, 'u', &mode) <= 0 { mode = 0 }
+    ic.preedit = ImePreedit { visible: true, len: n, caret: cpos, commit: mode == IBUS_ENGINE_PREEDIT_COMMIT }
     mem_copy_bytes(&ic.preedit.bytes[0], &buf[0], n + 1)
     queue_event(ic, ImeEventKind.Stage, ic.stream_epoch, &buf[0], cpos)
     return 0
@@ -353,11 +360,25 @@ fn ime_close(ic: *ImeClient) {
     *ic = ImeClient {}
 }
 
+const IBUS_ENGINE_PREEDIT_COMMIT = 1u32
 const IBUS_CAP_PREEDIT_TEXT = 1u32
 const IBUS_CAP_FOCUS = 8u32
 fn encode_abilities(m: *void, data: *void) -> bool {
     var all = IBUS_CAP_PREEDIT_TEXT | IBUS_CAP_FOCUS
     return sd_bus_message_append_basic(m, 'u', &all) >= 0
+}
+// The property ClientCommitPreedit, as libibus sets it: its value is of the type (b). From
+// then on IBus says with each unfinished text what becomes of it, and does not finish it
+// itself at FocusOut and Reset. An IBus before 1.5.20 answers with an error, which nobody hears.
+fn encode_keeps(m: *void, data: *void) -> bool {
+    var yes: i32 = 1
+    return sd_bus_message_append_basic(m, 's', IBUS_IC_IFACE) >= 0 &&
+           sd_bus_message_append_basic(m, 's', "ClientCommitPreedit") >= 0 &&
+           sd_bus_message_open_container(m, 'v', "(b)") >= 0 &&
+           sd_bus_message_open_container(m, 'r', "b") >= 0 &&
+           sd_bus_message_append_basic(m, 'b', &yes) >= 0 &&
+           sd_bus_message_close_container(m) >= 0 &&
+           sd_bus_message_close_container(m) >= 0
 }
 struct CreateArgs { name: *const u8 }
 fn encode_create(m: *void, data: *void) -> bool {
@@ -481,6 +502,7 @@ fn finish_pending(ic: *ImeClient) {
             clear_slots(ic)
             if !install_match(ic, "CommitText", on_commit, &ic.commit_slot) ||
                !install_match(ic, "UpdatePreeditText", on_preedit, &ic.preedit_slot) ||
+               !install_match(ic, "UpdatePreeditTextWithMode", on_preedit, &ic.mode_slot) ||
                !install_match(ic, "HidePreeditText", on_hide_preedit, &ic.hide_slot) ||
                !install_match(ic, "ForwardKeyEvent", on_forward, &ic.forward_slot) {
                 drop_context(ic, false)
@@ -489,6 +511,10 @@ fn finish_pending(ic: *ImeClient) {
                 let _ = svc.tell(&ic.bus, svc.Method {
                     path: &ic.context_path[0], interface: IBUS_IC_IFACE, member: "SetCapabilities",
                     signature: "", encode: encode_abilities, data: null,
+                })
+                let _ = svc.tell(&ic.bus, svc.Method {
+                    path: &ic.context_path[0], interface: "org.freedesktop.DBus.Properties", member: "Set",
+                    signature: "", encode: encode_keeps, data: null,
                 })
             }
         }
