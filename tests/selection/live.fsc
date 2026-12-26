@@ -273,14 +273,50 @@ fn local_transfer() {
     test_expect(x.sends[0].id == 0 && x.sends[0].bytes == null && x.sends[1].bytes == null, "both let go")
     XDeleteProperty(peer, win, key)
     XSync(peer, 1)
-    test_expect(clip.copy_text(&x, x.clipboard.atom, stamp, large[..]), "small again")
+    let name = x.clipboard.atom
+    let first = clip.paste(&x,name,stamp,5200)
+    test_expect(first != 0 && c.status == clip.Paste.Pending && c.id == 0 && c.chunks == 0 &&
+        c.large != null && c.large != x.clipboard.offer.large && c.size == 131072 &&
+        clip.paste(&x,name,stamp,5200) == 0, "128 KiB snapshot, no requestor or wire chunks")
+    var text: []const u8
+    test_expect(clip.result(&x,name,first,&text) == clip.Paste.Ready && text.len == 131072 &&
+        mem_cmp_bytes(text.ptr,&long,text.len) == 0, "local paste without pumping")
+    clip.discard(&x,name,first)
+    let second = clip.paste(&x,name,stamp,5200)
+    test_expect(!clip.cancel(&x,name,first) && clip.cancel(&x,name,second) && c.large == null &&
+        clip.result(&x,name,second,&text) == clip.Paste.Cancelled, "cancel only the matching snapshot")
+    clip.discard(&x,name,second)
+    let expired = clip.paste(&x,name,stamp,5200)
+    clip.expire(&x,5200+clip.LIFETIME_MS)
+    test_expect(clip.result(&x,name,expired,&text) == clip.Paste.Expired && c.large == null, "local expiry")
+    clip.discard(&x,name,expired)
+    let replaced = clip.paste(&x,name,stamp,5200)
+    test_expect(clip.copy_text(&x, name, stamp, large[..]), "small again")
+    test_expect(clip.result(&x,name,replaced,&text) == clip.Paste.Changed && text.len == 0 &&
+        c.large == null, "local replacement before delivery")
+    clip.discard(&x,name,replaced)
+    // A missing offer timestamp forces the original loopback transport.
+    x.clipboard.offer.time = 0
     test_expect(clip.paste(&x, x.clipboard.atom, stamp, 5200) != 0, "self paste")
+    x.clipboard.offer.time = stamp
     pump()
-    test_expect(c.status == clip.Paste.Ready && c.size == 17001 &&
+    test_expect(c.status == clip.Paste.Ready && c.size == 17001 && c.incremental && c.chunks == 3 &&
         mem_cmp_bytes(&c.bytes, &large, 17001) == 0, "self INCR without nested loop")
     clip.discard(&x, x.clipboard.atom, c.serial)
+    let stale = clip.paste(&x,name,stamp-2,5200)
+    test_expect(stale != 0 && c.id != 0, "stale time goes through X")
+    pump()
+    test_expect(clip.result(&x,name,stale,&text) == clip.Paste.Refused, "stale time refused")
+    clip.discard(&x,name,stale)
     test_expect(clip.copy_text(&x, x.clipboard.atom, stamp, ""[..]) &&
         request(cb, utf, key, key) && read(key, utf, 8, null, 0), "empty text")
+    let empty = clip.paste(&x,name,stamp,5200)
+    test_expect(clip.result(&x,name,empty,&text) == clip.Paste.Ready && text.len == 0, "empty local text")
+    clip.discard(&x,name,empty)
+    let lost = clip.paste(&x,name,stamp,5200)
+    XSetSelectionOwner(peer,cb,win,0)
+    XSync(peer,0)
+    test_expect(clip.result(&x,name,lost,&text) == clip.Paste.Changed, "external takeover before SelectionClear")
 }
 
 fn main() -> i64 {

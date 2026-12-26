@@ -78,7 +78,10 @@ fn part_after(total: i64, offset: i64) -> i64 {
 // One more part of a text that arrives. False when it is too long.
 fn append_part(r: *Incoming, data: []const u8) -> bool {
     r.chunks += 1
-    if r.chunks > PART_LIMIT || data.len > TEXT_MAX-r.size { return false }
+    return r.chunks <= PART_LIMIT && append_bytes(r,data)
+}
+fn append_bytes(r: *Incoming, data: []const u8) -> bool {
+    if data.len > TEXT_MAX-r.size { return false }
     if r.large == null && r.size+data.len > SMALL {
         // Only pages that are written take memory.
         r.large = pages(TEXT_MAX)
@@ -191,6 +194,12 @@ fn convert(x: *Exchange, c: *Channel, target: u32) {
     }
 }
 
+// As in answer, compare X event times across wrap. Leave uncertain requests
+// to the protocol. The server has just confirmed the owner of this channel.
+fn local_offer(o: *const Offer, source: u32, time: u32) -> bool {
+    return source != 0 && source == o.id && time != 0 && o.time != 0 && (time-o.time) as i32 >= 0
+}
+
 // A nonzero serial reserves the slot until discard, including immediate failures.
 fn paste(x: *Exchange, name: u32, time: u32, now: i64) -> i64 {
     let c = channel(x, name)
@@ -208,6 +217,13 @@ fn paste(x: *Exchange, name: u32, time: u32, now: i64) -> i64 {
     r.chunks = 0
     if !owner(d, name, &r.source) { finish(x, r, Paste.Failed) }
     else if r.source == 0 { finish(x, r, Paste.Absent) }
+    else if local_offer(&c.offer,r.source,time) {
+        // A pending receive without a requestor is a local snapshot. It can
+        // still be cancelled or expire before the controller takes it.
+        let bytes = offered(&c.offer)
+        if !valid_text(bytes) { finish(x,r,Paste.Invalid) }
+        else if !append_bytes(r,bytes) { finish(x,r,Paste.Failed) }
+    }
     else {
         r.id = window(d, d.screen.root, 0, 0, 1, 1, 0, PROPERTY, true)
         if r.id == 0 { finish(x, r, Paste.Failed) }
@@ -235,6 +251,10 @@ fn result(x: *Exchange, name: u32, serial: i64, out: *[]const u8) -> i64 {
     let c = channel(x, name)
     if c == null || serial == 0 || serial != c.receive.serial { return Paste.Idle }
     let r = &c.receive
+    if r.status == Paste.Pending && r.id == 0 {
+        if c.offer.id != r.source { finish(x,r,Paste.Changed) }
+        else { finish(x,r,Paste.Ready) }
+    }
     if r.status == Paste.Ready {
         var current: u32
         if !owner(x.display, name, &current) || current != r.source { finish(x, r, Paste.Changed) }
