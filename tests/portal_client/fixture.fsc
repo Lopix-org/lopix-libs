@@ -33,7 +33,7 @@ const PICK = "PORTAL_PICK"
 const LATE_MS = 3000
 
 struct Fixture {
-    bus: *void, partial: bool, deny_next: bool, malformed_next: bool, oversized_next: bool, hold_next: bool, refuse_close: i64,
+    bus: *void, partial: bool, deny_next: bool, cancel_next: bool, malformed_next: bool, oversized_next: bool, hold_next: bool, refuse_close: i64,
     token_counter: i64, openfile_count: i64, savefile_count: i64, openuri_count: i64, close_count: i64, response_count: i64,
     held_path: [512]u8, held_kind: i64, held: bool, stopping: bool,
 }
@@ -78,7 +78,8 @@ fn make_path(sender: *const u8, token: *const u8, out: *u8) -> bool {
     out[base + 1 + tlen] = 0
     return true
 }
-fn read_handle_token(m: *void, out_tok: *u8) -> bool {
+struct Options { directory: bool, multiple: bool }
+fn read_handle_token(m: *void, out_tok: *u8, options: *Options) -> bool {
     var parent: *const u8; var second: *const u8
     if sd_bus_message_read_basic(m, 's', &parent) <= 0 || sd_bus_message_read_basic(m, 's', &second) <= 0 { return false }
     if sd_bus_message_enter_container(m, 'a', "{sv}") <= 0 { return false }
@@ -95,6 +96,11 @@ fn read_handle_token(m: *void, out_tok: *u8) -> bool {
             mem_set_bytes(out_tok, 0, 64)
             mem_copy_bytes(out_tok, tok, str_len(tok) + 1)
             got = true
+        } else if str_equal(key,"directory") || str_equal(key,"multiple") {
+            var value: i32
+            if sd_bus_message_enter_container(m,'v',"b") <= 0 || sd_bus_message_read_basic(m,'b',&value) <= 0 ||
+                value != 1 || sd_bus_message_exit_container(m) < 0 { return false }
+            if str_equal(key,"directory") { options.directory = true } else { options.multiple = true }
         } else if sd_bus_message_skip(m, "v") < 0 { return false }
         if sd_bus_message_exit_container(m) < 0 { return false }
     }
@@ -109,13 +115,13 @@ fn send_response(f: *Fixture, path: *const u8, kind: i64, code: u32, mode: i64) 
         sd_bus_send(f.bus, m, null); sd_bus_message_unref(m); return ok
     }
     if !ok || sd_bus_message_open_container(m, 'a', "{sv}") < 0 { sd_bus_message_unref(m); return false }
-    if kind == 1 || kind == 2 { // FileChooser
+    if kind == 1 || kind == 2 || kind == 4 || kind == 5 { // Files or folders
         if sd_bus_message_open_container(m, 'e', "sv") < 0 || sd_bus_message_append_basic(m, 's', "uris") < 0 ||
             sd_bus_message_open_container(m, 'v', "as") < 0 || sd_bus_message_open_container(m, 'a', "s") < 0 {
             sd_bus_message_unref(m); return false
         }
         var count: i64 = 2
-        if kind == 2 { count = 1 }
+        if kind == 2 || kind == 4 { count = 1 }
         if mode == 2 { count = 257 }
         var pick: [512]u8
         let picked = env_get(PICK,pick[..511]) > 0
@@ -126,6 +132,7 @@ fn send_response(f: *Fixture, path: *const u8, kind: i64, code: u32, mode: i64) 
             mem_copy_bytes(&uri[0], "file:///tmp/", 12)
             uri[12] = ((i%10 + '0') as u8)
             uri[13] = '.'; uri[14] = 't'; uri[15] = 'x'; uri[16] = 't'; uri[17] = 0
+            if kind == 4 || kind == 5 { uri[13] = 0 }
             var chosen = &uri[0]
             if picked { chosen = &pick[0] }
             if sd_bus_message_append_basic(m, 's', chosen) < 0 { sd_bus_message_unref(m); return false }
@@ -159,7 +166,8 @@ fn handle_get(f: *Fixture, m: *void) -> bool {
 }
 fn handle_portal(f: *Fixture, m: *void, kind: i64) -> bool {
     var token: [64]u8
-    if !read_handle_token(m, &token[0]) { return reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Missing handle_token") }
+    var options: Options
+    if !read_handle_token(m, &token[0], &options) { return reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Missing handle_token") }
     var path: [512]u8
     if !make_path(sd_bus_message_get_sender(m), &token[0], &path[0]) { return reply_error(m, "org.freedesktop.DBus.Error.InvalidArgs", "Bad sender") }
     var reply: *void
@@ -171,8 +179,13 @@ fn handle_portal(f: *Fixture, m: *void, kind: i64) -> bool {
     if f.hold_next { f.hold_next = false; mem_copy_bytes(&f.held_path[0], &path[0], 512); f.held_kind = kind; f.held = true; return true }
     var mode: i64 = 0
     if f.deny_next { f.deny_next = false; return send_response(f, &path[0], kind, 2, 0) }
+    if f.cancel_next { f.cancel_next = false; return send_response(f,&path[0],kind,1,0) }
     if f.malformed_next { f.malformed_next = false; return send_response(f, &path[0], kind, 0, 3) }
     if f.oversized_next { f.oversized_next = false; return send_response(f, &path[0], kind, 0, 2) }
+    if options.directory {
+        if options.multiple { return send_response(f,&path[0],5,0,0) }
+        return send_response(f,&path[0],4,0,0)
+    }
     return send_response(f, &path[0], kind, 0, 0)
 }
 fn handle_control(f: *Fixture, m: *void) -> bool {
@@ -181,6 +194,7 @@ fn handle_control(f: *Fixture, m: *void) -> bool {
     if str_equal(member, "SetPartial") { f.partial = true; return reply_empty(f, m) }
     if str_equal(member, "SetFull") { f.partial = false; return reply_empty(f, m) }
     if str_equal(member, "DenyNext") { f.deny_next = true; return reply_empty(f, m) }
+    if str_equal(member, "CancelNext") { f.cancel_next = true; return reply_empty(f, m) }
     if str_equal(member, "MalformedNext") { f.malformed_next = true; return reply_empty(f, m) }
     if str_equal(member, "OversizedNext") { f.oversized_next = true; return reply_empty(f, m) }
     if str_equal(member, "HoldNext") { f.hold_next = true; return reply_empty(f, m) }

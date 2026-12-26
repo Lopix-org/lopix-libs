@@ -57,7 +57,7 @@ struct Result {
 }
 struct Args {
     parent: [128]u8, title: [256]u8, extra: [512]u8, token: [64]u8,
-    multiple: bool, has_extra: bool,
+    multiple: bool, directory: bool, has_extra: bool,
     // Where the window begins, or empty.
     folder: [4096]u8,
     types: *const types.FileTypes,
@@ -346,20 +346,23 @@ fn append_folder(m: *void, folder: *const u8) -> bool {
         sd_bus_message_append_array(m, 'y', folder, (str_len(folder)+1) as u64) >= 0 &&
         sd.sd_bus_message_close_container(m) >= 0 && sd.sd_bus_message_close_container(m) >= 0
 }
+fn append_true(m: *void, key: *const u8) -> bool {
+    let yes: i32 = 1
+    return sd.sd_bus_message_open_container(m, 'e', "sv") >= 0 &&
+        sd.sd_bus_message_append_basic(m, 's', key) >= 0 &&
+        sd.sd_bus_message_open_container(m, 'v', "b") >= 0 &&
+        sd.sd_bus_message_append_basic(m, 'b', &yes) >= 0 &&
+        sd.sd_bus_message_close_container(m) >= 0 &&
+        sd.sd_bus_message_close_container(m) >= 0
+}
 fn encode_open_file(m: *void, data: *void) -> bool {
     let args = data as *Args
     if sd.sd_bus_message_append_basic(m, 's', &args.parent[0]) < 0 ||
         sd.sd_bus_message_append_basic(m, 's', &args.title[0]) < 0 ||
         sd.sd_bus_message_open_container(m, 'a', "{sv}") < 0 ||
         !append_opt_str(m, "handle_token", &args.token[0]) { return false }
-    if args.multiple {
-        if sd.sd_bus_message_open_container(m, 'e', "sv") < 0 ||
-            sd.sd_bus_message_append_basic(m, 's', "multiple") < 0 ||
-            sd.sd_bus_message_open_container(m, 'v', "b") < 0 { return false }
-        var v: i32 = 1
-        if sd.sd_bus_message_append_basic(m, 'b', &v) < 0 ||
-            sd.sd_bus_message_close_container(m) < 0 || sd.sd_bus_message_close_container(m) < 0 { return false }
-    }
+    if args.multiple && !append_true(m, "multiple") { return false }
+    if args.directory && !append_true(m, "directory") { return false }
     return append_folder(m, &args.folder[0]) && (args.types == null || types.append(m, args.types)) && sd.sd_bus_message_close_container(m) >= 0
 }
 fn encode_save_file(m: *void, data: *void) -> bool {
@@ -474,8 +477,17 @@ fn open_file(a: *Adapter, parent_window: *const u8, title: *const u8, multiple: 
 }
 // Folder is a whole path, or null.
 fn open_file_in(a: *Adapter, parent_window: *const u8, title: *const u8, folder: *const u8, multiple: bool, req: *Request) -> bool {
+    return choose_in(a,parent_window,title,folder,multiple,false,req)
+}
+fn open_folder_in(a: *Adapter, parent_window: *const u8, title: *const u8, folder: *const u8, multiple: bool, req: *Request) -> bool {
+    return choose_in(a,parent_window,title,folder,multiple,true,req)
+}
+fn choose_in(a: *Adapter, parent_window: *const u8, title: *const u8, folder: *const u8, multiple: bool, directory: bool, req: *Request) -> bool {
     if !valid_title(title) || !a.probed || !a.caps.has_file_chooser { a.status = Status.Failed; return false }
-    a.req_args = Args { multiple: multiple, has_extra: false, types: a.types }
+    // Older portals would silently offer files instead.
+    if directory && a.caps.file_chooser_version < 3 { a.status = Status.Failed; return false }
+    a.req_args = Args { multiple: multiple, directory: directory }
+    if !directory { a.req_args.types = a.types }
     if folder != null && folder[0] == '/' { copy_bounded(&a.req_args.folder[0], 4095, folder) }
     if !copy_opt_str(&a.req_args.parent[0], 127, parent_window) || !copy_bounded(&a.req_args.title[0], 255, title) { a.status = Status.Failed; return false }
     return issue(a, Kind.FileChooser, FILECHOOSER_IFACE, "OpenFile", encode_open_file, req)
