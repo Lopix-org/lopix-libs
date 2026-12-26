@@ -1,0 +1,504 @@
+// Lazy per-subdirectory freedesktop icon index, flattened Inherits DAG,
+// symlink-escape containment checks, and 5-second mtime revalidation.
+//
+// Eager work on theme switch: parse only index.theme along the Inherits chain.
+// Lazy work on lookup: readdir() a subdirectory ONLY the first time a lookup
+// visits that size/scale bucket, building an O(1) open-addressed hash table
+// mapping icon stem -> highest-priority base_dir index for .png and .svg.
+import lopix.icons.dirs as idirs
+import lopix.icons.theme as itheme
+import std.fs
+import std.mem
+import std.os
+
+extern "libc.so.6" fn realpath(path: *const u8, resolved: *u8) -> *u8
+
+const MAX_CHAIN = 16
+const REVALIDATE_NS: i64 = 5000000000
+
+enum IconExt: u8 { None = 0, Png = 1, Svg = 2 }
+
+// Open-addressed hash table for one merged subdirectory (or flat directory).
+// Stores the highest-priority base_dir index (0..MAX_BASE_DIRS-1, or -1 if absent)
+// independently for .png and .svg.
+struct NameSlot {
+    hash: u64,
+    name_off: i32,
+    name_len: u16,
+    png_base: i8,
+    svg_base: i8,
+}
+
+struct DirIndex {
+    scanned: bool,
+    slots: *NameSlot,
+    slot_cap: i64,
+    slot_count: i64,
+    names: *u8,
+    names_len: i64,
+    names_cap: i64,
+    mtimes: [idirs.MAX_BASE_DIRS + 1]i64,
+    exists_mask: u32,
+}
+
+struct ThemeEntry {
+    meta: itheme.ThemeMeta,
+    subdirs: *DirIndex,
+    subdir_count: i64,
+    top_mtimes: [idirs.MAX_BASE_DIRS]i64,
+    // True for [selected_theme, ...explicit Inherits \ {"hicolor"}], false for hicolor.
+    is_explicit: bool,
+}
+
+struct ThemeChain {
+    dirs: idirs.BaseDirs,
+    locale: [64]u8,
+    active_name: [128]u8,
+    themes: [MAX_CHAIN]ThemeEntry,
+    theme_count: i64,
+    overrides: DirIndex,
+    fallbacks: DirIndex,
+    last_check_ns: i64,
+    generation: u64,
+    // Stats for benchmarking cold vs warm lookups.
+    stat_subdirs_scanned: i64,
+    stat_index_rebuilds: i64,
+}
+
+fn dir_index_free(d: *DirIndex) {
+    if d == null { return }
+    if d.slots != null { heap_free(d.slots as *u8) }
+    if d.names != null { heap_free(d.names) }
+    *d = DirIndex {}
+}
+
+fn theme_entry_free(e: *ThemeEntry) {
+    if e == null { return }
+    if e.subdirs != null {
+        for i in 0..e.subdir_count { dir_index_free(&e.subdirs[i]) }
+        heap_free(e.subdirs as *u8)
+    }
+    itheme.theme_free(&e.meta)
+    *e = ThemeEntry {}
+}
+
+fn chain_free(c: *ThemeChain) {
+    if c == null { return }
+    for i in 0..c.theme_count { theme_entry_free(&c.themes[i]) }
+    dir_index_free(&c.overrides)
+    dir_index_free(&c.fallbacks)
+    *c = ThemeChain {}
+}
+
+// ---- Hash table operations ---------------------------------------------------
+
+fn name_hash(s: []const u8) -> u64 {
+    let h = hash_fnv1a(s.ptr, s.len)
+    if h == 0u64 { return 1u64 }
+    return h
+}
+
+fn dir_index_grow_names(d: *DirIndex, add: i64) -> bool {
+    if add <= 0 || add > 1048576 || d.names_len < 0 { return false }
+    let need = checked_add_i64(d.names_len, add)
+    if need < 0 || need > 16777216 { return false }
+    if need <= d.names_cap { return true }
+    var cap = d.names_cap * 2
+    if cap < 1024 { cap = 1024 }
+    while cap < need { cap *= 2 }
+    if cap > 16777216 { cap = 16777216 }
+    if need > cap { return false }
+    let mem = heap_alloc(cap)
+    if mem == null { return false }
+    if d.names != null {
+        if d.names_len > 0 { mem_copy_bytes(mem, d.names, d.names_len) }
+        heap_free(d.names)
+    }
+    d.names = mem
+    d.names_cap = cap
+    return true
+}
+
+fn dir_index_rehash(d: *DirIndex, new_cap: i64) -> bool {
+    if new_cap <= 0 || new_cap > 262144 { return false }
+    let mem = heap_alloc_zeroed(new_cap * sizeof(NameSlot)) as *NameSlot
+    if mem == null { return false }
+    let mask = new_cap - 1
+    if d.slots != null {
+        for i in 0..d.slot_cap {
+            let s = d.slots[i]
+            if s.hash == 0u64 { continue }
+            var pos = (s.hash as i64) & mask
+            while mem[pos].hash != 0u64 { pos = (pos + 1) & mask }
+            mem[pos] = s
+        }
+        heap_free(d.slots as *u8)
+    }
+    d.slots = mem
+    d.slot_cap = new_cap
+    return true
+}
+
+fn dir_index_put(d: *DirIndex, stem: []const u8, ext: IconExt, base_idx: i8) {
+    if stem.len < 1 || stem.len > 255 { return }
+    if d.slot_cap == 0 {
+        if !dir_index_rehash(d, 64) { return }
+    } else if (d.slot_count + 1) * 10 >= d.slot_cap * 7 {
+        if !dir_index_rehash(d, d.slot_cap * 2) { return }
+    }
+    let h = name_hash(stem)
+    let mask = d.slot_cap - 1
+    var pos = (h as i64) & mask
+    while d.slots[pos].hash != 0u64 {
+        let s = &d.slots[pos]
+        if s.hash == h && s.name_len as i64 == stem.len &&
+           mem_cmp_bytes(d.names + s.name_off as i64, stem.ptr, stem.len) == 0 {
+            if ext == IconExt.Png && s.png_base < 0 { s.png_base = base_idx }
+            if ext == IconExt.Svg && s.svg_base < 0 { s.svg_base = base_idx }
+            return
+        }
+        pos = (pos + 1) & mask
+    }
+    if !dir_index_grow_names(d, stem.len) { return }
+    let off = d.names_len
+    mem_copy_bytes(d.names + off, stem.ptr, stem.len)
+    d.names_len += stem.len
+    var slot = NameSlot { hash: h, name_off: off as i32, name_len: stem.len as u16, png_base: -1i8, svg_base: -1i8 }
+    if ext == IconExt.Png { slot.png_base = base_idx }
+    if ext == IconExt.Svg { slot.svg_base = base_idx }
+    d.slots[pos] = slot
+    d.slot_count += 1
+}
+
+struct HitInfo { png_base: i8, svg_base: i8 }
+
+fn dir_index_find(d: *const DirIndex, stem: []const u8, out: *HitInfo) -> bool {
+    *out = HitInfo { png_base: -1i8, svg_base: -1i8 }
+    if d == null || d.slots == null || d.slot_cap == 0 || stem.len < 1 || stem.len > 255 { return false }
+    let h = name_hash(stem)
+    let mask = d.slot_cap - 1
+    var pos = (h as i64) & mask
+    while d.slots[pos].hash != 0u64 {
+        let s = &d.slots[pos]
+        if s.hash == h && s.name_len as i64 == stem.len &&
+           mem_cmp_bytes(d.names + s.name_off as i64, stem.ptr, stem.len) == 0 {
+            out.png_base = s.png_base
+            out.svg_base = s.svg_base
+            return true
+        }
+        pos = (pos + 1) & mask
+    }
+    return false
+}
+
+// ---- Symlink containment & lazy directory scanning ---------------------------
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { return b + 32u8 }
+    return b
+}
+
+fn ends_exact4(s: []const u8, tail: *const u8) -> bool {
+    if s.len <= 4 { return false }
+    for i in 0..4 {
+        if s[s.len - 4 + i] != tail[i] { return false }
+    }
+    return true
+}
+
+// Ensures candidate directory resolves inside theme_root (blocks symlink subdir escapes).
+fn dir_within_root(theme_root: *const u8, candidate_dir: *const u8) -> bool {
+    var root_real: [idirs.PATH_CAP]u8
+    var cand_real: [idirs.PATH_CAP]u8
+    if realpath(theme_root, &root_real[0]) == null { return false }
+    if realpath(candidate_dir, &cand_real[0]) == null { return false }
+    let rlen = str_len(&root_real[0])
+    let clen = str_len(&cand_real[0])
+    if clen < rlen || mem_cmp_bytes(&cand_real[0], &root_real[0], rlen) != 0 { return false }
+    return clen == rlen || cand_real[rlen] == '/'
+}
+
+fn scan_one_folder(folder: *const u8, base_idx: i8, out: *DirIndex) {
+    let dir = fs_dir_open(folder)
+    if dir == null { return }
+    var e: FsDirEntry
+    while fs_dir_next(dir, &e) {
+        if e.name_len <= 4 || e.name[0] == '.' { continue }
+        let name = e.name[..e.name_len]
+        var ext = IconExt.None
+        if ends_exact4(name, ".png") { ext = IconExt.Png }
+        else if ends_exact4(name, ".svg") { ext = IconExt.Svg }
+        if ext == IconExt.None { continue }
+        let stem = name[..name.len - 4]
+        dir_index_put(out, stem, ext, base_idx)
+    }
+    fs_dir_close(dir)
+}
+
+// Lazily indexes one theme subdirectory across all base directories in priority order.
+fn ensure_subdir_indexed(c: *ThemeChain, t_idx: i64, sd_idx: i64) -> *const DirIndex {
+    let te = &c.themes[t_idx]
+    let d = &te.subdirs[sd_idx]
+    if d.scanned { return d }
+    d.scanned = true
+    c.stat_subdirs_scanned += 1
+    let sd = &te.meta.subdirs[sd_idx]
+    var root_path: [idirs.PATH_CAP]u8
+    var dir_path: [idirs.PATH_CAP]u8
+    for b in 0..c.dirs.count {
+        let rparts: [3]*const u8 = [&c.dirs.dirs[b][0], "/", &te.meta.id[0]]
+        if idirs.join_cstrs(rparts[..], root_path[..]) <= 0 { continue }
+        let dparts: [3]*const u8 = [&root_path[0], "/", &sd.path[0]]
+        if idirs.join_cstrs(dparts[..], dir_path[..]) <= 0 { continue }
+        var st: FsStat
+        if fs_stat(&dir_path[0], &st) != 0 || st.kind != FS_KIND_DIR { continue }
+        // Block direct or intermediate symlinked subdirectories escaping the theme root.
+        if !dir_within_root(&root_path[0], &dir_path[0]) { continue }
+        d.mtimes[b] = st.mtime_ns
+        d.exists_mask |= (1u32 << (b as u32))
+        scan_one_folder(&dir_path[0], b as i8, d)
+    }
+    return d
+}
+
+// Lazily indexes $XDG_DATA_HOME/lopix/icon-overrides/. ENOENT is a fast empty set.
+fn ensure_overrides_indexed(c: *ThemeChain) -> *const DirIndex {
+    let d = &c.overrides
+    if d.scanned { return d }
+    d.scanned = true
+    if !c.dirs.has_overrides { return d }
+    var st: FsStat
+    if fs_stat(&c.dirs.overrides[0], &st) != 0 || st.kind != FS_KIND_DIR { return d }
+    d.mtimes[0] = st.mtime_ns
+    d.exists_mask = 1u32
+    c.stat_subdirs_scanned += 1
+    scan_one_folder(&c.dirs.overrides[0], 0i8, d)
+    return d
+}
+
+// Lazily indexes LookupFallbackIcon directories (base icon dirs directly + /usr/share/pixmaps).
+// Base idx 0..dirs.count-1 maps to c.dirs.dirs[b]; idx == dirs.count maps to c.dirs.pixmaps.
+fn ensure_fallbacks_indexed(c: *ThemeChain) -> *const DirIndex {
+    let d = &c.fallbacks
+    if d.scanned { return d }
+    d.scanned = true
+    c.stat_subdirs_scanned += 1
+    for b in 0..c.dirs.count {
+        var st: FsStat
+        if fs_stat(&c.dirs.dirs[b][0], &st) != 0 || st.kind != FS_KIND_DIR { continue }
+        d.mtimes[b] = st.mtime_ns
+        d.exists_mask |= (1u32 << (b as u32))
+        scan_one_folder(&c.dirs.dirs[b][0], b as i8, d)
+    }
+    if c.dirs.has_pixmaps && c.dirs.count <= idirs.MAX_BASE_DIRS {
+        var st: FsStat
+        if fs_stat(&c.dirs.pixmaps[0], &st) == 0 && st.kind == FS_KIND_DIR {
+            d.mtimes[c.dirs.count] = st.mtime_ns
+            d.exists_mask |= (1u32 << (c.dirs.count as u32))
+            scan_one_folder(&c.dirs.pixmaps[0], c.dirs.count as i8, d)
+        }
+    }
+    return d
+}
+
+// ---- Theme chain construction (eager index.theme only, DFS Inherits, cycle-safe) ----
+
+fn chain_has_theme(c: *const ThemeChain, id: *const u8) -> bool {
+    for i in 0..c.theme_count {
+        if str_equal(&c.themes[i].meta.id[0], id) { return true }
+    }
+    return false
+}
+
+fn chain_add_dfs(c: *ThemeChain, theme_id: *const u8, explicit_branch: bool) {
+    if c.theme_count >= MAX_CHAIN || theme_id == null || theme_id[0] == 0 { return }
+    if chain_has_theme(c, theme_id) { return }
+    var meta: itheme.ThemeMeta
+    if !itheme.theme_load(&c.dirs, theme_id, &c.locale[0], &meta) { return }
+    let sd_n = meta.subdir_count
+    if sd_n <= 0 || sd_n > itheme.MAX_THEME_DIRS {
+        itheme.theme_free(&meta)
+        return
+    }
+    let sd_arr = heap_alloc_zeroed(sd_n * sizeof(DirIndex)) as *DirIndex
+    if sd_arr == null {
+        itheme.theme_free(&meta)
+        return
+    }
+    let idx = c.theme_count
+    let is_hicolor = str_equal(&meta.id[0], "hicolor")
+    var te = ThemeEntry {
+        meta: meta,
+        subdirs: sd_arr,
+        subdir_count: meta.subdir_count,
+        is_explicit: explicit_branch && (!is_hicolor || idx == 0),
+    }
+    var p: [idirs.PATH_CAP]u8
+    for b in 0..c.dirs.count {
+        let parts: [3]*const u8 = [&c.dirs.dirs[b][0], "/", &te.meta.id[0]]
+        if idirs.join_cstrs(parts[..], p[..]) > 0 {
+            var st: FsStat
+            if fs_stat(&p[0], &st) == 0 && st.kind == FS_KIND_DIR {
+                te.top_mtimes[b] = st.mtime_ns
+            }
+        }
+    }
+    c.themes[idx] = te
+    c.theme_count += 1
+    // DFS Inherits in declared order (copies parent names out before recursing).
+    var parents: [itheme.MAX_INHERITS][128]u8
+    let pcount = c.themes[idx].meta.inherit_count
+    for i in 0..pcount { parents[i] = c.themes[idx].meta.inherits[i] }
+    for i in 0..pcount {
+        chain_add_dfs(c, &parents[i][0], explicit_branch)
+    }
+}
+
+fn chain_rebuild(c: *ThemeChain) {
+    for i in 0..c.theme_count { theme_entry_free(&c.themes[i]) }
+    c.theme_count = 0
+    dir_index_free(&c.overrides)
+    dir_index_free(&c.fallbacks)
+    if c.active_name[0] != 0 {
+        chain_add_dfs(c, &c.active_name[0], true)
+    }
+    // Implicit trailing hicolor per Icon Theme Spec if not already visited.
+    if !chain_has_theme(c, "hicolor") {
+        chain_add_dfs(c, "hicolor", false)
+    }
+    c.last_check_ns = os_clock_ns()
+    c.stat_index_rebuilds += 1
+}
+
+fn chain_init(c: *ThemeChain, dirs: *const idirs.BaseDirs, locale: *const u8, theme_name: *const u8) {
+    chain_free(c)
+    c.dirs = *dirs
+    if locale != null && locale[0] != 0 {
+        itheme.copy_cstr_bounded(c.locale[..], locale[..str_len(locale)])
+    } else {
+        let _ = idirs.current_locale(c.locale[..])
+    }
+    if theme_name != null && idirs.valid_theme_cstr(theme_name) {
+        itheme.copy_cstr_bounded(c.active_name[..], theme_name[..str_len(theme_name)])
+    } else {
+        itheme.copy_cstr_bounded(c.active_name[..], "Lopix"[..])
+    }
+    c.generation = 1u64
+    chain_rebuild(c)
+}
+
+fn chain_set_theme(c: *ThemeChain, theme_name: *const u8) -> bool {
+    var next: [128]u8
+    if theme_name != null && idirs.valid_theme_cstr(theme_name) {
+        itheme.copy_cstr_bounded(next[..], theme_name[..str_len(theme_name)])
+    } else {
+        itheme.copy_cstr_bounded(next[..], "Lopix"[..])
+    }
+    if str_equal(&c.active_name[0], &next[0]) { return false }
+    c.active_name = next
+    c.generation += 1u64
+    chain_rebuild(c)
+    return true
+}
+
+// Revalidates mtime at most once every 5 seconds (Spec §Implementation Notes) on:
+// - top-level <base>/<theme> directories
+// - all lazily-indexed <base>/<theme>/<subdir> directories (catches subdir edits!)
+// - $XDG_DATA_HOME/lopix/icon-overrides/
+// Returns true if anything changed and generation was bumped.
+fn chain_maybe_revalidate(c: *ThemeChain, now_ns: i64) -> bool {
+    if now_ns - c.last_check_ns < REVALIDATE_NS { return false }
+    c.last_check_ns = now_ns
+    var changed = false
+    var p: [idirs.PATH_CAP]u8
+
+    // Check overrides directory mtime.
+    if c.dirs.has_overrides && c.overrides.scanned {
+        var st: FsStat
+        let exists = fs_stat(&c.dirs.overrides[0], &st) == 0 && st.kind == FS_KIND_DIR
+        let had = (c.overrides.exists_mask & 1u32) != 0u32
+        if exists != had || (exists && st.mtime_ns != c.overrides.mtimes[0]) {
+            dir_index_free(&c.overrides)
+            changed = true
+        }
+    }
+
+    // Check fallback base dirs and /usr/share/pixmaps mtime.
+    if c.fallbacks.scanned {
+        var fb_changed = false
+        for b in 0..c.dirs.count {
+            var st: FsStat
+            let exists = fs_stat(&c.dirs.dirs[b][0], &st) == 0 && st.kind == FS_KIND_DIR
+            let had = (c.fallbacks.exists_mask & (1u32 << (b as u32))) != 0u32
+            if exists != had || (exists && st.mtime_ns != c.fallbacks.mtimes[b]) {
+                fb_changed = true
+                break
+            }
+        }
+        if !fb_changed && c.dirs.has_pixmaps && c.dirs.count <= idirs.MAX_BASE_DIRS {
+            var st: FsStat
+            let exists = fs_stat(&c.dirs.pixmaps[0], &st) == 0 && st.kind == FS_KIND_DIR
+            let had = (c.fallbacks.exists_mask & (1u32 << (c.dirs.count as u32))) != 0u32
+            if exists != had || (exists && st.mtime_ns != c.fallbacks.mtimes[c.dirs.count]) {
+                fb_changed = true
+            }
+        }
+        if fb_changed {
+            dir_index_free(&c.fallbacks)
+            changed = true
+        }
+    }
+
+    // Check top-level theme dirs; if any changed, rebuild entire chain.
+    var top_changed = false
+    for i in 0..c.theme_count {
+        let te = &c.themes[i]
+        for b in 0..c.dirs.count {
+            let parts: [3]*const u8 = [&c.dirs.dirs[b][0], "/", &te.meta.id[0]]
+            if idirs.join_cstrs(parts[..], p[..]) <= 0 { continue }
+            var st: FsStat
+            var mt: i64 = 0
+            if fs_stat(&p[0], &st) == 0 && st.kind == FS_KIND_DIR { mt = st.mtime_ns }
+            if mt != te.top_mtimes[b] { top_changed = true; break }
+        }
+        if top_changed { break }
+    }
+    // Also detect newly installed active theme if it wasn't found previously.
+    if !top_changed && c.active_name[0] != 0 && !chain_has_theme(c, &c.active_name[0]) {
+        if itheme.theme_is_installed(&c.dirs, &c.active_name[0]) { top_changed = true }
+    }
+    if top_changed {
+        c.generation += 1u64
+        chain_rebuild(c)
+        return true
+    }
+
+    // Check mtime on lazily-indexed subdirs (only the ones actually scanned!).
+    for i in 0..c.theme_count {
+        let te = &c.themes[i]
+        for s in 0..te.subdir_count {
+            let d = &te.subdirs[s]
+            if !d.scanned { continue }
+            let sd = &te.meta.subdirs[s]
+            var sd_changed = false
+            for b in 0..c.dirs.count {
+                let parts: [5]*const u8 = [&c.dirs.dirs[b][0], "/", &te.meta.id[0], "/", &sd.path[0]]
+                if idirs.join_cstrs(parts[..], p[..]) <= 0 { continue }
+                var st: FsStat
+                let exists = fs_stat(&p[0], &st) == 0 && st.kind == FS_KIND_DIR
+                let had = (d.exists_mask & (1u32 << (b as u32))) != 0u32
+                if exists != had || (exists && st.mtime_ns != d.mtimes[b]) {
+                    sd_changed = true
+                    break
+                }
+            }
+            if sd_changed {
+                dir_index_free(d)
+                changed = true
+            }
+        }
+    }
+
+    if changed { c.generation += 1u64 }
+    return changed
+}

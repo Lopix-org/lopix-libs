@@ -30,7 +30,7 @@ struct ComboField {
     parts: ComboMetrics,
     // One possible value is no choice. It is plain text that takes no focus.
     plain: bool,
-    icon: i64, picture: *void, value_width: i64,
+    icon: i64, picture: *void, strip: [4]*void, strip_count: i64, value_width: i64,
     // The value does not fit. combo_tip offers the whole name.
     shortened: bool,
 }
@@ -59,8 +59,19 @@ fn describe_combo(f: *const ComboField, s: *const InputState, nodes: []const Inp
         bounds:f.box.device,state:state,expanded:expanded,plain:f.plain }
 }
 
-// Room before the value for this item's icon or picture.
-fn combo_lead(m: *const ComboMetrics, icon: i64, picture: *void) -> i64 {
+const COMBO_STRIP_GAP = 4
+
+fn combo_strip_lead(m: *const ComboMetrics, strip_count: i64) -> i64 {
+    var n = strip_count
+    if n < 0 { n = 0 }
+    if n > 4 { n = 4 }
+    if n == 0 { return 0 }
+    return n*m.picture+(n-1)*COMBO_STRIP_GAP+m.gap
+}
+
+// Room before the value for this item's icon, picture, or preview strip.
+fn combo_lead(m: *const ComboMetrics, icon: i64, picture: *void, strip_count: i64) -> i64 {
+    if strip_count > 0 { return combo_strip_lead(m,strip_count) }
     if picture != null { return m.picture+m.gap }
     if icon != 0 { return m.icon+m.gap }
     return 0
@@ -91,7 +102,7 @@ fn measure_combo(c: *const Canvas, t: *const Theme, v: Viewport, compact: bool,
             chosen = item
         }
         if item.reason == null { enabled = true }
-        lead = max_i64(lead,combo_lead(&kinds,item.icon,item.picture))
+        lead = max_i64(lead,combo_lead(&kinds,item.icon,item.picture,item.strip_count))
         let r = measure_text(c,item.name,text_style(t,TypeRole.Body),TextOptions { rtl:v.rtl })
         width = max_i64(width,r.logical.w)
         if item.checked { value_width = r.logical.w }
@@ -105,7 +116,7 @@ fn measure_combo(c: *const Canvas, t: *const Theme, v: Viewport, compact: bool,
     let fixed = edges+lead+parts.gap+parts.arrow
     *field = ComboField { model:model,value:value,metrics:m,view:v,compact:compact,parts:parts,plain:plain,
         node:InputNode { key:model.key,scope:scope,disabled:plain || model.reason != null,space:true,enter:true },
-        icon:chosen.icon,picture:chosen.picture,value_width:value_width,
+        icon:chosen.icon,picture:chosen.picture,strip:chosen.strip,strip_count:chosen.strip_count,value_width:value_width,
         minimum:fixed+m.min_target,preferred:fixed+max_i64(m.min_target,width) }
     return true
 }
@@ -114,7 +125,7 @@ fn measure_combo(c: *const Canvas, t: *const Theme, v: Viewport, compact: bool,
 struct ComboSpan { start: i64, width: i64 }
 fn combo_span(f: *const ComboField) -> ComboSpan {
     let m = &f.parts
-    let start = m.popup.border+m.start+combo_lead(m,f.icon,f.picture)
+    let start = m.popup.border+m.start+combo_lead(m,f.icon,f.picture,f.strip_count)
     var end = f.box.logical.w-m.popup.border-m.end
     if !f.plain { end -= m.arrow+m.gap }
     return ComboSpan { start:start,width:end-start }
@@ -172,7 +183,7 @@ fn arrange_combo_list(c: *const Canvas, t: *const Theme, f: *const ComboField, t
         r.top = i*m.row
         r.height = m.row
         r.name_width = measure_text(c,r.item.name,combo_style(t,false,r.item.checked),TextOptions { rtl:f.view.rtl }).logical.w
-        var need = start+r.name_width+m.stop
+        var need = start+combo_strip_lead(m,r.item.strip_count)+r.name_width+m.stop
         let note = combo_note(&r.item)
         if note != null {
             r.note_width = measure_text(c,note,combo_style(t,true,r.item.checked),TextOptions { rtl:f.view.rtl }).logical.w
@@ -240,13 +251,27 @@ struct ComboRowSpan { name: i64, note: i64, shortened: bool }
 fn combo_row_span(v: *const ComboList, i: i64) -> ComboRowSpan {
     let m = &v.parts
     let r = &v.list.rows[i]
-    let room = v.list.body.w-m.inset-m.check-m.gap-m.stop
+    let room = v.list.body.w-m.inset-m.check-m.gap-combo_strip_lead(m,r.item.strip_count)-m.stop
     var note = min_i64(r.note_width,room-r.name_width-m.gap)
     // Less than this shows nothing worth reading.
     if note < min_i64(r.note_width,3*m.check) { note = 0 }
     var name = room
     if note > 0 { name -= note+m.gap }
     return ComboRowSpan { name:name,note:note,shortened:name < r.name_width || note < r.note_width }
+}
+
+fn paint_combo_strip(c: *const Canvas, v: Viewport, b: Box, m: *const ComboMetrics,
+                     offset: i64, strip: []const *void, count: i64, enabled: bool) {
+    var n = count
+    if n < 0 { n = 0 }
+    if n > strip.len { n = strip.len }
+    let side = m.picture
+    for k in 0..n {
+        let pic = strip[k]
+        if pic == null { continue }
+        let at = offset+k*(side+COMBO_STRIP_GAP)
+        paint_picture(c,pic,leading_part(v,b,at,b.y+(b.h-side)/2,side,side).logical,enabled)
+    }
 }
 
 // Expanded is true while the list is open.
@@ -282,7 +307,9 @@ fn paint_combo(c: *const Canvas, t: *const Theme, f: *const ComboField,
         paint_arrow(c,v,arrow,icons.Icon.Dropdown,indicator_ink(bg,ink))
     }
     let lead = border+m.start
-    if f.picture != null {
+    if f.strip_count > 0 {
+        paint_combo_strip(c,v,b,m,lead,f.strip[..],f.strip_count,enabled)
+    } else if f.picture != null {
         paint_picture(c,f.picture,leading_part(v,b,lead,b.y+(b.h-m.picture)/2,m.picture,m.picture).logical,enabled)
     } else if f.icon != 0 { collection_symbol(c,v,b,lead,m.icon,f.icon,indicator_ink(bg,ink)) }
     let span = combo_span(f)
@@ -308,7 +335,11 @@ fn paint_combo_row(c: *const Canvas, t: *const Theme, v: *const ComboList, i: i6
         sub = disabled_row_ink(t,bg,sub)
     } else { sub = readable_ink(bg,sub) }
     if item.checked { collection_symbol(c,a.view,b,m.inset,m.check,icons.Icon.Check,ink) }
-    let start = m.inset+m.check+m.gap
+    var start = m.inset+m.check+m.gap
+    if item.strip_count > 0 {
+        paint_combo_strip(c,a.view,b,m,start,item.strip[..],item.strip_count,enabled)
+        start += combo_strip_lead(m,item.strip_count)
+    }
     let span = combo_row_span(v,i)
     paint_row_text(c,a.view,combo_style(t,false,item.checked),b,start,span.name,item.name,TextAlign.Leading,ink)
     paint_row_text(c,a.view,combo_style(t,true,item.checked),b,b.w-m.stop-span.note,span.note,combo_note(item),

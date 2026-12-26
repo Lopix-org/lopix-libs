@@ -1,0 +1,259 @@
+// XDG Base Directory 0.8 and Freedesktop Icon Theme 0.13 base directory resolution.
+// Search order:
+//   1. $HOME/.icons
+//   2. $XDG_DATA_HOME/icons (default $HOME/.local/share/icons)
+//   3. Each absolute entry in $XDG_DATA_DIRS + "/icons" (default /usr/local/share:/usr/share)
+// Plus the Lopix user icon override directory ($XDG_DATA_HOME/lopix/icon-overrides)
+// and unthemed fallback directory (/usr/share/pixmaps).
+import std.env
+import std.mem
+
+const MAX_BASE_DIRS = 16
+const PATH_CAP = 4096
+const THEME_NAME_MAX = 127
+
+struct BaseDirs {
+    dirs: [MAX_BASE_DIRS][PATH_CAP]u8,
+    count: i64,
+    overrides: [PATH_CAP]u8,
+    has_overrides: bool,
+    pixmaps: [PATH_CAP]u8,
+    has_pixmaps: bool,
+}
+
+fn utf8_valid(s: []const u8) -> bool {
+    var i: i64 = 0
+    while i < s.len {
+        let b = s[i]
+        if b < 0x80u8 { i += 1; continue }
+        var extra: i64 = 0
+        var min_cp: u32 = 0
+        var cp: u32 = 0
+        if b >= 0xC2u8 && b <= 0xDFu8 { extra = 1; min_cp = 0x80u32; cp = (b & 0x1Fu8) as u32 }
+        else if b >= 0xE0u8 && b <= 0xEFu8 { extra = 2; min_cp = 0x800u32; cp = (b & 0x0Fu8) as u32 }
+        else if b >= 0xF0u8 && b <= 0xF4u8 { extra = 3; min_cp = 0x10000u32; cp = (b & 0x07u8) as u32 }
+        else { return false }
+        if i + extra >= s.len { return false }
+        for j in 1..extra + 1 {
+            let c = s[i + j]
+            if c < 0x80u8 || c > 0xBFu8 { return false }
+            cp = (cp << 6u32) | (c & 0x3Fu8) as u32
+        }
+        if cp < min_cp || cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return false }
+        i += extra + 1
+    }
+    return true
+}
+
+// Validates a theme directory name (never empty, ".", "..", slash, backslash, control, or padded spaces).
+fn valid_theme_name(s: []const u8) -> bool {
+    if s.len < 1 || s.len > THEME_NAME_MAX { return false }
+    if s[0] == ' ' || s[s.len - 1] == ' ' { return false }
+    if (s.len == 1 && s[0] == '.') || (s.len == 2 && s[0] == '.' && s[1] == '.') { return false }
+    for b in s {
+        if b < 0x20u8 || b == 0x7Fu8 || b == '/' || b == '\\' { return false }
+    }
+    return utf8_valid(s)
+}
+
+fn valid_theme_cstr(p: *const u8) -> bool {
+    if p == null || p[0] == 0 { return false }
+    let n = str_len(p)
+    return valid_theme_name(p[..n])
+}
+
+// Validates a relative subdirectory path from index.theme (rejects leading '/', "..", '\', controls).
+fn valid_subdir_path(s: []const u8) -> bool {
+    if s.len < 1 || s.len > 127 { return false }
+    if s[0] == '/' || s[s.len - 1] == '/' { return false }
+    var seg_start: i64 = 0
+    for i in 0..s.len + 1 {
+        if i == s.len || s[i] == '/' {
+            let seg_len = i - seg_start
+            if seg_len == 0 { return false }
+            if seg_len == 1 && s[seg_start] == '.' { return false }
+            if seg_len == 2 && s[seg_start] == '.' && s[seg_start + 1] == '.' { return false }
+            seg_start = i + 1
+            continue
+        }
+        let b = s[i]
+        if b < 0x20u8 || b == 0x7Fu8 || b == '\\' { return false }
+    }
+    return utf8_valid(s)
+}
+
+// Validates a single icon lookup name (slash-free, not "." or "..", no control bytes).
+fn valid_icon_name(s: []const u8) -> bool {
+    if s.len < 1 || s.len > 255 { return false }
+    if (s.len == 1 && s[0] == '.') || (s.len == 2 && s[0] == '.' && s[1] == '.') { return false }
+    for b in s {
+        if b < 0x20u8 || b == 0x7Fu8 || b == '/' || b == '\\' { return false }
+    }
+    return true
+}
+
+// Safe NUL-terminated path concatenation. Returns length or -1 if it overflows out.
+fn join_parts(parts: []const []const u8, out: []u8) -> i64 {
+    if out.len < 1 { return -1 }
+    var n: i64 = 0
+    for p in parts {
+        if p.len < 0 || n + p.len >= out.len { out[0] = 0; return -1 }
+        if p.len > 0 {
+            mem_copy_bytes(&out[n], p.ptr, p.len)
+            n += p.len
+        }
+    }
+    out[n] = 0
+    return n
+}
+
+fn join_cstrs(parts: []const *const u8, out: []u8) -> i64 {
+    if out.len < 1 { return -1 }
+    var n: i64 = 0
+    for p in parts {
+        if p == null { continue }
+        let k = str_len(p)
+        if n + k >= out.len { out[0] = 0; return -1 }
+        if k > 0 {
+            mem_copy_bytes(&out[n], p, k)
+            n += k
+        }
+    }
+    out[n] = 0
+    return n
+}
+
+fn trim_trailing_slashes(s: []const u8) -> []const u8 {
+    var n = s.len
+    while n > 1 && s[n - 1] == '/' { n -= 1 }
+    return s[..n]
+}
+
+fn is_abs_dir(s: []const u8) -> bool {
+    if s.len == 0 || s[0] != '/' { return false }
+    for b in s { if b == 0 || b < 0x20u8 || b == 0x7Fu8 { return false } }
+    return true
+}
+
+fn add_base_dir(out: *BaseDirs, prefix: []const u8, suffix: []const u8) {
+    if out.count >= MAX_BASE_DIRS { return }
+    let base = trim_trailing_slashes(prefix)
+    if !is_abs_dir(base) { return }
+    var candidate: [PATH_CAP]u8
+    var parts: [2][]const u8 = [base, suffix]
+    if base.len == 1 && base[0] == '/' && suffix.len > 0 && suffix[0] == '/' {
+        parts[0] = ""[..]
+    }
+    let len = join_parts(parts[..], candidate[..])
+    if len <= 0 { return }
+    for i in 0..out.count {
+        if str_equal(&out.dirs[i][0], &candidate[0]) { return }
+    }
+    mem_copy_bytes(&out.dirs[out.count][0], &candidate[0], len + 1)
+    out.count += 1
+}
+
+// Pure constructor from explicit strings (ideal for hermetic unit tests).
+// Pass empty slices for unset env variables.
+fn dirs_from_strings(home: []const u8, data_home: []const u8, data_dirs: []const u8, pixmaps: []const u8, out: *BaseDirs) {
+    *out = BaseDirs {}
+    let h = trim_trailing_slashes(home)
+    let has_home = is_abs_dir(h)
+
+    // 1. $HOME/.icons (Icon Theme Spec legacy user directory, highest priority)
+    if has_home {
+        add_base_dir(out, h, "/.icons"[..])
+    }
+
+    // 2. $XDG_DATA_HOME/icons (default $HOME/.local/share/icons per XDG Base Dir 0.8)
+    var effective_dh: [PATH_CAP]u8
+    var dh_len: i64 = 0
+    if is_abs_dir(data_home) {
+        let trimmed = trim_trailing_slashes(data_home)
+        if trimmed.len < PATH_CAP {
+            mem_copy_bytes(&effective_dh[0], trimmed.ptr, trimmed.len)
+            effective_dh[trimmed.len] = 0
+            dh_len = trimmed.len
+        }
+    } else if has_home {
+        let p: [2][]const u8 = [h, "/.local/share"[..]]
+        let n = join_parts(p[..], effective_dh[..])
+        if n > 0 { dh_len = n }
+    }
+    if dh_len > 0 {
+        add_base_dir(out, effective_dh[..dh_len], "/icons"[..])
+        let ov_parts: [2][]const u8 = [effective_dh[..dh_len], "/lopix/icon-overrides"[..]]
+        if join_parts(ov_parts[..], out.overrides[..]) > 0 {
+            out.has_overrides = true
+        }
+    }
+
+    // 3. $XDG_DATA_DIRS/icons (unset or empty "" falls back to /usr/local/share:/usr/share)
+    var dd = data_dirs
+    if dd.len == 0 { dd = "/usr/local/share:/usr/share"[..] }
+    var start: i64 = 0
+    for i in 0..dd.len + 1 {
+        if i < dd.len && dd[i] != ':' { continue }
+        let entry = dd[start..i]
+        if is_abs_dir(entry) {
+            add_base_dir(out, entry, "/icons"[..])
+        }
+        start = i + 1
+    }
+
+    // 4. Unthemed fallback pixmaps directory
+    var pm = pixmaps
+    if pm.len == 0 { pm = "/usr/share/pixmaps"[..] }
+    let pm_clean = trim_trailing_slashes(pm)
+    if is_abs_dir(pm_clean) && pm_clean.len < PATH_CAP {
+        mem_copy_bytes(&out.pixmaps[0], pm_clean.ptr, pm_clean.len)
+        out.pixmaps[pm_clean.len] = 0
+        out.has_pixmaps = true
+    }
+}
+
+fn read_env_slice(name: *const u8, buf: []u8) -> []const u8 {
+    let n = env_get(name, buf)
+    if n <= 0 || n >= buf.len { return ""[..] }
+    return buf[..n]
+}
+
+fn dirs_from_env(out: *BaseDirs) {
+    var home_buf: [PATH_CAP]u8
+    var dh_buf: [PATH_CAP]u8
+    var dd_buf: [PATH_CAP]u8
+    let home = read_env_slice("HOME", home_buf[..])
+    let dh = read_env_slice("XDG_DATA_HOME", dh_buf[..])
+    let dd = read_env_slice("XDG_DATA_DIRS", dd_buf[..])
+    dirs_from_strings(home, dh, dd, "/usr/share/pixmaps"[..], out)
+}
+
+// Current UI locale (LC_ALL > LC_MESSAGES > LANG), NUL-terminated.
+fn current_locale(out: []u8) -> i64 {
+    if out.len < 1 { return 0 }
+    out[0] = 0
+    for key in ["LC_ALL" as *const u8, "LC_MESSAGES", "LANG"] {
+        let n = env_get(key, out)
+        if n > 0 && n < out.len {
+            // Strip encoding suffix (.UTF-8) while preserving @modifier if any.
+            var dot: i64 = -1
+            var at: i64 = -1
+            for i in 0..n {
+                if dot < 0 && out[i] == '.' { dot = i }
+                if at < 0 && out[i] == '@' { at = i }
+            }
+            if dot >= 0 {
+                if at > dot {
+                    let tail = n - at
+                    for j in 0..tail { out[dot + j] = out[at + j] }
+                    out[dot + tail] = 0
+                    return dot + tail
+                }
+                out[dot] = 0
+                return dot
+            }
+            return n
+        }
+    }
+    return 0
+}

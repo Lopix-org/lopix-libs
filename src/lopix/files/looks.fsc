@@ -1,13 +1,23 @@
-// The name and the picture of a file or an application. Everything here is read
-// at once, so an application with many files asks from a thread of its own, but
-// for the pictures of applications, which stay in one list.
+// The name and the picture of a file or an application. File/app metadata is
+// read in file() / app() (run from a worker thread for large lists). Painting
+// (paint / paint_scaled) and row pictures (image_for / image_for_scaled) are
+// strictly non-blocking on the UI thread: they hit lopix.icons.cache or enqueue
+// async decode while immediately showing Tier 7 compiled-in Lopix artwork.
 import lopix.draw.canvas
 import lopix.files.app_icons as apps
 import lopix.files.kinds as kinds
 import lopix.files.pictures as pictures
+import lopix.icons.cache as icache
+import lopix.icons.decode as idec
+import lopix.icons.directory as idir
+import lopix.icons.dirs as idirs
+import lopix.icons.lookup as ilook
+import lopix.icons.naming as inaming
 import std.fs
+import std.math
 import std.mem
 import std.os as os
+import std.sync
 
 extern "libglib-2.0.so.0" fn g_free(p: *void)
 extern "libglib-2.0.so.0" fn g_filename_display_basename(path: *const u8) -> *u8
@@ -19,7 +29,12 @@ extern "libgobject-2.0.so.0" fn g_object_unref(p: *void)
 
 const TYPE_BYTES = 96
 const WORDS = 256
+const PATH_BYTES = 512
+const CAND_LIMIT = 6
 const KEEP = 64
+const RETIRED_LIMIT = 256
+const BORROW_CAP = 1024
+
 struct Look {
     // What to show. Always letters that can be drawn.
     name: [WORDS]u8,
@@ -27,19 +42,122 @@ struct Look {
     mime: [TYPE_BYTES]u8, kind: [WORDS]u8,
     folder: bool, missing: bool,
     // One of pictures.Thing, or the picture of an application itself. That one
-    // belongs to this module and stays. Symbolic is only a mask.
+    // belongs to this module. Symbolic is only a mask.
     thing: i64, picture: *void, symbolic: bool,
+    // Precomputed freedesktop icon descriptor(s) so UI paint never touches disk/GIO.
+    icon_path: [PATH_BYTES]u8,
+    candidates: [CAND_LIMIT][96]u8,
+    cand_count: i64,
+    // True when candidates came from a .desktop file (enables legacy extension strip).
+    desktop_icon: bool,
+    // Generation of picture (0 if caller-supplied outside this module).
+    picture_gen: u64,
 }
-struct Kept { id: [WORDS]u8, look: Look }
+struct Kept { id: [WORDS]u8, look: Look, gen: u64, owned_picture: *void }
+
+var g_mtx: Mutex
+var g_gen: AtomicU64
 var kept: [KEEP]Kept
 var kept_count: i64
+// Retired kept app pictures stay alive until forget() so copied Look values never UAF.
+var retired_kept: [RETIRED_LIMIT]*void
+var retired_count: i64
+// Separate borrowed ring ONLY for image_for() row thumbnails (never evicts kept[]!).
+var borrow_ring: [BORROW_CAP]*void
+var borrow_head: i64
+
+fn current_gen() -> u64 {
+    let g = au64_load_acquire(&g_gen)
+    if g == 0u64 { return 1u64 }
+    return g
+}
+
+fn sym_colors(ink: u32) -> idec.SymbolicColors {
+    return idec.SymbolicColors { ink: ink, ok: 0x33d17au32, warning: 0xf6d32du32, error: 0xe01b24u32 }
+}
+
+// Takes ownership of an acquired refcounted cairo_surface_t* and returns a
+// module-borrowed pointer for image_for(). Deduplicates identical cached pointers.
+fn borrow_put(surf: *void) -> *void {
+    if surf == null { return null }
+    mutex_lock(&g_mtx)
+    for i in 0..BORROW_CAP {
+        if borrow_ring[i] == surf {
+            // Release caller's extra ref while holding g_mtx so borrow_ring[i] keeps refcount >= 1.
+            cairo_surface_destroy(surf)
+            mutex_unlock(&g_mtx)
+            return surf
+        }
+    }
+    let old = borrow_ring[borrow_head]
+    borrow_ring[borrow_head] = surf
+    borrow_head = (borrow_head + 1) % BORROW_CAP
+    mutex_unlock(&g_mtx)
+    if old != null { cairo_surface_destroy(old) }
+    return surf
+}
+
+fn retire_kept_locked() {
+    for i in 0..kept_count {
+        let p = kept[i].owned_picture
+        if p != null {
+            if retired_count < RETIRED_LIMIT {
+                retired_kept[retired_count] = p
+                retired_count += 1
+            } else {
+                cairo_surface_destroy(p)
+            }
+            kept[i].owned_picture = null
+        }
+    }
+    kept_count = 0
+}
+
+// Clears cached app Look entries on theme change. Retired surfaces remain valid
+// until forget() so copied Look structs in active frames never UAF.
+fn invalidate() {
+    mutex_lock(&g_mtx)
+    let next = current_gen() + 1u64
+    au64_store(&g_gen, next)
+    retire_kept_locked()
+    mutex_unlock(&g_mtx)
+}
+
+// Destroys all module-owned surfaces (call on clean process shutdown).
+fn forget() {
+    mutex_lock(&g_mtx)
+    let next = current_gen() + 1u64
+    au64_store(&g_gen, next)
+    for i in 0..kept_count {
+        if kept[i].owned_picture != null {
+            cairo_surface_destroy(kept[i].owned_picture)
+            kept[i].owned_picture = null
+        }
+    }
+    kept_count = 0
+    for i in 0..retired_count {
+        if retired_kept[i] != null {
+            cairo_surface_destroy(retired_kept[i])
+            retired_kept[i] = null
+        }
+    }
+    retired_count = 0
+    for i in 0..BORROW_CAP {
+        if borrow_ring[i] != null {
+            cairo_surface_destroy(borrow_ring[i])
+            borrow_ring[i] = null
+        }
+    }
+    borrow_head = 0
+    mutex_unlock(&g_mtx)
+}
 
 fn copy(out: []u8, s: *const u8) {
     out[0] = 0
     if s == null { return }
     var n = str_len(s)
     if n >= out.len {
-        n = out.len-1
+        n = out.len - 1
         while n > 0 && (s[n] & 192) == 128 { n -= 1 }
     }
     for i in 0..n {
@@ -50,89 +168,259 @@ fn copy(out: []u8, s: *const u8) {
     out[n] = 0
 }
 
+fn push_candidate(l: *Look, s: *const u8) {
+    if s == null || s[0] == 0 || l.cand_count >= CAND_LIMIT { return }
+    let n = str_len(s)
+    if n < 1 || n >= 96 { return }
+    for i in 0..l.cand_count {
+        if str_equal(&l.candidates[i][0], s) { return }
+    }
+    mem_copy_bytes(&l.candidates[l.cand_count][0], s, n + 1)
+    l.cand_count += 1
+}
+
+fn copy_from_name_list(l: *Look, src: *const inaming.IconNameList) {
+    for i in 0..src.count {
+        push_candidate(l, &src.names[i][0])
+    }
+}
+
 // The MIME type by the name, and for a file that is there also by its first
 // bytes when the name does not say it.
 fn type_of(name: *const u8, path: *const u8, regular: bool, out: []u8) {
     var unsure: i32
-    var kind = g_content_type_guess(name,null,0,&unsure)
+    var kind = g_content_type_guess(name, null, 0, &unsure)
     if unsure != 0 && regular {
         // Without waiting for the other end of a pipe.
-        let fd = os.os_open(path,0x80800,0)
+        let fd = os.os_open(path, 0x80800, 0)
         if fd >= 0 {
             var data: [1024]u8
-            let n = os.os_read(fd,&data,1024)
+            let n = os.os_read(fd, &data, 1024)
             os.os_close(fd)
-            if n > 0 { g_free(kind as *void); kind = g_content_type_guess(name,&data,n,null) }
+            if n > 0 { g_free(kind as *void); kind = g_content_type_guess(name, &data, n, null) }
         }
     }
     if kind == null { return }
     let n = str_len(kind)
-    if n < out.len { mem_copy_bytes(out.ptr,kind,n+1) }
+    if n < out.len { mem_copy_bytes(out.ptr, kind, n + 1) }
     g_free(kind as *void)
 }
 
 fn file(path: *const u8) -> Look {
-    var l = Look { thing:pictures.Thing.Document }
+    var l = Look { thing: pictures.Thing.Document }
     if path == null || path[0] == 0 { l.missing = true; return l }
     let name = g_filename_display_basename(path)
-    copy(l.name[..],name)
+    copy(l.name[..], name)
     if name != null { g_free(name as *void) }
     var info: FsStat
-    l.missing = fs_stat(path,&info) != 0
+    l.missing = fs_stat(path, &info) != 0
     l.folder = !l.missing && info.kind == FS_KIND_DIR
     if l.folder {
-        mem_copy_bytes(&l.mime,"inode/directory",16)
+        mem_copy_bytes(&l.mime, "inode/directory", 16)
         l.thing = pictures.Thing.Folder
+        // Tier 1: per-folder .directory Icon= override.
+        var loc: [64]u8
+        let _ = idirs.current_locale(loc[..])
+        var dicon: idir.DirIcon
+        if idir.read_directory_icon(path, &loc[0], &dicon) && dicon.kind != idir.DirIconKind.None {
+            if dicon.kind == idir.DirIconKind.FilePath {
+                copy(l.icon_path[..], &dicon.value[0])
+            } else {
+                push_candidate(&l, &dicon.value[0])
+            }
+        }
+        // Tier 2: standard XDG special folder / place candidates.
+        var plist: inaming.IconNameList
+        inaming.place_icons(inaming.special_folder_kind(path), &plist)
+        copy_from_name_list(&l, &plist)
     } else {
-        type_of(&l.name,path,!l.missing && info.kind == FS_KIND_FILE,l.mime[..])
+        type_of(&l.name, path, !l.missing && info.kind == FS_KIND_FILE, l.mime[..])
         var mode = 0u32
         if !l.missing { mode = info.mode }
-        l.thing = kinds.thing_of(&l.name,&l.mime,mode)
+        l.thing = kinds.thing_of(&l.name, &l.mime, mode)
+        // Precompute full shared-mime-info fallback chain off the UI paint path.
+        if l.mime[0] != 0 {
+            var mlist: inaming.IconNameList
+            inaming.mime_icons(&l.mime[0], false, &mlist)
+            copy_from_name_list(&l, &mlist)
+        }
+        var tlist: inaming.IconNameList
+        inaming.thing_icons(l.thing, &tlist)
+        copy_from_name_list(&l, &tlist)
     }
     if l.mime[0] != 0 {
         let words = g_content_type_get_description(&l.mime)
-        copy(l.kind[..],words)
+        copy(l.kind[..], words)
         if words != null { g_free(words as *void) }
     }
     return l
 }
 
-// Id is the name of its desktop file, such as "org.gnome.Loupe.desktop". From one
-// thread only.
+fn extract_app_icon_candidates(info: *void, l: *Look) {
+    l.desktop_icon = true
+    let icon = apps.g_app_info_get_icon(info)
+    if icon == null { return }
+    if apps.g_type_check_instance_is_a(icon, apps.g_file_icon_get_type()) != 0 {
+        let path = apps.g_file_get_path(apps.g_file_icon_get_file(icon))
+        if path != null {
+            copy(l.icon_path[..], path)
+            g_free(path as *void)
+        }
+        return
+    }
+    if apps.g_type_check_instance_is_a(icon, apps.g_themed_icon_get_type()) != 0 {
+        let names = apps.g_themed_icon_get_names(icon)
+        var idx: i64 = 0
+        while names != null && names[idx] != null && l.cand_count < CAND_LIMIT {
+            push_candidate(l, names[idx])
+            idx += 1
+        }
+    }
+}
+
+// Id is the name of its desktop file, such as "org.gnome.Loupe.desktop".
 fn app(id: *const u8) -> Look {
-    if id != null { for &k in kept[..kept_count] { if str_equal(&k.id,id) { return k.look } } }
-    var l = Look { thing:pictures.Thing.Document,missing:true }
-    copy(l.name[..],id)
+    if id != null {
+        let cur_gen = current_gen()
+        mutex_lock(&g_mtx)
+        for i in 0..kept_count {
+            if kept[i].gen == cur_gen && str_equal(&kept[i].id[0], id) {
+                let res = kept[i].look
+                mutex_unlock(&g_mtx)
+                return res
+            }
+        }
+        mutex_unlock(&g_mtx)
+    }
+    var l = Look { thing: pictures.Thing.Document, missing: true }
+    copy(l.name[..], id)
     if id == null || id[0] == 0 { return l }
     let info = g_desktop_app_info_new(id)
     if info == null { return l }
     defer g_object_unref(info)
     l.missing = false
-    copy(l.name[..],g_app_info_get_display_name(info))
+    copy(l.name[..], g_app_info_get_display_name(info))
     l.thing = pictures.of_app(apps.kind_of(info))
-    // Without room it has the picture of its kind.
-    if kept_count == KEEP || str_len(id) >= WORDS { return l }
-    l.picture = apps.picture_of(info,&l.symbolic)
-    copy(kept[kept_count].id[..],id)
-    kept[kept_count].look = l
-    kept_count += 1
+    extract_app_icon_candidates(info, &l)
+    let surf = apps.picture_of(info, &l.symbolic)
+    let cur_gen = current_gen()
+    if surf != null {
+        l.picture = surf
+        l.picture_gen = cur_gen
+    }
+    mutex_lock(&g_mtx)
+    if kept_count < KEEP && str_len(id) < WORDS {
+        copy(kept[kept_count].id[..], id)
+        kept[kept_count].look = l
+        kept[kept_count].gen = cur_gen
+        kept[kept_count].owned_picture = surf
+        kept_count += 1
+        mutex_unlock(&g_mtx)
+        return l
+    }
+    mutex_unlock(&g_mtx)
+    // Kept table full: hand surface to borrowed ring so it still stays alive and never leaks.
+    if surf != null { l.picture = borrow_put(surf) }
     return l
+}
+
+// Builds candidate pointer slice from precomputed Look fields (zero disk/GIO I/O).
+fn build_look_ptrs(l: *const Look, out: []*const u8) -> i64 {
+    var n: i64 = 0
+    if l.icon_path[0] != 0 && n < out.len {
+        out[n] = &l.icon_path[0]
+        n += 1
+    }
+    for i in 0..l.cand_count {
+        if n >= out.len { break }
+        out[n] = &l.candidates[i][0]
+        n += 1
+    }
+    if n == 0 {
+        if l.folder && n < out.len { out[n] = "folder"; n += 1 }
+    }
+    return n
+}
+
+// Non-blocking UI-thread cache probe + async enqueue. Never reads disk or decodes on caller thread.
+// Returns owned refcounted cairo_surface_t* (caller destroys) on hit, or null on miss.
+fn acquire_cached_surface(l: *const Look, logical_size: i64, percent: i64, ink: u32,
+                          allow_symbolic: bool) -> *void {
+    if l == null || logical_size <= 0 { return null }
+    let store = icache.default_store()
+    if store == null { return null }
+    var ptrs: [CAND_LIMIT + 1]*const u8
+    var n = build_look_ptrs(l, ptrs[..])
+    var fallback_list: inaming.IconNameList
+    if n == 0 {
+        inaming.thing_icons(l.thing, &fallback_list)
+        n = inaming.list_ptrs(&fallback_list, ptrs[..])
+    }
+    if n == 0 { return null }
+
+    var base_flags = 0u32
+    if l.desktop_icon { base_flags = ilook.ICON_FLAG_DESKTOP_NAME }
+    let colors = sym_colors(ink)
+    let hit = icache.store_acquire_cached(store, ptrs[..n], null, logical_size, percent, base_flags, colors, true)
+    if hit != null { return hit }
+    if allow_symbolic {
+        let sym = icache.store_acquire_cached(store, ptrs[..n], null, logical_size, percent,
+            base_flags | ilook.ICON_FLAG_SYMBOLIC, colors, true)
+        if sym != null { return sym }
+    }
+    return null
 }
 
 // In pixels. The canvas may have any scale. Ink is for a symbolic picture.
 fn paint(c: *const Canvas, l: *const Look, b: Box, ink: u32) {
+    paint_scaled(c, l, b, 100, ink)
+}
+
+fn paint_scaled(c: *const Canvas, l: *const Look, b: Box, percent: i64, ink: u32) {
+    if c == null || l == null { return }
     var side = b.w
     if b.h < side { side = b.h }
-    let x = b.x+(b.w-side)/2
-    let y = b.y+(b.h-side)/2
+    if side <= 0 { return }
+    let x = b.x + (b.w - side) / 2
+    let y = b.y + (b.h - side) / 2
     cairo_save(c.cr)
     defer restore(c)
     pictures.cairo_identity_matrix(c.cr)
-    if l.picture != null { pictures.paint_app_picture(c,l.picture,l.symbolic,ink,x as f64,y as f64,side as f64) }
-    else { pictures.paint_thing(c,l.thing,x,y,side) }
+
+    var pct = percent
+    if pct < 75 { pct = 100 }
+    let logical = max_i64(1, (side * 100 + pct / 2) / pct)
+
+    let surf = acquire_cached_surface(l, logical, pct, ink, true)
+    if surf != null {
+        defer cairo_surface_destroy(surf)
+        pictures.paint_app_picture(c, surf, false, ink, x as f64, y as f64, side as f64)
+        return
+    }
+    let g = current_gen()
+    if l.picture != null && (l.picture_gen == 0u64 || l.picture_gen == g) {
+        pictures.paint_app_picture(c, l.picture, l.symbolic, ink, x as f64, y as f64, side as f64)
+        return
+    }
+    pictures.paint_thing(c, l.thing, x, y, side)
 }
+
 // A Cairo image for the row of a list or a menu, or null for a symbolic one.
+// Returned surface is borrowed from this module (caller does NOT destroy it).
+fn image_for_scaled(l: *const Look, logical_size: i64, percent: i64) -> *void {
+    if l == null || logical_size <= 0 { return null }
+    var pct = percent
+    if pct < 75 { pct = 100 }
+    let surf = acquire_cached_surface(l, logical_size, pct, 0x000000u32, false)
+    if surf != null { return borrow_put(surf) }
+    let g = current_gen()
+    if l.picture != null && (l.picture_gen == 0u64 || l.picture_gen == g) {
+        if l.symbolic { return null }
+        return l.picture
+    }
+    return pictures.picture(l.thing, ilook.physical_px(logical_size, pct))
+}
+
 fn image_for(l: *const Look, size: i64) -> *void {
-    if l.picture != null { if l.symbolic { return null } return l.picture }
-    return pictures.picture(l.thing,size)
+    return image_for_scaled(l, size, 100)
 }

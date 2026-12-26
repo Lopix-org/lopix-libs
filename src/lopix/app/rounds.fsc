@@ -29,6 +29,8 @@ import lopix.app.text_area as text_areas
 import lopix.app.tip as tips
 import lopix.app.voice as voice
 import lopix.access.bridge as at
+import lopix.files.looks as flooks
+import lopix.icons.cache as icache
 import lopix.service.client as svc
 import lopix.service.notifier
 import lopix.service.show_file
@@ -47,7 +49,7 @@ struct Envelope { to: *kit.Window, message: kit.Message }
 struct Rounds {
     timers: [TIMER_LIMIT]Timer, watches: [WATCH_LIMIT]Watch,
     // Other threads touch only what follows.
-    lock: Mutex, wake: i64, open: bool, first: i64, count: i64, ring: [MESSAGE_LIMIT]Envelope,
+    lock: Mutex, wake: i64, open: bool, icons_dirty: bool, first: i64, count: i64, ring: [MESSAGE_LIMIT]Envelope,
 }
 // Linux x86-64 poll(2).
 struct PollFd { fd: i32, events: i16, returned: i16 }
@@ -70,6 +72,7 @@ fn start(a: *kit.App, p: *const kit.Program, data: *void, all: []const *const u8
     a.rounds.wake = @syscall(290,0,0x80800)
     if a.rounds.wake < 0 { return 2 }
     a.rounds.open = true
+    icache.default_set_callback(on_icon_ready,a as *void)
     if !surface.connect(a) { return 3 }
     a.look.on = p.style == null
     if a.look.on && !surface.follow_look(a) { return 3 }
@@ -91,19 +94,35 @@ fn give(w: *kit.Window, path: *const u8) {
     parts.act(w,kit.Action { kind:kit.ActionKind.Open,text:path[..str_len(path)] })
 }
 fn stop(a: *kit.App) {
+    icache.default_set_callback(null,null)
     again.stop(a)
     leaving.stop(a)
     while a.count > 0 { surface.close(a.windows[a.count-1],true) }
     let l = &a.rounds
     mutex_lock(&l.lock)
     l.open = false
+    l.icons_dirty = false
     mutex_unlock(&l.lock)
     if l.wake >= 0 { @syscall(3,l.wake) }
     l.wake = -1
     single.release(&a.single)
     look.stop(a)
     menu.stop(a)
+    flooks.forget()
     surface.disconnect(a)
+}
+
+fn on_icon_ready(data: *void) {
+    if data == null { return }
+    let a = data as *kit.App
+    let l = &a.rounds
+    mutex_lock(&l.lock)
+    if l.open {
+        l.icons_dirty = true
+        var one = 1u64
+        @syscall(1,l.wake,&one,8)
+    }
+    mutex_unlock(&l.lock)
 }
 
 fn after(w: *kit.Window, id: i64, ms: i64) -> bool { return after_as(w,id,ms,false) }
@@ -310,6 +329,13 @@ fn wait(a: *kit.App, block: bool) -> bool {
     if fds[wake].returned != 0 {
         var count: u64
         @syscall(0,l.wake,&count,8)
+        mutex_lock(&l.lock)
+        let dirty = l.icons_dirty
+        l.icons_dirty = false
+        mutex_unlock(&l.lock)
+        if dirty {
+            for w in a.windows[..a.count] { w.rebuild = true; w.repaint = true }
+        }
         messages(a)
     }
     if single.serve(&a.single,kit.now()) { opened(a) }

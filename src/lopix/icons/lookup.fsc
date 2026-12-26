@@ -1,0 +1,621 @@
+// Pure Freedesktop Icon Theme Specification (0.13) + Icon Naming Specification (0.8.90)
+// 7-tier icon lookup algorithm. Zero Cairo/RSVG/X11 dependencies.
+//
+// Resolution priority:
+//   1. Explicit direct path (e.g. .directory or .desktop absolute Icon= path)
+//   2. User icon override ($XDG_DATA_HOME/lopix/icon-overrides/, dark-theme safe)
+//   3. Selected theme
+//   4. Inherited themes (DFS, cycle-safe)
+//   5. Implicit hicolor
+//   6. Unthemed fallback (base dirs + /usr/share/pixmaps)
+//   7. Caller falls back to compiled-in Lopix artwork (pictures.fsc)
+import lopix.icons.dirs as idirs
+import lopix.icons.index as iidx
+import lopix.icons.theme as itheme
+import std.fs
+import std.mem
+
+const ICON_FLAG_SYMBOLIC: u32 = 1u32
+const ICON_FLAG_RTL: u32 = 2u32
+const ICON_FLAG_DESKTOP_NAME: u32 = 4u32
+const ICON_FLAG_ALLOW_COLOR_FALLBACK: u32 = 8u32
+
+const MAX_CANDIDATES = 48
+
+enum LookupSource: u8 { None = 0, DirectPath, ExtraDir, Override, Theme, Fallback }
+
+struct LookupResult {
+    found: bool,
+    source: LookupSource,
+    ext: iidx.IconExt,
+    symbolic: bool,
+    path: [idirs.PATH_CAP]u8,
+    matched_size: i64,
+    matched_scale: i64,
+}
+
+struct Candidate {
+    text: [256]u8,
+    len: i64,
+    symbolic: bool,
+}
+
+// ---- Spec scaling & size distance formulas -----------------------------------
+
+fn spec_scale_for(percent: i64) -> i64 {
+    if percent <= 100 { return 1 }
+    var s = (percent + 99) / 100
+    if s < 1 { s = 1 }
+    if s > 4 { s = 4 }
+    return s
+}
+
+fn physical_px(size: i64, percent: i64) -> i64 {
+    var p = percent
+    if p < 75 { p = 75 }
+    if p > 400 { p = 400 }
+    var px = (size * p + 50) / 100
+    if px < 1 { px = 1 }
+    return px
+}
+
+// Exact Icon Theme Spec DirectoryMatchesSize(subdir, iconsize, iconscale).
+fn dir_matches_size(sd: *const itheme.SubDir, size: i64, scale: i64) -> bool {
+    if sd.scale != scale { return false }
+    match sd.kind {
+        itheme.DirType.Fixed => { return sd.size == size }
+        itheme.DirType.Scalable => { return sd.min_size <= size && size <= sd.max_size }
+        itheme.DirType.Threshold => { return sd.size - sd.threshold <= size && size <= sd.size + sd.threshold }
+    }
+}
+
+// HiDPI Pass 1b: matches Scale=1 Scalable SVG subdirs when spec_scale > 1
+// (most themes including Lopix, Adwaita, Papirus, Breeze list scalable/ with Scale=1).
+fn dir_matches_scalable_hidpi(sd: *const itheme.SubDir, size: i64, scale: i64) -> bool {
+    if sd.kind != itheme.DirType.Scalable { return false }
+    let want = size * scale
+    return sd.min_size * sd.scale <= want && want <= sd.max_size * sd.scale
+}
+
+// Exact Icon Theme Spec DirectorySizeDistance(subdir, iconsize, iconscale).
+fn dir_size_distance(sd: *const itheme.SubDir, size: i64, scale: i64) -> i64 {
+    let want = size * scale
+    match sd.kind {
+        itheme.DirType.Fixed => {
+            let d = sd.size * sd.scale - want
+            if d < 0 { return -d }
+            return d
+        }
+        itheme.DirType.Scalable => {
+            let lo = sd.min_size * sd.scale
+            let hi = sd.max_size * sd.scale
+            if want < lo { return lo - want }
+            if want > hi { return want - hi }
+            return 0
+        }
+        itheme.DirType.Threshold => {
+            let lo = (sd.size - sd.threshold) * sd.scale
+            let hi = (sd.size + sd.threshold) * sd.scale
+            if want < lo { return lo - want }
+            if want > hi { return want - hi }
+            return 0
+        }
+    }
+}
+
+// ---- Candidate expansion (RTL -rtl / -rtl-symbolic, dash truncation, .desktop ext strip) ----
+
+fn ends_with(s: []const u8, tail: *const u8) -> bool {
+    let k = str_len(tail)
+    return s.len >= k && mem_cmp_bytes(s.ptr + s.len - k, tail, k) == 0
+}
+
+fn ends_icase(s: []const u8, tail: *const u8) -> bool {
+    let k = str_len(tail)
+    if s.len <= k { return false }
+    for i in 0..k {
+        if iidx.ascii_lower(s[s.len - k + i]) != tail[i] { return false }
+    }
+    return true
+}
+
+fn push_candidate(out: []Candidate, count: *i64, name: []const u8, symbolic: bool) {
+    if *count >= out.len || !idirs.valid_icon_name(name) { return }
+    for i in 0..*count {
+        if out[i].len == name.len && mem_cmp_bytes(&out[i].text[0], name.ptr, name.len) == 0 {
+            return
+        }
+    }
+    var c = Candidate { len: name.len, symbolic: symbolic }
+    mem_copy_bytes(&c.text[0], name.ptr, name.len)
+    c.text[name.len] = 0
+    out[*count] = c
+    *count += 1
+}
+
+fn push_with_rtl(out: []Candidate, count: *i64, base: []const u8, is_sym: bool, rtl: bool) {
+    var buf: [256]u8
+    if is_sym {
+        if rtl {
+            // Freedesktop / Adwaita convention: <base>-rtl-symbolic
+            let parts: [2][]const u8 = [base, "-rtl-symbolic"[..]]
+            let n = idirs.join_parts(parts[..], buf[..])
+            if n > 0 { push_candidate(out, count, buf[..n], true) }
+        }
+        let parts: [2][]const u8 = [base, "-symbolic"[..]]
+        let n = idirs.join_parts(parts[..], buf[..])
+        if n > 0 { push_candidate(out, count, buf[..n], true) }
+    } else {
+        if rtl {
+            let parts: [2][]const u8 = [base, "-rtl"[..]]
+            let n = idirs.join_parts(parts[..], buf[..])
+            if n > 0 { push_candidate(out, count, buf[..n], false) }
+        }
+        push_candidate(out, count, base, false)
+    }
+}
+
+fn normalize_icon_name(raw: []const u8, flags: u32, want_sym_out: *bool) -> []const u8 {
+    *want_sym_out = false
+    if raw.len == 0 || raw.len > 255 { return ""[..] }
+    var name = raw
+    // Desktop Entry Spec legacy extension stripping ONLY for slash-free names.
+    if (flags & ICON_FLAG_DESKTOP_NAME) != 0u32 {
+        var has_slash = false
+        for b in name { if b == '/' { has_slash = true; break } }
+        if !has_slash && (ends_icase(name, ".png") || ends_icase(name, ".svg") || ends_icase(name, ".xpm")) {
+            name = name[..name.len - 4]
+        }
+    }
+    if !idirs.valid_icon_name(name) { return ""[..] }
+    let already_sym = ends_with(name, "-symbolic")
+    *want_sym_out = (flags & ICON_FLAG_SYMBOLIC) != 0u32 || already_sym
+    if already_sym {
+        let stem = name[..name.len - 9]
+        if stem.len == 0 { return ""[..] }
+        return stem
+    }
+    return name
+}
+
+fn expand_one_exact(raw: []const u8, flags: u32, out: []Candidate, count: *i64) {
+    var want_sym = false
+    let stem = normalize_icon_name(raw, flags, &want_sym)
+    if stem.len == 0 { return }
+    let rtl = (flags & ICON_FLAG_RTL) != 0u32
+    if want_sym {
+        push_with_rtl(out, count, stem, true, rtl)
+        if (flags & ICON_FLAG_ALLOW_COLOR_FALLBACK) != 0u32 {
+            push_with_rtl(out, count, stem, false, rtl)
+        }
+    } else {
+        push_with_rtl(out, count, stem, false, rtl)
+    }
+}
+
+fn expand_one_truncated(raw: []const u8, flags: u32, out: []Candidate, count: *i64) {
+    var want_sym = false
+    let stem = normalize_icon_name(raw, flags, &want_sym)
+    if stem.len == 0 { return }
+    let rtl = (flags & ICON_FLAG_RTL) != 0u32
+
+    // Dash truncation from most specific to least specific per Icon Naming Spec.
+    if want_sym {
+        var cur = stem
+        loop {
+            var cut: i64 = -1
+            for i in 1..cur.len rev { if cur[i] == '-' { cut = i; break } }
+            if cut <= 0 { break }
+            cur = cur[..cut]
+            push_with_rtl(out, count, cur, true, rtl)
+        }
+        if (flags & ICON_FLAG_ALLOW_COLOR_FALLBACK) != 0u32 {
+            cur = stem
+            loop {
+                var cut: i64 = -1
+                for i in 1..cur.len rev { if cur[i] == '-' { cut = i; break } }
+                if cut <= 0 { break }
+                cur = cur[..cut]
+                push_with_rtl(out, count, cur, false, rtl)
+            }
+        }
+    } else {
+        var cur = stem
+        loop {
+            var cut: i64 = -1
+            for i in 1..cur.len rev { if cur[i] == '-' { cut = i; break } }
+            if cut <= 0 { break }
+            cur = cur[..cut]
+            push_with_rtl(out, count, cur, false, rtl)
+        }
+    }
+}
+
+// Two-pass expansion: all explicit caller-provided fallback names come first
+// (preserving explicit chains like ["folder-download","folder-downloads","folder"]
+// and ["user-desktop","folder"]), followed by dash-truncated fallbacks.
+// For a single name, this produces the exact Icon Naming Spec 0.8.90 dash chain.
+fn expand_candidates(names: []const *const u8, flags: u32, out: []Candidate) -> i64 {
+    var count: i64 = 0
+    for p in names {
+        if p == null || p[0] == 0 { continue }
+        expand_one_exact(p[..str_len(p)], flags, out, &count)
+    }
+    for p in names {
+        if p == null || p[0] == 0 { continue }
+        expand_one_truncated(p[..str_len(p)], flags, out, &count)
+    }
+    return count
+}
+
+// ---- Theme / Override / ExtraDir / Fallback lookups --------------------------
+
+fn build_theme_icon_path(dirs: *const idirs.BaseDirs, base_idx: i8, theme_id: *const u8,
+                         subdir: *const u8, name: *const u8, ext: iidx.IconExt, out: []u8) -> bool {
+    var suffix: *const u8 = ".png"
+    if ext == iidx.IconExt.Svg { suffix = ".svg" }
+    let parts: [7]*const u8 = [&dirs.dirs[base_idx as i64][0], "/", theme_id, "/", subdir, "/", name]
+    var tmp: [idirs.PATH_CAP]u8
+    let n = idirs.join_cstrs(parts[..], tmp[..])
+    if n <= 0 { return false }
+    let full: [2]*const u8 = [&tmp[0], suffix]
+    return idirs.join_cstrs(full[..], out) > 0
+}
+
+// Spec 0.13 precedence: outer loop over base_dirs (smaller base_idx always wins),
+// inner loop over extensions (png before svg, unless fractional scale / Scalable prefers svg).
+fn pick_ext_from_hit(hit: iidx.HitInfo, prefer_svg: bool, out_ext: *iidx.IconExt, out_base: *i8) -> bool {
+    if hit.png_base >= 0 && hit.svg_base >= 0 {
+        if hit.png_base < hit.svg_base {
+            *out_ext = iidx.IconExt.Png; *out_base = hit.png_base; return true
+        }
+        if hit.svg_base < hit.png_base {
+            *out_ext = iidx.IconExt.Svg; *out_base = hit.svg_base; return true
+        }
+        if prefer_svg {
+            *out_ext = iidx.IconExt.Svg; *out_base = hit.svg_base; return true
+        }
+        *out_ext = iidx.IconExt.Png; *out_base = hit.png_base; return true
+    }
+    if hit.png_base >= 0 { *out_ext = iidx.IconExt.Png; *out_base = hit.png_base; return true }
+    if hit.svg_base >= 0 { *out_ext = iidx.IconExt.Svg; *out_base = hit.svg_base; return true }
+    return false
+}
+
+fn commit_theme_hit(chain: *const iidx.ThemeChain, t_idx: i64, sd_idx: i64, cand: *const Candidate,
+                    ext: iidx.IconExt, base_idx: i8, out: *LookupResult) -> bool {
+    let te = &chain.themes[t_idx]
+    let sd = &te.meta.subdirs[sd_idx]
+    if !build_theme_icon_path(&chain.dirs, base_idx, &te.meta.id[0], &sd.path[0], &cand.text[0], ext, out.path[..]) {
+        return false
+    }
+    out.found = true
+    out.source = LookupSource.Theme
+    out.ext = ext
+    out.symbolic = cand.symbolic
+    out.matched_size = sd.size
+    out.matched_scale = sd.scale
+    return true
+}
+
+// Pass 1a (exact spec size+scale) -> Pass 1b (HiDPI Scale=1 Scalable SVGs) ->
+// Pass 2 (distance-sorted lazy scan, stopping on first hit at minimum distance).
+fn lookup_in_theme(chain: *iidx.ThemeChain, t_idx: i64, cand: *const Candidate,
+                   size: i64, spec_scale: i64, percent: i64, out: *LookupResult) -> bool {
+    let te = &chain.themes[t_idx]
+    let fractional = (percent % 100) != 0
+    let name_slice = (&cand.text[0])[..cand.len]
+
+    // Pass 1a: exact DirectoryMatchesSize (matches dir.scale == spec_scale).
+    for s in 0..te.subdir_count {
+        let sd = &te.meta.subdirs[s]
+        if !dir_matches_size(sd, size, spec_scale) { continue }
+        let idx = iidx.ensure_subdir_indexed(chain, t_idx, s)
+        var hit: iidx.HitInfo
+        if iidx.dir_index_find(idx, name_slice, &hit) {
+            var ext = iidx.IconExt.None
+            var b: i8 = -1i8
+            if pick_ext_from_hit(hit, fractional || sd.kind == itheme.DirType.Scalable, &ext, &b) {
+                return commit_theme_hit(chain, t_idx, s, cand, ext, b, out)
+            }
+        }
+    }
+
+    // Pass 1b: HiDPI Scale=1 Scalable SVG fast path (avoids scanning every Fixed dir at 125%..200%).
+    if spec_scale > 1 {
+        for s in 0..te.subdir_count {
+            let sd = &te.meta.subdirs[s]
+            if sd.scale == spec_scale || !dir_matches_scalable_hidpi(sd, size, spec_scale) { continue }
+            let idx = iidx.ensure_subdir_indexed(chain, t_idx, s)
+            var hit: iidx.HitInfo
+            if iidx.dir_index_find(idx, name_slice, &hit) && hit.svg_base >= 0 {
+                return commit_theme_hit(chain, t_idx, s, cand, iidx.IconExt.Svg, hit.svg_base, out)
+            }
+        }
+    }
+
+    // Pass 2: Distance-sorted lazy scan (computed purely from parsed index.theme metadata!).
+    // Sort indices by (distance ASC, fractional-scalable tiebreak, subdir order ASC),
+    // lazily indexing only until the first hit!
+    let n = te.subdir_count
+    if n <= 0 || n > itheme.MAX_THEME_DIRS { return false }
+    let order = heap_alloc(n * sizeof(i64)) as *i64
+    let dists = heap_alloc(n * sizeof(i64)) as *i64
+    if order == null || dists == null {
+        if order != null { heap_free(order as *u8) }
+        if dists != null { heap_free(dists as *u8) }
+        return false
+    }
+    defer {
+        heap_free(order as *u8)
+        heap_free(dists as *u8)
+    }
+    var active_n: i64 = 0
+    for s in 0..n {
+        // Skip already-scanned empty subdirectories in O(1) without sorting them.
+        if te.subdirs[s].scanned && te.subdirs[s].slot_count == 0 { continue }
+        var d = dir_size_distance(&te.meta.subdirs[s], size, spec_scale) * 2
+        // On fractional scales, break distance ties in favor of Scalable subdirs.
+        if fractional && te.meta.subdirs[s].kind != itheme.DirType.Scalable { d += 1 }
+        // Pack (distance, original subdir index) for O(n log n) stable heapsort.
+        order[active_n] = s
+        dists[active_n] = (d << 16) | s
+        active_n += 1
+    }
+    if active_n <= 0 { return false }
+
+    // In-place O(n log n) heapsort over active_n entries.
+    var start = active_n / 2
+    while start > 0 {
+        start -= 1
+        var root = start
+        loop {
+            let child = root * 2 + 1
+            if child >= active_n { break }
+            var swap_i = root
+            if dists[swap_i] < dists[child] { swap_i = child }
+            if child + 1 < active_n && dists[swap_i] < dists[child + 1] { swap_i = child + 1 }
+            if swap_i == root { break }
+            let to = order[root]; order[root] = order[swap_i]; order[swap_i] = to
+            let td = dists[root]; dists[root] = dists[swap_i]; dists[swap_i] = td
+            root = swap_i
+        }
+    }
+    var end = active_n - 1
+    while end > 0 {
+        let to = order[0]; order[0] = order[end]; order[end] = to
+        let td = dists[0]; dists[0] = dists[end]; dists[end] = td
+        var root: i64 = 0
+        loop {
+            let child = root * 2 + 1
+            if child >= end { break }
+            var swap_i = root
+            if dists[swap_i] < dists[child] { swap_i = child }
+            if child + 1 < end && dists[swap_i] < dists[child + 1] { swap_i = child + 1 }
+            if swap_i == root { break }
+            let o2 = order[root]; order[root] = order[swap_i]; order[swap_i] = o2
+            let d2 = dists[root]; dists[root] = dists[swap_i]; dists[swap_i] = d2
+            root = swap_i
+        }
+        end -= 1
+    }
+
+    for i in 0..active_n {
+        let s = order[i]
+        let sd = &te.meta.subdirs[s]
+        let idx = iidx.ensure_subdir_indexed(chain, t_idx, s)
+        var hit: iidx.HitInfo
+        if iidx.dir_index_find(idx, name_slice, &hit) {
+            var ext = iidx.IconExt.None
+            var b: i8 = -1i8
+            if pick_ext_from_hit(hit, fractional || sd.kind == itheme.DirType.Scalable, &ext, &b) {
+                return commit_theme_hit(chain, t_idx, s, cand, ext, b, out)
+            }
+        }
+    }
+    return false
+}
+
+fn lookup_override(chain: *iidx.ThemeChain, cand: *const Candidate, out: *LookupResult) -> bool {
+    if !chain.dirs.has_overrides { return false }
+    let idx = iidx.ensure_overrides_indexed(chain)
+    var hit: iidx.HitInfo
+    if !iidx.dir_index_find(idx, (&cand.text[0])[..cand.len], &hit) { return false }
+    // Inside icon-overrides/, SVG wins over PNG regardless of scale.
+    var ext = iidx.IconExt.None
+    var suffix: *const u8 = ".svg"
+    if hit.svg_base >= 0 { ext = iidx.IconExt.Svg; suffix = ".svg" }
+    else if hit.png_base >= 0 { ext = iidx.IconExt.Png; suffix = ".png" }
+    else { return false }
+    let parts: [4]*const u8 = [&chain.dirs.overrides[0], "/", &cand.text[0], suffix]
+    if idirs.join_cstrs(parts[..], out.path[..]) <= 0 { return false }
+    out.found = true
+    out.source = LookupSource.Override
+    out.ext = ext
+    out.symbolic = cand.symbolic
+    return true
+}
+
+fn lookup_fallback(chain: *iidx.ThemeChain, cand: *const Candidate, out: *LookupResult) -> bool {
+    let idx = iidx.ensure_fallbacks_indexed(chain)
+    var hit: iidx.HitInfo
+    if !iidx.dir_index_find(idx, (&cand.text[0])[..cand.len], &hit) { return false }
+    var ext = iidx.IconExt.None
+    var b: i8 = -1i8
+    if !pick_ext_from_hit(hit, false, &ext, &b) { return false }
+    var base: *const u8 = &chain.dirs.pixmaps[0]
+    if (b as i64) < chain.dirs.count { base = &chain.dirs.dirs[b as i64][0] }
+    var suffix: *const u8 = ".png"
+    if ext == iidx.IconExt.Svg { suffix = ".svg" }
+    let parts: [4]*const u8 = [base, "/", &cand.text[0], suffix]
+    if idirs.join_cstrs(parts[..], out.path[..]) <= 0 { return false }
+    out.found = true
+    out.source = LookupSource.Fallback
+    out.ext = ext
+    out.symbolic = cand.symbolic
+    return true
+}
+
+// Checks a StatusNotifierItem IconThemePath (either flat PNG/SVG files or themed subdirs).
+fn lookup_extra_dir(extra_dir: *const u8, cands: []const Candidate, size: i64, spec_scale: i64,
+                    percent: i64, out: *LookupResult) -> bool {
+    if extra_dir == null || extra_dir[0] != '/' { return false }
+    let elen = str_len(extra_dir)
+    if elen >= idirs.PATH_CAP - 32 { return false }
+    // Reject traversal segments.
+    for i in 0..elen {
+        if extra_dir[i] < 0x20u8 || extra_dir[i] == 0x7Fu8 { return false }
+        if extra_dir[i] == '.' && i + 1 < elen && extra_dir[i + 1] == '.' {
+            let prev_sep = i == 0 || extra_dir[i - 1] == '/'
+            let next_sep = i + 2 == elen || extra_dir[i + 2] == '/'
+            if prev_sep && next_sep { return false }
+        }
+    }
+    var st: FsStat
+    if fs_stat(extra_dir, &st) != 0 || st.kind != FS_KIND_DIR { return false }
+
+    // 1. Flat files inside extra_dir (<extra_dir>/<name>.svg / .png).
+    var p: [idirs.PATH_CAP]u8
+    for &cand in cands {
+        for ext_i in 0..2 {
+            var suffix: *const u8 = ".svg"
+            var ext = iidx.IconExt.Svg
+            if ext_i == 1 { suffix = ".png"; ext = iidx.IconExt.Png }
+            let parts: [4]*const u8 = [extra_dir, "/", &cand.text[0], suffix]
+            if idirs.join_cstrs(parts[..], p[..]) <= 0 { continue }
+            var fst: FsStat
+            if fs_stat(&p[0], &fst) == 0 && fst.kind == FS_KIND_FILE {
+                mem_copy_bytes(&out.path[0], &p[0], str_len(&p[0]) + 1)
+                out.found = true
+                out.source = LookupSource.ExtraDir
+                out.ext = ext
+                out.symbolic = cand.symbolic
+                return true
+            }
+        }
+    }
+
+    // 2. Standard hicolor/theme layout inside extra_dir (<extra_dir>/hicolor/index.theme).
+    var extra_dirs = idirs.BaseDirs {}
+    idirs.add_base_dir(&extra_dirs, extra_dir[..elen], ""[..])
+    var sub_chain: iidx.ThemeChain
+    iidx.chain_init(&sub_chain, &extra_dirs, "", "hicolor")
+    defer iidx.chain_free(&sub_chain)
+    for t_i in 0..sub_chain.theme_count {
+        for &cand in cands {
+            if lookup_in_theme(&sub_chain, t_i, cand, size, spec_scale, percent, out) {
+                out.source = LookupSource.ExtraDir
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn check_direct_path(path: *const u8, flags: u32, out: *LookupResult) -> bool {
+    if path == null || path[0] != '/' { return false }
+    let n = str_len(path)
+    if n < 5 || n >= idirs.PATH_CAP { return false }
+    // Reject control bytes and ".." path traversal segments.
+    for i in 0..n {
+        let ch = path[i]
+        if ch < 0x20u8 || ch == 0x7Fu8 { return false }
+        if ch == '.' && i + 1 < n && path[i + 1] == '.' {
+            let prev_sep = i == 0 || path[i - 1] == '/'
+            let next_sep = i + 2 == n || path[i + 2] == '/'
+            if prev_sep && next_sep { return false }
+        }
+    }
+    var ext = iidx.IconExt.None
+    if ends_icase(path[..n], ".svg") { ext = iidx.IconExt.Svg }
+    else if ends_icase(path[..n], ".png") { ext = iidx.IconExt.Png }
+    if ext == iidx.IconExt.None { return false }
+    var st: FsStat
+    if fs_stat(path, &st) != 0 || st.kind != FS_KIND_FILE { return false }
+    mem_copy_bytes(&out.path[0], path, n + 1)
+    out.found = true
+    out.source = LookupSource.DirectPath
+    out.ext = ext
+    out.symbolic = (flags & ICON_FLAG_SYMBOLIC) != 0u32 || ends_icase(path[..n], "-symbolic.svg")
+    return true
+}
+
+// Full 7-tier freedesktop FindBestIcon.
+fn find_best_icon(chain: *iidx.ThemeChain, names: []const *const u8, extra_dir: *const u8,
+                  size: i64, percent: i64, flags: u32, out: *LookupResult) -> bool {
+    *out = LookupResult {}
+    if chain == null || names.len == 0 || size < 1 { return false }
+
+    // Tier 1: Direct absolute path in candidate list.
+    for p in names {
+        if p != null && p[0] == '/' {
+            if check_direct_path(p, flags, out) { return true }
+        }
+    }
+
+    var cands: [MAX_CANDIDATES]Candidate
+    let count = expand_candidates(names, flags, cands[..])
+    if count == 0 { return false }
+
+    let spec_scale = spec_scale_for(percent)
+
+    // Optional SNI IconThemePath takes precedence for that tray item.
+    if extra_dir != null && extra_dir[0] == '/' {
+        if lookup_extra_dir(extra_dir, cands[..count], size, spec_scale, percent, out) { return true }
+    }
+
+    // Fast check: does ANY candidate exist in user icon-overrides/?
+    var any_override = false
+    if chain.dirs.has_overrides {
+        let ov_idx = iidx.ensure_overrides_indexed(chain)
+        if ov_idx.slot_count > 0 {
+            var hit: iidx.HitInfo
+            for i in 0..count {
+                if iidx.dir_index_find(ov_idx, (&cands[i].text[0])[..cands[i].len], &hit) {
+                    any_override = true
+                    break
+                }
+            }
+        }
+    }
+
+    if any_override {
+        // Tiers 2 + 3 + 4 (explicit non-hicolor theme chain) evaluated per candidate in
+        // specificity order so generic overrides (e.g. folder.svg) never clobber specific
+        // icons from dark/inherited themes (e.g. Papirus/folder-documents under Papirus-Dark).
+        for i in 0..count {
+            if lookup_override(chain, &cands[i], out) { return true }
+            for t_i in 0..chain.theme_count {
+                if !chain.themes[t_i].is_explicit { continue }
+                if lookup_in_theme(chain, t_i, &cands[i], size, spec_scale, percent, out) { return true }
+            }
+        }
+        // Tier 5: implicit hicolor (exact FindBestIcon per-theme).
+        for t_i in 0..chain.theme_count {
+            if chain.themes[t_i].is_explicit { continue }
+            for i in 0..count {
+                if lookup_in_theme(chain, t_i, &cands[i], size, spec_scale, percent, out) { return true }
+            }
+        }
+    } else {
+        // Standard freedesktop FindBestIcon: walk each theme in chain (selected -> Inherits -> hicolor),
+        // testing all candidates in priority order within each theme before descending.
+        for t_i in 0..chain.theme_count {
+            for i in 0..count {
+                if lookup_in_theme(chain, t_i, &cands[i], size, spec_scale, percent, out) { return true }
+            }
+        }
+    }
+
+    // Tier 6: LookupFallbackIcon (base icon dirs + /usr/share/pixmaps).
+    for i in 0..count {
+        if lookup_fallback(chain, &cands[i], out) { return true }
+    }
+    return false
+}
+
+fn find_icon(chain: *iidx.ThemeChain, name: *const u8, size: i64, percent: i64,
+             flags: u32, out: *LookupResult) -> bool {
+    let one: [1]*const u8 = [name]
+    return find_best_icon(chain, one[..], null, size, percent, flags, out)
+}

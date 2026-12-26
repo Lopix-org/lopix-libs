@@ -1,0 +1,573 @@
+// Freedesktop Icon Naming Specification (0.8.90) & Shared MIME-info (0.22)
+// naming tables for places, XDG special folders, drives, and MIME file types.
+//
+// Key design points:
+// - Always checks $HOME BEFORE XDG user special dirs so disabled special dirs
+//   pointing to $HOME (e.g. XDG_DOWNLOAD_DIR="$HOME") never replace user-home.
+// - Filters out GIO's auto-appended "*-symbolic" fallback names when full-color
+//   icons are requested, and walks /usr/share/mime/subclasses for intermediate
+//   MIME parent icons (e.g. text/x-python -> text-x-script -> text-plain -> text-x-generic).
+// - Case-aware suffix + compound-extension + extensionless filename cache (512 entries)
+//   for fast MIME icon resolution without blocking listing loops.
+import lopix.files.kinds as kinds
+import lopix.files.pictures as pictures
+import lopix.icons.dirs as idirs
+import lopix.icons.theme as itheme
+import std.env
+import std.mem
+import std.sync
+
+extern "libgio-2.0.so.0" fn g_content_type_guess(name: *const u8, data: *const u8, size: i64, unsure: *i32) -> *u8
+extern "libgio-2.0.so.0" fn g_content_type_get_icon(kind: *const u8) -> *void
+extern "libgio-2.0.so.0" fn g_content_type_get_symbolic_icon(kind: *const u8) -> *void
+extern "libgio-2.0.so.0" fn g_themed_icon_get_type() -> u64
+extern "libgio-2.0.so.0" fn g_themed_icon_get_names(icon: *void) -> **u8
+extern "libgobject-2.0.so.0" fn g_type_check_instance_is_a(p: *void, kind: u64) -> i32
+extern "libgobject-2.0.so.0" fn g_object_unref(p: *void)
+extern "libglib-2.0.so.0" fn g_free(p: *void)
+extern "libglib-2.0.so.0" fn g_get_home_dir() -> *const u8
+extern "libglib-2.0.so.0" fn g_get_user_special_dir(kind: i32) -> *const u8
+
+enum PlaceKind: u8 {
+    Folder = 0, Home, Computer, TrashEmpty, TrashFull, Desktop,
+    Documents, Downloads, Music, Pictures, Videos, PublicShare, Templates, Network,
+}
+
+enum DriveKind: u8 {
+    Harddisk = 0, Usb, Removable, Optical, Flash,
+}
+
+const MAX_ICON_NAMES = 12
+
+struct IconNameList {
+    names: [MAX_ICON_NAMES][96]u8,
+    count: i64,
+    fallback_thing: i64,
+}
+
+fn list_push(out: *IconNameList, s: *const u8) {
+    if s == null || s[0] == 0 || out.count >= MAX_ICON_NAMES { return }
+    let n = str_len(s)
+    if n < 1 || n >= 96 { return }
+    for i in 0..out.count {
+        if str_equal(&out.names[i][0], s) { return }
+    }
+    mem_copy_bytes(&out.names[out.count][0], s, n + 1)
+    out.count += 1
+}
+
+fn list_ptrs(l: *const IconNameList, out: []*const u8) -> i64 {
+    var n = l.count
+    if n > out.len { n = out.len }
+    for i in 0..n { out[i] = &l.names[i][0] }
+    return n
+}
+
+// ---- Standard Places & Devices -----------------------------------------------
+
+fn place_icons(kind: PlaceKind, out: *IconNameList) {
+    *out = IconNameList { fallback_thing: pictures.Thing.Folder }
+    match kind {
+        PlaceKind.Home => {
+            out.fallback_thing = pictures.Thing.Home
+            list_push(out, "user-home"); list_push(out, "folder-home"); list_push(out, "folder")
+        }
+        PlaceKind.Computer => {
+            out.fallback_thing = pictures.Thing.Computer
+            list_push(out, "computer"); list_push(out, "drive-harddisk")
+        }
+        PlaceKind.TrashEmpty => {
+            out.fallback_thing = pictures.Thing.Trash
+            list_push(out, "user-trash")
+        }
+        PlaceKind.TrashFull => {
+            out.fallback_thing = pictures.Thing.Trash
+            list_push(out, "user-trash-full"); list_push(out, "user-trash")
+        }
+        PlaceKind.Desktop => { list_push(out, "user-desktop"); list_push(out, "folder") }
+        PlaceKind.Documents => { list_push(out, "folder-documents"); list_push(out, "folder") }
+        PlaceKind.Downloads => { list_push(out, "folder-download"); list_push(out, "folder-downloads"); list_push(out, "folder") }
+        PlaceKind.Music => { list_push(out, "folder-music"); list_push(out, "folder") }
+        PlaceKind.Pictures => { list_push(out, "folder-pictures"); list_push(out, "folder") }
+        PlaceKind.Videos => { list_push(out, "folder-videos"); list_push(out, "folder") }
+        PlaceKind.PublicShare => { list_push(out, "folder-publicshare"); list_push(out, "folder") }
+        PlaceKind.Templates => { list_push(out, "folder-templates"); list_push(out, "folder") }
+        PlaceKind.Network => { list_push(out, "network-workgroup"); list_push(out, "folder-remote"); list_push(out, "folder") }
+        PlaceKind.Folder => { list_push(out, "folder"); list_push(out, "inode-directory") }
+    }
+}
+
+fn drive_icons(kind: DriveKind, out: *IconNameList) {
+    *out = IconNameList { fallback_thing: pictures.Thing.Drive }
+    match kind {
+        DriveKind.Usb => {
+            list_push(out, "drive-removable-media-usb")
+            list_push(out, "drive-removable-media")
+            list_push(out, "drive-harddisk")
+        }
+        DriveKind.Flash => {
+            list_push(out, "media-flash")
+            list_push(out, "drive-removable-media")
+            list_push(out, "drive-harddisk")
+        }
+        DriveKind.Optical => {
+            list_push(out, "drive-optical")
+            list_push(out, "media-optical")
+            list_push(out, "drive-removable-media")
+        }
+        DriveKind.Removable => {
+            list_push(out, "drive-removable-media")
+            list_push(out, "drive-harddisk")
+        }
+        DriveKind.Harddisk => {
+            list_push(out, "drive-harddisk")
+            list_push(out, "drive-removable-media")
+        }
+    }
+}
+
+// Maps a compiled-in Lopix pictures.Thing enum value to standard freedesktop icon candidates.
+fn thing_icons(thing: i64, out: *IconNameList) {
+    *out = IconNameList { fallback_thing: thing }
+    match thing {
+        pictures.Thing.Folder => { list_push(out, "folder") }
+        pictures.Thing.Home => { list_push(out, "user-home"); list_push(out, "folder") }
+        pictures.Thing.Computer => { list_push(out, "computer") }
+        pictures.Thing.Trash => { list_push(out, "user-trash") }
+        pictures.Thing.Document => { list_push(out, "x-office-document"); list_push(out, "text-x-generic") }
+        pictures.Thing.Photo => { list_push(out, "image-x-generic") }
+        pictures.Thing.Music => { list_push(out, "audio-x-generic") }
+        pictures.Thing.Drive => { list_push(out, "drive-harddisk") }
+        pictures.Thing.Browser => { list_push(out, "web-browser") }
+        pictures.Thing.Mail => { list_push(out, "mail-client"); list_push(out, "internet-mail") }
+        pictures.Thing.Terminal => { list_push(out, "utilities-terminal") }
+        pictures.Thing.Editor => { list_push(out, "accessories-text-editor") }
+        pictures.Thing.Page => { list_push(out, "text-html"); list_push(out, "text-x-generic") }
+        pictures.Thing.Archive => { list_push(out, "package-x-generic") }
+        pictures.Thing.Package => { list_push(out, "package-x-generic") }
+        pictures.Thing.Video => { list_push(out, "video-x-generic") }
+        pictures.Thing.Program => { list_push(out, "application-x-executable") }
+        pictures.Thing.Image => { list_push(out, "application-x-cd-image"); list_push(out, "media-optical") }
+        pictures.Thing.Pdf => { list_push(out, "application-pdf"); list_push(out, "x-office-document") }
+        pictures.Thing.Spreadsheet => { list_push(out, "x-office-spreadsheet") }
+        pictures.Thing.Presentation => { list_push(out, "x-office-presentation") }
+        pictures.Thing.Script => { list_push(out, "text-x-script"); list_push(out, "text-x-generic") }
+        pictures.Thing.Code => { list_push(out, "text-x-script"); list_push(out, "text-x-generic") }
+        pictures.Thing.Font => { list_push(out, "font-x-generic") }
+        pictures.Thing.Settings => { list_push(out, "preferences-system"); list_push(out, "text-x-generic") }
+        _ => { list_push(out, "application-octet-stream"); list_push(out, "unknown") }
+    }
+}
+
+fn same_clean_path(a: *const u8, b: *const u8) -> bool {
+    if a == null || b == null || a[0] == 0 || b[0] == 0 { return false }
+    var na = str_len(a)
+    var nb = str_len(b)
+    while na > 1 && a[na - 1] == '/' { na -= 1 }
+    while nb > 1 && b[nb - 1] == '/' { nb -= 1 }
+    return na == nb && mem_cmp_bytes(a, b, na) == 0
+}
+
+// Identifies whether a directory path is $HOME or an XDG User Special Dir.
+// Always checks $HOME first so disabled special dirs set to $HOME never mask user-home.
+fn special_folder_kind(path: *const u8) -> PlaceKind {
+    if path == null || path[0] != '/' { return PlaceKind.Folder }
+    let home = g_get_home_dir()
+    if same_clean_path(path, home) { return PlaceKind.Home }
+    // GLib GUserDirectory indices:
+    // 0=Desktop, 1=Documents, 2=Download, 3=Music, 4=Pictures, 5=PublicShare, 6=Templates, 7=Videos
+    let kinds_map: [8]PlaceKind = [
+        PlaceKind.Desktop, PlaceKind.Documents, PlaceKind.Downloads, PlaceKind.Music,
+        PlaceKind.Pictures, PlaceKind.PublicShare, PlaceKind.Templates, PlaceKind.Videos,
+    ]
+    for i in 0..8 {
+        let dir = g_get_user_special_dir(i as i32)
+        if dir == null || same_clean_path(dir, home) { continue }
+        if same_clean_path(path, dir) { return kinds_map[i] }
+    }
+    return PlaceKind.Folder
+}
+
+// ---- Shared MIME-info subclasses table (parsed once, bounded) ----------------
+
+const SUBCLASS_CAP = 2048
+struct SubclassEdge { child: [96]u8, parent: [96]u8 }
+
+var g_sub_mtx: Mutex
+var g_sub_loaded: bool
+var g_sub_edges: [SUBCLASS_CAP]SubclassEdge
+var g_sub_count: i64
+
+fn parse_subclasses_file(path: *const u8) {
+    var len: i64 = 0
+    let buf = itheme.read_regular_bounded(path, 262144, &len)
+    if buf == null { return }
+    defer heap_free(buf)
+    let bytes = (buf as *const u8)[..len]
+    var pos: i64 = 0
+    while pos < bytes.len && g_sub_count < SUBCLASS_CAP {
+        let start = pos
+        while pos < bytes.len && bytes[pos] != 10u8 { pos += 1 }
+        let line = itheme.trim_slice(bytes[start..pos])
+        if pos < bytes.len { pos += 1 }
+        if line.len < 3 || line[0] == '#' { continue }
+        var sp: i64 = -1
+        for i in 0..line.len { if line[i] == ' ' || line[i] == '\t' { sp = i; break } }
+        if sp <= 0 || sp + 1 >= line.len { continue }
+        let c = itheme.trim_slice(line[..sp])
+        let p = itheme.trim_slice(line[sp + 1..])
+        if c.len < 3 || c.len >= 96 || p.len < 3 || p.len >= 96 { continue }
+        var e: SubclassEdge
+        mem_copy_bytes(&e.child[0], c.ptr, c.len); e.child[c.len] = 0
+        mem_copy_bytes(&e.parent[0], p.ptr, p.len); e.parent[p.len] = 0
+        g_sub_edges[g_sub_count] = e
+        g_sub_count += 1
+    }
+}
+
+fn ensure_subclasses_loaded() {
+    mutex_lock(&g_sub_mtx)
+    if !g_sub_loaded {
+        g_sub_loaded = true
+        var dh_buf: [idirs.PATH_CAP]u8
+        var home_buf: [idirs.PATH_CAP]u8
+        var dd_buf: [idirs.PATH_CAP]u8
+        var p: [idirs.PATH_CAP]u8
+        let dh = idirs.read_env_slice("XDG_DATA_HOME", dh_buf[..])
+        if idirs.is_abs_dir(dh) {
+            let parts: [2][]const u8 = [dh, "/mime/subclasses"[..]]
+            if idirs.join_parts(parts[..], p[..]) > 0 { parse_subclasses_file(&p[0]) }
+        } else {
+            let home = idirs.read_env_slice("HOME", home_buf[..])
+            if idirs.is_abs_dir(home) {
+                let parts: [2][]const u8 = [home, "/.local/share/mime/subclasses"[..]]
+                if idirs.join_parts(parts[..], p[..]) > 0 { parse_subclasses_file(&p[0]) }
+            }
+        }
+        var dd = idirs.read_env_slice("XDG_DATA_DIRS", dd_buf[..])
+        if dd.len == 0 { dd = "/usr/local/share:/usr/share"[..] }
+        var start: i64 = 0
+        for i in 0..dd.len + 1 {
+            if i < dd.len && dd[i] != ':' { continue }
+            let seg = dd[start..i]
+            start = i + 1
+            if !idirs.is_abs_dir(seg) { continue }
+            let parts: [2][]const u8 = [seg, "/mime/subclasses"[..]]
+            if idirs.join_parts(parts[..], p[..]) > 0 { parse_subclasses_file(&p[0]) }
+        }
+    }
+    mutex_unlock(&g_sub_mtx)
+}
+
+fn mime_to_icon_name(mime: *const u8, out: []u8) -> bool {
+    if mime == null || out.len < 4 { return false }
+    let n = str_len(mime)
+    if n < 3 || n >= out.len { return false }
+    for i in 0..n {
+        var c = mime[i]
+        if c == '/' { c = '-' }
+        out[i] = c
+    }
+    out[n] = 0
+    return true
+}
+
+fn is_symbolic_suffix(s: *const u8) -> bool {
+    let n = str_len(s)
+    return n > 9 && mem_cmp_bytes(s + n - 9, "-symbolic", 9) == 0
+}
+
+fn same_major_mime(a: *const u8, b: *const u8) -> bool {
+    var i: i64 = 0
+    while a[i] != 0 && a[i] != '/' && b[i] != 0 && b[i] != '/' {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return i > 0 && a[i] == '/' && b[i] == '/'
+}
+
+fn is_major_generic_icon(s: *const u8) -> bool {
+    let n = str_len(s)
+    return n >= 10 && mem_cmp_bytes(s + n - 10, "-x-generic", 10) == 0
+}
+
+fn push_mime_subclasses(orig_mime: *const u8, mime: *const u8, same_major_only: bool, out: *IconNameList, depth: i64) {
+    if depth >= 4 { return }
+    var parents: [4][96]u8
+    var pcount: i64 = 0
+    mutex_lock(&g_sub_mtx)
+    for i in 0..g_sub_count {
+        if str_equal(&g_sub_edges[i].child[0], mime) {
+            if pcount < 4 {
+                parents[pcount] = g_sub_edges[i].parent
+                pcount += 1
+            }
+        }
+    }
+    mutex_unlock(&g_sub_mtx)
+    for i in 0..pcount {
+        // Don't promote application/octet-stream above generic icons.
+        if str_equal(&parents[i][0], "application/octet-stream") { continue }
+        let same = same_major_mime(orig_mime, &parents[i][0])
+        if !same_major_only || same {
+            var iname: [96]u8
+            if mime_to_icon_name(&parents[i][0], iname[..]) {
+                list_push(out, &iname[0])
+            }
+        }
+        push_mime_subclasses(orig_mime, &parents[i][0], same_major_only, out, depth + 1)
+    }
+}
+
+// Builds ordered freedesktop icon candidates for a MIME type.
+// Filters out GIO's auto-appended "-symbolic" fallbacks unless want_symbolic is true.
+// Preserves explicit <generic-icon> (e.g. x-office-document, text-x-script) before
+// container subclasses (so .odt/.ods/.odp do not become application-zip) and keeps
+// <major>-x-generic ahead of cross-major subclasses (so image/svg+xml keeps image-x-generic
+// ahead of application-xml), while placing same-major subclasses (e.g. text-plain) before
+// text-x-generic.
+fn mime_icons(mime: *const u8, want_symbolic: bool, out: *IconNameList) {
+    *out = IconNameList { fallback_thing: pictures.Thing.Unknown }
+    if mime == null || mime[0] == 0 {
+        list_push(out, "application-octet-stream")
+        list_push(out, "unknown")
+        return
+    }
+    if str_equal(mime, "inode/directory") {
+        place_icons(PlaceKind.Folder, out)
+        return
+    }
+    out.fallback_thing = pictures.of_type(mime)
+    ensure_subclasses_loaded()
+
+    var spec_generics: [6][96]u8
+    var spec_count: i64 = 0
+    var major_generics: [6][96]u8
+    var major_count: i64 = 0
+    var icon: *void = null
+    if want_symbolic { icon = g_content_type_get_symbolic_icon(mime) }
+    else { icon = g_content_type_get_icon(mime) }
+
+    if icon != null {
+        if g_type_check_instance_is_a(icon, g_themed_icon_get_type()) != 0 {
+            let names = g_themed_icon_get_names(icon)
+            var idx: i64 = 0
+            while names != null && names[idx] != null {
+                let nm = names[idx]
+                idx += 1
+                if !want_symbolic && is_symbolic_suffix(nm) { continue }
+                if idx == 1 {
+                    // First GIO entry is exact <icon> override or type-subtype.
+                    list_push(out, nm)
+                } else {
+                    let k = str_len(nm)
+                    if k > 0 && k < 96 {
+                        if is_major_generic_icon(nm) {
+                            if major_count < 6 {
+                                mem_copy_bytes(&major_generics[major_count][0], nm, k + 1)
+                                major_count += 1
+                            }
+                        } else if spec_count < 6 {
+                            mem_copy_bytes(&spec_generics[spec_count][0], nm, k + 1)
+                            spec_count += 1
+                        }
+                    }
+                }
+            }
+        }
+        g_object_unref(icon)
+    }
+
+    // 1. Direct type-subtype icon name.
+    var direct: [96]u8
+    if mime_to_icon_name(mime, direct[..]) {
+        if !want_symbolic { list_push(out, &direct[0]) }
+    }
+
+    // 2. Explicit non-major <generic-icon> (e.g. x-office-document, text-x-script).
+    for i in 0..spec_count { list_push(out, &spec_generics[i][0]) }
+
+    // 3. Same-major MIME subclasses (e.g. text/x-python -> text-plain before text-x-generic).
+    if !want_symbolic {
+        push_mime_subclasses(mime, mime, true, out, 0)
+    }
+
+    // 4. Major-type generic icon (e.g. image-x-generic, text-x-generic).
+    for i in 0..major_count { list_push(out, &major_generics[i][0]) }
+
+    // 5. Cross-major subclasses only if neither exact nor major generic matched.
+    if !want_symbolic {
+        push_mime_subclasses(mime, mime, false, out, 0)
+    }
+
+    list_push(out, "application-octet-stream")
+    list_push(out, "unknown")
+}
+
+// ---- Case-aware suffix + extensionless filename MIME cache (512 entries) -----
+
+const MIME_CACHE_CAP = 512
+
+struct MimeCacheEntry {
+    occupied: bool,
+    hash: u64,
+    key_len: u16,
+    key: [64]u8,
+    mime: [96]u8,
+    icons: IconNameList,
+    used_tick: u64,
+}
+
+struct MimeCache {
+    mtx: Mutex,
+    entries: *MimeCacheEntry,
+    tick: u64,
+}
+
+fn mime_cache_open(mc: *MimeCache) -> bool {
+    *mc = MimeCache {}
+    mc.entries = heap_alloc_zeroed(MIME_CACHE_CAP * sizeof(MimeCacheEntry)) as *MimeCacheEntry
+    return mc.entries != null
+}
+
+fn mime_cache_close(mc: *MimeCache) {
+    if mc == null { return }
+    mutex_lock(&mc.mtx)
+    if mc.entries != null { heap_free(mc.entries as *u8); mc.entries = null }
+    mutex_unlock(&mc.mtx)
+}
+
+// Extracts cache key from filename:
+// - up to 2 trailing dot segments (handles .tar.gz, .tar.bz2, .pkg.tar.zst, .d.ts, .C vs .c)
+// - exact filename for extensionless files (Makefile, README, Dockerfile, COPYING)
+// Returns key length (0 if uncacheable).
+fn extract_mime_key(name: []const u8, out: []u8) -> i64 {
+    if name.len == 0 || out.len < 64 { return 0 }
+    var last_dot: i64 = -1
+    var prev_dot: i64 = -1
+    var third_dot: i64 = -1
+    for i in 1..name.len rev {
+        if name[i] == '.' {
+            if last_dot < 0 { last_dot = i }
+            else if prev_dot < 0 { prev_dot = i }
+            else { third_dot = i; break }
+        }
+    }
+    if last_dot < 0 {
+        // Extensionless filename: cache exact name if short (Makefile, README, etc.)
+        if name.len >= 60 { return 0 }
+        out[0] = '='
+        mem_copy_bytes(&out[1], name.ptr, name.len)
+        out[name.len + 1] = 0
+        return name.len + 1
+    }
+    var from = last_dot
+    // Include compound second-to-last dot segment when short (e.g. ".tar.gz", ".tar.zst", ".d.ts").
+    if prev_dot > 0 && (name.len - prev_dot) <= 16 && (last_dot - prev_dot) <= 6 {
+        from = prev_dot
+        // Recognize Arch package triple suffix ".pkg.tar.*" so it never collides with ".tar.*".
+        if third_dot > 0 && prev_dot - third_dot == 4 &&
+           mem_cmp_bytes(name.ptr + third_dot, ".pkg", 4) == 0 &&
+           last_dot - prev_dot == 4 && mem_cmp_bytes(name.ptr + prev_dot, ".tar", 4) == 0 {
+            from = third_dot
+        }
+    }
+    let slice = name[from..]
+    if slice.len >= 63 { return 0 }
+    mem_copy_bytes(&out[0], slice.ptr, slice.len)
+    out[slice.len] = 0
+    return slice.len
+}
+
+// Non-blocking lookup in MimeCache. Returns true on hit (populates out), false on miss.
+// Pass mode (or 0 if unknown); executable files bypass cached application/octet-stream entries.
+fn mime_cache_get_mode(mc: *MimeCache, name: []const u8, mode: u32, out: *IconNameList) -> bool {
+    if mc == null { return false }
+    var key: [64]u8
+    let klen = extract_mime_key(name, key[..])
+    if klen == 0 { return false }
+    let h = hash_fnv1a(&key[0], klen)
+    let is_exec = (mode & 0x49u32) != 0u32
+    mutex_lock(&mc.mtx)
+    if mc.entries == null { mutex_unlock(&mc.mtx); return false }
+    for i in 0..MIME_CACHE_CAP {
+        let e = &mc.entries[i]
+        if e.occupied && e.hash == h && e.key_len as i64 == klen &&
+           mem_cmp_bytes(&e.key[0], &key[0], klen) == 0 {
+            if is_exec && (e.mime[0] == 0 || str_equal(&e.mime[0], "application/octet-stream")) {
+                mutex_unlock(&mc.mtx)
+                return false
+            }
+            mc.tick += 1u64
+            e.used_tick = mc.tick
+            *out = e.icons
+            mutex_unlock(&mc.mtx)
+            return true
+        }
+    }
+    mutex_unlock(&mc.mtx)
+    return false
+}
+
+fn mime_cache_get(mc: *MimeCache, name: []const u8, out: *IconNameList) -> bool {
+    return mime_cache_get_mode(mc, name, 0u32, out)
+}
+
+// Resolves filename via GIO glob (exact case first, lowercase fallback) and stores in cache.
+// Call from background worker thread (never UI paint hot loop).
+fn mime_cache_resolve(mc: *MimeCache, name: []const u8, mode: u32, out: *IconNameList) {
+    if mime_cache_get_mode(mc, name, mode, out) { return }
+    var cstr: [260]u8
+    var n = name.len
+    if n > 255 { n = 255 }
+    mem_copy_bytes(&cstr[0], name.ptr, n)
+    cstr[n] = 0
+
+    var unsure: i32 = 0
+    var guessed = g_content_type_guess(&cstr[0], null, 0, &unsure)
+    if (guessed == null || str_equal(guessed, "application/octet-stream")) && (mode & 0x49u32) != 0u32 {
+        if guessed != null { g_free(guessed as *void) }
+        mime_icons("application/x-executable", false, out)
+        out.fallback_thing = kinds.thing_of(&cstr[0], "application/x-executable", mode)
+        return
+    }
+    var mime_buf: [96]u8
+    if guessed != null {
+        itheme.copy_cstr_bounded(mime_buf[..], guessed[..str_len(guessed)])
+        g_free(guessed as *void)
+    }
+    mime_icons(&mime_buf[0], false, out)
+    out.fallback_thing = kinds.thing_of(&cstr[0], &mime_buf[0], mode)
+
+    if mc == null { return }
+    var key: [64]u8
+    let klen = extract_mime_key(name, key[..])
+    if klen == 0 { return }
+    let h = hash_fnv1a(&key[0], klen)
+    mutex_lock(&mc.mtx)
+    if mc.entries == null { mutex_unlock(&mc.mtx); return }
+    var slot: i64 = -1
+    var oldest: u64 = 0xFFFFFFFFFFFFFFFFu64
+    for i in 0..MIME_CACHE_CAP {
+        let e = &mc.entries[i]
+        if !e.occupied { slot = i; break }
+        if e.hash == h && e.key_len as i64 == klen && mem_cmp_bytes(&e.key[0], &key[0], klen) == 0 {
+            slot = i; break
+        }
+        if e.used_tick < oldest { oldest = e.used_tick; slot = i }
+    }
+    if slot >= 0 {
+        mc.tick += 1u64
+        var entry = MimeCacheEntry {
+            occupied: true,
+            hash: h,
+            key_len: klen as u16,
+            icons: *out,
+            used_tick: mc.tick,
+        }
+        mem_copy_bytes(&entry.key[0], &key[0], klen + 1)
+        entry.mime = mime_buf
+        mc.entries[slot] = entry
+    }
+    mutex_unlock(&mc.mtx)
+}

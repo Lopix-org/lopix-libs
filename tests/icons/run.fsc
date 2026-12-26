@@ -1,0 +1,827 @@
+// Freedesktop.org Icon Theme (0.13), Icon Naming (0.8.90), XDG Base Dir (0.8),
+// Shared MIME-info (0.22), Desktop Entry (.directory), SVG/PNG decoding,
+// surface cache & combo preview strip conformance suite.
+import lopix.draw.canvas
+import lopix.files.pictures as pictures
+import lopix.icons.cache as icache
+import lopix.icons.decode as idec
+import lopix.icons.directory as idir
+import lopix.icons.dirs as idirs
+import lopix.icons.index as iidx
+import lopix.icons.lookup as ilook
+import lopix.icons.naming as inaming
+import lopix.icons.theme as itheme
+import lopix.theme.index as theme_index
+import lopix.ui.collection
+import lopix.ui.combo
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.popup
+import lopix.ui.state
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.sync
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u8
+extern "libcairo.so.2" fn cairo_image_surface_get_width(s: *void) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_get_height(s: *void) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+extern "libcairo.so.2" fn cairo_surface_flush(s: *void)
+extern "libcairo.so.2" fn cairo_surface_write_to_png(s: *void, path: *const u8) -> i32
+
+var failures: i64 = 0
+
+fn check(ok: bool, msg: *const u8) {
+    if ok { return }
+    io_eprint("FAIL: ")
+    io_eprintln(msg)
+    failures += 1
+}
+
+fn mkd(path: *const u8) {
+    let _ = @syscall(83, path, 0x1ed)
+}
+
+fn write_text(path: *const u8, s: []const u8) -> bool {
+    let fd = os_open(path, 0x80241, 0x1a4)
+    if fd < 0 { return false }
+    defer { let _ = os_close(fd) }
+    var pos: i64 = 0
+    while pos < s.len {
+        let w = os_write(fd, s.ptr + pos, s.len - pos)
+        if w == -4 { continue }
+        if w <= 0 { return false }
+        pos += w
+    }
+    return true
+}
+
+fn write_cstr(path: *const u8, s: *const u8) -> bool {
+    return write_text(path, s[..str_len(s)])
+}
+
+fn make_solid_png(path: *const u8, w: i32, h: i32, argb: u32) -> bool {
+    let s = cairo_image_surface_create(0, w, h)
+    if s == null || cairo_surface_status(s) != 0 { return false }
+    defer cairo_surface_destroy(s)
+    cairo_surface_flush(s)
+    let data = cairo_image_surface_get_data(s) as *u32
+    let stride = cairo_image_surface_get_stride(s) / 4
+    for y in 0..h as i64 {
+        for x in 0..w as i64 {
+            data[y * stride as i64 + x] = argb
+        }
+    }
+    return cairo_surface_write_to_png(s, path) == 0
+}
+
+fn sample_pixel(s: *void, x: i64, y: i64) -> u32 {
+    if s == null { return 0u32 }
+    cairo_surface_flush(s)
+    let w = cairo_image_surface_get_width(s) as i64
+    let h = cairo_image_surface_get_height(s) as i64
+    if x < 0 || y < 0 || x >= w || y >= h { return 0u32 }
+    let data = cairo_image_surface_get_data(s) as *u32
+    let stride = (cairo_image_surface_get_stride(s) / 4) as i64
+    return data[y * stride + x]
+}
+
+fn count_opaque_rgb(s: *void, target_rgb: u32, tol: i64) -> i64 {
+    if s == null { return 0 }
+    cairo_surface_flush(s)
+    let w = cairo_image_surface_get_width(s) as i64
+    let h = cairo_image_surface_get_height(s) as i64
+    let data = cairo_image_surface_get_data(s) as *u32
+    let stride = (cairo_image_surface_get_stride(s) / 4) as i64
+    let tr = ((target_rgb >> 16) & 0xffu32) as i64
+    let tg = ((target_rgb >> 8) & 0xffu32) as i64
+    let tb = (target_rgb & 0xffu32) as i64
+    var n: i64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let p = data[y * stride + x]
+            let a = ((p >> 24) & 0xffu32) as i64
+            if a < 180 { continue }
+            let r = (((p >> 16) & 0xffu32) as i64 * 255) / a
+            let g = (((p >> 8) & 0xffu32) as i64 * 255) / a
+            let b = ((p & 0xffu32) as i64 * 255) / a
+            var dr = r - tr; if dr < 0 { dr = -dr }
+            var dg = g - tg; if dg < 0 { dg = -dg }
+            var db = b - tb; if db < 0 { db = -db }
+            if dr <= tol && dg <= tol && db <= tol { n += 1 }
+        }
+    }
+    return n
+}
+
+fn count_transparent(s: *void) -> i64 {
+    if s == null { return 0 }
+    cairo_surface_flush(s)
+    let w = cairo_image_surface_get_width(s) as i64
+    let h = cairo_image_surface_get_height(s) as i64
+    let data = cairo_image_surface_get_data(s) as *u32
+    let stride = (cairo_image_surface_get_stride(s) / 4) as i64
+    var n: i64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            if ((data[y * stride + x] >> 24) & 0xffu32) == 0u32 { n += 1 }
+        }
+    }
+    return n
+}
+
+fn str_ends_with(s: *const u8, suf: *const u8) -> bool {
+    let ns = str_len(s)
+    let nf = str_len(suf)
+    return ns >= nf && mem_cmp_bytes(s + ns - nf, suf, nf) == 0
+}
+
+// ---- 1. XDG Base Dir & validators --------------------------------------------
+
+fn test_dirs_and_validators() {
+    // Validators reject dangerous names.
+    check(idirs.valid_theme_name("Papirus-Dark"[..]), "valid theme name")
+    check(!idirs.valid_theme_name(""[..]), "reject empty theme")
+    check(!idirs.valid_theme_name("."[..]), "reject dot theme")
+    check(!idirs.valid_theme_name(".."[..]), "reject dotdot theme")
+    check(!idirs.valid_theme_name("a/b"[..]), "reject slash theme")
+    check(!idirs.valid_theme_name("a\\b"[..]), "reject backslash theme")
+    check(idirs.valid_subdir_path("48x48/apps"[..]), "valid subdir")
+    check(!idirs.valid_subdir_path("/abs"[..]), "reject absolute subdir")
+    check(!idirs.valid_subdir_path("../escape"[..]), "reject dotdot subdir")
+    check(!idirs.valid_subdir_path("48x48/../apps"[..]), "reject mid dotdot subdir")
+    check(idirs.valid_icon_name("folder-documents-symbolic"[..]), "valid icon name")
+    check(!idirs.valid_icon_name("a/b"[..]), "reject slash icon name")
+    check(!idirs.valid_icon_name(".."[..]), "reject dotdot icon name")
+
+    // XDG Base Dir 0.8: relative/empty XDG_DATA_HOME and XDG_DATA_DIRS fall back per spec.
+    let _ = env_set("HOME", "/tmp/home")
+    let _ = env_set("XDG_DATA_HOME", "relative/path")
+    let _ = env_set("XDG_DATA_DIRS", "rel/one::/opt/share:rel/two")
+    var bd: idirs.BaseDirs
+    idirs.dirs_from_env(&bd)
+    check(bd.count >= 3, "base dirs count with relative XDG env")
+    check(str_equal(&bd.dirs[0][0], "/tmp/home/.icons"), "first base dir is $HOME/.icons")
+    check(str_equal(&bd.dirs[1][0], "/tmp/home/.local/share/icons"), "relative XDG_DATA_HOME falls back to ~/.local/share/icons")
+    check(str_equal(&bd.dirs[2][0], "/opt/share/icons"), "valid absolute XDG_DATA_DIRS entry kept")
+    check(str_equal(&bd.overrides[0], "/tmp/home/.local/share/lopix/icon-overrides"), "overrides dir under fallback XDG_DATA_HOME")
+    check(str_equal(&bd.pixmaps[0], "/usr/share/pixmaps"), "pixmaps dir")
+
+    // Empty XDG_DATA_DIRS defaults to /usr/local/share:/usr/share.
+    let _ = env_set("XDG_DATA_DIRS", "")
+    idirs.dirs_from_env(&bd)
+    var saw_usr_share = false
+    for i in 0..bd.count {
+        if str_equal(&bd.dirs[i][0], "/usr/share/icons") { saw_usr_share = true }
+    }
+    check(saw_usr_share, "empty XDG_DATA_DIRS defaults to /usr/share/icons")
+    // Restore clean XDG environment so subsequent GIO/MIME tests read /usr/share/mime.
+    env_unset("XDG_DATA_HOME")
+    env_unset("XDG_DATA_DIRS")
+}
+
+// ---- 2. Real host hicolor (>512 subdirs!) & Adwaita symbolic SVG pixels ------
+
+fn test_host_hicolor_and_adwaita() {
+    var bd: idirs.BaseDirs
+    idirs.add_base_dir(&bd, "/usr/share/icons"[..], ""[..])
+    if fs_exists("/usr/share/icons/hicolor/index.theme") {
+        var meta: itheme.ThemeMeta
+        let ok = itheme.theme_load(&bd, "hicolor", "en_US", &meta)
+        check(ok, "load real /usr/share/icons/hicolor/index.theme")
+        if ok {
+            defer itheme.theme_free(&meta)
+            check(meta.subdir_count > 512, "hicolor parsed all >512 subdirs without truncation")
+            var has_scalable_apps = false
+            var has_symbolic_apps = false
+            for i in 0..meta.subdir_count {
+                if str_equal(&meta.subdirs[i].path[0], "scalable/apps") { has_scalable_apps = true }
+                if str_equal(&meta.subdirs[i].path[0], "symbolic/apps") { has_symbolic_apps = true }
+            }
+            check(has_scalable_apps, "hicolor includes scalable/apps past index 512")
+            check(has_symbolic_apps, "hicolor includes symbolic/apps past index 512")
+        }
+    }
+
+    // Real Adwaita symbolic SVG recoloring & fill="none" stroke preservation.
+    let sym_colors = idec.SymbolicColors { ink: 0x1080f0u32, ok: 0x20c040u32, warning: 0xe8a010u32, error: 0xe02020u32 }
+    if fs_exists("/usr/share/icons/Adwaita/symbolic/places/folder-symbolic.svg") {
+        let surf = idec.decode_icon_file("/usr/share/icons/Adwaita/symbolic/places/folder-symbolic.svg",
+            iidx.IconExt.Svg, 32, true, sym_colors, false)
+        check(surf != null, "decode Adwaita folder-symbolic.svg")
+        if surf != null {
+            defer cairo_surface_destroy(surf)
+            check(count_opaque_rgb(surf, 0x1080f0u32, 16) > 50, "folder-symbolic recolored to ink")
+            check(count_transparent(surf) > 100, "folder-symbolic preserves transparency")
+        }
+    }
+    if fs_exists("/usr/share/icons/Adwaita/symbolic/status/battery-level-10-symbolic.svg") {
+        let surf = idec.decode_icon_file("/usr/share/icons/Adwaita/symbolic/status/battery-level-10-symbolic.svg",
+            iidx.IconExt.Svg, 32, true, sym_colors, false)
+        check(surf != null, "decode Adwaita battery-level-10-symbolic.svg")
+        if surf != null {
+            defer cairo_surface_destroy(surf)
+            check(count_opaque_rgb(surf, 0x1080f0u32, 24) > 50, "battery-level-10 recolors body to ink")
+            check(count_opaque_rgb(surf, 0xe02020u32, 24) >= 4, "battery-level-10 preserves .error semantic color")
+            check(count_opaque_rgb(surf, 0xe8a010u32, 24) >= 40, "battery-level-10 preserves .warning semantic color")
+        }
+    }
+    // Check <g fill="none"> stroked child path ALSO stays open (CSS specificity fix!).
+    let g_stroked_svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><g fill='none' stroke='#222222' stroke-width='2'><path d='M3 3h10v10H3z'/></g></svg>"
+    let g_stroked_path = "/tmp/home/g-stroked-symbolic.svg"
+    let _ = write_cstr(g_stroked_path, g_stroked_svg)
+    let gsurf = idec.decode_icon_file(g_stroked_path, iidx.IconExt.Svg, 32, true, sym_colors, false)
+    check(gsurf != null, "decode <g fill=none> stroked symbolic SVG")
+    if gsurf != null {
+        defer cairo_surface_destroy(gsurf)
+        let center = sample_pixel(gsurf, 16, 16)
+        check(((center >> 24) & 0xffu32) == 0u32, "<g fill=none> child path keeps transparent interior")
+        check(count_opaque_rgb(gsurf, 0x1080f0u32, 20) > 40, "<g fill=none> child path recolors stroke")
+    }
+}
+
+// ---- 3. Synthetic multi-dir themes, Inherits cycles, HiDPI, overrides, RTL ---
+
+fn setup_fixture(root: *const u8, dirs: *idirs.BaseDirs) {
+    mkd(root)
+    var p: [512]u8
+
+    // User base dir + System base dir + overrides + pixmaps
+    let ubase = "/tmp/home/ico_fx/user_icons"
+    let sbase = "/tmp/home/ico_fx/sys_icons"
+    let ovdir = "/tmp/home/ico_fx/overrides"
+    let pxdir = "/tmp/home/ico_fx/pixmaps"
+    let exdir = "/tmp/home/ico_fx/sni_extra"
+    for d in [
+        ubase, sbase, ovdir, pxdir, exdir,
+        "/tmp/home/ico_fx/user_icons/DarkChild",
+        "/tmp/home/ico_fx/user_icons/DarkChild/48x48",
+        "/tmp/home/ico_fx/user_icons/DarkChild/48x48/places",
+        "/tmp/home/ico_fx/user_icons/DarkChild/16x16",
+        "/tmp/home/ico_fx/user_icons/DarkChild/16x16/actions",
+        "/tmp/home/ico_fx/user_icons/DarkChild/16x16@2",
+        "/tmp/home/ico_fx/user_icons/DarkChild/16x16@2/actions",
+        "/tmp/home/ico_fx/user_icons/DarkChild/32x32",
+        "/tmp/home/ico_fx/user_icons/DarkChild/32x32/actions",
+        "/tmp/home/ico_fx/user_icons/DarkChild/scalable",
+        "/tmp/home/ico_fx/user_icons/DarkChild/scalable/apps",
+        "/tmp/home/ico_fx/user_icons/DarkChild/24x24",
+        "/tmp/home/ico_fx/user_icons/DarkChild/24x24/apps",
+        "/tmp/home/ico_fx/sys_icons/DarkChild",
+        "/tmp/home/ico_fx/sys_icons/DarkChild/48x48",
+        "/tmp/home/ico_fx/sys_icons/DarkChild/48x48/places",
+        "/tmp/home/ico_fx/sys_icons/BaseParent",
+        "/tmp/home/ico_fx/sys_icons/BaseParent/48x48",
+        "/tmp/home/ico_fx/sys_icons/BaseParent/48x48/places",
+        "/tmp/home/ico_fx/sys_icons/BaseParent/scalable",
+        "/tmp/home/ico_fx/sys_icons/BaseParent/scalable/actions",
+        "/tmp/home/ico_fx/sys_icons/CycleA",
+        "/tmp/home/ico_fx/sys_icons/CycleA/48x48",
+        "/tmp/home/ico_fx/sys_icons/CycleA/48x48/apps",
+        "/tmp/home/ico_fx/sys_icons/CycleB",
+        "/tmp/home/ico_fx/sys_icons/CycleB/48x48",
+        "/tmp/home/ico_fx/sys_icons/CycleB/48x48/apps",
+        "/tmp/home/ico_fx/sys_icons/HiddenTheme",
+        "/tmp/home/ico_fx/sys_icons/HiddenTheme/48x48",
+        "/tmp/home/ico_fx/sys_icons/hicolor",
+        "/tmp/home/ico_fx/sys_icons/hicolor/48x48",
+        "/tmp/home/ico_fx/sys_icons/hicolor/48x48/apps",
+    ] { mkd(d) }
+
+    let svg_red = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' fill='#ff0000'/></svg>"
+    let svg_green = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' fill='#00ff00'/></svg>"
+    let svg_blue = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' fill='#0000ff'/></svg>"
+    let svg_yellow = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' fill='#ffff00'/></svg>"
+
+    // DarkChild index.theme with Localized name, ScaledDirectories, Fixed/Threshold/Scalable.
+    let dc_idx = "[Icon Theme]\nName=Dark Child\nName[fr]=Enfant Sombre\nComment=Test dark theme\nInherits=BaseParent\nExample=folder\nDirectories=16x16/actions,24x24/apps,32x32/actions,48x48/places,scalable/apps,esc_link/inner,\nScaledDirectories=16x16@2/actions,\n\n[16x16/actions]\nSize=16\nType=Fixed\n\n[16x16@2/actions]\nSize=16\nScale=2\nType=Fixed\n\n[24x24/apps]\nSize=24\nThreshold=2\nType=Threshold\n\n[32x32/actions]\nSize=32\nType=Fixed\n\n[48x48/places]\nSize=48\nType=Fixed\n\n[scalable/apps]\nSize=48\nMinSize=16\nMaxSize=512\nType=Scalable\n\n[esc_link/inner]\nSize=48\nType=Fixed\n"
+    let _ = write_cstr("/tmp/home/ico_fx/user_icons/DarkChild/index.theme", dc_idx)
+    let _ = write_cstr("/tmp/home/ico_fx/user_icons/DarkChild/48x48/places/folder.svg", svg_blue)
+    let _ = write_cstr("/tmp/home/ico_fx/sys_icons/DarkChild/48x48/places/sys-only.svg", svg_green)
+    // Multi-dir base precedence: user_icons/DarkChild has multi-prio.svg, sys_icons/DarkChild has multi-prio.png.
+    // Per Spec 0.13 base_dirs is outer loop so user .svg MUST beat system .png at 100%!
+    let _ = write_cstr("/tmp/home/ico_fx/user_icons/DarkChild/48x48/places/multi-prio.svg", svg_red)
+    let _ = make_solid_png("/tmp/home/ico_fx/sys_icons/DarkChild/48x48/places/multi-prio.png", 48, 48, 0xff0000ffu32)
+    // Two-pass expand_candidates check: BaseParent has folder-downloads, DarkChild has folder.
+    let _ = write_cstr("/tmp/home/ico_fx/user_icons/DarkChild/48x48/places/folder-downloads.svg", svg_green)
+    // Intermediate symlink escape inside theme subdir must be blocked!
+    mkd("/tmp/home/ico_fx/outside_dir")
+    mkd("/tmp/home/ico_fx/outside_dir/inner")
+    let _ = write_cstr("/tmp/home/ico_fx/outside_dir/inner/secret.svg", svg_red)
+    let _ = fs_unlink("/tmp/home/ico_fx/user_icons/DarkChild/esc_link")
+    let _ = @syscall(88, "/tmp/home/ico_fx/outside_dir", "/tmp/home/ico_fx/user_icons/DarkChild/esc_link")
+    // Uppercase .PNG must be ignored on case-sensitive Linux filesystems.
+    let _ = make_solid_png("/tmp/home/ico_fx/user_icons/DarkChild/48x48/places/upper-only.PNG", 48, 48, 0xffff0000u32)
+    // Symbolic icon for ink_hash collision test with flags == 0.
+    let _ = write_cstr("/tmp/home/ico_fx/user_icons/DarkChild/48x48/places/sym-only-symbolic.svg",
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' fill='#222222'/></svg>")
+    // Optical master test: 16@200% is RED, 32@100% is GREEN!
+    let _ = write_cstr("/tmp/home/ico_fx/user_icons/DarkChild/16x16@2/actions/optical.svg", svg_red)
+    let _ = write_cstr("/tmp/home/ico_fx/user_icons/DarkChild/32x32/actions/optical.svg", svg_green)
+    let _ = write_cstr("/tmp/home/ico_fx/user_icons/DarkChild/16x16/actions/optical.svg", svg_blue)
+    // HiDPI Scale=1 Scalable SVG fast-path vs fixed 24x24 Threshold
+    let _ = write_cstr("/tmp/home/ico_fx/user_icons/DarkChild/scalable/apps/vector-app.svg", svg_green)
+    let _ = write_cstr("/tmp/home/ico_fx/user_icons/DarkChild/24x24/apps/thresh-app.svg", svg_blue)
+
+    // BaseParent
+    let bp_idx = "[Icon Theme]\nName=Base Parent\nDirectories=48x48/places,scalable/actions\n\n[48x48/places]\nSize=48\nType=Fixed\n\n[scalable/actions]\nSize=16\nMinSize=16\nMaxSize=256\nType=Scalable\n"
+    let _ = write_cstr("/tmp/home/ico_fx/sys_icons/BaseParent/index.theme", bp_idx)
+    let _ = write_cstr("/tmp/home/ico_fx/sys_icons/BaseParent/48x48/places/folder-documents.svg", svg_yellow)
+    let _ = write_cstr("/tmp/home/ico_fx/sys_icons/BaseParent/scalable/actions/go-next-rtl-symbolic.svg", svg_red)
+    let _ = write_cstr("/tmp/home/ico_fx/sys_icons/BaseParent/scalable/actions/go-next-symbolic.svg", svg_blue)
+    let _ = write_cstr("/tmp/home/ico_fx/sys_icons/BaseParent/scalable/actions/a-b.svg", svg_green)
+
+    // CycleA <-> CycleB
+    let ca_idx = "[Icon Theme]\nName=CycleA\nInherits=CycleB\nDirectories=48x48/apps\n\n[48x48/apps]\nSize=48\nType=Fixed\n"
+    let cb_idx = "[Icon Theme]\nName=CycleB\nInherits=CycleA\nDirectories=48x48/apps\n\n[48x48/apps]\nSize=48\nType=Fixed\n"
+    let _ = write_cstr("/tmp/home/ico_fx/sys_icons/CycleA/index.theme", ca_idx)
+    let _ = write_cstr("/tmp/home/ico_fx/sys_icons/CycleB/index.theme", cb_idx)
+    let _ = write_cstr("/tmp/home/ico_fx/sys_icons/CycleB/48x48/apps/from-b.svg", svg_green)
+
+    // HiddenTheme
+    let ht_idx = "[Icon Theme]\nName=Hidden One\nHidden=true\nDirectories=48x48\n\n[48x48]\nSize=48\nType=Fixed\n"
+    let _ = write_cstr("/tmp/home/ico_fx/sys_icons/HiddenTheme/index.theme", ht_idx)
+
+    // hicolor
+    let hi_idx = "[Icon Theme]\nName=Hicolor\nDirectories=48x48/apps\n\n[48x48/apps]\nSize=48\nType=Fixed\n"
+    let _ = write_cstr("/tmp/home/ico_fx/sys_icons/hicolor/index.theme", hi_idx)
+    let _ = write_cstr("/tmp/home/ico_fx/sys_icons/hicolor/48x48/apps/hi-only.svg", svg_red)
+
+    // Unthemed pixmap fallback & SNI extra_dir
+    let _ = write_cstr("/tmp/home/ico_fx/pixmaps/legacy-app.svg", svg_yellow)
+    let _ = write_cstr("/tmp/home/ico_fx/sni_extra/tray-status.svg", svg_red)
+    // Override only "folder" (NOT "folder-documents")
+    let _ = write_cstr("/tmp/home/ico_fx/overrides/folder.svg", svg_red)
+
+    *dirs = idirs.BaseDirs {}
+    idirs.add_base_dir(dirs, ubase[..str_len(ubase)], ""[..])
+    idirs.add_base_dir(dirs, sbase[..str_len(sbase)], ""[..])
+    mem_copy_bytes(&dirs.overrides[0], ovdir, str_len(ovdir) + 1)
+    dirs.has_overrides = true
+    mem_copy_bytes(&dirs.pixmaps[0], pxdir, str_len(pxdir) + 1)
+    dirs.has_pixmaps = true
+    let _ = p
+}
+
+fn test_lookup_and_cache() {
+    var dirs: idirs.BaseDirs
+    setup_fixture("/tmp/home/ico_fx", &dirs)
+
+    // Theme discovery: Hidden=true excluded by default, localized Name[fr] picked.
+    var summaries: [16]itheme.ThemeSummary
+    let n_vis = itheme.discover_themes(&dirs, "fr_FR", false, summaries[..])
+    var saw_hidden = false
+    var saw_fr_name = false
+    for i in 0..n_vis {
+        if str_equal(&summaries[i].id[0], "HiddenTheme") { saw_hidden = true }
+        if str_equal(&summaries[i].id[0], "DarkChild") && str_equal(&summaries[i].name[0], "Enfant Sombre") {
+            saw_fr_name = true
+        }
+    }
+    check(!saw_hidden, "discover_themes filters Hidden=true")
+    check(saw_fr_name, "discover_themes resolves localized Name[fr]")
+
+    // Cold startup timing (eager index.theme only, zero subdir scans).
+    let t0 = os_clock_ns()
+    var chain: iidx.ThemeChain
+    iidx.chain_init(&chain, &dirs, "en_US", "DarkChild")
+    let cold_ns = os_clock_ns() - t0
+    defer iidx.chain_free(&chain)
+    check(chain.theme_count == 3, "chain has DarkChild -> BaseParent -> hicolor")
+    check(chain.stat_subdirs_scanned == 0, "cold startup indexes ZERO subdirectories eagerly")
+    check(cold_ns < 50000000, "cold startup index.theme parse < 50ms")
+
+    // Multi-dir merge: sys-only.svg found in sys_icons/DarkChild/48x48/places.
+    var res: ilook.LookupResult
+    check(ilook.find_icon(&chain, "sys-only", 48, 100, 0u32, &res) &&
+        str_ends_with(&res.path[0], "/sys_icons/DarkChild/48x48/places/sys-only.svg"), "multi-dir theme merging")
+    // Base-dir precedence: user_icons .svg beats sys_icons .png at 100%!
+    check(ilook.find_icon(&chain, "multi-prio", 48, 100, 0u32, &res) &&
+        str_ends_with(&res.path[0], "/user_icons/DarkChild/48x48/places/multi-prio.svg"),
+        "user base_dir .svg beats system base_dir .png")
+    // Intermediate symlink escape (esc_link/inner -> outside_dir/inner) MUST be blocked!
+    check(!ilook.find_icon(&chain, "secret", 48, 100, 0u32, &res), "intermediate symlink subdir escape blocked")
+    // Uppercase .PNG must not produce a false hit for .png!
+    check(!ilook.find_icon(&chain, "upper-only", 48, 100, 0u32, &res), "uppercase .PNG ignored")
+    // Direct path rejects .. traversal!
+    check(!ilook.find_icon(&chain, "/tmp/home/ico_fx/../ico_fx/pixmaps/legacy-app.svg", 48, 100, 0u32, &res),
+        "direct path rejects .. segment")
+    // Two-pass expand_candidates: ["folder-download", "folder-downloads", "folder"] must find folder-downloads!
+    let dl_chain: [3]*const u8 = ["folder-download", "folder-downloads", "folder"]
+    check(ilook.find_best_icon(&chain, dl_chain[..], null, 48, 100, 0u32, &res) &&
+        str_ends_with(&res.path[0], "folder-downloads.svg"),
+        "explicit fallback folder-downloads beats dash-truncated folder")
+
+    // Dark-theme-safe override: icon-overrides/folder.svg overrides "folder",
+    // but ["folder-documents", "folder"] resolves BaseParent/folder-documents!
+    let c_folder_doc: [2]*const u8 = ["folder-documents", "folder"]
+    check(ilook.find_best_icon(&chain, c_folder_doc[..], null, 48, 100, 0u32, &res) &&
+        res.source == ilook.LookupSource.Theme &&
+        str_ends_with(&res.path[0], "BaseParent/48x48/places/folder-documents.svg"),
+        "generic override folder.svg does not clobber inherited folder-documents")
+
+    check(ilook.find_icon(&chain, "folder", 48, 100, 0u32, &res) &&
+        res.source == ilook.LookupSource.Override &&
+        str_ends_with(&res.path[0], "overrides/folder.svg"),
+        "override wins for exact icon name folder")
+
+    // Threshold matching: 24x24 Threshold=2 matches 22..26 exactly!
+    check(ilook.find_icon(&chain, "thresh-app", 26, 100, 0u32, &res) && res.matched_size == 24, "Threshold=2 matches 26")
+
+    // HiDPI Pass 1b: Scale=1 Scalable SVG matches at 125%, 150%, 200%!
+    for pct in [100, 125, 150, 200] {
+        check(ilook.find_icon(&chain, "vector-app", 32, pct, 0u32, &res) &&
+            str_ends_with(&res.path[0], "scalable/apps/vector-app.svg"),
+            "HiDPI Scale=1 Scalable SVG matched cleanly")
+    }
+
+    // RTL -rtl-symbolic precedence + dash truncation + desktop extension strip.
+    check(ilook.find_icon(&chain, "go-next", 16, 100, ilook.ICON_FLAG_SYMBOLIC | ilook.ICON_FLAG_RTL, &res) &&
+        str_ends_with(&res.path[0], "go-next-rtl-symbolic.svg"), "RTL -rtl-symbolic preferred")
+    check(ilook.find_icon(&chain, "go-next", 16, 100, ilook.ICON_FLAG_SYMBOLIC, &res) &&
+        str_ends_with(&res.path[0], "go-next-symbolic.svg"), "LTR -symbolic preferred")
+    check(ilook.find_icon(&chain, "a-b-c-d", 16, 100, 0u32, &res) &&
+        str_ends_with(&res.path[0], "a-b.svg"), "dash truncation a-b-c-d -> a-b")
+    check(ilook.find_icon(&chain, "hi-only.png", 48, 100, ilook.ICON_FLAG_DESKTOP_NAME, &res) &&
+        str_ends_with(&res.path[0], "hi-only.svg"), "desktop slash-free extension stripping")
+
+    // Tier 6 fallback (pixmaps) & SNI extra_dir.
+    check(ilook.find_icon(&chain, "legacy-app", 48, 100, 0u32, &res) &&
+        res.source == ilook.LookupSource.Fallback &&
+        str_ends_with(&res.path[0], "pixmaps/legacy-app.svg"), "Tier 6 pixmaps fallback")
+    let tray_names: [1]*const u8 = ["tray-status"]
+    check(ilook.find_best_icon(&chain, tray_names[..], "/tmp/home/ico_fx/sni_extra", 24, 100, 0u32, &res) &&
+        res.source == ilook.LookupSource.ExtraDir, "SNI IconThemePath flat lookup")
+
+    // Inherits cycle guard: CycleA <-> CycleB terminates and appends implicit hicolor.
+    var cyc: iidx.ThemeChain
+    iidx.chain_init(&cyc, &dirs, "en_US", "CycleA")
+    defer iidx.chain_free(&cyc)
+    check(cyc.theme_count == 3, "Inherits cycle guard terminates with CycleA, CycleB, hicolor")
+    check(ilook.find_icon(&cyc, "from-b", 48, 100, 0u32, &res), "cycle chain resolves CycleB")
+    check(ilook.find_icon(&cyc, "hi-only", 48, 100, 0u32, &res), "cycle chain reaches implicit hicolor")
+
+    // Optical-master cache key: 16@200% (32px RED) vs 32@100% (32px GREEN)!
+    let store = icache.store_open(icache.CACHE_APP, &dirs, "DarkChild", null, null)
+    check(store != null, "store_open succeeded")
+    if store != null {
+        defer icache.store_close(store)
+        let opt: [1]*const u8 = ["optical"]
+        let colors = idec.SymbolicColors { ink: 0xffffffu32, ok: 0x33d17au32, warning: 0xf6d32du32, error: 0xe01b24u32 }
+        let s16_2x = icache.store_acquire_sync(store, opt[..], null, 16, 200, 0u32, colors)
+        let s32_1x = icache.store_acquire_sync(store, opt[..], null, 32, 100, 0u32, colors)
+        check(s16_2x != null && s32_1x != null, "optical master surfaces decoded")
+        if s16_2x != null && s32_1x != null {
+            defer cairo_surface_destroy(s16_2x)
+            defer cairo_surface_destroy(s32_1x)
+            check(cairo_image_surface_get_width(s16_2x) == 32 && cairo_image_surface_get_width(s32_1x) == 32,
+                "both optical masters produce 32px surfaces")
+            check(count_opaque_rgb(s16_2x, 0xff0000u32, 8) > 500, "16@200% picked 16x16@2 RED asset")
+            check(count_opaque_rgb(s32_1x, 0x00ff00u32, 8) > 500, "32@100% picked 32x32 GREEN asset")
+        }
+
+        // Warm lookup benchmark (must hit cache fast!).
+        let w0 = os_clock_ns()
+        for k in 0..100 {
+            let hit = icache.store_acquire_cached(store, opt[..], null, 16, 200, 0u32, colors, false)
+            check(hit != null, "warm cache hit")
+            if hit != null { cairo_surface_destroy(hit) }
+        }
+        let warm_ns = os_clock_ns() - w0
+        check(warm_ns < 5000000, "100 warm cache hits < 5ms")
+
+        // Negative cache hit check.
+        let miss: [1]*const u8 = ["definitely-does-not-exist-xyz"]
+        let m1 = icache.store_acquire_sync(store, miss[..], null, 24, 100, 0u32, colors)
+        let misses_before = store.stat_misses
+        let m2 = icache.store_acquire_sync(store, miss[..], null, 24, 100, 0u32, colors)
+        check(m1 == null && m2 == null && store.stat_misses == misses_before, "negative lookup cached")
+
+        // Symbolic ink_hash with flags == 0: two different ink colors must NOT collide!
+        let sym_name: [1]*const u8 = ["sym-only-symbolic"]
+        let c_blue = idec.SymbolicColors { ink: 0x0040ffu32, ok: 0x33d17au32, warning: 0xf6d32du32, error: 0xe01b24u32 }
+        let c_red = idec.SymbolicColors { ink: 0xff2000u32, ok: 0x33d17au32, warning: 0xf6d32du32, error: 0xe01b24u32 }
+        var is_sym1 = false
+        var is_sym2 = false
+        let sb = icache.store_acquire_sync_ex(store, sym_name[..], null, 48, 100, 0u32, c_blue, &is_sym1)
+        let sr = icache.store_acquire_sync_ex(store, sym_name[..], null, 48, 100, 0u32, c_red, &is_sym2)
+        check(sb != null && sr != null && is_sym1 && is_sym2, "symbolic name decoded with flags==0 reports symbolic=true")
+        if sb != null && sr != null {
+            defer cairo_surface_destroy(sb)
+            defer cairo_surface_destroy(sr)
+            check(count_opaque_rgb(sb, 0x0040ffu32, 16) > 500, "symbolic flags==0 blue ink")
+            check(count_opaque_rgb(sr, 0xff2000u32, 16) > 500, "symbolic flags==0 red ink does not collide with blue")
+        }
+
+        // Oversized extra_dir >= 1024 B must be rejected (never silently dropped into global cache).
+        var huge_extra: [1100]u8
+        huge_extra[0] = '/'
+        for i in 1..1050 { huge_extra[i] = 'a' }
+        huge_extra[1050] = 0
+        check(icache.store_acquire_sync(store, opt[..], &huge_extra[0], 16, 100, 0u32, colors) == null,
+            "reject oversized extra_dir >= 1024 B")
+
+        // 5-second mtime revalidation on subdir (triggering lookup must SUCCEED under refreshed index!).
+        let late_name: [1]*const u8 = ["late-added"]
+        check(icache.store_acquire_sync(store, late_name[..], null, 48, 100, 0u32, colors) == null, "late-added absent initially")
+        os_sleep_ms(15)
+        let _ = write_cstr("/tmp/home/ico_fx/user_icons/DarkChild/48x48/places/late-added.svg",
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' fill='#00ffff'/></svg>")
+        icache.store_expire_mtime_check(store)
+        let late_surf = icache.store_acquire_sync(store, late_name[..], null, 48, 100, 0u32, colors)
+        check(late_surf != null, "mtime revalidation detects newly added icon in indexed subdir without self-cancelling")
+        if late_surf != null { cairo_surface_destroy(late_surf) }
+
+        // Generation-based cancellation on theme switch.
+        let g1 = icache.store_generation(store)
+        let g2 = icache.store_set_theme(store, "CycleA")
+        check(g2 == g1 + 1u64, "store_set_theme bumps generation")
+        let stale = icache.store_acquire_cached(store, opt[..], null, 16, 200, 0u32, colors, false)
+        check(stale == null, "old cache entries cleared on theme switch")
+
+        // Async background worker on_ready callback test.
+        var ready_flag: AtomicI64
+        icache.store_set_callback(store, on_async_ready, &ready_flag as *void)
+        let fb_name: [1]*const u8 = ["from-b"]
+        let first_miss = icache.store_acquire_cached(store, fb_name[..], null, 48, 100, 0u32, colors, true)
+        check(first_miss == null, "async miss returns null immediately")
+        for wait_i in 0..200 {
+            if ai64_load_acquire(&ready_flag) > 0 { break }
+            os_sleep_ms(5)
+        }
+        check(ai64_load_acquire(&ready_flag) > 0, "async worker decoded and fired on_ready callback")
+        let after_ready = icache.store_acquire_cached(store, fb_name[..], null, 48, 100, 0u32, colors, false)
+        check(after_ready != null, "subsequent UI acquire hits async-populated cache")
+        if after_ready != null { cairo_surface_destroy(after_ready) }
+        icache.store_set_callback(store, null, null)
+    }
+}
+
+fn on_async_ready(data: *void) {
+    if data == null { return }
+    let flag = data as *AtomicI64
+    let _ = ai64_fetch_add(flag, 1)
+}
+
+// ---- 4. Transparent aspect-preserving PNG + SVG base_uri=null isolation ------
+
+fn test_decode_safety() {
+    // Non-square 120x60 semi-transparent PNG downscaled to 40px box must keep
+    // aspect ratio (40x20 centered in 40x40) AND preserve alpha channel!
+    let png_path = "/tmp/home/wide_alpha.png"
+    // Premultiplied ARGB: alpha=0x80, blue=0x80 (50% opaque pure blue).
+    check(make_solid_png(png_path, 120, 60, 0x80000080u32), "create 120x60 transparent PNG")
+    let colors = idec.SymbolicColors { ink: 0xffffffu32, ok: 0x33d17au32, warning: 0xf6d32du32, error: 0xe01b24u32 }
+    let out = idec.decode_icon_file(png_path, iidx.IconExt.Png, 40, false, colors, false)
+    check(out != null, "decode wide transparent PNG")
+    if out != null {
+        defer cairo_surface_destroy(out)
+        check(cairo_image_surface_get_width(out) == 40 && cairo_image_surface_get_height(out) == 40, "output 40x40")
+        let top_px = sample_pixel(out, 20, 2)
+        let mid_px = sample_pixel(out, 20, 20)
+        check(((top_px >> 24) & 0xffu32) == 0u32, "aspect-preserving letterbox top strip is transparent")
+        let mid_a = ((mid_px >> 24) & 0xffu32) as i64
+        check(mid_a >= 115 && mid_a <= 140, "downscaled PNG preserves ~50% alpha channel")
+    }
+
+    // SVG referencing external file URI must not crash or leak external content (base_uri = null).
+    let ext_svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><image href='file:///etc/passwd' width='16' height='16'/><rect width='4' height='4' fill='#00ff00'/></svg>"
+    let ext_path = "/tmp/home/ext_ref.svg"
+    let _ = write_cstr(ext_path, ext_svg)
+    let esurf = idec.decode_icon_file(ext_path, iidx.IconExt.Svg, 16, false, colors, true)
+    check(esurf != null, "external-ref SVG decodes safely without crashing")
+    if esurf != null { cairo_surface_destroy(esurf) }
+}
+
+// ---- 5. Dolphin-compatible .directory security + round-trip ------------------
+
+fn test_directory_files() {
+    let dir = "/tmp/home/dotdir_test"
+    mkd(dir)
+    // Create local icon for ./custom.svg test.
+    let _ = write_text("/tmp/home/dotdir_test/custom.svg", "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'/>"[..])
+
+    // 1. Omitted Type= accepted (Dolphin compatibility!).
+    var di: idir.DirIcon
+    check(idir.parse_directory_bytes(dir, "[Desktop Entry]\nIcon=folder-music\n"[..], "en_US", &di) &&
+        di.kind == idir.DirIconKind.ThemeName && str_equal(&di.value[0], "folder-music"),
+        "accept omitted Type= in .directory")
+
+    // 2. Explicit non-Directory Type= rejected.
+    check(!idir.parse_directory_bytes(dir, "[Desktop Entry]\nType=Application\nIcon=folder-music\n"[..], "en_US", &di),
+        "reject Type=Application in .directory")
+
+    // 3. Localized Icon[fr] preferred over Icon=.
+    check(idir.parse_directory_bytes(dir, "[Desktop Entry]\nType=Directory\nIcon=folder\nIcon[fr]=folder-publicshare\n"[..], "fr_FR", &di) &&
+        str_equal(&di.value[0], "folder-publicshare"), "localized Icon[fr] in .directory")
+
+    // 4. Relative ./custom.svg accepted, ../escape.svg rejected, bare sub/icon rejected,
+    //    AND intermediate symlink ./linkdir/secret.svg rejected!
+    check(idir.parse_directory_bytes(dir, "[Desktop Entry]\nIcon=./custom.svg\n"[..], "en_US", &di) &&
+        di.kind == idir.DirIconKind.FilePath && str_equal(&di.value[0], "/tmp/home/dotdir_test/custom.svg"),
+        "accept ./relative path in .directory")
+    let _ = write_cstr("/tmp/home/outside_secret.svg", "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'/>")
+    let _ = fs_unlink("/tmp/home/dotdir_test/linkdir")
+    let _ = @syscall(88, "/tmp/home", "/tmp/home/dotdir_test/linkdir")
+    check(!idir.parse_directory_bytes(dir, "[Desktop Entry]\nIcon=./linkdir/outside_secret.svg\n"[..], "en_US", &di),
+        "reject intermediate symlink escape in .directory")
+    let _ = fs_unlink("/tmp/home/dotdir_test/linkdir")
+    check(!idir.parse_directory_bytes(dir, "[Desktop Entry]\nIcon=../escape.svg\n"[..], "en_US", &di),
+        "reject ../ escape in .directory")
+    check(!idir.parse_directory_bytes(dir, "[Desktop Entry]\nIcon=sub/icon\n"[..], "en_US", &di),
+        "reject slash in theme name in .directory")
+
+    // 5. Symlink .directory rejected (O_NOFOLLOW).
+    let target = "/tmp/home/dotdir_target"
+    let _ = write_text(target, "[Desktop Entry]\nType=Directory\nIcon=folder-videos\n"[..])
+    let sym = "/tmp/home/dotdir_test/.directory"
+    let _ = fs_unlink(sym)
+    let _ = @syscall(88, target, sym)
+    check(!idir.read_directory_icon(dir, "en_US", &di), "reject symlink .directory (O_NOFOLLOW)")
+    let _ = fs_unlink(sym)
+
+    // 6. Oversized > 8 KiB .directory rejected.
+    var big: [9000]u8
+    mem_copy_bytes(&big[0], "[Desktop Entry]\nIcon=folder\n#", 29)
+    for i in 29..9000 { big[i] = 'a' }
+    let _ = write_text(sym, big[..])
+    check(!idir.read_directory_icon(dir, "en_US", &di), "reject >8 KiB .directory")
+    let _ = fs_unlink(sym)
+
+    // 7. Atomic write preserving comments/unknown keys, emits Type=Directory, and restore removes Icon=.
+    let init = "# User comment\n[Desktop Entry]\nX-Custom=keep\n"
+    let _ = write_cstr(sym, init)
+    check(idir.write_directory_icon(dir, "folder-projects"), "write_directory_icon sets Icon=")
+    check(idir.read_directory_icon(dir, "en_US", &di) && str_equal(&di.value[0], "folder-projects"), "read back written .directory")
+    var rd: [4096]u8
+    var rlen: i64 = 0
+    let buf = itheme.read_regular_bounded(sym, 4096, &rlen)
+    check(buf != null, "read raw written .directory")
+    if buf != null {
+        defer heap_free(buf)
+        var has_comment = false
+        var has_type = false
+        var has_custom = false
+        for i in 0..rlen {
+            if i + 14 <= rlen && mem_cmp_bytes(buf + i, "# User comment", 14) == 0 { has_comment = true }
+            if i + 14 <= rlen && mem_cmp_bytes(buf + i, "Type=Directory", 14) == 0 { has_type = true }
+            if i + 13 <= rlen && mem_cmp_bytes(buf + i, "X-Custom=keep", 13) == 0 { has_custom = true }
+        }
+        check(has_comment && has_type && has_custom, "write preserves comments, unknown keys, and writes Type=Directory")
+    }
+    check(idir.write_directory_icon(dir, null), "restore default removes Icon=")
+    check(!idir.read_directory_icon(dir, "en_US", &di), "after restore default, no Icon= present")
+    let _ = rd
+}
+
+// ---- 6. Naming & MimeCache ---------------------------------------------------
+
+fn test_naming_and_mime() {
+    // $HOME is always PlaceKind.Home even if special dirs point to $HOME.
+    let home = inaming.g_get_home_dir()
+    if home != null && home[0] == '/' {
+        check(inaming.special_folder_kind(home) == inaming.PlaceKind.Home, "$HOME always maps to PlaceKind.Home")
+    }
+
+    // DriveKind chains.
+    var dlist: inaming.IconNameList
+    inaming.drive_icons(inaming.DriveKind.Usb, &dlist)
+    check(dlist.count >= 2 && str_equal(&dlist.names[0][0], "drive-removable-media-usb"), "USB drive icon chain")
+    inaming.drive_icons(inaming.DriveKind.Optical, &dlist)
+    check(dlist.count >= 2 && str_equal(&dlist.names[0][0], "drive-optical"), "Optical drive icon chain")
+
+    // MIME icon chain: full-color filters out GIO's auto-appended -symbolic!
+    var mlist: inaming.IconNameList
+    inaming.mime_icons("text/x-python", false, &mlist)
+    check(mlist.count >= 2, "text/x-python produces MIME fallback chain")
+    var any_sym = false
+    for i in 0..mlist.count {
+        if str_ends_with(&mlist.names[i][0], "-symbolic") { any_sym = true }
+    }
+    check(!any_sym, "full-color MIME icon chain filters out *-symbolic names")
+
+    // MIME subclass ordering: .odt must prefer x-office-document over application-zip,
+    // and image/svg+xml must prefer image-x-generic over application-xml!
+    var odt_list: inaming.IconNameList
+    inaming.mime_icons("application/vnd.oasis.opendocument.text", false, &odt_list)
+    var idx_doc: i64 = -1
+    var idx_zip: i64 = -1
+    for i in 0..odt_list.count {
+        if str_equal(&odt_list.names[i][0], "x-office-document") && idx_doc < 0 { idx_doc = i }
+        if str_equal(&odt_list.names[i][0], "application-zip") && idx_zip < 0 { idx_zip = i }
+    }
+    check(idx_doc >= 0 && (idx_zip < 0 || idx_doc < idx_zip), "ODT prefers x-office-document over application-zip")
+
+    var svg_list: inaming.IconNameList
+    inaming.mime_icons("image/svg+xml", false, &svg_list)
+    var idx_img: i64 = -1
+    var idx_xml: i64 = -1
+    for i in 0..svg_list.count {
+        if str_equal(&svg_list.names[i][0], "image-x-generic") && idx_img < 0 { idx_img = i }
+        if str_equal(&svg_list.names[i][0], "application-xml") && idx_xml < 0 { idx_xml = i }
+    }
+    check(idx_img >= 0 && (idx_xml < 0 || idx_img < idx_xml), "image/svg+xml prefers image-x-generic over application-xml")
+
+    // MimeCache distinguishes compound .tar.gz vs .gz, .pkg.tar.zst vs .tar.zst, case .C vs .c,
+    // and executable bit bypasses cached application/octet-stream!
+    var mc: inaming.MimeCache
+    check(inaming.mime_cache_open(&mc), "mime_cache_open")
+    defer inaming.mime_cache_close(&mc)
+    var k1: [64]u8
+    var k2: [64]u8
+    var k3: [64]u8
+    var k4: [64]u8
+    var k5: [64]u8
+    var k6: [64]u8
+    let n1 = inaming.extract_mime_key("archive.tar.gz"[..], k1[..])
+    let n2 = inaming.extract_mime_key("data.gz"[..], k2[..])
+    let n3 = inaming.extract_mime_key("prog.C"[..], k3[..])
+    let n4 = inaming.extract_mime_key("prog.c"[..], k4[..])
+    let n5 = inaming.extract_mime_key("foo-1.pkg.tar.zst"[..], k5[..])
+    let n6 = inaming.extract_mime_key("bar.tar.zst"[..], k6[..])
+    check(n1 > 0 && n2 > 0 && !str_equal(&k1[0], &k2[0]), "compound extension .tar.gz != .gz")
+    check(n3 > 0 && n4 > 0 && !str_equal(&k3[0], &k4[0]), "case-aware .C != .c")
+    check(n5 > 0 && n6 > 0 && !str_equal(&k5[0], &k6[0]), "Arch package .pkg.tar.zst != .tar.zst")
+
+    var mc_nonexec: inaming.IconNameList
+    var mc_exec: inaming.IconNameList
+    inaming.mime_cache_resolve(&mc, "mystery.zzzzunknown"[..], 0x1a4u32, &mc_nonexec)
+    inaming.mime_cache_resolve(&mc, "tool.zzzzunknown"[..], 0x1edu32, &mc_exec)
+    check(mc_exec.count > 0 && str_equal(&mc_exec.names[0][0], "application-x-executable"),
+        "executable file bypasses cached application/octet-stream")
+}
+
+// ---- 7. Combo 4-icon preview strip at 100%, 150%, 200% LTR & RTL -------------
+
+fn test_combo_preview_strip() {
+    let icon_a = pictures.picture(pictures.Thing.Folder, 24)
+    let icon_b = pictures.picture(pictures.Thing.Document, 24)
+    let icon_c = pictures.picture(pictures.Thing.Browser, 24)
+    let icon_d = pictures.picture(pictures.Thing.Terminal, 24)
+    check(icon_a != null && icon_b != null && icon_c != null && icon_d != null, "preview strip icons rendered")
+
+    for pct in [100, 150, 200] {
+        for rtl in [false, true] {
+            var th: theme_index.Theme
+            check(theme_index.resolve(theme_index.Appearance { scale: pct }, &th), "resolve theme")
+            var c: Canvas
+            let surf = cairo_image_surface_create(0, 600, 400)
+            check(begin(surf, th.scale, &c), "begin canvas")
+            defer finish(&c)
+            let v = Viewport { percent: pct, rtl: rtl, clip: Box { w: 400, h: 300 } }
+            var items: [2]CollectionItem
+            items[0] = CollectionItem {
+                key: ControlKey { surface: 1, page: 1, generation: 1, name: 10, object: 2 },
+                name: "Lopix", checked: true,
+                strip: [icon_a, icon_b, icon_c, icon_d], strip_count: 4,
+            }
+            items[1] = CollectionItem {
+                key: ControlKey { surface: 1, page: 1, generation: 1, name: 10, object: 3 },
+                name: "Adwaita", checked: false,
+                strip: [icon_a, icon_b, icon_c, icon_d], strip_count: 4,
+            }
+            let model = ComboModel {
+                key: ControlKey { surface: 1, page: 1, generation: 1, name: 10, object: 1 },
+                revision: 1, name: "Icon theme", items: items[..],
+            }
+            var field: ComboField
+            check(measure_combo(&c, &th, v, false, 1, model, &field), "measure_combo with 4-icon strip")
+            check(field.strip_count == 4, "ComboField keeps strip_count")
+            check(arrange_combo(&field, v, Box { x: 10, y: 10, w: field.preferred + 20, h: field.metrics.field_height }),
+                "arrange_combo with 4-icon strip")
+            var s: InputState
+            var fnode: [1]InputNode = [field.node]
+            paint_combo(&c, &th, &field, &s, fnode[..], false)
+
+            var rows: [2]CollectionRow
+            var nodes: [2]InputNode
+            var order: [2]i64
+            var list: ComboList
+            let mon = PopupMeasure { monitor: 1, topology: 1, work: Box { w: 800, h: 600 } }
+            check(arrange_combo_list(&c, &th, &field, 2, mon, 0, 0, rows[..], nodes[..], order[..], &list),
+                "arrange_combo_list with 4-icon strip")
+            check(list.bounds.w > 100, "combo_list allocates space for 4-icon strip")
+            paint_combo_list(&c, &th, &list, &s)
+        }
+    }
+}
+
+fn main() -> i64 {
+    test_dirs_and_validators()
+    test_host_hicolor_and_adwaita()
+    test_lookup_and_cache()
+    test_decode_safety()
+    test_directory_files()
+    test_naming_and_mime()
+    test_combo_preview_strip()
+    if failures > 0 {
+        io_eprint("icons conformance failed: ")
+        io_eprintln("see errors above")
+        return 1
+    }
+    io_println("PASS lopix.icons freedesktop conformance suite")
+    return 0
+}

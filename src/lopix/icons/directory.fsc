@@ -1,0 +1,294 @@
+// Freedesktop Desktop Entry Specification (1.5) per-folder .directory parser & writer.
+// - Security: O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, fstat S_ISREG, max 8 KiB.
+// - KDE Dolphin compatibility: on read accepts Type=Directory OR omitted Type=
+//   (rejecting explicit non-Directory Type=); always emits Type=Directory on write.
+// - Supports localized Icon[locale] -> Icon per Desktop Entry 1.5.
+// - Handles absolute paths, ./-prefixed relative paths (validated within folder, no ".."),
+//   and slash-free theme icon names.
+import lopix.config.file as cfg_file
+import lopix.icons.dirs as idirs
+import lopix.icons.theme as itheme
+import std.fs
+import std.mem
+import std.os
+
+extern "libc.so.6" fn realpath(path: *const u8, resolved: *u8) -> *u8
+
+const DIR_FILE_MAX = 8192
+// Linux x86-64: O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+const OPEN_NOFOLLOW_FLAGS = 0xA0800
+
+enum DirIconKind: u8 { None = 0, ThemeName, FilePath }
+
+struct DirIcon {
+    kind: DirIconKind,
+    value: [idirs.PATH_CAP]u8,
+}
+
+fn has_dotdot_segment(s: []const u8) -> bool {
+    var seg: i64 = 0
+    for i in 0..s.len + 1 {
+        if i == s.len || s[i] == '/' {
+            let n = i - seg
+            if n == 2 && s[seg] == '.' && s[seg + 1] == '.' { return true }
+            seg = i + 1
+        }
+    }
+    return false
+}
+
+fn has_controls(s: []const u8) -> bool {
+    for b in s { if b < 0x20u8 || b == 0x7Fu8 || b == '\\' { return true } }
+    return false
+}
+
+fn file_within_folder(folder: *const u8, candidate: *const u8) -> bool {
+    var f_real: [idirs.PATH_CAP]u8
+    var c_real: [idirs.PATH_CAP]u8
+    if realpath(folder, &f_real[0]) == null { return false }
+    if realpath(candidate, &c_real[0]) == null { return false }
+    let flen = str_len(&f_real[0])
+    let clen = str_len(&c_real[0])
+    if clen <= flen || mem_cmp_bytes(&c_real[0], &f_real[0], flen) != 0 { return false }
+    return (flen == 1 && f_real[0] == '/') || c_real[flen] == '/'
+}
+
+// Pure parser for .directory file bytes.
+fn parse_directory_bytes(folder: *const u8, bytes: []const u8, locale: *const u8, out: *DirIcon) -> bool {
+    *out = DirIcon {}
+    if bytes.len == 0 || bytes.len > DIR_FILE_MAX { return false }
+    var want_loc: itheme.LocaleParts
+    if locale != null && locale[0] != 0 {
+        itheme.split_locale(locale[..str_len(locale)], &want_loc)
+    }
+
+    var in_entry = false
+    var saw_entry = false
+    var has_type = false
+    var type_ok = true
+    var icon_score: i64 = 0
+    var raw_icon: [idirs.PATH_CAP]u8
+    var raw_len: i64 = 0
+
+    var pos: i64 = 0
+    while pos < bytes.len {
+        let start = pos
+        while pos < bytes.len && bytes[pos] != 10u8 { pos += 1 }
+        let line = itheme.trim_slice(bytes[start..pos])
+        if pos < bytes.len { pos += 1 }
+        if line.len == 0 || line[0] == '#' { continue }
+        if line[0] == '[' && line[line.len - 1] == ']' {
+            let grp = itheme.trim_slice(line[1..line.len - 1])
+            in_entry = itheme.slice_eq(grp, "Desktop Entry")
+            if in_entry { saw_entry = true }
+            continue
+        }
+        if !in_entry { continue }
+        var eq: i64 = -1
+        for i in 0..line.len { if line[i] == '=' { eq = i; break } }
+        if eq <= 0 { continue }
+        let key = itheme.trim_slice(line[..eq])
+        let val = itheme.trim_slice(line[eq + 1..])
+        if itheme.slice_eq(key, "Type") {
+            has_type = true
+            type_ok = itheme.slice_eq(val, "Directory")
+            continue
+        }
+        let sc = itheme.locale_key_score(key, "Icon", &want_loc)
+        if sc > icon_score && val.len > 0 && val.len < idirs.PATH_CAP && !has_controls(val) {
+            icon_score = sc
+            mem_copy_bytes(&raw_icon[0], val.ptr, val.len)
+            raw_icon[val.len] = 0
+            raw_len = val.len
+        }
+    }
+
+    if !saw_entry || (has_type && !type_ok) || raw_len == 0 { return false }
+    let val = raw_icon[..raw_len]
+
+    // Case 1: Absolute path
+    if val[0] == '/' {
+        if has_dotdot_segment(val) { return false }
+        out.kind = DirIconKind.FilePath
+        mem_copy_bytes(&out.value[0], val.ptr, val.len + 1)
+        return true
+    }
+
+    // Case 2: Explicit ./-prefixed relative path within folder
+    if val.len > 2 && val[0] == '.' && val[1] == '/' {
+        if folder == null || folder[0] != '/' || has_dotdot_segment(val) { return false }
+        let parts: [3]*const u8 = [folder, "/", &raw_icon[2]]
+        if idirs.join_cstrs(parts[..], out.value[..]) <= 0 { return false }
+        // Verify non-symlink regular file AND no intermediate symlink escaping folder.
+        var st: FsStat
+        if fs_lstat(&out.value[0], &st) != 0 || st.kind != FS_KIND_FILE { return false }
+        if !file_within_folder(folder, &out.value[0]) { return false }
+        out.kind = DirIconKind.FilePath
+        return true
+    }
+
+    // Case 3: Slash-free freedesktop icon theme name (reject bare relative paths with '/')
+    for b in val { if b == '/' { return false } }
+    if !idirs.valid_icon_name(val) { return false }
+    out.kind = DirIconKind.ThemeName
+    mem_copy_bytes(&out.value[0], val.ptr, val.len + 1)
+    return true
+}
+
+// Reads <folder>/.directory safely (O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, S_ISREG, <= 8 KiB).
+fn read_directory_icon(folder: *const u8, locale: *const u8, out: *DirIcon) -> bool {
+    *out = DirIcon {}
+    if folder == null || folder[0] != '/' { return false }
+    var path: [idirs.PATH_CAP]u8
+    let parts: [2]*const u8 = [folder, "/.directory"]
+    if idirs.join_cstrs(parts[..], path[..]) <= 0 { return false }
+
+    let fd = os_open(&path[0], OPEN_NOFOLLOW_FLAGS, 0)
+    if fd < 0 { return false }
+    defer { let _ = os_close(fd) }
+    var st: FsStat
+    if fs_fstat(fd, &st) != 0 || st.kind != FS_KIND_FILE || st.size <= 0 || st.size > DIR_FILE_MAX {
+        return false
+    }
+    var buf: [DIR_FILE_MAX]u8
+    var pos: i64 = 0
+    while pos < st.size {
+        let got = os_read(fd, &buf[pos], st.size - pos)
+        if got == -4 { continue }
+        if got < 0 { return false }
+        if got == 0 { break }
+        pos += got
+    }
+    if pos <= 0 { return false }
+    return parse_directory_bytes(folder, buf[..pos], locale, out)
+}
+
+fn append_bytes(dst: []u8, pos: *i64, s: []const u8) -> bool {
+    if *pos + s.len > dst.len { return false }
+    if s.len > 0 { mem_copy_bytes(&dst[*pos], s.ptr, s.len); *pos += s.len }
+    return true
+}
+
+// Atomically sets or clears Icon= in <folder>/.directory, preserving comments and unknown keys.
+// Pass icon == null or "" to restore default (removes Icon=; unlinks file if only Type=Directory left).
+fn write_directory_icon(folder: *const u8, icon: *const u8) -> bool {
+    if folder == null || folder[0] != '/' { return false }
+    let clearing = icon == null || icon[0] == 0
+    var icon_len: i64 = 0
+    if !clearing {
+        icon_len = str_len(icon)
+        if icon_len >= idirs.PATH_CAP || has_controls(icon[..icon_len]) { return false }
+        if icon[0] == '/' {
+            if has_dotdot_segment(icon[..icon_len]) { return false }
+        } else if !idirs.valid_icon_name(icon[..icon_len]) { return false }
+    }
+
+    var path: [idirs.PATH_CAP]u8
+    let parts: [2]*const u8 = [folder, "/.directory"]
+    if idirs.join_cstrs(parts[..], path[..]) <= 0 { return false }
+
+    var existing: [DIR_FILE_MAX]u8
+    var ex_len: i64 = 0
+    let err = cfg_file.read_file_checked(&path[0], existing[..], &ex_len)
+    if err != cfg_file.FileError.None && err != cfg_file.FileError.NotFound {
+        // Refuse to overwrite symlinks, FIFOs, or oversized .directory files.
+        return false
+    }
+    let had_file = err == cfg_file.FileError.None
+
+    if clearing && !had_file { return true }
+
+    var out: [DIR_FILE_MAX + 512]u8
+    var opos: i64 = 0
+
+    if !had_file {
+        if !append_bytes(out[..], &opos, "[Desktop Entry]\nType=Directory\nIcon="[..]) ||
+           !append_bytes(out[..], &opos, icon[..icon_len]) ||
+           !append_bytes(out[..], &opos, "\n"[..]) { return false }
+        if opos > DIR_FILE_MAX { return false }
+    return cfg_file.atomic_write(&path[0], out[..opos])
+    }
+
+    // Rewrite preserving existing comments, unknown groups, and non-Icon keys.
+    var in_entry = false
+    var saw_entry = false
+    var wrote_type = false
+    var wrote_icon = false
+    var other_content = false
+    var rpos: i64 = 0
+    while rpos < ex_len {
+        let start = rpos
+        while rpos < ex_len && existing[rpos] != 10u8 { rpos += 1 }
+        let line_raw = existing[start..rpos]
+        let has_nl = rpos < ex_len
+        if has_nl { rpos += 1 }
+        let line = itheme.trim_slice(line_raw)
+
+        if line.len > 0 && line[0] == '[' && line[line.len - 1] == ']' {
+            if in_entry && !clearing {
+                if !wrote_type {
+                    if !append_bytes(out[..], &opos, "Type=Directory\n"[..]) { return false }
+                    wrote_type = true
+                }
+                if !wrote_icon {
+                    if !append_bytes(out[..], &opos, "Icon="[..]) ||
+                       !append_bytes(out[..], &opos, icon[..icon_len]) ||
+                       !append_bytes(out[..], &opos, "\n"[..]) { return false }
+                    wrote_icon = true
+                }
+            }
+            let grp = itheme.trim_slice(line[1..line.len - 1])
+            in_entry = itheme.slice_eq(grp, "Desktop Entry")
+            if in_entry { saw_entry = true } else { other_content = true }
+            if !append_bytes(out[..], &opos, line_raw) || !append_bytes(out[..], &opos, "\n"[..]) { return false }
+            continue
+        }
+
+        if in_entry && line.len > 0 && line[0] != '#' {
+            var eq: i64 = -1
+            for i in 0..line.len { if line[i] == '=' { eq = i; break } }
+            if eq > 0 {
+                let key = itheme.trim_slice(line[..eq])
+                if itheme.slice_eq(key, "Type") {
+                    wrote_type = true
+                    if !append_bytes(out[..], &opos, "Type=Directory\n"[..]) { return false }
+                    continue
+                }
+                if itheme.slice_eq(key, "Icon") || (key.len > 5 && mem_cmp_bytes(key.ptr, "Icon[", 5) == 0) {
+                    if clearing { continue }
+                    if !wrote_icon {
+                        if !append_bytes(out[..], &opos, "Icon="[..]) ||
+                           !append_bytes(out[..], &opos, icon[..icon_len]) ||
+                           !append_bytes(out[..], &opos, "\n"[..]) { return false }
+                        wrote_icon = true
+                    }
+                    continue
+                }
+                other_content = true
+            }
+        } else if line.len > 0 {
+            other_content = true
+        }
+        if !append_bytes(out[..], &opos, line_raw) || !append_bytes(out[..], &opos, "\n"[..]) { return false }
+    }
+
+    if clearing && !other_content {
+        return fs_unlink(&path[0]) == 0
+    }
+
+    if !clearing {
+        if !saw_entry {
+            if !append_bytes(out[..], &opos, "[Desktop Entry]\n"[..]) { return false }
+        }
+        if !wrote_type {
+            if !append_bytes(out[..], &opos, "Type=Directory\n"[..]) { return false }
+        }
+        if !wrote_icon {
+            if !append_bytes(out[..], &opos, "Icon="[..]) ||
+               !append_bytes(out[..], &opos, icon[..icon_len]) ||
+               !append_bytes(out[..], &opos, "\n"[..]) { return false }
+        }
+    }
+    if opos > DIR_FILE_MAX { return false }
+    return cfg_file.atomic_write(&path[0], out[..opos])
+}

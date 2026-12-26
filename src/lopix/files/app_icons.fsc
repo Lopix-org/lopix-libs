@@ -1,21 +1,24 @@
 // The picture of an application, found by the class of its window. Rules as in
 // the taskbar: StartupWMClass, then the name of the desktop file, then the
-// program. Icons come from Adwaita and hicolor.
+// program. Icons resolve through the active freedesktop.org icon theme via
+// lopix.icons.cache.
 //
 // Reading desktop files and drawing SVG takes a while, so a thread does it and
-// the window manager never waits. Call from one thread: ask() once, look() until
-// it no longer says Asked. Answers stay for the life of the process.
+// the window manager never waits. Call ask() once, look() until it no longer
+// says Asked, and call invalidate() when the desktop icon theme changes.
 import lopix.draw.canvas
 import lopix.draw.icons
 import lopix.files.handlers as handlers
-import std.fs
+import lopix.icons.cache as icache
+import lopix.icons.decode as idec
+import lopix.icons.lookup as ilook
 import std.mem
 import std.sync
 
 const NAME_BYTES = 96
 const KEEP = 128
 const SIZE = 128
-const PATH_BYTES = 4096
+const MAX_GICON_NAMES = 16
 
 extern "libgio-2.0.so.0" fn g_app_info_get_all() -> *List
 extern "libgio-2.0.so.0" fn g_app_info_should_show(app: *void) -> i32
@@ -30,53 +33,52 @@ extern "libgio-2.0.so.0" fn g_file_icon_get_file(icon: *void) -> *void
 extern "libgio-2.0.so.0" fn g_file_get_path(file: *void) -> *u8
 extern "libgobject-2.0.so.0" fn g_type_check_instance_is_a(p: *void, kind: u64) -> i32
 extern "libgobject-2.0.so.0" fn g_object_unref(p: *void)
-extern "libglib-2.0.so.0" fn g_get_user_data_dir() -> *const u8
-extern "libglib-2.0.so.0" fn g_get_system_data_dirs() -> **u8
 extern "libglib-2.0.so.0" fn g_list_free(items: *List)
 extern "libglib-2.0.so.0" fn g_free(p: *void)
 extern "libglib-2.0.so.0" fn g_ascii_strcasecmp(a: *const u8, b: *const u8) -> i32
 extern "libglib-2.0.so.0" fn g_ascii_strncasecmp(a: *const u8, b: *const u8, n: i64) -> i32
 extern "libglib-2.0.so.0" fn g_strstr_len(text: *const u8, n: i64, needle: *const u8) -> *const u8
-extern "libcairo.so.2" fn cairo_image_surface_create_from_png(path: *const u8) -> *void
-extern "libcairo.so.2" fn cairo_image_surface_get_width(s: *void) -> i32
-extern "libcairo.so.2" fn cairo_image_surface_get_height(s: *void) -> i32
-extern "libcairo.so.2" fn cairo_set_source_surface(cr: *void, s: *void, x: f64, y: f64)
-extern "librsvg-2.so.2" fn rsvg_handle_new_from_file(path: *const u8, error: **void) -> *void
-extern "librsvg-2.so.2" fn rsvg_handle_render_document(handle: *void, cr: *void, viewport: *const f64, error: **void) -> i32
 
 struct List { data: *void, next: *List, prev: *List }
 
 // None: no such application, or the store is full. Asked: not known yet.
 enum State { None, Asked, Ready }
-// Picture is a Cairo image and belongs to this module. A symbolic one is only a
-// mask, to be filled with the color of the text. Without a picture draw kind, a
-// Lopix icon for this kind of application.
+// Picture is a Cairo image owned by this module (or caller when returned from
+// picture_of / themed / read_picture). A symbolic one is only a mask, to be
+// filled with the color of the text. Without a picture draw kind, a Lopix icon
+// for this kind of application.
 struct AppIcon { picture: *void, symbolic: bool, kind: i64 }
-struct Kept { class: [NAME_BYTES]u8, instance: [NAME_BYTES]u8, icon: AppIcon }
+struct Kept { class: [NAME_BYTES]u8, instance: [NAME_BYTES]u8, icon: AppIcon, state: i64 }
 
+var g_mtx: Mutex
 var kept: [KEEP]Kept
 var kept_count: i64
-// Only the thread leaves Asked. A name and an icon are ready before their state.
-var states: [KEEP]i32
-var working: i32
+var kept_gen: u64 = 1u64
+var working: bool
+var worker_tag: i32
+
+fn default_mask_colors() -> idec.SymbolicColors {
+    return idec.SymbolicColors { ink: 0xffffffu32, ok: 0x33d17au32, warning: 0xf6d32du32, error: 0xe01b24u32 }
+}
 
 fn copy_name(dst: []u8, src: []const u8) -> bool {
     if src.len >= dst.len { return false }
-    for i in 0..src.len { if src[i] == 0 { return false } dst[i] = src[i] }
+    for i in 0..src.len { if src[i] == 0 { return false }; dst[i] = src[i] }
     dst[src.len] = 0
     return true
 }
 
-fn find_kept(class: []const u8, instance: []const u8) -> i64 {
-    for i in 0..kept_count {
-        let k = &kept[i]
-        if str_equal_slice(&k.class[0],class) && str_equal_slice(&k.instance[0],instance) { return i }
-    }
-    return -1
-}
 fn str_equal_slice(a: *const u8, b: []const u8) -> bool {
     for i in 0..b.len { if a[i] != b[i] || a[i] == 0 { return false } }
     return a[b.len] == 0
+}
+
+fn find_kept_locked(class: []const u8, instance: []const u8) -> i64 {
+    for i in 0..kept_count {
+        let k = &kept[i]
+        if str_equal_slice(&k.class[0], class) && str_equal_slice(&k.instance[0], instance) { return i }
+    }
+    return -1
 }
 
 // WM_CLASS as it stands in the property: instance, NUL, class, NUL.
@@ -84,72 +86,143 @@ fn split_class(raw: []const u8, instance: *[]const u8, class: *[]const u8) {
     var i: i64
     while i < raw.len && raw[i] != 0 { i += 1 }
     *instance = raw[..i]
-    var j = i+1
+    var j = i + 1
     if j > raw.len { j = raw.len }
     i = j
     while i < raw.len && raw[i] != 0 { i += 1 }
     *class = raw[j..i]
 }
 
+// Clears cached WM_CLASS icons (e.g. on desktop icon theme change).
+fn invalidate() {
+    mutex_lock(&g_mtx)
+    kept_gen += 1u64
+    for i in 0..kept_count {
+        if kept[i].icon.picture != null {
+            cairo_surface_destroy(kept[i].icon.picture)
+            kept[i].icon.picture = null
+        }
+        kept[i] = Kept {}
+    }
+    kept_count = 0
+    mutex_unlock(&g_mtx)
+}
+
 fn ask(raw: []const u8) {
     var instance: []const u8
     var class: []const u8
-    split_class(raw,&instance,&class)
-    if instance.len+class.len == 0 || find_kept(class,instance) >= 0 || kept_count == KEEP { return }
+    split_class(raw, &instance, &class)
+    if instance.len + class.len == 0 { return }
+
+    mutex_lock(&g_mtx)
+    if find_kept_locked(class, instance) >= 0 || kept_count >= KEEP {
+        mutex_unlock(&g_mtx)
+        return
+    }
     let at = kept_count
     let k = &kept[at]
     *k = Kept {}
-    if !copy_name(k.class[..],class) || !copy_name(k.instance[..],instance) { return }
-    @atomic_store(&states[at],State.Asked as i32,seq_cst)
+    if !copy_name(k.class[..], class) || !copy_name(k.instance[..], instance) {
+        mutex_unlock(&g_mtx)
+        return
+    }
+    k.state = State.Asked
     kept_count += 1
-    if @atomic_xchg(&working,1,seq_cst) != 0 { return }
-    var t = thread_spawn(work,&working)
+    let need_spawn = !working
+    if need_spawn { working = true }
+    mutex_unlock(&g_mtx)
+
+    if !need_spawn { return }
+    mem_enable_mt()
+    var t = thread_spawn(work, &worker_tag)
     if thread_valid(t) { thread_detach(&t); return }
-    @atomic_store(&working,0,seq_cst)
-    @atomic_store(&states[at],State.None as i32,seq_cst)
+    mutex_lock(&g_mtx)
+    working = false
+    if at < kept_count && kept[at].state == State.Asked { kept[at].state = State.None }
+    mutex_unlock(&g_mtx)
 }
 
+// Borrows kept[i].icon (valid until invalidate()).
 fn look(raw: []const u8, out: *AppIcon) -> i64 {
     var instance: []const u8
     var class: []const u8
-    split_class(raw,&instance,&class)
-    let i = find_kept(class,instance)
-    if i < 0 { return State.None }
-    let state = @atomic_load(&states[i],acquire) as i64
+    split_class(raw, &instance, &class)
+    mutex_lock(&g_mtx)
+    let i = find_kept_locked(class, instance)
+    if i < 0 { mutex_unlock(&g_mtx); return State.None }
+    let state = kept[i].state
     if state == State.Ready { *out = kept[i].icon }
+    mutex_unlock(&g_mtx)
+    return state
+}
+
+// Refcounted variant of look(): if Ready and out.picture != null, caller MUST
+// call cairo_surface_destroy(out.picture). Safe across concurrent invalidate().
+fn look_owned(raw: []const u8, out: *AppIcon) -> i64 {
+    var instance: []const u8
+    var class: []const u8
+    split_class(raw, &instance, &class)
+    mutex_lock(&g_mtx)
+    let i = find_kept_locked(class, instance)
+    if i < 0 { mutex_unlock(&g_mtx); return State.None }
+    let state = kept[i].state
+    if state == State.Ready {
+        *out = kept[i].icon
+        if out.picture != null { out.picture = idec.cairo_surface_reference(out.picture) }
+    }
+    mutex_unlock(&g_mtx)
     return state
 }
 
 // ---- the thread --------------------------------------------------------------
 
-fn work(flag: *i32) {
+fn work(unused: *i32) {
+    var all: *List
     loop {
-        var all: *List
-        // An entry behind the last one has no state yet.
-        for i in 0..KEEP {
-            let k = &kept[i]
-            if @atomic_load(&states[i],seq_cst) != State.Asked as i32 { continue }
-            if all == null { all = g_app_info_get_all() }
-            var state = State.None
-            var app = find_app(all,&k.class[0])
-            if app == null { app = find_app(all,&k.instance[0]) }
-            if app != null {
-                var icon = AppIcon { kind:kind_of(app) }
-                icon.picture = picture_of(app,&icon.symbolic)
-                k.icon = icon
-                state = State.Ready
+        var slot: i64 = -1
+        var gen: u64 = 0u64
+        var cls: [NAME_BYTES]u8
+        var inst: [NAME_BYTES]u8
+        mutex_lock(&g_mtx)
+        gen = kept_gen
+        for i in 0..kept_count {
+            if kept[i].state == State.Asked {
+                slot = i
+                cls = kept[i].class
+                inst = kept[i].instance
+                break
             }
-            @atomic_store(&states[i],state as i32,release)
         }
-        var node = all
-        while node != null { g_object_unref(node.data); node = node.next }
-        if all != null { g_list_free(all) }
-        @atomic_store(flag,0,seq_cst)
-        // One that was asked for just before that found the flag still up.
-        var more = false
-        for i in 0..KEEP { if @atomic_load(&states[i],seq_cst) == State.Asked as i32 { more = true } }
-        if !more || @atomic_xchg(flag,1,seq_cst) != 0 { return }
+        if slot < 0 {
+            working = false
+            mutex_unlock(&g_mtx)
+            break
+        }
+        mutex_unlock(&g_mtx)
+
+        if all == null { all = g_app_info_get_all() }
+        var state = State.None
+        var icon = AppIcon {}
+        var app = find_app(all, &cls[0])
+        if app == null { app = find_app(all, &inst[0]) }
+        if app != null {
+            icon = AppIcon { kind: kind_of(app) }
+            icon.picture = picture_of(app, &icon.symbolic)
+            state = State.Ready
+        }
+
+        mutex_lock(&g_mtx)
+        if gen == kept_gen && slot < kept_count && kept[slot].state == State.Asked {
+            kept[slot].icon = icon
+            kept[slot].state = state
+        } else if icon.picture != null {
+            cairo_surface_destroy(icon.picture)
+        }
+        mutex_unlock(&g_mtx)
     }
+    var node = all
+    while node != null { g_object_unref(node.data); node = node.next }
+    if all != null { g_list_free(all) }
 }
 
 fn find_app(all: *List, name: *const u8) -> *void {
@@ -163,13 +236,13 @@ fn find_app(all: *List, name: *const u8) -> *void {
         node = node.next
         if g_app_info_should_show(app) == 0 { continue }
         let class = g_desktop_app_info_get_startup_wm_class(app)
-        if class != null && g_ascii_strcasecmp(class,name) == 0 { return app }
+        if class != null && g_ascii_strcasecmp(class, name) == 0 { return app }
         let id = g_app_info_get_id(app)
-        if second == null && id != null && g_ascii_strncasecmp(id,name,n) == 0 && str_equal(id+n,".desktop") { second = app }
+        if second == null && id != null && g_ascii_strncasecmp(id, name, n) == 0 && str_equal(id + n, ".desktop") { second = app }
         var exe = handlers.g_app_info_get_executable(app)
         if third != null || exe == null { continue }
-        for j in 0..str_len(exe) rev { if exe[j] == '/' { exe += j+1; break } }
-        if g_ascii_strcasecmp(exe,name) == 0 { third = app }
+        for j in 0..str_len(exe) rev { if exe[j] == '/' { exe += j + 1; break } }
+        if g_ascii_strcasecmp(exe, name) == 0 { third = app }
     }
     if second != null { return second }
     return third
@@ -178,141 +251,97 @@ fn find_app(all: *List, name: *const u8) -> *void {
 fn kind_of(app: *void) -> i64 {
     let tags = g_desktop_app_info_get_categories(app)
     if tags == null { return Icon.Applications }
-    let names = ["FileManager;","WebBrowser;","Email;","TerminalEmulator;","TextEditor;","Graphics;","Audio;"]
-    let kinds = [Icon.Files,Icon.Browser,Icon.Mail,Icon.Terminal,Icon.Edit,Icon.Brush,Icon.Music]
-    for i in 0..7 { if g_strstr_len(tags,-1,names[i]) != null { return kinds[i] } }
+    let names = ["FileManager;", "WebBrowser;", "Email;", "TerminalEmulator;", "TextEditor;", "Graphics;", "Audio;"]
+    let kinds = [Icon.Files, Icon.Browser, Icon.Mail, Icon.Terminal, Icon.Edit, Icon.Brush, Icon.Music]
+    for i in 0..7 { if g_strstr_len(tags, -1, names[i]) != null { return kinds[i] } }
     return Icon.Applications
 }
 
-struct Path { text: [PATH_BYTES]u8, len: i64 }
-fn add_text(p: *Path, s: *const u8) {
+fn ends_with_symbolic(s: *const u8) -> bool {
+    if s == null { return false }
     let n = str_len(s)
-    if p.len < 0 || p.len+n >= PATH_BYTES { p.len = -1; return }
-    mem_copy_bytes(&p.text[p.len],s,n+1)
-    p.len += n
-}
-fn read_path(parts: []const *const u8) -> *void {
-    var p: Path
-    for part in parts { add_text(&p,part) }
-    if p.len <= 0 || !fs_exists(&p.text[0]) { return null }
-    return read_picture(&p.text[0])
+    return n >= 9 && mem_cmp_bytes(s + n - 9, "-symbolic", 9) == 0
 }
 
+// Resolves a GAppInfo's icon via the active freedesktop icon theme store.
+// Returns an owned refcounted cairo_surface_t* (caller calls cairo_surface_destroy)
+// or null.
 fn picture_of(app: *void, symbolic: *bool) -> *void {
+    if symbolic != null { *symbolic = false }
+    if app == null { return null }
     let icon = g_app_info_get_icon(app)
     if icon == null { return null }
-    if g_type_check_instance_is_a(icon,g_file_icon_get_type()) != 0 {
+    let store = icache.default_store()
+    if store == null { return null }
+    let colors = default_mask_colors()
+
+    if g_type_check_instance_is_a(icon, g_file_icon_get_type()) != 0 {
         let path = g_file_get_path(g_file_icon_get_file(icon))
         if path == null { return null }
         defer g_free(path as *void)
-        return read_picture(path)
+        let one: [1]*const u8 = [path]
+        var is_sym = false
+        let surf = icache.store_acquire_sync_ex(store, one[..], null, SIZE, 100, 0u32, colors, &is_sym)
+        if symbolic != null { *symbolic = is_sym }
+        return surf
     }
-    if g_type_check_instance_is_a(icon,g_themed_icon_get_type()) == 0 { return null }
-    let names = g_themed_icon_get_names(icon)
-    if names == null { return null }
-    var i: i64
-    while names[i] != null {
-        let found = themed(names[i],false)
-        if found != null { return found }
-        i += 1
+    if g_type_check_instance_is_a(icon, g_themed_icon_get_type()) == 0 { return null }
+    let raw_names = g_themed_icon_get_names(icon)
+    if raw_names == null { return null }
+
+    var full_names: [MAX_GICON_NAMES]*const u8
+    var full_count: i64 = 0
+    var all_names: [MAX_GICON_NAMES]*const u8
+    var all_count: i64 = 0
+    var idx: i64 = 0
+    while raw_names[idx] != null && all_count < MAX_GICON_NAMES {
+        let nm = raw_names[idx]
+        idx += 1
+        if nm[0] == 0 { continue }
+        all_names[all_count] = nm
+        all_count += 1
+        if !ends_with_symbolic(nm) && full_count < MAX_GICON_NAMES {
+            full_names[full_count] = nm
+            full_count += 1
+        }
     }
-    *symbolic = true
-    i = 0
-    while names[i] != null {
-        let found = themed(names[i],true)
-        if found != null { return found }
-        i += 1
+    if all_count == 0 { return null }
+
+    // 1. Try full-color lookup across non-symbolic icon names first.
+    if full_count > 0 {
+        var is_sym = false
+        let surf = icache.store_acquire_sync_ex(store, full_names[..full_count], null, SIZE, 100, ilook.ICON_FLAG_DESKTOP_NAME, colors, &is_sym)
+        if surf != null {
+            if symbolic != null { *symbolic = is_sym }
+            return surf
+        }
     }
-    *symbolic = false
+    // 2. Fallback to symbolic lookup (returns white-tinted alpha mask for paint_app_picture).
+    let sym_surf = icache.store_acquire_sync(store, all_names[..all_count], null, SIZE, 100,
+        ilook.ICON_FLAG_SYMBOLIC | ilook.ICON_FLAG_DESKTOP_NAME, colors)
+    if sym_surf != null {
+        if symbolic != null { *symbolic = true }
+        return sym_surf
+    }
     return null
 }
 
+// Returns an owned refcounted cairo_surface_t* for a themed icon name.
 fn themed(name: *const u8, symbolic: bool) -> *void {
-    let own = g_get_user_data_dir()
-    let shared = g_get_system_data_dirs()
-    for theme in ["Adwaita","AdwaitaLegacy","hicolor"] {
-        var found = from_theme(own,theme,name,symbolic)
-        if found != null { return found }
-        var i: i64
-        while shared != null && shared[i] != null {
-            found = from_theme(shared[i],theme,name,symbolic)
-            if found != null { return found }
-            i += 1
-        }
-    }
-    if symbolic { return null }
-    for end in [".svg",".png"] {
-        let parts = ["/usr/share/pixmaps/",name,end]
-        let found = read_path(parts[..])
-        if found != null { return found }
-    }
-    return null
-}
-fn from_theme(base: *const u8, theme: *const u8, name: *const u8, symbolic: bool) -> *void {
-    if base == null { return null }
-    let folder = [base,"/icons/",theme]
-    var p: Path
-    for part in folder { add_text(&p,part) }
-    if p.len <= 0 || !fs_exists(&p.text[0]) { return null }
-    if symbolic {
-        for kind in ["apps","legacy","categories","places","devices"] {
-            let parts = [&p.text[0],"/symbolic/",kind,"/",name,"-symbolic.svg"]
-            let found = read_path(parts[..])
-            if found != null { return found }
-        }
-        return null
-    }
-    // From what needs no scaling to what needs the most.
-    for size in ["scalable","128x128","256x256","96x96","64x64","48x48","512x512","32x32"] {
-        var end = ".png"
-        if size[0] == 's' { end = ".svg" }
-        for kind in ["apps","legacy","categories","places","devices"] {
-            let parts = [&p.text[0],"/",size,"/",kind,"/",name,end]
-            let found = read_path(parts[..])
-            if found != null { return found }
-        }
-    }
-    return null
+    if name == null || name[0] == 0 { return null }
+    let store = icache.default_store()
+    if store == null { return null }
+    let one: [1]*const u8 = [name]
+    var flags = 0u32
+    if symbolic { flags = ilook.ICON_FLAG_SYMBOLIC }
+    return icache.store_acquire_sync(store, one[..], null, SIZE, 100, flags, default_mask_colors())
 }
 
-// Keep no more pixels than anything draws.
-fn smaller(surface: *void) -> *void {
-    let w = cairo_image_surface_get_width(surface)
-    let h = cairo_image_surface_get_height(surface)
-    var side = w
-    if h > w { side = h }
-    if side <= SIZE as i32 { return surface }
-    defer cairo_surface_destroy(surface)
-    let out = cairo_image_surface_create(0,SIZE,SIZE)
-    let cr = cairo_create(out)
-    defer cairo_destroy(cr)
-    let part = SIZE as f64/side as f64
-    cairo_scale(cr,part,part)
-    cairo_set_source_surface(cr,surface,(side-w) as f64/2.0,(side-h) as f64/2.0)
-    cairo_paint(cr)
-    if cairo_status(cr) == 0 { return out }
-    cairo_surface_destroy(out)
-    return null
-}
-
+// Returns an owned refcounted cairo_surface_t* decoded from an explicit file path.
 fn read_picture(path: *const u8) -> *void {
-    let n = str_len(path)
-    if n < 4 { return null }
-    if g_ascii_strcasecmp(path+n-4,".png") == 0 {
-        let surface = cairo_image_surface_create_from_png(path)
-        if cairo_surface_status(surface) == 0 { return smaller(surface) }
-        cairo_surface_destroy(surface)
-        return null
-    }
-    if g_ascii_strcasecmp(path+n-4,".svg") != 0 { return null }
-    let svg = rsvg_handle_new_from_file(path,null)
-    if svg == null { return null }
-    defer g_object_unref(svg)
-    let surface = cairo_image_surface_create(0,SIZE,SIZE)
-    let cr = cairo_create(surface)
-    defer cairo_destroy(cr)
-    let room = [0.0,0.0,SIZE as f64,SIZE as f64]
-    if rsvg_handle_render_document(svg,cr,&room,null) != 0 && cairo_status(cr) == 0 { return surface }
-    cairo_surface_destroy(surface)
-    return null
+    if path == null || path[0] == 0 { return null }
+    let store = icache.default_store()
+    if store == null { return null }
+    let one: [1]*const u8 = [path]
+    return icache.store_acquire_sync(store, one[..], null, SIZE, 100, 0u32, default_mask_colors())
 }

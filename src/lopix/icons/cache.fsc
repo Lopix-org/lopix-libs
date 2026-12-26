@@ -1,0 +1,1093 @@
+// Thread-safe, generation-tagged freedesktop icon surface store.
+//
+// Design guarantees:
+// - Explicit refcounted Cairo surface ownership: store_acquire_* returns a
+//   cairo_surface_reference()d surface; caller calls cairo_surface_destroy().
+// - Two-lock discipline: cache_mtx protects O(1) hash-indexed LRU, negative
+//   cache, and job queue and is NEVER held across disk I/O or SVG/PNG decode.
+//   index_mtx serializes ThemeChain lazy subdir scanning / 5s mtime revalidation.
+//   cb_mtx serializes callback detachment so store_set_callback(null, null)
+//   guarantees no worker thread is executing or will execute the old callback.
+// - Optical-master & SNI-isolated CacheKey:
+//   (generation, key_text[<=4096], extra_dir[<=1024], size, scale, px, flags, ink_hash)
+// - Configurable provisional per-component cache budgets (Shell, Explorer, App).
+// - Negative lookup caching + background worker + generation-based cancellation
+//   + 5s mtime revalidation on both misses and hits (non-blocking on UI thread).
+import lopix.draw.canvas
+import lopix.files.pictures as pictures
+import lopix.icons.decode as idec
+import lopix.icons.dirs as idirs
+import lopix.icons.index as iidx
+import lopix.icons.lookup as ilook
+import lopix.icons.theme as itheme
+import std.math
+import std.mem
+import std.os
+import std.sync
+
+extern "libcairo.so.2" fn cairo_set_source_surface(cr: *void, s: *void, x: f64, y: f64)
+extern "libcairo.so.2" fn cairo_identity_matrix(cr: *void)
+extern "libcairo.so.2" fn cairo_translate(cr: *void, x: f64, y: f64)
+extern "libcairo.so.2" fn cairo_image_surface_get_width(s: *void) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_get_height(s: *void) -> i32
+
+const KEY_TEXT_CAP = 4096
+const EXTRA_DIR_CAP = 1024
+const JOB_QUEUE_CAP = 128
+
+struct CacheConfig {
+    max_entries: i64,
+    max_bytes: i64,
+    neg_entries: i64,
+}
+
+const CACHE_SHELL: CacheConfig = CacheConfig { max_entries: 1024, max_bytes: 67108864, neg_entries: 512 }
+const CACHE_EXPLORER: CacheConfig = CacheConfig { max_entries: 512, max_bytes: 33554432, neg_entries: 512 }
+const CACHE_APP: CacheConfig = CacheConfig { max_entries: 256, max_bytes: 16777216, neg_entries: 256 }
+
+type ReadyCallback = fn(*void)
+
+// Stack-allocated lookup key (zero heap allocations on cache hit).
+struct QueryKey {
+    generation: u64,
+    size: i32,
+    scale: i32,
+    px: i32,
+    flags: u32,
+    ink_hash: u64,
+    key_hash: u64,
+    extra_hash: u64,
+    full_hash: u64,
+    neg_hash: u64,
+    key_len: u16,
+    extra_len: u16,
+    key_text: [KEY_TEXT_CAP]u8,
+    extra_dir: [EXTRA_DIR_CAP]u8,
+}
+
+// Compact stored key with single heap allocation for key_text + extra_dir.
+struct StoredKey {
+    generation: u64,
+    size: i32,
+    scale: i32,
+    px: i32,
+    flags: u32,
+    ink_hash: u64,
+    key_hash: u64,
+    extra_hash: u64,
+    full_hash: u64,
+    neg_hash: u64,
+    key_len: u16,
+    extra_len: u16,
+    // Holds key_text[0..key_len+1] followed by extra_dir[0..extra_len+1].
+    blob: *u8,
+}
+
+struct CacheEntry {
+    occupied: bool,
+    symbolic: bool,
+    key: StoredKey,
+    surface: *void,
+    bytes: i64,
+    used_tick: u64,
+}
+
+struct NegEntry {
+    occupied: bool,
+    key: StoredKey,
+    used_tick: u64,
+}
+
+struct DecodeJob {
+    key: StoredKey,
+    colors: idec.SymbolicColors,
+    percent: i64,
+}
+
+// Open-addressed hash table slot states: 0 = empty, -1 = tombstone, >= 1 = index + 1.
+const HT_EMPTY: i32 = 0
+const HT_TOMB: i32 = -1
+
+struct Store {
+    cfg: CacheConfig,
+    cache_mtx: Mutex,
+    index_mtx: Mutex,
+    cb_mtx: Mutex,
+    cv: CondVar,
+    generation: AtomicU64,
+    last_check_ns: AtomicI64,
+    stopping: AtomicBool,
+
+    // Protected by cache_mtx:
+    active_theme: [128]u8,
+    desired_theme: [128]u8,
+    entries: *CacheEntry,
+    entry_cap: i64,
+    entry_count: i64,
+    entry_ht: *i32,
+    entry_ht_cap: i64,
+    total_bytes: i64,
+    neg: *NegEntry,
+    neg_cap: i64,
+    neg_ht: *i32,
+    neg_ht_cap: i64,
+    tick: u64,
+    jobs: [JOB_QUEUE_CAP]DecodeJob,
+    job_head: i64,
+    job_tail: i64,
+    job_count: i64,
+    revalidate_pending: bool,
+    worker: Thread,
+    worker_started: bool,
+    on_ready: ReadyCallback,
+    on_ready_data: *void,
+    stat_hits: i64,
+    stat_misses: i64,
+    stat_neg_hits: i64,
+    stat_cancelled: i64,
+
+    // Protected by index_mtx:
+    chain: iidx.ThemeChain,
+    chain_theme: [128]u8,
+    chain_gen: u64,
+}
+
+// ---- Key helpers -------------------------------------------------------------
+
+fn mix_u64(h: u64, v: u64) -> u64 {
+    return (h ^ v) * 1099511628211u64
+}
+
+fn compute_hashes(gen: u64, size: i32, scale: i32, px: i32, flags: u32,
+                  ink_hash: u64, key_hash: u64, extra_hash: u64,
+                  full_out: *u64, neg_out: *u64) {
+    var nh = 14695981039346656037u64
+    nh = mix_u64(nh, gen)
+    nh = mix_u64(nh, ((size as u64) << 32) | (scale as u32 as u64))
+    nh = mix_u64(nh, flags as u64)
+    nh = mix_u64(nh, key_hash)
+    nh = mix_u64(nh, extra_hash)
+    var fh = mix_u64(nh, px as u32 as u64)
+    fh = mix_u64(fh, ink_hash)
+    if nh == 0u64 { nh = 1u64 }
+    if fh == 0u64 { fh = 1u64 }
+    *neg_out = nh
+    *full_out = fh
+}
+
+fn ends_with_icase(s: []const u8, suf: *const u8) -> bool {
+    let n = str_len(suf)
+    if s.len < n { return false }
+    let base = s.len - n
+    for i in 0..n {
+        var a = s[base + i]
+        if a >= 'A' && a <= 'Z' { a += 32u8 }
+        if a != suf[i] { return false }
+    }
+    return true
+}
+
+fn name_implies_symbolic(s: []const u8) -> bool {
+    return ends_with_icase(s, "-symbolic") ||
+           ends_with_icase(s, "-symbolic.svg") ||
+           ends_with_icase(s, "-symbolic.png")
+}
+
+fn build_key(gen: u64, names: []const *const u8, extra_dir: *const u8,
+             size: i64, percent: i64, flags: u32, colors: idec.SymbolicColors, out: *QueryKey) -> bool {
+    *out = QueryKey {
+        generation: gen,
+        size: size as i32,
+        scale: ilook.spec_scale_for(percent) as i32,
+        px: ilook.physical_px(size, percent) as i32,
+        flags: flags,
+    }
+    var need_ink = (flags & ilook.ICON_FLAG_SYMBOLIC) != 0u32
+    var n: i64 = 0
+    for p in names {
+        if p == null || p[0] == 0 { continue }
+        let k = str_len(p)
+        if k <= 0 { continue }
+        if !need_ink && name_implies_symbolic(p[..k]) { need_ink = true }
+        var sep: i64 = 0
+        if n > 0 { sep = 1 }
+        // Check capacity BEFORE writing unit separator so no dangling separator is left.
+        if n + sep + k >= KEY_TEXT_CAP {
+            if n == 0 { return false }
+            break
+        }
+        if sep != 0 {
+            out.key_text[n] = 31u8
+            n += 1
+        }
+        mem_copy_bytes(&out.key_text[n], p, k)
+        n += k
+    }
+    if n == 0 { return false }
+    out.key_text[n] = 0
+    out.key_len = n as u16
+    out.key_hash = hash_fnv1a(&out.key_text[0], n)
+    if need_ink { out.ink_hash = idec.symbolic_colors_hash(colors) }
+
+    if extra_dir != null && extra_dir[0] != 0 {
+        let elen = str_len(extra_dir)
+        // Reject oversized extra_dir instead of silently dropping it and colliding with global cache!
+        if elen >= EXTRA_DIR_CAP { return false }
+        mem_copy_bytes(&out.extra_dir[0], extra_dir, elen)
+        out.extra_dir[elen] = 0
+        out.extra_len = elen as u16
+        out.extra_hash = hash_fnv1a(&out.extra_dir[0], elen)
+    }
+    compute_hashes(out.generation, out.size, out.scale, out.px, out.flags,
+        out.ink_hash, out.key_hash, out.extra_hash, &out.full_hash, &out.neg_hash)
+    return true
+}
+
+fn stored_key_alloc(q: *const QueryKey, out: *StoredKey) -> bool {
+    let klen = q.key_len as i64
+    let elen = q.extra_len as i64
+    if klen < 1 || klen >= KEY_TEXT_CAP || elen < 0 || elen >= EXTRA_DIR_CAP { return false }
+    let total = klen + 1 + elen + 1
+    let blob = heap_alloc(total)
+    if blob == null { return false }
+    mem_copy_bytes(blob, &q.key_text[0], klen + 1)
+    if elen > 0 { mem_copy_bytes(blob + klen + 1, &q.extra_dir[0], elen + 1) }
+    else { blob[klen + 1] = 0 }
+    *out = StoredKey {
+        generation: q.generation,
+        size: q.size,
+        scale: q.scale,
+        px: q.px,
+        flags: q.flags,
+        ink_hash: q.ink_hash,
+        key_hash: q.key_hash,
+        extra_hash: q.extra_hash,
+        full_hash: q.full_hash,
+        neg_hash: q.neg_hash,
+        key_len: q.key_len,
+        extra_len: q.extra_len,
+        blob: blob,
+    }
+    return true
+}
+
+fn stored_key_free(k: *StoredKey) {
+    if k.blob != null { heap_free(k.blob); k.blob = null }
+}
+
+fn stored_key_to_query(s: *const StoredKey, out: *QueryKey) -> bool {
+    let klen = s.key_len as i64
+    let elen = s.extra_len as i64
+    if s.blob == null || klen < 1 || klen >= KEY_TEXT_CAP || elen < 0 || elen >= EXTRA_DIR_CAP { return false }
+    *out = QueryKey {
+        generation: s.generation,
+        size: s.size,
+        scale: s.scale,
+        px: s.px,
+        flags: s.flags,
+        ink_hash: s.ink_hash,
+        key_hash: s.key_hash,
+        extra_hash: s.extra_hash,
+        full_hash: s.full_hash,
+        neg_hash: s.neg_hash,
+        key_len: s.key_len,
+        extra_len: s.extra_len,
+    }
+    mem_copy_bytes(&out.key_text[0], s.blob, klen + 1)
+    if elen > 0 { mem_copy_bytes(&out.extra_dir[0], s.blob + klen + 1, elen + 1) }
+    return true
+}
+
+fn stored_matches_query(a: *const StoredKey, b: *const QueryKey) -> bool {
+    if a.full_hash != b.full_hash || a.generation != b.generation || a.size != b.size ||
+       a.scale != b.scale || a.px != b.px || a.flags != b.flags || a.ink_hash != b.ink_hash ||
+       a.key_hash != b.key_hash || a.extra_hash != b.extra_hash ||
+       a.key_len != b.key_len || a.extra_len != b.extra_len || a.blob == null { return false }
+    let klen = a.key_len as i64
+    if mem_cmp_bytes(a.blob, &b.key_text[0], klen) != 0 { return false }
+    if a.extra_len > 0 && mem_cmp_bytes(a.blob + klen + 1, &b.extra_dir[0], a.extra_len as i64) != 0 { return false }
+    return true
+}
+
+fn stored_matches_neg_query(a: *const StoredKey, b: *const QueryKey) -> bool {
+    if a.neg_hash != b.neg_hash || a.generation != b.generation || a.size != b.size ||
+       a.scale != b.scale || a.flags != b.flags || a.key_hash != b.key_hash ||
+       a.extra_hash != b.extra_hash || a.key_len != b.key_len || a.extra_len != b.extra_len ||
+       a.blob == null { return false }
+    let klen = a.key_len as i64
+    if mem_cmp_bytes(a.blob, &b.key_text[0], klen) != 0 { return false }
+    if a.extra_len > 0 && mem_cmp_bytes(a.blob + klen + 1, &b.extra_dir[0], a.extra_len as i64) != 0 { return false }
+    return true
+}
+
+// ---- Lifecycle ---------------------------------------------------------------
+
+fn next_pow2(n: i64) -> i64 {
+    var p: i64 = 32
+    while p < n && p < 32768 { p *= 2 }
+    return p
+}
+
+fn normalize_cfg(cfg: CacheConfig) -> CacheConfig {
+    var c = cfg
+    if c.max_entries < 16 { c.max_entries = 256 }
+    if c.max_entries > 8192 { c.max_entries = 8192 }
+    if c.max_bytes < 1048576 { c.max_bytes = 16777216 }
+    if c.max_bytes > 268435456 { c.max_bytes = 268435456 }
+    if c.neg_entries < 16 { c.neg_entries = 256 }
+    if c.neg_entries > 4096 { c.neg_entries = 4096 }
+    return c
+}
+
+fn store_open(cfg: CacheConfig, dirs: *const idirs.BaseDirs, theme_name: *const u8,
+              on_ready: ReadyCallback, on_ready_data: *void) -> *Store {
+    let s = heap_alloc_zeroed(sizeof(Store)) as *Store
+    if s == null { return null }
+    s.cfg = normalize_cfg(cfg)
+    let max_e = s.cfg.max_entries
+    let max_n = s.cfg.neg_entries
+    let ht_e = next_pow2(max_e * 2)
+    let ht_n = next_pow2(max_n * 2)
+    if max_e < 16 || max_e > 8192 || max_n < 16 || max_n > 4096 || ht_e < 32 || ht_e > 32768 || ht_n < 32 || ht_n > 32768 {
+        heap_free(s as *u8)
+        return null
+    }
+    s.entries = heap_alloc_zeroed(max_e * sizeof(CacheEntry)) as *CacheEntry
+    s.neg = heap_alloc_zeroed(max_n * sizeof(NegEntry)) as *NegEntry
+    s.entry_ht = heap_alloc_zeroed(ht_e * sizeof(i32)) as *i32
+    s.neg_ht = heap_alloc_zeroed(ht_n * sizeof(i32)) as *i32
+    if s.entries == null || s.neg == null || s.entry_ht == null || s.neg_ht == null {
+        if s.entries != null { heap_free(s.entries as *u8) }
+        if s.neg != null { heap_free(s.neg as *u8) }
+        if s.entry_ht != null { heap_free(s.entry_ht as *u8) }
+        if s.neg_ht != null { heap_free(s.neg_ht as *u8) }
+        heap_free(s as *u8)
+        return null
+    }
+    s.entry_cap = max_e
+    s.entry_ht_cap = ht_e
+    s.neg_cap = max_n
+    s.neg_ht_cap = ht_n
+    s.on_ready = on_ready
+    s.on_ready_data = on_ready_data
+
+    var use_dirs: idirs.BaseDirs
+    if dirs != null { use_dirs = *dirs } else { idirs.dirs_from_env(&use_dirs) }
+    iidx.chain_init(&s.chain, &use_dirs, "", theme_name)
+    s.active_theme = s.chain.active_name
+    s.desired_theme = s.chain.active_name
+    s.chain_theme = s.chain.active_name
+    s.chain_gen = 1u64
+    au64_store(&s.generation, 1u64)
+    ai64_store(&s.last_check_ns, s.chain.last_check_ns)
+    return s
+}
+
+fn clear_caches_locked(s: *Store) {
+    for i in 0..s.entry_cap {
+        if s.entries[i].occupied {
+            if s.entries[i].surface != null { cairo_surface_destroy(s.entries[i].surface) }
+            stored_key_free(&s.entries[i].key)
+            s.entries[i] = CacheEntry {}
+        }
+    }
+    if s.entry_ht != null { for i in 0..s.entry_ht_cap { s.entry_ht[i] = HT_EMPTY } }
+    s.entry_count = 0
+    s.total_bytes = 0
+    for i in 0..s.neg_cap {
+        if s.neg[i].occupied {
+            stored_key_free(&s.neg[i].key)
+            s.neg[i] = NegEntry {}
+        }
+    }
+    if s.neg_ht != null { for i in 0..s.neg_ht_cap { s.neg_ht[i] = HT_EMPTY } }
+    while s.job_count > 0 {
+        stored_key_free(&s.jobs[s.job_head].key)
+        s.job_head = (s.job_head + 1) % JOB_QUEUE_CAP
+        s.job_count -= 1
+    }
+    s.job_head = 0
+    s.job_tail = 0
+}
+
+fn store_close(s: *Store) {
+    if s == null { return }
+    mutex_lock(&s.cb_mtx)
+    s.on_ready = null
+    s.on_ready_data = null
+    mutex_unlock(&s.cb_mtx)
+
+    mutex_lock(&s.cache_mtx)
+    abool_store(&s.stopping, true)
+    let had_worker = s.worker_started
+    cond_notify_all(&s.cv)
+    mutex_unlock(&s.cache_mtx)
+    if had_worker {
+        let _ = thread_join(&s.worker)
+    }
+    mutex_lock(&s.cache_mtx)
+    clear_caches_locked(s)
+    if s.entries != null { heap_free(s.entries as *u8); s.entries = null }
+    if s.neg != null { heap_free(s.neg as *u8); s.neg = null }
+    if s.entry_ht != null { heap_free(s.entry_ht as *u8); s.entry_ht = null }
+    if s.neg_ht != null { heap_free(s.neg_ht as *u8); s.neg_ht = null }
+    mutex_unlock(&s.cache_mtx)
+    mutex_lock(&s.index_mtx)
+    iidx.chain_free(&s.chain)
+    mutex_unlock(&s.index_mtx)
+    heap_free(s as *u8)
+}
+
+fn store_generation(s: *Store) -> u64 {
+    if s == null { return 0u64 }
+    return au64_load_acquire(&s.generation)
+}
+
+fn store_set_callback(s: *Store, on_ready: ReadyCallback, data: *void) {
+    if s == null { return }
+    mutex_lock(&s.cb_mtx)
+    s.on_ready = on_ready
+    s.on_ready_data = data
+    mutex_unlock(&s.cb_mtx)
+}
+
+fn store_set_theme(s: *Store, theme_name: *const u8) -> u64 {
+    if s == null { return 0u64 }
+    var next: [128]u8
+    if theme_name != null && idirs.valid_theme_cstr(theme_name) {
+        itheme.copy_cstr_bounded(next[..], theme_name[..str_len(theme_name)])
+    } else {
+        itheme.copy_cstr_bounded(next[..], "Lopix"[..])
+    }
+    mutex_lock(&s.cache_mtx)
+    if str_equal(&s.desired_theme[0], &next[0]) {
+        let g = au64_load_acquire(&s.generation)
+        mutex_unlock(&s.cache_mtx)
+        return g
+    }
+    s.desired_theme = next
+    s.active_theme = next
+    let gen = au64_fetch_add(&s.generation, 1u64) + 1u64
+    clear_caches_locked(s)
+    mutex_unlock(&s.cache_mtx)
+    return gen
+}
+
+fn store_invalidate(s: *Store) -> u64 {
+    if s == null { return 0u64 }
+    mutex_lock(&s.cache_mtx)
+    let gen = au64_fetch_add(&s.generation, 1u64) + 1u64
+    clear_caches_locked(s)
+    mutex_unlock(&s.cache_mtx)
+    return gen
+}
+
+// Forces the next lookup to re-check disk mtimes immediately (primarily for tests).
+fn store_expire_mtime_check(s: *Store) {
+    if s == null { return }
+    mutex_lock(&s.index_mtx)
+    s.chain.last_check_ns = 0
+    mutex_unlock(&s.index_mtx)
+    ai64_store(&s.last_check_ns, 0)
+}
+
+// ---- O(1) hash-indexed LRU & negative cache (caller holds cache_mtx) ---------
+
+fn entry_ht_find(s: *const Store, key: *const QueryKey) -> i64 {
+    let mask = s.entry_ht_cap - 1
+    var pos = (key.full_hash as i64) & mask
+    for step in 0..s.entry_ht_cap {
+        let v = s.entry_ht[pos]
+        if v == HT_EMPTY { return -1 }
+        if v > 0 {
+            let idx = (v - 1) as i64
+            if s.entries[idx].occupied && stored_matches_query(&s.entries[idx].key, key) {
+                return idx
+            }
+        }
+        pos = (pos + 1) & mask
+    }
+    return -1
+}
+
+fn entry_ht_insert(s: *Store, idx: i64, hash: u64) {
+    let mask = s.entry_ht_cap - 1
+    var pos = (hash as i64) & mask
+    for step in 0..s.entry_ht_cap {
+        let v = s.entry_ht[pos]
+        if v == HT_EMPTY || v == HT_TOMB {
+            s.entry_ht[pos] = (idx + 1) as i32
+            return
+        }
+        pos = (pos + 1) & mask
+    }
+}
+
+fn entry_ht_remove(s: *Store, idx: i64, hash: u64) {
+    let mask = s.entry_ht_cap - 1
+    var pos = (hash as i64) & mask
+    let want = (idx + 1) as i32
+    for step in 0..s.entry_ht_cap {
+        let v = s.entry_ht[pos]
+        if v == HT_EMPTY { return }
+        if v == want {
+            s.entry_ht[pos] = HT_TOMB
+            return
+        }
+        pos = (pos + 1) & mask
+    }
+}
+
+fn neg_ht_find(s: *const Store, key: *const QueryKey) -> i64 {
+    let mask = s.neg_ht_cap - 1
+    var pos = (key.neg_hash as i64) & mask
+    for step in 0..s.neg_ht_cap {
+        let v = s.neg_ht[pos]
+        if v == HT_EMPTY { return -1 }
+        if v > 0 {
+            let idx = (v - 1) as i64
+            if s.neg[idx].occupied && stored_matches_neg_query(&s.neg[idx].key, key) {
+                return idx
+            }
+        }
+        pos = (pos + 1) & mask
+    }
+    return -1
+}
+
+fn neg_ht_insert(s: *Store, idx: i64, hash: u64) {
+    let mask = s.neg_ht_cap - 1
+    var pos = (hash as i64) & mask
+    for step in 0..s.neg_ht_cap {
+        let v = s.neg_ht[pos]
+        if v == HT_EMPTY || v == HT_TOMB {
+            s.neg_ht[pos] = (idx + 1) as i32
+            return
+        }
+        pos = (pos + 1) & mask
+    }
+}
+
+fn neg_ht_remove(s: *Store, idx: i64, hash: u64) {
+    let mask = s.neg_ht_cap - 1
+    var pos = (hash as i64) & mask
+    let want = (idx + 1) as i32
+    for step in 0..s.neg_ht_cap {
+        let v = s.neg_ht[pos]
+        if v == HT_EMPTY { return }
+        if v == want {
+            s.neg_ht[pos] = HT_TOMB
+            return
+        }
+        pos = (pos + 1) & mask
+    }
+}
+
+fn lru_find_locked(s: *Store, key: *const QueryKey, out_symbolic: *bool) -> *void {
+    let idx = entry_ht_find(s, key)
+    if idx < 0 { return null }
+    let e = &s.entries[idx]
+    s.tick += 1u64
+    e.used_tick = s.tick
+    s.stat_hits += 1
+    if out_symbolic != null { *out_symbolic = e.symbolic }
+    return cairo_surface_reference(e.surface)
+}
+
+fn neg_has_locked(s: *Store, key: *const QueryKey) -> bool {
+    let idx = neg_ht_find(s, key)
+    if idx < 0 { return false }
+    s.tick += 1u64
+    s.neg[idx].used_tick = s.tick
+    s.stat_neg_hits += 1
+    return true
+}
+
+fn neg_put_locked(s: *Store, key: *const QueryKey) {
+    let existing = neg_ht_find(s, key)
+    if existing >= 0 {
+        s.tick += 1u64
+        s.neg[existing].used_tick = s.tick
+        return
+    }
+    var slot: i64 = -1
+    var oldest: u64 = 0xFFFFFFFFFFFFFFFFu64
+    for i in 0..s.neg_cap {
+        let e = &s.neg[i]
+        if !e.occupied { slot = i; break }
+        if e.used_tick < oldest { oldest = e.used_tick; slot = i }
+    }
+    if slot < 0 { return }
+    var sk: StoredKey
+    if !stored_key_alloc(key, &sk) { return }
+    if s.neg[slot].occupied {
+        neg_ht_remove(s, slot, s.neg[slot].key.neg_hash)
+        stored_key_free(&s.neg[slot].key)
+    }
+    s.tick += 1u64
+    s.neg[slot] = NegEntry { occupied: true, key: sk, used_tick: s.tick }
+    neg_ht_insert(s, slot, sk.neg_hash)
+}
+
+fn lru_evict_one_locked(s: *Store) -> bool {
+    var victim: i64 = -1
+    var oldest: u64 = 0xFFFFFFFFFFFFFFFFu64
+    for i in 0..s.entry_cap {
+        let e = &s.entries[i]
+        if e.occupied && e.used_tick < oldest {
+            oldest = e.used_tick
+            victim = i
+        }
+    }
+    if victim < 0 { return false }
+    let e = &s.entries[victim]
+    entry_ht_remove(s, victim, e.key.full_hash)
+    if e.surface != null { cairo_surface_destroy(e.surface) }
+    stored_key_free(&e.key)
+    s.total_bytes -= e.bytes
+    s.entry_count -= 1
+    *e = CacheEntry {}
+    return true
+}
+
+fn lru_put_locked(s: *Store, key: *const QueryKey, surf: *void, symbolic: bool) {
+    if surf == null { return }
+    if key.generation != au64_load_acquire(&s.generation) {
+        s.stat_cancelled += 1
+        return
+    }
+    let existing = entry_ht_find(s, key)
+    if existing >= 0 {
+        s.tick += 1u64
+        s.entries[existing].used_tick = s.tick
+        return
+    }
+    let w = cairo_image_surface_get_width(surf) as i64
+    let h = cairo_image_surface_get_height(surf) as i64
+    let bytes = max_i64(4, w * h * 4)
+    while (s.entry_count >= s.entry_cap || s.total_bytes + bytes > s.cfg.max_bytes) && s.entry_count > 0 {
+        if !lru_evict_one_locked(s) { break }
+    }
+    var slot: i64 = -1
+    for i in 0..s.entry_cap {
+        if !s.entries[i].occupied { slot = i; break }
+    }
+    if slot < 0 { return }
+    var sk: StoredKey
+    if !stored_key_alloc(key, &sk) { return }
+    s.tick += 1u64
+    s.entries[slot] = CacheEntry {
+        occupied: true,
+        symbolic: symbolic,
+        key: sk,
+        surface: cairo_surface_reference(surf),
+        bytes: bytes,
+        used_tick: s.tick,
+    }
+    entry_ht_insert(s, slot, sk.full_hash)
+    s.entry_count += 1
+    s.total_bytes += bytes
+}
+
+// ---- Split key back into name list & execute lookup+decode outside cache_mtx ----
+
+fn split_key_names(buf: *u8, len: i64, out: []*const u8) -> i64 {
+    var count: i64 = 0
+    var start: i64 = 0
+    for i in 0..len + 1 {
+        if i == len || buf[i] == 31u8 {
+            buf[i] = 0
+            if i > start && count < out.len {
+                out[count] = &buf[start]
+                count += 1
+            }
+            start = i + 1
+        }
+    }
+    return count
+}
+
+// Synchronizes ThemeChain with desired_theme and performs 5s mtime revalidation.
+// Sets *revalidated = true ONLY when an mtime change bumped generation (NOT a theme switch).
+fn sync_chain_locked(s: *Store, revalidated: *bool) -> u64 {
+    *revalidated = false
+    var want_theme: [128]u8
+    var cur_gen: u64 = 0u64
+    mutex_lock(&s.cache_mtx)
+    want_theme = s.desired_theme
+    cur_gen = au64_load_acquire(&s.generation)
+    mutex_unlock(&s.cache_mtx)
+
+    let now = os_clock_ns()
+    if !str_equal(&s.chain_theme[0], &want_theme[0]) {
+        s.chain_theme = want_theme
+        let _ = iidx.chain_set_theme(&s.chain, &want_theme[0])
+        s.chain_gen = cur_gen
+        ai64_store(&s.last_check_ns, s.chain.last_check_ns)
+    } else if s.chain_gen != cur_gen {
+        iidx.chain_rebuild(&s.chain)
+        s.chain_gen = cur_gen
+        ai64_store(&s.last_check_ns, s.chain.last_check_ns)
+    } else if iidx.chain_maybe_revalidate(&s.chain, now) {
+        // Disk mtime changed: bump generation and clear caches cleanly.
+        mutex_lock(&s.cache_mtx)
+        cur_gen = au64_fetch_add(&s.generation, 1u64) + 1u64
+        clear_caches_locked(s)
+        mutex_unlock(&s.cache_mtx)
+        s.chain_gen = cur_gen
+        ai64_store(&s.last_check_ns, now)
+        *revalidated = true
+    } else {
+        ai64_store(&s.last_check_ns, s.chain.last_check_ns)
+    }
+    return cur_gen
+}
+
+// Resolves & decodes a single QueryKey without holding cache_mtx during I/O or decode.
+// Returns owned refcounted surface (caller destroys), or null if not found or cancelled.
+fn resolve_and_decode(s: *Store, key: *const QueryKey, colors: idec.SymbolicColors,
+                      percent: i64, out_symbolic: *bool) -> *void {
+    if out_symbolic != null { *out_symbolic = false }
+    if key.generation != au64_load_acquire(&s.generation) {
+        mutex_lock(&s.cache_mtx)
+        s.stat_cancelled += 1
+        mutex_unlock(&s.cache_mtx)
+        return null
+    }
+
+    var eff = *key
+    var local_buf = key.key_text
+    var name_ptrs: [16]*const u8
+    let name_count = split_key_names(&local_buf[0], key.key_len as i64, name_ptrs[..])
+    if name_count == 0 { return null }
+    var extra: *const u8 = null
+    if key.extra_len > 0 { extra = &key.extra_dir[0] }
+
+    var res: ilook.LookupResult
+    var found = false
+    var revalidated = false
+    mutex_lock(&s.index_mtx)
+    let active_gen = sync_chain_locked(s, &revalidated)
+    if revalidated && active_gen == eff.generation + 1u64 {
+        // Adopt mtime-revalidated generation so this lookup succeeds under fresh index!
+        eff.generation = active_gen
+        compute_hashes(eff.generation, eff.size, eff.scale, eff.px, eff.flags,
+            eff.ink_hash, eff.key_hash, eff.extra_hash, &eff.full_hash, &eff.neg_hash)
+    }
+    if eff.generation == active_gen {
+        found = ilook.find_best_icon(&s.chain, name_ptrs[..name_count], extra,
+            eff.size as i64, percent, eff.flags, &res)
+    }
+    mutex_unlock(&s.index_mtx)
+
+    if eff.generation != au64_load_acquire(&s.generation) {
+        mutex_lock(&s.cache_mtx)
+        s.stat_cancelled += 1
+        mutex_unlock(&s.cache_mtx)
+        return null
+    }
+
+    if !found {
+        mutex_lock(&s.cache_mtx)
+        if eff.generation == au64_load_acquire(&s.generation) {
+            neg_put_locked(s, &eff)
+        }
+        mutex_unlock(&s.cache_mtx)
+        return null
+    }
+
+    let untrusted = res.source == ilook.LookupSource.DirectPath || res.source == ilook.LookupSource.ExtraDir
+    let surf = idec.decode_icon_file(&res.path[0], res.ext, eff.px as i64, res.symbolic, colors, untrusted)
+    if surf == null {
+        mutex_lock(&s.cache_mtx)
+        if eff.generation == au64_load_acquire(&s.generation) {
+            neg_put_locked(s, &eff)
+        }
+        mutex_unlock(&s.cache_mtx)
+        return null
+    }
+
+    mutex_lock(&s.cache_mtx)
+    if eff.generation != au64_load_acquire(&s.generation) {
+        s.stat_cancelled += 1
+        mutex_unlock(&s.cache_mtx)
+        cairo_surface_destroy(surf)
+        return null
+    }
+    lru_put_locked(s, &eff, surf, res.symbolic)
+    mutex_unlock(&s.cache_mtx)
+    if out_symbolic != null { *out_symbolic = res.symbolic }
+    return surf
+}
+
+// ---- Background worker -------------------------------------------------------
+
+fn notify_ready(s: *Store) {
+    mutex_lock(&s.cb_mtx)
+    if s.on_ready != null && !abool_load_acquire(&s.stopping) {
+        s.on_ready(s.on_ready_data)
+    }
+    mutex_unlock(&s.cb_mtx)
+}
+
+fn ensure_worker_locked(s: *Store) -> bool {
+    if s.worker_started { return true }
+    mem_enable_mt()
+    let t = thread_spawn(worker_main, s)
+    if !thread_valid(t) { return false }
+    s.worker = t
+    s.worker_started = true
+    return true
+}
+
+fn worker_main(s: *Store) {
+    loop {
+        mutex_lock(&s.cache_mtx)
+        while s.job_count == 0 && !s.revalidate_pending && !abool_load_acquire(&s.stopping) {
+            cond_wait(&s.cv, &s.cache_mtx)
+        }
+        if abool_load_acquire(&s.stopping) {
+            mutex_unlock(&s.cache_mtx)
+            return
+        }
+        if s.revalidate_pending {
+            s.revalidate_pending = false
+            mutex_unlock(&s.cache_mtx)
+            var reval = false
+            mutex_lock(&s.index_mtx)
+            let _ = sync_chain_locked(s, &reval)
+            mutex_unlock(&s.index_mtx)
+            if reval { notify_ready(s) }
+            continue
+        }
+        var job = s.jobs[s.job_head]
+        s.job_head = (s.job_head + 1) % JOB_QUEUE_CAP
+        s.job_count -= 1
+        mutex_unlock(&s.cache_mtx)
+
+        var q: QueryKey
+        let ok_q = stored_key_to_query(&job.key, &q)
+        stored_key_free(&job.key)
+        if !ok_q { continue }
+
+        var sym = false
+        let surf = resolve_and_decode(s, &q, job.colors, job.percent, &sym)
+        if surf != null {
+            cairo_surface_destroy(surf)
+            notify_ready(s)
+        }
+    }
+}
+
+fn enqueue_job_locked(s: *Store, key: *const QueryKey, colors: idec.SymbolicColors, percent: i64) {
+    if abool_load_acquire(&s.stopping) || s.job_count >= JOB_QUEUE_CAP { return }
+    for i in 0..s.job_count {
+        let idx = (s.job_head + i) % JOB_QUEUE_CAP
+        if stored_matches_query(&s.jobs[idx].key, key) { return }
+    }
+    var sk: StoredKey
+    if !stored_key_alloc(key, &sk) { return }
+    if !ensure_worker_locked(s) {
+        stored_key_free(&sk)
+        return
+    }
+    s.jobs[s.job_tail] = DecodeJob { key: sk, colors: colors, percent: percent }
+    s.job_tail = (s.job_tail + 1) % JOB_QUEUE_CAP
+    s.job_count += 1
+    cond_notify_one(&s.cv)
+}
+
+fn maybe_schedule_revalidate_locked(s: *Store) {
+    if abool_load_acquire(&s.stopping) || s.revalidate_pending { return }
+    let now = os_clock_ns()
+    if now - ai64_load_acquire(&s.last_check_ns) < iidx.REVALIDATE_NS { return }
+    if !ensure_worker_locked(s) { return }
+    s.revalidate_pending = true
+    cond_notify_one(&s.cv)
+}
+
+// ---- Public acquire / paint / warm API ---------------------------------------
+
+// Synchronous acquire (for worker threads, tests, and CLI tools).
+// Returns a refcounted cairo_surface_t* (caller MUST call cairo_surface_destroy) or null.
+fn store_acquire_sync_ex(s: *Store, names: []const *const u8, extra_dir: *const u8,
+                         size: i64, percent: i64, flags: u32, colors: idec.SymbolicColors,
+                         out_symbolic: *bool) -> *void {
+    if out_symbolic != null { *out_symbolic = false }
+    if s == null { return null }
+    // Periodic 5s mtime revalidation even on cache hits.
+    let now = os_clock_ns()
+    if now - ai64_load_acquire(&s.last_check_ns) >= iidx.REVALIDATE_NS {
+        var reval = false
+        mutex_lock(&s.index_mtx)
+        let _ = sync_chain_locked(s, &reval)
+        mutex_unlock(&s.index_mtx)
+    }
+
+    let gen = au64_load_acquire(&s.generation)
+    var key: QueryKey
+    if !build_key(gen, names, extra_dir, size, percent, flags, colors, &key) { return null }
+
+    mutex_lock(&s.cache_mtx)
+    let hit = lru_find_locked(s, &key, out_symbolic)
+    if hit != null { mutex_unlock(&s.cache_mtx); return hit }
+    if neg_has_locked(s, &key) { mutex_unlock(&s.cache_mtx); return null }
+    s.stat_misses += 1
+    mutex_unlock(&s.cache_mtx)
+
+    return resolve_and_decode(s, &key, colors, percent, out_symbolic)
+}
+
+fn store_acquire_sync(s: *Store, names: []const *const u8, extra_dir: *const u8,
+                      size: i64, percent: i64, flags: u32, colors: idec.SymbolicColors) -> *void {
+    return store_acquire_sync_ex(s, names, extra_dir, size, percent, flags, colors, null)
+}
+
+// Non-blocking UI-thread acquire: NEVER performs disk I/O or SVG/PNG decode on caller thread.
+// On cache hit returns refcounted cairo_surface_t* (caller destroys).
+// On miss returns null and optionally enqueues background decode (firing on_ready when complete).
+fn store_acquire_cached_ex(s: *Store, names: []const *const u8, extra_dir: *const u8,
+                           size: i64, percent: i64, flags: u32, colors: idec.SymbolicColors,
+                           enqueue_async: bool, out_symbolic: *bool) -> *void {
+    if out_symbolic != null { *out_symbolic = false }
+    if s == null { return null }
+    let gen = au64_load_acquire(&s.generation)
+    var key: QueryKey
+    if !build_key(gen, names, extra_dir, size, percent, flags, colors, &key) { return null }
+
+    mutex_lock(&s.cache_mtx)
+    if enqueue_async { maybe_schedule_revalidate_locked(s) }
+    let hit = lru_find_locked(s, &key, out_symbolic)
+    if hit != null { mutex_unlock(&s.cache_mtx); return hit }
+    if neg_has_locked(s, &key) { mutex_unlock(&s.cache_mtx); return null }
+    s.stat_misses += 1
+    if enqueue_async { enqueue_job_locked(s, &key, colors, percent) }
+    mutex_unlock(&s.cache_mtx)
+    return null
+}
+
+fn store_acquire_cached(s: *Store, names: []const *const u8, extra_dir: *const u8,
+                        size: i64, percent: i64, flags: u32, colors: idec.SymbolicColors,
+                        enqueue_async: bool) -> *void {
+    return store_acquire_cached_ex(s, names, extra_dir, size, percent, flags, colors, enqueue_async, null)
+}
+
+// Convenience helper for UI paint paths: paints cached themed icon at device pixels (x, y)
+// or falls back immediately to compiled-in Lopix artwork (pictures.Thing) while enqueueing
+// async decode on cache miss. Never performs disk I/O on the paint thread.
+fn store_paint_or_fallback(s: *Store, c: *const Canvas, names: []const *const u8, extra_dir: *const u8,
+                           x: i64, y: i64, logical_size: i64, percent: i64, flags: u32,
+                           colors: idec.SymbolicColors, fallback_thing: i64) -> bool {
+    if c == null || logical_size < 1 { return false }
+    let px = ilook.physical_px(logical_size, percent)
+    let surf = store_acquire_cached(s, names, extra_dir, logical_size, percent, flags, colors, true)
+    if surf != null {
+        defer cairo_surface_destroy(surf)
+        let w = cairo_image_surface_get_width(surf) as f64
+        let h = cairo_image_surface_get_height(surf) as f64
+        var side = w
+        if h > side { side = h }
+        if side > 0.0 {
+            cairo_save(c.cr)
+            cairo_identity_matrix(c.cr)
+            cairo_translate(c.cr, x as f64, y as f64)
+            cairo_scale(c.cr, (px as f64) / side, (px as f64) / side)
+            cairo_set_source_surface(c.cr, surf, (side - w) / 2.0, (side - h) / 2.0)
+            cairo_paint(c.cr)
+            restore(c)
+            return true
+        }
+    }
+    if fallback_thing >= 0 && fallback_thing < pictures.THINGS {
+        cairo_save(c.cr)
+        cairo_identity_matrix(c.cr)
+        pictures.paint_thing(c, fallback_thing, x, y, px)
+        restore(c)
+        return true
+    }
+    return false
+}
+
+// Background warming of high-frequency common icons after initial paint.
+fn store_warm_common(s: *Store, size: i64, percent: i64, colors: idec.SymbolicColors) {
+    if s == null { return }
+    let common: [7]*const u8 = [
+        "folder", "user-home", "user-trash", "user-trash-full",
+        "computer", "text-x-generic", "image-x-generic",
+    ]
+    for name in common {
+        let one: [1]*const u8 = [name]
+        let hit = store_acquire_cached(s, one[..], null, size, percent, 0u32, colors, true)
+        if hit != null { cairo_surface_destroy(hit) }
+    }
+}
+
+// ---- Process-default shared store --------------------------------------------
+
+var g_default_mtx: Mutex
+var g_default_store: *Store
+var g_default_cfg: CacheConfig = CacheConfig { max_entries: 256, max_bytes: 16777216, neg_entries: 256 }
+var g_default_theme: [128]u8
+var g_default_cb: ReadyCallback
+var g_default_cb_data: *void
+
+fn default_configure(cfg: CacheConfig, on_ready: ReadyCallback, data: *void) {
+    mutex_lock(&g_default_mtx)
+    g_default_cfg = normalize_cfg(cfg)
+    g_default_cb = on_ready
+    g_default_cb_data = data
+    let s = g_default_store
+    mutex_unlock(&g_default_mtx)
+    if s != null { store_set_callback(s, on_ready, data) }
+}
+
+fn default_set_callback(on_ready: ReadyCallback, data: *void) {
+    mutex_lock(&g_default_mtx)
+    g_default_cb = on_ready
+    g_default_cb_data = data
+    let s = g_default_store
+    mutex_unlock(&g_default_mtx)
+    if s != null { store_set_callback(s, on_ready, data) }
+}
+
+fn default_store() -> *Store {
+    mutex_lock(&g_default_mtx)
+    if g_default_store == null {
+        var tname: *const u8 = "Lopix"
+        if g_default_theme[0] != 0 { tname = &g_default_theme[0] }
+        g_default_store = store_open(g_default_cfg, null, tname, g_default_cb, g_default_cb_data)
+    }
+    let s = g_default_store
+    mutex_unlock(&g_default_mtx)
+    return s
+}
+
+fn default_set_theme(theme_name: *const u8) -> u64 {
+    mutex_lock(&g_default_mtx)
+    if theme_name != null && idirs.valid_theme_cstr(theme_name) {
+        itheme.copy_cstr_bounded(g_default_theme[..], theme_name[..str_len(theme_name)])
+    } else {
+        itheme.copy_cstr_bounded(g_default_theme[..], "Lopix"[..])
+    }
+    let s = g_default_store
+    let next = g_default_theme
+    mutex_unlock(&g_default_mtx)
+    if s != null { return store_set_theme(s, &next[0]) }
+    return 1u64
+}
+
+fn default_invalidate() -> u64 {
+    mutex_lock(&g_default_mtx)
+    let s = g_default_store
+    mutex_unlock(&g_default_mtx)
+    if s != null { return store_invalidate(s) }
+    return 0u64
+}
+
+fn default_shutdown() {
+    mutex_lock(&g_default_mtx)
+    let s = g_default_store
+    g_default_store = null
+    mutex_unlock(&g_default_mtx)
+    if s != null { store_close(s) }
+}

@@ -15,6 +15,8 @@ const SETTINGS = "org.freedesktop.portal.Settings"
 const COMMON = "org.freedesktop.appearance"
 const GNOME = "org.gnome.desktop.interface"
 const KDE = "org.kde.kdeglobals.General"
+const KDE_ICONS = "org.kde.kdeglobals.Icons"
+const LOPIX = "org.lopix.appearance"
 const CHANGES = "type='signal',path='/org/freedesktop/portal/desktop',interface='org.freedesktop.portal.Settings',member='SettingChanged'"
 // The portal may have to start first. Nobody waits for it meanwhile.
 const ANSWER_MS = 30000
@@ -44,7 +46,10 @@ fn ignore(m: *void, data: *void, err: *void) -> i32 { return 1 }
 fn changed(m: *void, data: *void, err: *void) -> i32 {
     let p = data as *Portal
     var name: *const u8
-    if sd_bus_message_read_basic(m,'s',&name) > 0 && (str_equal(name,COMMON) || str_equal(name,GNOME) || str_equal(name,KDE)) { p.again = true }
+    if sd_bus_message_read_basic(m,'s',&name) > 0 &&
+        (str_equal(name,COMMON) || str_equal(name,GNOME) || str_equal(name,KDE) || str_equal(name,KDE_ICONS) || str_equal(name,LOPIX)) {
+        p.again = true
+    }
     return 0
 }
 
@@ -90,7 +95,7 @@ fn step(p: *Portal, out: *elsewhere.Wishes) -> bool {
 }
 fn names(m: *void, data: *void) -> bool {
     if sd_bus_message_open_container(m,'a',"s") < 0 { return false }
-    for name in [COMMON,GNOME,KDE] { if sd_bus_message_append_basic(m,'s',name as *const void) < 0 { return false } }
+    for name in [COMMON,GNOME,KDE,KDE_ICONS,LOPIX] { if sd_bus_message_append_basic(m,'s',name as *const void) < 0 { return false } }
     return sd_bus_message_close_container(m) >= 0
 }
 // The bus starts it when it is installed. Its name appears then.
@@ -109,6 +114,7 @@ fn interest(p: *Portal, out: *svc.Interest) -> bool { return p.open && svc.inter
 // Out stays as it is when the answer makes no sense.
 fn read(m: *void, out: *elsewhere.Wishes) -> bool {
     var w: elsewhere.Wishes
+    var icon_prio = 0
     if sd_bus_message_enter_container(m,'a',"{sa{sv}}") <= 0 { return false }
     loop {
         let rc = sd_bus_message_enter_container(m,'e',"sa{sv}")
@@ -121,7 +127,7 @@ fn read(m: *void, out: *elsewhere.Wishes) -> bool {
             if more < 0 { return false }
             if more == 0 { break }
             var key: *const u8
-            if sd_bus_message_read_basic(m,'s',&key) <= 0 || !value(m,space,key,&w) || sd_bus_message_exit_container(m) < 0 { return false }
+            if sd_bus_message_read_basic(m,'s',&key) <= 0 || !value(m,space,key,&w,&icon_prio) || sd_bus_message_exit_container(m) < 0 { return false }
         }
         if sd_bus_message_exit_container(m) < 0 || sd_bus_message_exit_container(m) < 0 { return false }
     }
@@ -129,7 +135,7 @@ fn read(m: *void, out: *elsewhere.Wishes) -> bool {
     return true
 }
 // An unknown setting, or one of an unknown kind, is skipped.
-fn value(m: *void, space: *const u8, key: *const u8, w: *elsewhere.Wishes) -> bool {
+fn value(m: *void, space: *const u8, key: *const u8, w: *elsewhere.Wishes, icon_prio: *i64) -> bool {
     var kind: u8
     var kinds: *const u8
     if sd_bus_message_peek_type(m,&kind,&kinds) <= 0 || kind != 'v' { return false }
@@ -175,6 +181,26 @@ fn value(m: *void, space: *const u8, key: *const u8, w: *elsewhere.Wishes) -> bo
         if !enter(m,"s") || sd_bus_message_read_basic(m,'s',&s) <= 0 { return false }
         if gnome { elsewhere.wish_font(w,s) } else { elsewhere.wish_qt_font(w,s[..str_len(s)]) }
         return sd_bus_message_exit_container(m) >= 0
+    }
+    if str_equal(kinds,"s") {
+        var prio = 0
+        if str_equal(space,LOPIX) && str_equal(key,"icon-theme") { prio = 3 }
+        else if gnome && str_equal(key,"icon-theme") { prio = 2 }
+        else if str_equal(space,KDE_ICONS) && str_equal(key,"Theme") { prio = 1 }
+        if prio > 0 {
+            var s: *const u8
+            if !enter(m,"s") || sd_bus_message_read_basic(m,'s',&s) <= 0 { return false }
+            if prio >= *icon_prio && s != null && s[0] != 0 {
+                var tmp = *w
+                tmp.icon_theme[0] = 0
+                elsewhere.wish_icon_theme(&tmp,s[..str_len(s)])
+                if tmp.icon_theme[0] != 0 {
+                    w.icon_theme = tmp.icon_theme
+                    *icon_prio = prio
+                }
+            }
+            return sd_bus_message_exit_container(m) >= 0
+        }
     }
     return sd_bus_message_skip(m,"v") >= 0
 }

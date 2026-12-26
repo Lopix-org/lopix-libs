@@ -1,0 +1,512 @@
+// Freedesktop Icon Theme Specification (0.13) index.theme parser and theme discovery.
+// Supports localized Name[locale]/Comment[locale], Directories + ScaledDirectories
+// (deduplicated, trailing commas allowed, up to 2,048 subdirs per theme so hicolor's
+// 649 subdirs never truncate), Inherits, Hidden, Example, and per-subdir Size/Scale/
+// Context/Type/MinSize/MaxSize/Threshold.
+import lopix.icons.dirs as idirs
+import std.fs
+import std.mem
+import std.os
+
+const MAX_THEME_DIRS = 2048
+const MAX_INHERITS = 16
+const INDEX_FILE_MAX = 1048576
+const SUBDIR_PATH_CAP = 128
+
+// Linux x86-64: O_RDONLY | O_NONBLOCK | O_CLOEXEC
+const OPEN_READ_FLAGS = 0x80800
+
+enum DirType: u8 { Fixed = 0, Scalable = 1, Threshold = 2 }
+enum DirContext: u8 {
+    Other = 0, Actions, Animations, Applications, Categories, Devices,
+    Emblems, Emotes, International, MimeTypes, Places, Status, Stock,
+}
+
+struct SubDir {
+    path: [SUBDIR_PATH_CAP]u8,
+    path_len: i64,
+    size: i64,
+    scale: i64,
+    min_size: i64,
+    max_size: i64,
+    threshold: i64,
+    kind: DirType,
+    context: DirContext,
+    from_scaled: bool,
+    defined: bool,
+}
+
+struct ThemeMeta {
+    id: [128]u8,
+    name: [128]u8,
+    comment: [256]u8,
+    example: [128]u8,
+    inherits: [MAX_INHERITS][128]u8,
+    inherit_count: i64,
+    subdirs: *SubDir,
+    subdir_count: i64,
+    subdir_cap: i64,
+    hidden: bool,
+    valid: bool,
+}
+
+struct ThemeSummary {
+    id: [128]u8,
+    name: [128]u8,
+    example: [128]u8,
+    hidden: bool,
+    has_dirs: bool,
+}
+
+fn theme_free(t: *ThemeMeta) {
+    if t == null { return }
+    if t.subdirs != null {
+        heap_free(t.subdirs as *u8)
+    }
+    *t = ThemeMeta {}
+}
+
+fn is_space(c: u8) -> bool { return c == ' ' || c == '\t' || c == '\r' }
+
+fn trim_slice(s: []const u8) -> []const u8 {
+    var a: i64 = 0
+    var b = s.len
+    while a < b && is_space(s[a]) { a += 1 }
+    while b > a && is_space(s[b - 1]) { b -= 1 }
+    return s[a..b]
+}
+
+fn slice_eq(a: []const u8, b: *const u8) -> bool {
+    let n = str_len(b)
+    return a.len == n && (n == 0 || mem_cmp_bytes(a.ptr, b, n) == 0)
+}
+
+fn slice_eq_slice(a: []const u8, b: []const u8) -> bool {
+    return a.len == b.len && (a.len == 0 || mem_cmp_bytes(a.ptr, b.ptr, a.len) == 0)
+}
+
+fn copy_cstr_bounded(dst: []u8, src: []const u8) {
+    if dst.len < 1 { return }
+    var n = src.len
+    if n >= dst.len { n = dst.len - 1 }
+    // Avoid splitting UTF-8 codepoint on truncation.
+    while n > 0 && n < src.len && (src[n] & 0xC0u8) == 0x80u8 { n -= 1 }
+    if n > 0 { mem_copy_bytes(dst.ptr, src.ptr, n) }
+    dst[n] = 0
+}
+
+fn parse_pos_int(s: []const u8, low: i64, high: i64, out: *i64) -> bool {
+    let t = trim_slice(s)
+    if t.len == 0 || t.len > 9 { return false }
+    var v: i64 = 0
+    for c in t {
+        if c < '0' || c > '9' { return false }
+        v = v * 10 + (c - '0') as i64
+    }
+    if v < low || v > high { return false }
+    *out = v
+    return true
+}
+
+// Desktop Entry locale matching score (higher is better):
+// 0 = no match, 1 = bare key, 2 = lang, 3 = lang@MOD, 4 = lang_COUNTRY, 5 = lang_COUNTRY@MOD
+struct LocaleParts {
+    lang: [16]u8, lang_len: i64,
+    country: [16]u8, country_len: i64,
+    mod: [32]u8, mod_len: i64,
+}
+
+fn split_locale(raw: []const u8, out: *LocaleParts) {
+    *out = LocaleParts {}
+    if raw.len == 0 { return }
+    // Strip .ENCODING if present
+    var clean: [64]u8
+    var clen: i64 = 0
+    var in_enc = false
+    for c in raw {
+        if c == '.' { in_enc = true; continue }
+        if c == '@' { in_enc = false }
+        if !in_enc && clen < 63 { clean[clen] = c; clen += 1 }
+    }
+    var i: i64 = 0
+    while i < clen && clean[i] != '_' && clean[i] != '@' {
+        if out.lang_len < 15 { out.lang[out.lang_len] = clean[i]; out.lang_len += 1 }
+        i += 1
+    }
+    if i < clen && clean[i] == '_' {
+        i += 1
+        while i < clen && clean[i] != '@' {
+            if out.country_len < 15 { out.country[out.country_len] = clean[i]; out.country_len += 1 }
+            i += 1
+        }
+    }
+    if i < clen && clean[i] == '@' {
+        i += 1
+        while i < clen {
+            if out.mod_len < 31 { out.mod[out.mod_len] = clean[i]; out.mod_len += 1 }
+            i += 1
+        }
+    }
+}
+
+fn locale_key_score(key: []const u8, base: *const u8, want: *const LocaleParts) -> i64 {
+    let blen = str_len(base)
+    if key.len < blen || mem_cmp_bytes(key.ptr, base, blen) != 0 { return 0 }
+    if key.len == blen { return 1 }
+    if key.len < blen + 3 || key[blen] != '[' || key[key.len - 1] != ']' { return 0 }
+    if want.lang_len == 0 { return 0 }
+    var lp: LocaleParts
+    split_locale(key[blen + 1..key.len - 1], &lp)
+    if lp.lang_len == 0 || !slice_eq_slice(lp.lang[..lp.lang_len], want.lang[..want.lang_len]) { return 0 }
+    if lp.country_len > 0 {
+        if want.country_len == 0 || !slice_eq_slice(lp.country[..lp.country_len], want.country[..want.country_len]) { return 0 }
+    }
+    if lp.mod_len > 0 {
+        if want.mod_len == 0 || !slice_eq_slice(lp.mod[..lp.mod_len], want.mod[..want.mod_len]) { return 0 }
+    }
+    if lp.country_len > 0 && lp.mod_len > 0 { return 5 }
+    if lp.country_len > 0 { return 4 }
+    if lp.mod_len > 0 { return 3 }
+    return 2
+}
+
+fn parse_context(v: []const u8) -> DirContext {
+    let t = trim_slice(v)
+    if slice_eq(t, "Actions") { return DirContext.Actions }
+    if slice_eq(t, "Animations") { return DirContext.Animations }
+    if slice_eq(t, "Applications") { return DirContext.Applications }
+    if slice_eq(t, "Categories") { return DirContext.Categories }
+    if slice_eq(t, "Devices") { return DirContext.Devices }
+    if slice_eq(t, "Emblems") { return DirContext.Emblems }
+    if slice_eq(t, "Emotes") { return DirContext.Emotes }
+    if slice_eq(t, "International") { return DirContext.International }
+    if slice_eq(t, "MimeTypes") { return DirContext.MimeTypes }
+    if slice_eq(t, "Places") { return DirContext.Places }
+    if slice_eq(t, "Status") { return DirContext.Status }
+    if slice_eq(t, "Stock") { return DirContext.Stock }
+    return DirContext.Other
+}
+
+fn find_subdir(t: *const ThemeMeta, path: []const u8) -> i64 {
+    for i in 0..t.subdir_count {
+        let sd = &t.subdirs[i]
+        if sd.path_len == path.len && mem_cmp_bytes(&sd.path[0], path.ptr, path.len) == 0 {
+            return i
+        }
+    }
+    return -1
+}
+
+fn grow_subdirs(t: *ThemeMeta, need: i64) -> bool {
+    if need <= t.subdir_cap { return true }
+    var next_cap = t.subdir_cap * 2
+    if next_cap < 32 { next_cap = 32 }
+    if next_cap < need { next_cap = need }
+    if next_cap > MAX_THEME_DIRS { next_cap = MAX_THEME_DIRS }
+    if need > next_cap { return false }
+    let bytes = next_cap * sizeof(SubDir)
+    let mem = heap_alloc_zeroed(bytes) as *SubDir
+    if mem == null { return false }
+    if t.subdirs != null {
+        if t.subdir_count > 0 {
+            mem_copy_bytes(mem as *u8, t.subdirs as *const u8, t.subdir_count * sizeof(SubDir))
+        }
+        heap_free(t.subdirs as *u8)
+    }
+    t.subdirs = mem
+    t.subdir_cap = next_cap
+    return true
+}
+
+fn add_subdir_list(t: *ThemeMeta, list: []const u8, from_scaled: bool) {
+    var start: i64 = 0
+    for i in 0..list.len + 1 {
+        if i < list.len && list[i] != ',' { continue }
+        let seg = trim_slice(list[start..i])
+        start = i + 1
+        if seg.len == 0 || !idirs.valid_subdir_path(seg) { continue }
+        if find_subdir(t, seg) >= 0 { continue }
+        if t.subdir_count >= MAX_THEME_DIRS { break }
+        if !grow_subdirs(t, t.subdir_count + 1) { break }
+        var sd = SubDir {
+            path_len: seg.len,
+            scale: 1,
+            threshold: 2,
+            kind: DirType.Threshold,
+            from_scaled: from_scaled,
+        }
+        mem_copy_bytes(&sd.path[0], seg.ptr, seg.len)
+        sd.path[seg.len] = 0
+        t.subdirs[t.subdir_count] = sd
+        t.subdir_count += 1
+    }
+}
+
+fn add_inherits_list(t: *ThemeMeta, list: []const u8) {
+    var start: i64 = 0
+    for i in 0..list.len + 1 {
+        if i < list.len && list[i] != ',' { continue }
+        let seg = trim_slice(list[start..i])
+        start = i + 1
+        if !idirs.valid_theme_name(seg) { continue }
+        if slice_eq_slice(seg, (&t.id[0])[..str_len(&t.id[0])]) { continue }
+        var dup = false
+        for j in 0..t.inherit_count {
+            if slice_eq_slice(seg, (&t.inherits[j][0])[..str_len(&t.inherits[j][0])]) { dup = true; break }
+        }
+        if dup || t.inherit_count >= MAX_INHERITS { continue }
+        mem_copy_bytes(&t.inherits[t.inherit_count][0], seg.ptr, seg.len)
+        t.inherits[t.inherit_count][seg.len] = 0
+        t.inherit_count += 1
+    }
+}
+
+struct DirDraft {
+    has_size: bool, size: i64,
+    has_scale: bool, scale: i64,
+    has_min: bool, min_size: i64,
+    has_max: bool, max_size: i64,
+    has_threshold: bool, threshold: i64,
+    kind: DirType,
+    context: DirContext,
+}
+
+fn commit_dir_draft(t: *ThemeMeta, idx: i64, d: *const DirDraft) {
+    if idx < 0 || idx >= t.subdir_count || !d.has_size { return }
+    let sd = &t.subdirs[idx]
+    sd.size = d.size
+    sd.scale = 1
+    if d.has_scale { sd.scale = d.scale }
+    sd.kind = d.kind
+    sd.context = d.context
+    sd.min_size = d.size
+    if d.has_min { sd.min_size = d.min_size }
+    sd.max_size = d.size
+    if d.has_max { sd.max_size = d.max_size }
+    if sd.min_size > sd.max_size { sd.min_size = d.size; sd.max_size = d.size }
+    sd.threshold = 2
+    if d.has_threshold { sd.threshold = d.threshold }
+    sd.defined = true
+}
+
+// Parse index.theme contents into out (caller must call theme_free(out) on success or failure).
+// Two-pass over lines: pass 1 reads [Icon Theme] so Directories/ScaledDirectories are known
+// even if a per-directory group appears earlier in the file; pass 2 populates per-directory groups.
+fn theme_parse(theme_id: *const u8, bytes: []const u8, locale: *const u8, out: *ThemeMeta) -> bool {
+    theme_free(out)
+    if theme_id == null || !idirs.valid_theme_cstr(theme_id) || bytes.len == 0 || bytes.len > INDEX_FILE_MAX {
+        return false
+    }
+    var t = ThemeMeta {}
+    copy_cstr_bounded(t.id[..], theme_id[..str_len(theme_id)])
+    var want_loc: LocaleParts
+    if locale != null && locale[0] != 0 {
+        split_locale(locale[..str_len(locale)], &want_loc)
+    }
+
+    // Pass 1: [Icon Theme] section
+    var in_main = false
+    var saw_main = false
+    var name_score: i64 = 0
+    var comment_score: i64 = 0
+    var pos: i64 = 0
+    while pos < bytes.len {
+        let start = pos
+        while pos < bytes.len && bytes[pos] != 10u8 { pos += 1 }
+        let line = trim_slice(bytes[start..pos])
+        if pos < bytes.len { pos += 1 }
+        if line.len == 0 || line[0] == '#' { continue }
+        if line[0] == '[' && line[line.len - 1] == ']' {
+            let group = trim_slice(line[1..line.len - 1])
+            in_main = slice_eq(group, "Icon Theme")
+            if in_main { saw_main = true }
+            continue
+        }
+        if !in_main { continue }
+        var eq: i64 = -1
+        for i in 0..line.len { if line[i] == '=' { eq = i; break } }
+        if eq <= 0 { continue }
+        let key = trim_slice(line[..eq])
+        let val = trim_slice(line[eq + 1..])
+
+        let ns = locale_key_score(key, "Name", &want_loc)
+        if ns > name_score && val.len > 0 {
+            name_score = ns
+            copy_cstr_bounded(t.name[..], val)
+        }
+        let cs = locale_key_score(key, "Comment", &want_loc)
+        if cs > comment_score && val.len > 0 {
+            comment_score = cs
+            copy_cstr_bounded(t.comment[..], val)
+        }
+        if slice_eq(key, "Inherits") { add_inherits_list(&t, val) }
+        else if slice_eq(key, "Directories") { add_subdir_list(&t, val, false) }
+        else if slice_eq(key, "ScaledDirectories") { add_subdir_list(&t, val, true) }
+        else if slice_eq(key, "Hidden") { t.hidden = slice_eq(val, "true") || slice_eq(val, "True") || slice_eq(val, "1") }
+        else if slice_eq(key, "Example") && val.len > 0 { copy_cstr_bounded(t.example[..], val) }
+    }
+
+    if !saw_main || t.subdir_count == 0 {
+        theme_free(&t)
+        return false
+    }
+    if t.name[0] == 0 {
+        copy_cstr_bounded(t.name[..], theme_id[..str_len(theme_id)])
+    }
+
+    // Pass 2: [<subdir>] groups
+    var cur_idx: i64 = -1
+    var draft = DirDraft { kind: DirType.Threshold }
+    pos = 0
+    while pos < bytes.len {
+        let start = pos
+        while pos < bytes.len && bytes[pos] != 10u8 { pos += 1 }
+        let line = trim_slice(bytes[start..pos])
+        if pos < bytes.len { pos += 1 }
+        if line.len == 0 || line[0] == '#' { continue }
+        if line[0] == '[' && line[line.len - 1] == ']' {
+            commit_dir_draft(&t, cur_idx, &draft)
+            let group = trim_slice(line[1..line.len - 1])
+            cur_idx = find_subdir(&t, group)
+            draft = DirDraft { kind: DirType.Threshold }
+            continue
+        }
+        if cur_idx < 0 { continue }
+        var eq: i64 = -1
+        for i in 0..line.len { if line[i] == '=' { eq = i; break } }
+        if eq <= 0 { continue }
+        let key = trim_slice(line[..eq])
+        let val = trim_slice(line[eq + 1..])
+        var num: i64 = 0
+        if slice_eq(key, "Size") && parse_pos_int(val, 1, 1024, &num) { draft.has_size = true; draft.size = num }
+        else if slice_eq(key, "Scale") && parse_pos_int(val, 1, 4, &num) { draft.has_scale = true; draft.scale = num }
+        else if slice_eq(key, "MinSize") && parse_pos_int(val, 1, 2048, &num) { draft.has_min = true; draft.min_size = num }
+        else if slice_eq(key, "MaxSize") && parse_pos_int(val, 1, 2048, &num) { draft.has_max = true; draft.max_size = num }
+        else if slice_eq(key, "Threshold") && parse_pos_int(val, 0, 256, &num) { draft.has_threshold = true; draft.threshold = num }
+        else if slice_eq(key, "Context") { draft.context = parse_context(val) }
+        else if slice_eq(key, "Type") {
+            if slice_eq(val, "Fixed") { draft.kind = DirType.Fixed }
+            else if slice_eq(val, "Scalable") { draft.kind = DirType.Scalable }
+            else if slice_eq(val, "Threshold") { draft.kind = DirType.Threshold }
+        }
+    }
+    commit_dir_draft(&t, cur_idx, &draft)
+
+    // Compact out any directory entries that lacked a valid [subdir] group with Size=.
+    var kept: i64 = 0
+    for i in 0..t.subdir_count {
+        if t.subdirs[i].defined {
+            if kept != i { t.subdirs[kept] = t.subdirs[i] }
+            kept += 1
+        }
+    }
+    t.subdir_count = kept
+    if t.subdir_count == 0 {
+        theme_free(&t)
+        return false
+    }
+    t.valid = true
+    *out = t
+    return true
+}
+
+// Reads a regular file (following symlinks safely via fstat S_ISREG) up to max_bytes.
+// Returns heap-allocated buffer (caller calls heap_free) and sets *out_len, or null on failure.
+fn read_regular_bounded(path: *const u8, max_bytes: i64, out_len: *i64) -> *u8 {
+    *out_len = 0
+    if path == null || path[0] == 0 || max_bytes < 1 { return null }
+    let fd = os_open(path, OPEN_READ_FLAGS, 0)
+    if fd < 0 { return null }
+    defer { let _ = os_close(fd) }
+    var st: FsStat
+    if fs_fstat(fd, &st) != 0 || st.kind != FS_KIND_FILE { return null }
+    let want_sz = st.size
+    if want_sz <= 0 || want_sz > max_bytes || want_sz > 33554432 { return null }
+    let buf = heap_alloc(want_sz)
+    if buf == null { return null }
+    var pos: i64 = 0
+    while pos < st.size {
+        let got = os_read(fd, buf + pos, st.size - pos)
+        if got == -4 { continue }
+        if got < 0 { heap_free(buf); return null }
+        if got == 0 { break }
+        pos += got
+    }
+    if pos <= 0 { heap_free(buf); return null }
+    // Ensure file did not grow past max_bytes while reading.
+    var extra: u8
+    if pos == max_bytes && os_read(fd, &extra, 1) > 0 { heap_free(buf); return null }
+    *out_len = pos
+    return buf
+}
+
+// Loads index.theme from the FIRST base directory containing <base>/<theme_id>/index.theme.
+fn theme_load(dirs: *const idirs.BaseDirs, theme_id: *const u8, locale: *const u8, out: *ThemeMeta) -> bool {
+    theme_free(out)
+    if dirs == null || theme_id == null || !idirs.valid_theme_cstr(theme_id) { return false }
+    var path: [idirs.PATH_CAP]u8
+    for i in 0..dirs.count {
+        let parts: [4]*const u8 = [&dirs.dirs[i][0], "/", theme_id, "/index.theme"]
+        if idirs.join_cstrs(parts[..], path[..]) <= 0 { continue }
+        var len: i64 = 0
+        let buf = read_regular_bounded(&path[0], INDEX_FILE_MAX, &len)
+        if buf == null { continue }
+        let ok = theme_parse(theme_id, (buf as *const u8)[..len], locale, out)
+        heap_free(buf)
+        return ok
+    }
+    return false
+}
+
+fn theme_is_installed(dirs: *const idirs.BaseDirs, theme_id: *const u8) -> bool {
+    var meta: ThemeMeta
+    let ok = theme_load(dirs, theme_id, "", &meta)
+    theme_free(&meta)
+    return ok
+}
+
+// Fast header-only parse of index.theme for theme discovery (no subdir allocation needed unless validating).
+// Returns true if index.theme declares at least one valid [subdir] with Size=.
+fn theme_probe_summary(dirs: *const idirs.BaseDirs, theme_id: *const u8, locale: *const u8, out: *ThemeSummary) -> bool {
+    *out = ThemeSummary {}
+    var meta: ThemeMeta
+    if !theme_load(dirs, theme_id, locale, &meta) { return false }
+    copy_cstr_bounded(out.id[..], (&meta.id[0])[..str_len(&meta.id[0])])
+    copy_cstr_bounded(out.name[..], (&meta.name[0])[..str_len(&meta.name[0])])
+    copy_cstr_bounded(out.example[..], (&meta.example[0])[..str_len(&meta.example[0])])
+    out.hidden = meta.hidden
+    out.has_dirs = meta.subdir_count > 0
+    theme_free(&meta)
+    return out.has_dirs
+}
+
+// Discovers installed icon themes across all XDG base directories.
+// Excludes hicolor, cursor-only directories (no valid Directories), and Hidden=true themes
+// unless include_hidden is true. Deduplicates by directory ID in base-dir priority order.
+fn discover_themes(dirs: *const idirs.BaseDirs, locale: *const u8, include_hidden: bool, out: []ThemeSummary) -> i64 {
+    if dirs == null || out.len <= 0 { return 0 }
+    var count: i64 = 0
+    for b in 0..dirs.count {
+        if count >= out.len { break }
+        let d = fs_dir_open(&dirs.dirs[b][0])
+        if d == null { continue }
+        var e: FsDirEntry
+        while count < out.len && fs_dir_next(d, &e) {
+            if e.name_len <= 0 || e.name[0] == '.' { continue }
+            if !idirs.valid_theme_name(e.name[..e.name_len]) { continue }
+            if str_equal(&e.name[0], "hicolor") { continue }
+            var dup = false
+            for j in 0..count {
+                if str_equal(&out[j].id[0], &e.name[0]) { dup = true; break }
+            }
+            if dup { continue }
+            var s: ThemeSummary
+            if !theme_probe_summary(dirs, &e.name[0], locale, &s) { continue }
+            if s.hidden && !include_hidden { continue }
+            out[count] = s
+            count += 1
+        }
+        fs_dir_close(d)
+    }
+    return count
+}
