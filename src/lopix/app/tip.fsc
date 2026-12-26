@@ -1,6 +1,6 @@
 // The name of a button that shows only its icon, with its key, and why it cannot be
 // used now. After a moment below the pointer, or on the button with the keyboard.
-// One in the program. The words come from the control, so an application does nothing.
+// Also the card of a tab, whose contents are in tab_card.fsc. One in the program. The words come from the control, so an application does nothing.
 import std.math
 import std.mem
 import lopix.app.dragging as dragging
@@ -9,6 +9,7 @@ import lopix.app.kit as kit
 import lopix.app.menu as menu
 import lopix.app.parts as parts
 import lopix.app.surface as surface
+import lopix.app.tab_card as cards
 import lopix.app.tab_list as tabs
 import lopix.draw.canvas
 import lopix.draw.xcb as render
@@ -19,11 +20,13 @@ import lopix.ui.paint as style
 import lopix.ui.popup
 import lopix.ui.state
 import lopix.ui.tooltip
+import lopix.platform.fades
 import lopix.x11.core as x
 import lopix.x11.events as ev
 import lopix.x11.pixmap
 import lopix.x11.popups
 import lopix.x11.shape
+import lopix.x11.windows as win
 
 const WIDTH = 320
 const GAP = 6
@@ -36,6 +39,11 @@ struct Tip {
     // The keyboard went there last, not the pointer. Stood is where it was after the last
     // key, which counts within a list of tabs.
     by_keys: bool, stood: ControlKey, edge: PopupEdge,
+    // The next one to be shown is a card. List had a card since the pointer came into it, so
+    // the next row has its own at once.
+    wants_card: bool, card: cards.Card, list: i64,
+    // After a press, a key or the wheel there is no card until the pointer moves from here.
+    quiet: bool, qx: i64, qy: i64,
 }
 
 // ---- What is meant ----
@@ -43,9 +51,17 @@ struct Tip {
 // Every key and pointer event of a window.
 fn heard(w: *kit.Window, e: *const input.Event, focus: ControlKey) {
     let q = &w.app.tip
+    if e.kind == InputKind.Down || (e.kind == InputKind.KeyDown && !modifier_key(e.sym)) { hush(w) }
+    if e.kind == InputKind.Move { woken(q,e.rx,e.ry) }
     match e.kind {
         InputKind.Move => { q.by_keys = false }
-        InputKind.Down => { q.by_keys = false; use_up(w,tabs.tip_key(w,parts.hit(w,e.x,e.y),false)); q.stood = tabs.tip_key(w,w.state.focus,true) }
+        InputKind.Down => {
+            q.by_keys = false
+            use_up(w,tabs.tip_key(w,parts.hit(w,e.x,e.y),false))
+            q.stood = tabs.tip_key(w,w.state.focus,true)
+            // The wheel is no press: after it the same row has its card again.
+            if q.wants_card && e.button >= 4 && e.button <= 7 { q.used = ControlKey {} }
+        }
         InputKind.KeyDown => {
             if modifier_key(e.sym) { return }
             let now = tabs.tip_key(w,w.state.focus,true)
@@ -57,6 +73,16 @@ fn heard(w: *kit.Window, e: *const input.Event, focus: ControlKey) {
         _ => {}
     }
 }
+fn hush(w: *kit.Window) {
+    let q = &w.app.tip
+    q.quiet = true
+    q.qx = w.drag.rx
+    q.qy = w.drag.ry
+    q.list = 0
+    // The next one waits as long as the first.
+    if q.wants_card { tooltip_dismiss(&q.state,kit.now()); q.state.has_last_hide = false }
+}
+fn woken(q: *Tip, rx: i64, ry: i64) { if rx != q.qx || ry != q.qy { q.quiet = false } }
 fn use_up(w: *kit.Window, k: ControlKey) {
     let q = &w.app.tip
     q.used = k
@@ -69,6 +95,7 @@ fn moved(w: *kit.Window, rx: i64, ry: i64) {
     w.drag.rx = rx
     w.drag.ry = ry
     w.app.tip.by_keys = false
+    woken(&w.app.tip,rx,ry)
 }
 fn target(w: *kit.Window) -> ControlKey {
     let q = &w.app.tip
@@ -99,6 +126,7 @@ fn put(out: []u8, s: *const u8) -> bool {
 fn turn(a: *kit.App, now: i64) {
     let q = &a.tip
     var found = false
+    if q.list != 0 && (q.window == null || !same_key(q.window.state.hover,kit.key(q.list,1))) { q.list = 0 }
     for w in a.windows[..a.count] {
         let k = target(w)
         if !valid_key(k) { continue }
@@ -108,6 +136,14 @@ fn turn(a: *kit.App, now: i64) {
         if h.box.w == 0 { q.used = ControlKey {}; tooltip_dismiss(&q.state,now); break }
         if q.window != w { tooltip_dismiss(&q.state,now); q.window = w }
         q.used = ControlKey {}
+        var timing = default_tooltip_timing()
+        if h.card {
+            if q.quiet { tooltip_dismiss(&q.state,now); q.state.has_last_hide = false; break }
+            if q.list == k.name { timing.show_delay_ms = 0 }
+            // A name that was there before does not bring it sooner.
+            else if !same_key(q.state.target,k) { tooltip_dismiss(&q.state,now); q.state.has_last_hide = false }
+        }
+        q.wants_card = h.card
         var other = put(q.title[..],h.name)
         if put(q.keys[..],h.shortcut) { other = true }
         if put(q.reason[..],h.reason) { other = true }
@@ -116,7 +152,7 @@ fn turn(a: *kit.App, now: i64) {
         let content = TooltipContent { title:&q.title,shortcut:&q.keys,body:&q.reason,whole:h.edge != PopupEdge.Below }
         q.edge = h.edge
         let moved = place.x != q.state.anchor.x || place.y != q.state.anchor.y
-        tooltip_hover(&q.state,now,k,place,content,default_tooltip_timing())
+        tooltip_hover(&q.state,now,k,place,content,timing)
         if was && (other || moved) { q.state.revision += 1 }
         break
     }
@@ -128,6 +164,11 @@ fn turn(a: *kit.App, now: i64) {
     }
     tooltip_tick(&q.state,now)
     if !q.state.visible { close(a); q.shown = 0 }
+    else if q.wants_card {
+        q.list = q.state.target.name
+        if (q.shown != q.state.revision || cards.stale(q.window,q.state.target,&q.card)) && !show_card(a) { close(a) }
+        q.shown = q.state.revision
+    }
     else if q.shown != q.state.revision {
         close(a)
         // Without room there is no name, and that is all.
@@ -145,18 +186,44 @@ fn forget(w: *kit.Window) {
     let q = &w.app.tip
     if q.window != w { return }
     tooltip_dismiss(&q.state,kit.now())
-    close(w.app)
+    destroy(w.app)
+    cards.close(&q.card)
     q.window = null
+    q.list = 0
     q.used = ControlKey {}
     q.shown = 0
 }
 fn stop(a: *kit.App) {
-    close(a)
+    destroy(a)
+    cards.close(&a.tip.card)
     if a.tip.asked { close_popup_visual(&a.native.display,&a.tip.visual) }
     a.tip.asked = false
 }
 
 // ---- The window, which takes neither keys nor clicks ----
+
+// A card stands level with its row, and goes to the next one in the same window. False
+// without room: then there is none.
+fn show_card(a: *kit.App) -> bool {
+    let q = &a.tip
+    let w = q.window
+    let p = w.view.percent
+    if !cards.ask(w,q.state.target,&q.card) { return false }
+    let work = surface.workarea(w)
+    if !cards.arrange(w,surface.paper(w),&q.card,work.h*100/p) { return false }
+    let at = place_popup(PopupMeasure { monitor:1,topology:1,work:work,anchor:q.state.anchor,rtl:w.view.rtl,
+        width:snap_edge(q.card.box.w,p),height:snap_edge(q.card.box.h,p),edge:q.edge,gap:snap_edge(GAP,p) })
+    if !at.ok || at.scroll_x || at.scroll_y { return false }
+    if !q.card.on { close(a) }
+    let fresh = !q.card.on
+    q.bounds = at.bounds
+    q.card.on = true
+    if fresh || q.id == 0 { return open(a) }
+    let b = popup_window(q.bounds,p,q.composited)
+    fade_moved(&a.pulse.fades,q.id,b.x,b.y)
+    return win.configure(&a.native.display,q.id,win.POSITION|win.SIZE,
+        win.Changes { x:b.x as i16,y:b.y as i16,width:b.w as u16,height:b.h as u16 }) == 0 && show(a)
+}
 
 fn arrange(a: *kit.App) -> bool {
     let q = &a.tip
@@ -182,6 +249,12 @@ fn arrange(a: *kit.App) -> bool {
 fn paint(a: *kit.App, c: *const Canvas, composited: bool) {
     let q = &a.tip
     let t = &q.window.theme
+    if q.card.on {
+        style.popup_begin(c,t,q.bounds,composited,t.base)
+        cards.draw(q.window,c,&q.card)
+        style.popup_end(c)
+        return
+    }
     style.popup_begin(c,t,q.bounds,composited,t.face)
     var f = q.frame
     if !composited { f.metrics.popup_radius = 0 }
@@ -200,6 +273,7 @@ fn open(a: *kit.App) -> bool {
     if q.id == 0 { return false }
     let none: [1]Rectangle = [Rectangle {}]
     if q.shapes && input_region(d,q.id,none[..0]) != 0 { return false }
+    if q.card.on { let _ = surface.come(q.window,q.id,b.x,b.y) }
     return x.map_window(d,q.id) && show(a)
 }
 fn show(a: *kit.App) -> bool {
@@ -214,9 +288,16 @@ fn show(a: *kit.App) -> bool {
     paint(a,&c,q.composited)
     return render.present(d,&c)
 }
+// A card goes as softly as a panel.
 fn close(a: *kit.App) {
     let q = &a.tip
-    if q.id != 0 { x.destroy(&a.native.display,q.id) }
+    if q.card.on && q.id != 0 && q.window != null && !q.window.done && q.window.native.mapped { surface.leave(q.window,q.id); q.id = 0 }
+    destroy(a)
+}
+fn destroy(a: *kit.App) {
+    let q = &a.tip
+    q.card.on = false
+    if q.id != 0 { fade_forget(&a.pulse.fades,q.id); x.destroy(&a.native.display,q.id) }
     q.id = 0
 }
 // True when the event was only for this window.

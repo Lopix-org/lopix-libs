@@ -1,0 +1,119 @@
+// The card beside a list of tabs: title, a quiet line, what is special, and a small
+// picture. What it says comes from the application when it is about to be seen. When it is
+// there, and its window, are tip.fsc's.
+import std.math
+import std.mem
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.tab_list as tabs
+import lopix.app.tip as tips
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.state
+import lopix.ui.tab_rows
+
+const CARD_WIDE = 240
+const CARD_HIGH = 150
+const CARD_PAD = 10
+const CARD_GAP = 8
+const CARD_LINES = 2
+const DOTS_MOST = 1024
+// Texts and dots are copies, because the card may be painted again much later.
+struct Card {
+    // It is on the screen, or is the next to be.
+    on: bool, name: [1024]u8, place: [256]u8, says: *const u8,
+    dots: *u32, room: i64, wide: i64, high: i64,
+    // The arrangement of the list that it was made from.
+    seen: i64, box: Box, picture: Box,
+}
+
+// Asks the application. False when there is no such row any more.
+fn ask(w: *kit.Window, k: ControlKey, q: *Card) -> bool {
+    let h = tabs.find(w,k.name)
+    if h == null || h.spec.card == null { return false }
+    let i = tab_index(h.spec.rows,k.object)
+    if i < 0 { return false }
+    let r = &h.spec.rows[i]
+    q.seen = h.state.seen
+    var c = tabs.TabCard { wide:snap_edge(CARD_WIDE,w.view.percent),high:snap_edge(CARD_HIGH,w.view.percent) }
+    h.spec.card(w.data,w,r.row,&c)
+    let _ = tips.put(q.name[..],r.name)
+    let _ = tips.put(q.place[..],c.place)
+    q.says = tabs.said(r)
+    keep(q,c.picture)
+    return true
+}
+// The list was arranged again, so something may be different.
+fn stale(w: *kit.Window, k: ControlKey, q: *const Card) -> bool {
+    let h = tabs.find(w,k.name)
+    return h == null || h.state.seen != q.seen
+}
+fn keep(q: *Card, d: Dots) {
+    q.wide = 0
+    q.high = 0
+    if d.dots == null || d.wide < 1 || d.high < 1 || d.wide > DOTS_MOST || d.high > DOTS_MOST { return }
+    let n = d.wide*d.high
+    if q.room < n {
+        if q.dots != null { heap_free(q.dots as *u8); q.dots = null }
+        q.room = 0
+        if n < 1 || n > DOTS_MOST*DOTS_MOST { return }
+        q.dots = heap_alloc(n*4) as *u32
+        if q.dots == null { return }
+        q.room = n
+    }
+    for i in 0..n { q.dots[i] = d.dots[i]|0xff000000 }
+    q.wide = d.wide
+    q.high = d.high
+}
+fn close(q: *Card) {
+    if q.dots != null { heap_free(q.dots as *u8) }
+    *q = Card {}
+}
+
+// ---- Pixels ----
+
+fn lines(w: *const kit.Window, most: i64) -> TextOptions { return TextOptions { width:CARD_WIDE,wrap:most > 1,most:most,rtl:w.view.rtl } }
+fn high_of(m: TextMeasure) -> i64 { return max_i64(m.logical.h,ascent_of(m)+descent_of(m)) }
+// The size in logical units. Without room for the picture there is none.
+fn arrange(w: *kit.Window, c: *const Canvas, q: *Card, most: i64) -> bool {
+    var y = CARD_PAD+high_of(measure_text(c,&q.name,text_style(&w.theme,TypeRole.Emphasis),lines(w,CARD_LINES)))
+    let one = high_of(measure_text(c,"Ag",text_style(&w.theme,TypeRole.Auxiliary),lines(w,1)))
+    if q.place[0] != 0 { y += 2+one }
+    if q.says != null { y += 2+one }
+    q.picture = Box {}
+    if q.wide > 0 && y+CARD_GAP+CARD_HIGH+CARD_PAD <= most {
+        q.picture = Box { x:CARD_PAD,y:y+CARD_GAP,w:CARD_WIDE,h:CARD_HIGH }
+        y += CARD_GAP+CARD_HIGH
+    }
+    q.box = Box { w:CARD_WIDE+2*CARD_PAD,h:y+CARD_PAD }
+    return q.box.h <= most
+}
+// At the origin, on the ground of a panel.
+fn draw(w: *kit.Window, c: *const Canvas, q: *const Card) {
+    let t = &w.theme
+    var y = CARD_PAD
+    y += line(w,c,&q.name,y,TypeRole.Emphasis,CARD_LINES,readable_ink(t.base,t.ink))
+    if q.place[0] != 0 { y += 2; y += line(w,c,&q.place,y,TypeRole.Auxiliary,1,readable_ink(t.base,t.sub)) }
+    if q.says != null { y += 2; line(w,c,q.says,y,TypeRole.Auxiliary,1,readable_ink(t.base,t.sub)) }
+    let b = q.picture
+    if b.w < 1 { return }
+    edge_fill(c,inset(b,-1),w.view.percent,t.radius+1,1,wash(t,t.base,Wash.Frame),t.base)
+    cairo_save(c.cr)
+    box_path(c,b,t.radius)
+    cairo_clip(c.cr)
+    paint_dots(c,Dots { dots:q.dots,wide:q.wide,high:q.high },b,1.0)
+    cairo_restore(c.cr)
+}
+fn line(w: *kit.Window, c: *const Canvas, s: *const u8, y: i64, role: TypeRole, most: i64, rgb: u32) -> i64 {
+    let style = text_style(&w.theme,role)
+    let m = measure_text(c,s,style,lines(w,most))
+    let h = high_of(m)
+    paint_text(c,Box { x:CARD_PAD-2,y:y-2,w:CARD_WIDE+4,h:h+4 },CARD_PAD,y+ascent_of(m),s,style,lines(w,most),rgb)
+    return h
+}

@@ -23,6 +23,7 @@ import lopix.draw.backing
 import lopix.draw.canvas
 import lopix.draw.damage
 import lopix.draw.graphics_memory as memory
+import lopix.draw.shrink
 import lopix.ui.commands as strip
 import lopix.ui.control
 import lopix.ui.layout
@@ -113,6 +114,7 @@ struct StageSpec {
 struct StageBuffer { number: i64, file: i64, offset: i64, width: i64, height: i64, stride: i64 }
 
 const SHAPE_BYTES = 32
+const SMALL_LIMIT = 1024
 // One surface with its set of buffers. It belongs to the application, begins with
 // zeros and stays at its place in memory. The kit closes it with its window.
 struct Stage {
@@ -271,6 +273,37 @@ fn drop_slot(a: *kit.App, s: *Stage, i: i64) {
     if slot.pixmap != 0 && a.native.open { xcb_free_pixmap(a.native.display.conn,slot.pixmap) }
     if slot.file > 0 { @syscall(3,slot.file-1) }
     *slot = reels.Slot {}
+}
+// The newest picture as a small one. It is read and not mapped, because the file is the other
+// program's: one that shrinks meanwhile gives fewer bytes, and never ends us.
+fn small(s: *const Stage, out: []u32, wide: i64, high: i64) -> bool {
+    let r = &s.reel
+    var i = r.next
+    var from_wide = r.next_width
+    var from_high = r.next_height
+    if i == 0 { i = r.front; from_wide = r.width; from_high = r.height }
+    if i == 0 || wide < 1 || high < 1 || wide > SMALL_LIMIT || high > SMALL_LIMIT || out.len < wide*high { return false }
+    let slot = &r.slots[i-1]
+    if slot.file <= 0 { return false }
+    let part = shrink_part(from_wide,from_high,wide,high)
+    let bytes = part.wide*4
+    if bytes < 4 || bytes > reels.STRIDE_LIMIT { return false }
+    let row = heap_alloc(bytes)
+    if row == null { return false }
+    defer heap_free(row)
+    let sums = heap_alloc_zeroed(wide*16) as *u64
+    if sums == null { return false }
+    defer heap_free(sums as *u8)
+    for y in 0..high {
+        let n = shrink_count(y,part.high,high)
+        for k in 0..n {
+            let at_row = part.y+shrink_at(y,k,n,part.high,high)
+            if @syscall(17,slot.file-1,row,bytes,slot.offset+at_row*slot.stride+part.x*4) != bytes { return false }
+            shrink_add((row as *const u32)[..part.wide],sums[..2*wide],wide)
+        }
+        shrink_end(sums[..2*wide],n,out[y*wide..(y+1)*wide])
+    }
+    return true
 }
 fn background(s: *Stage, rgb: u32) {
     if s.window == null || s.spec.background == rgb { return }

@@ -6,6 +6,7 @@ import std.mem
 import lopix.access.bridge as at
 import lopix.app.input as input
 import lopix.app.kit as kit
+import lopix.app.layouts as layouts
 import lopix.app.panels as panels
 import lopix.app.parts as parts
 import lopix.app.rounds as rounds
@@ -19,6 +20,7 @@ import lopix.ui.commands as strip
 import lopix.ui.control
 import lopix.ui.cue
 import lopix.ui.layout
+import lopix.ui.paint
 import lopix.ui.popup
 import lopix.ui.scroll as scrolls
 import lopix.ui.state
@@ -31,6 +33,19 @@ const SAY_TIMER = 4611686018427387911
 const SAY_MS = 150
 const PIECE = 124
 
+// What the card of a tab says besides its name and state, which the list knows. Asked for
+// only when somebody is about to see or hear it.
+struct TabCard {
+    // From the kit: how large a picture is shown, in dots. Words: a screen reader asks,
+    // which needs none.
+    wide: i64, high: i64, words: bool,
+    // A quiet line, such as the name of a website.
+    place: *const u8,
+    // Only during the call. The fourth byte of a dot does not count.
+    picture: Dots,
+}
+// Your data, the window, the number of the row.
+type CardOf = fn(*void,*kit.Window,i64,*TabCard)
 struct TabSpec {
     // For the screen reader.
     name: *const u8,
@@ -46,6 +61,8 @@ struct TabSpec {
     icons: bool, end: bool, height: TabHeight,
     // Several tabs can be picked: keys for it come as Pick, and a screen reader hears of it.
     picks: bool,
+    // Optional: each tab has a card beside the list, for the pointer.
+    card: CardOf,
 }
 enum TabDrag { None, Held, Carry, Bar }
 // The application's, begins with zeros and stays where it is.
@@ -64,6 +81,8 @@ struct TabState {
     ground: u32,
     // The keys that were down when the button went down.
     mods: u32,
+    // Grows with each arrangement.
+    seen: i64,
 }
 // Lives as long as the picture.
 // View is how it was arranged, without what was scrolled since.
@@ -78,6 +97,7 @@ fn place(w: *kit.Window, id: i64, box: Box, spec: *const TabSpec, s: *TabState) 
     if own.len > 0 { mem_copy_bytes(own.ptr as *u8,spec.rows.ptr as *const u8,own.len*sizeof(SideRow)) }
     *h = TabList { state:s,spec:*spec,id:id,theme:w.theme,box:box,sheet:w.panels.now }
     h.spec.rows = own
+    s.seen += 1
     // With rows of another height the same ones stay in sight.
     let high = tab_high(&w.theme,spec.height)
     if s.view.row > 0 && s.view.row != high { s.offset = s.offset*high/s.view.row }
@@ -160,12 +180,13 @@ fn whole_row(w: *kit.Window, h: *const TabList, row: i64) -> Box {
 // On the side where the page is.
 fn page_side(h: *const TabList) -> PopupEdge { if h.spec.end { return PopupEdge.Leading }; return PopupEdge.Trailing }
 
-// ---- Names in a tooltip ----
+// ---- Names in a tooltip, and cards ----
 
-// A list of icons has one for each row: that below the pointer, or with the keyboard.
+// A list of icons has a tooltip for each row: that below the pointer, or with the keyboard.
+// A list with cards has one for each tab below the pointer, with names or without.
 fn tip_key(w: *kit.Window, k: ControlKey, by_keys: bool) -> ControlKey {
     let p = parts.of(w,k)
-    if p == null || p.tabs == null || !p.tabs.spec.icons { return k }
+    if p == null || p.tabs == null || (!p.tabs.spec.icons && (by_keys || p.tabs.spec.card == null)) { return k }
     let h = p.tabs
     if by_keys { return piece_key(h.id,max_i64(1,h.state.now)) }
     let q = tab_hit(&h.state.view,w.canvas,&w.theme,(w.drag.rx-w.native.client.x)*100/w.view.percent,(w.drag.ry-w.native.client.y)*100/w.view.percent)
@@ -176,15 +197,17 @@ fn tip_key(w: *kit.Window, k: ControlKey, by_keys: bool) -> ControlKey {
 fn hint(w: *kit.Window, k: ControlKey) -> parts.Hint {
     if k.part != PIECE { return parts.Hint {} }
     let h = find(w,k.name)
-    if h == null || !h.spec.icons { return parts.Hint {} }
+    if h == null { return parts.Hint {} }
     let i = tab_index(h.spec.rows,k.object)
     if i < 0 { return parts.Hint {} }
+    let card = h.spec.card != null && h.spec.rows[i].kind == TabKind.Tab && !w.app.tip.by_keys
+    if !card && !h.spec.icons { return parts.Hint {} }
     var name = h.spec.rows[i].name
     if h.spec.rows[i].kind == TabKind.Line { name = h.spec.rows[i].tail }
     if name == null || name[0] == 0 { return parts.Hint {} }
     let b = whole_row(w,h,k.object)
     if b.h <= 0 { return parts.Hint {} }
-    return parts.Hint { name:name,box:b,edge:page_side(h) }
+    return parts.Hint { name:name,box:b,edge:page_side(h),card:card }
 }
 
 fn touch_row(w: *kit.Window, h: *const TabList, row: i64) {
@@ -537,13 +560,23 @@ fn describe(w: *kit.Window, q: *const parts.Part) {
         p.device = intersect_device(snapped(tab_place(&s.view,i),w.view.percent),q.box.device)
         if p.device.w <= 0 || p.device.h <= 0 { p.device = Box { x:q.box.device.x,y:q.box.device.y } }
         match r.kind {
-            TabKind.Tab => { p.position = number; p.set_size = count; p.value = said(r) }
+            TabKind.Tab => { p.position = number; p.set_size = count; p.value = told(w,h,r) }
             TabKind.Folder => { p.expandable = true; p.expanded = r.open; p.value = "Folder" }
             TabKind.Line => { p.role = at.NativeRole.Command; p.name = r.tail; p.device = snapped(tab_tail(&s.view,w.canvas,&w.theme,i),w.view.percent) }
             TabKind.New => { p.role = at.NativeRole.Command }
         }
         voice.push(w,up,p)
     }
+}
+// What the card says, for those who do not see it.
+fn told(w: *kit.Window, h: *const TabList, r: *const SideRow) -> *const u8 {
+    let state = said(r)
+    if h.spec.card == null { return state }
+    var c = TabCard { words:true }
+    h.spec.card(w.data,w,r.row,&c)
+    if c.place == null || c.place[0] == 0 { return state }
+    if state == null { return c.place }
+    return layouts.join(w,layouts.join(w,state,", "),c.place)
 }
 fn said(r: *const SideRow) -> *const u8 {
     if r.crashed { return "Stopped working" }
