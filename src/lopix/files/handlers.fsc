@@ -10,6 +10,7 @@ enum Result { Ok, Invalid, Unavailable, LaunchFailed, Refused }
 extern "libgio-2.0.so.0" fn g_app_info_get_all_for_type(key: *const u8) -> *Node
 extern "libgio-2.0.so.0" fn g_app_info_get_default_for_type(key: *const u8, uri: i32) -> *void
 extern "libgio-2.0.so.0" fn g_app_info_get_id(app: *void) -> *const u8
+extern "libgio-2.0.so.0" fn g_app_info_get_executable(app: *void) -> *const u8
 extern "libgio-2.0.so.0" fn g_app_info_get_display_name(app: *void) -> *const u8
 extern "libgio-2.0.so.0" fn g_app_info_should_show(app: *void) -> i32
 extern "libgio-2.0.so.0" fn g_app_info_supports_files(app: *void) -> i32
@@ -27,6 +28,8 @@ extern "libglib-2.0.so.0" fn g_uri_is_valid(uri: *const u8, flags: i32, error: *
 extern "libglib-2.0.so.0" fn g_uri_parse_scheme(uri: *const u8) -> *u8
 extern "libglib-2.0.so.0" fn g_free(data: *void)
 extern "libglib-2.0.so.0" fn g_str_has_prefix(s: *const u8, prefix: *const u8) -> i32
+extern "libglib-2.0.so.0" fn g_spawn_async(cwd: *const u8, argv: **const u8, env: **const u8, flags: i32,
+    setup: *void, data: *void, pid: *i32, error: **void) -> i32
 
 const SCHEME = "x-scheme-handler/"
 
@@ -123,6 +126,40 @@ fn installed(a: *const Association, id: *const u8) -> *void {
     if app == null || suitable(app,g_str_has_prefix(&a.key,SCHEME) != 0) { return app }
     g_object_unref(app)
     return null
+}
+
+// A mode agreed between two programs. Only for a known desktop ID and its
+// known executable, never for the general Open command or a launcher wrapper.
+fn direct(id: *const u8, program: *const u8) -> bool {
+    if program == null || program[0] == 0 { return false }
+    let kind = mime("application/octet-stream")
+    let app = installed(&kind,id)
+    if app == null { return false }
+    defer g_object_unref(app)
+    let executable = g_app_info_get_executable(app)
+    return executable != null && str_equal(executable,program)
+}
+fn arguments(count: i64) -> **const u8 {
+    if count < 1 || count > HEAP_MAX_ALLOC/sizeof(*u8)-4 { return null }
+    return heap_alloc((count+4)*sizeof(*u8)) as **const u8
+}
+// GLib closes unrelated descriptors, reports exec errors and reaps the child.
+// Paths are separate arguments, even if they contain quotes or line breaks.
+fn launch_mode(id: *const u8, program: *const u8, mode: *const u8, paths: []const *const u8) -> Result {
+    if paths.len < 1 || mode == null || mode[0] != '-' { return Result.Invalid }
+    for p in paths { if p == null || p[0] != '/' { return Result.Invalid } }
+    if !direct(id,program) { return Result.Unavailable }
+    let args = arguments(paths.len)
+    if args == null { return Result.LaunchFailed }
+    defer heap_free(args as *u8)
+    args[0] = program
+    args[1] = mode
+    args[2] = "--"
+    for i in 0..paths.len { args[i+3] = paths[i] }
+    args[paths.len+3] = null
+    // G_SPAWN_SEARCH_PATH
+    if g_spawn_async(null,args,null,4,null,null,null,null) == 0 { return Result.LaunchFailed }
+    return Result.Ok
 }
 
 // Re-resolve membership and the installed entry at the time of the action.
