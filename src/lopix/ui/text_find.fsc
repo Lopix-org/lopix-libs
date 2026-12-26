@@ -10,10 +10,13 @@ const FIND_MAX = 256
 const FIND_WINDOW = 65536
 // Bytes that a match can have. A letter may be longer than its small one.
 const FIND_REACH = 1024
+const FIND_MARKS = 256
 struct TextFind {
     size: i64, exact: bool, letters: [FIND_MAX]u32, count: i64,
     // The number of matches, and for which text it was counted.
     total: i64, counted: i64,
+    // Where every so many of them begins, so that the number of one is known soon.
+    marks: [FIND_MARKS]i64, mark_count: i64, stride: i64,
 }
 // The part of a text that was read last. A search for the next match goes on in it.
 var find_bytes: [FIND_WINDOW+FIND_REACH]u8
@@ -21,6 +24,8 @@ var find_owner: *const TextState
 var find_revision: i64
 var find_lo: i64
 var find_size: i64
+// Tests: how many places were looked at.
+var find_steps: i64
 
 struct Letter { code: u32, size: i64 }
 fn fold_letter(c: u32, exact: bool) -> u32 {
@@ -92,12 +97,13 @@ fn find_forward(s: *const TextState, lo: i64, hi: i64, out: *TextRange) -> bool 
         }
         let bytes = find_bytes[..find_size]
         let base = find_lo
+        find_steps += min_i64(full,hi)-at
         for i in at-base..min_i64(full,hi)-base {
             let b = bytes[i]
             if first < 128 && b != first as u8 && b != capital && (f.exact || b < 128) { continue }
             if (b & 0xc0) == 0x80 && first < 0x1000000 { continue }
             let end = match_end(f,bytes,i)
-            if end >= 0 { *out = TextRange { lo:base+i,hi:base+end }; return true }
+            if end >= 0 { find_steps -= min_i64(full,hi)-base-i-1; *out = TextRange { lo:base+i,hi:base+end }; return true }
         }
         at = full
     }
@@ -126,7 +132,11 @@ fn text_find_next(s: *TextState, back: bool) -> bool {
     var r: TextRange
     var ok: bool
     if back { ok = find_backward(s,selection_start(s),&r) || find_backward(s,s.store.len,&r) }
-    else { ok = find_forward(s,selection_end(s),s.store.len,&r) || find_forward(s,0,s.store.len,&r) }
+    else {
+        // The second one ends where the first began. Without a match all are counted.
+        ok = find_forward(s,selection_end(s),s.store.len,&r) || find_forward(s,0,selection_end(s),&r)
+        if !ok { count_begin(s) }
+    }
     if ok { text_set(s,r.hi,false); s.anchor = r.lo }
     return ok
 }
@@ -137,16 +147,53 @@ fn text_find_here(s: *TextState) -> bool {
     text_set(s,at,false)
     return text_find_next(s,false)
 }
+fn count_begin(s: *TextState) {
+    let f = &s.find
+    f.total = 0
+    f.counted = s.revision
+    f.mark_count = 0
+    f.stride = 1
+}
 // How many there are. Counted once for each text.
 fn text_find_count(s: *TextState) -> i64 {
     let f = &s.find
     if f.counted == s.revision { return f.total }
     var r: TextRange
     var at: i64
+    count_begin(s)
+    while find_forward(s,at,s.store.len,&r) {
+        if f.total%f.stride == 0 {
+            if f.mark_count == FIND_MARKS {
+                f.mark_count /= 2
+                for i in 0..f.mark_count { f.marks[i] = f.marks[2*i] }
+                f.stride *= 2
+            }
+            f.marks[f.mark_count] = r.lo
+            f.mark_count += 1
+        }
+        f.total += 1
+        at = r.hi
+    }
+    return f.total
+}
+// Which of them is selected, from 1. Zero when the selection is none.
+fn text_find_number(s: *TextState) -> i64 {
+    if !text_found(s) { return 0 }
+    text_find_count(s)
+    let f = &s.find
+    let to = selection_start(s)
+    var lo: i64
+    var hi = f.mark_count
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if f.marks[mid] <= to { lo = mid+1 } else { hi = mid }
+    }
+    var at: i64
     var n: i64
-    while find_forward(s,at,s.store.len,&r) { n += 1; at = r.hi }
-    f.total = n
-    f.counted = s.revision
+    if lo > 0 { at = f.marks[lo-1]; n = (lo-1)*f.stride }
+    var r: TextRange
+    // Going back can select one that begins within another, so it is counted, not guessed.
+    while find_forward(s,at,to+1,&r) { n += 1; at = r.hi }
     return n
 }
 // Whether the selection is a match.

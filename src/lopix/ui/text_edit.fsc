@@ -58,6 +58,18 @@ struct TextPosition {
 var last_stamp: i64
 fn text_stamp() -> i64 { last_stamp += 1; return last_stamp }
 fn step_close(p: *Step) { pieces_close(&p.old); pieces_close(&p.new) }
+// A step that Undo and Redo cannot reach any more.
+fn step_forget(s: *TextState, p: *Step) { s.store.loose += p.old.len+p.new.len; step_close(p) }
+// Gives back the blocks that neither the text nor a step uses. Only between two
+// edits: pieces of one that is not finished are in no list that this knows.
+fn sweep_text(s: *TextState) {
+    let t = &s.store
+    if !store_worn(t) { return }
+    store_unmark(t)
+    for i in 0..s.step_count { store_mark(&s.steps[i].old); store_mark(&s.steps[i].new) }
+    store_free(t)
+}
+fn step_failed(s: *TextState, p: *Step) -> bool { step_forget(s,p); sweep_text(s); return false }
 fn text_close(s: *TextState) {
     view_close(&s.view)
     for i in 0..s.step_count { step_close(&s.steps[i]) }
@@ -303,35 +315,36 @@ fn text_replace(s: *TextState, lo: i64, hi: i64, bytes: []const u8, kind: StepKi
     if lo < 0 || hi < lo || hi > t.len || (lo == hi && bytes.len == 0) || t.len-(hi-lo)+bytes.len > STORE_LIMIT { return false }
     if text_stop(s,lo,false) != lo || text_stop(s,hi,false) != hi { return false }
     var p = Step { at:lo,kind:kind,anchor:s.anchor,caret:s.caret }
-    if !store_list(t,lo,hi,&p.old) || !store_add(t,bytes,&p.new) || !steps_room(s) { step_close(&p); return false }
+    if !store_list(t,lo,hi,&p.old) || !store_add(t,bytes,&p.new) || !steps_room(s) { return step_failed(s,&p) }
     let merge = kind != StepKind.Other && !s.sealed && s.done > 0 && s.done == s.step_count && s.done != s.saved &&
         merges(&s.steps[s.done-1],&p)
     if merge {
         let q = &s.steps[s.done-1]
-        if !pieces_room(&q.old,p.old.count) || !pieces_room(&q.new,p.new.count) { step_close(&p); return false }
+        if !pieces_room(&q.old,p.old.count) || !pieces_room(&q.new,p.new.count) { return step_failed(s,&p) }
     }
     var news: News
     news_begin(s,lo,hi,&news)
     let lines = t.lines
-    if !store_splice(t,lo,hi-lo,&p.new) { step_close(&p); return false }
+    if !store_splice(t,lo,hi-lo,&p.new) { return step_failed(s,&p) }
     changed(s,lo,hi-lo,bytes.len,t.lines-lines,&news)
     text_set(s,text_stop(s,lo+bytes.len,true),false)
     s.sealed = false
     if merge { merge_step(s,&s.steps[s.done-1],&p); return true }
     // What was undone is gone now, and perhaps the saved text with it.
-    for i in s.done..s.step_count { step_close(&s.steps[i]) }
+    for i in s.done..s.step_count { step_forget(s,&s.steps[i]) }
     if s.saved > s.done { s.saved = -1 }
     p.anchor_after = s.anchor
     p.caret_after = s.caret
     s.steps[s.done] = p
     s.done += 1
     s.step_count = s.done
+    sweep_text(s)
     return true
 }
 fn steps_room(s: *TextState) -> bool {
     if s.done == STEP_LIMIT {
         let drop = STEP_LIMIT/4
-        for i in 0..drop { step_close(&s.steps[i]) }
+        for i in 0..drop { step_forget(s,&s.steps[i]) }
         mem_move_bytes(s.steps as *u8,&s.steps[drop] as *const u8,(s.step_count-drop)*sizeof(Step))
         s.step_count -= drop
         s.done -= drop

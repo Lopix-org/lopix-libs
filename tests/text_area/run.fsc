@@ -112,6 +112,150 @@ fn random_edits() {
 }
 fn min_size(n: i64) -> i64 { if n > size { return size }; return n }
 
+// ---- Blocks that go when nobody needs them ----
+
+// Every version of the text as a number, and which one is here now.
+const VERSIONS = 12000
+var versions: [VERSIONS]u64
+fn number_of(bytes: []const u8) -> u64 {
+    var h = 14695981039346656037u64 ^ bytes.len as u64
+    for b in bytes { h = (h ^ b as u64)*1099511628211u64 }
+    return h
+}
+// Each piece lies in a block that is still there, within its used part.
+fn pieces_there(list: *const Piece, count: i64) -> bool {
+    for i in 0..count {
+        let p = &list[i]
+        var b = s.store.blocks
+        while b != null && b != p.block { b = b.next }
+        if b == null || p.len <= 0 { return false }
+        let from = (p.ptr as i64)-(b as i64)-sizeof(StoreBlock)
+        if from < 0 || from+p.len > b.used || b.used > b.size { return false }
+    }
+    return true
+}
+fn blocks_right() -> bool {
+    if !pieces_there(s.store.list,s.store.count) { return false }
+    for q in s.steps[..s.step_count] { if !pieces_there(q.old.list,q.old.count) || !pieces_there(q.new.list,q.new.count) { return false } }
+    var sum: i64
+    var b = s.store.blocks
+    while b != null { sum += b.size; b = b.next }
+    return sum == s.store.size
+}
+// Edits, Undo, Redo, reloads and saves by chance, against a plain buffer.
+fn history() {
+    load(""[..])
+    size = 0
+    text_saved(&s)
+    let large = heap_alloc(40000)
+    if large == null { check(false,"memory"); return }
+    defer heap_free(large)
+    var now: i64
+    var last: i64
+    var saved: i64
+    var cut: i64
+    versions[0] = number_of(""[..])
+    for round in 0..11000 {
+        let k = random(100)
+        // Seldom far back, so that there are more steps than are kept.
+        var back = random(8)
+        if random(50) == 0 { back = random(60) }
+        if k < 8 {
+            for i in 0..back { if text_undo(&s) { now -= 1 } }
+        } else if k < 15 {
+            for i in 0..back { if text_redo(&s) { now += 1 } }
+            if now > last { check(false,"Redo beyond the end"); return }
+        } else if k == 15 { text_saved(&s); saved = now }
+        else {
+            var part = piece(random(10))
+            var lo = text_stop(&s,random(size+1),false)
+            var hi = lo
+            var kind = StepKind.Other
+            if size > 9000 || random(3) == 0 { hi = text_stop(&s,min_size(lo+random(size/2+2)),true) }
+            if k == 16 {
+                // A block of its own, instead of everything, as when a file is read again.
+                for i in 0..34000 { large[i] = ('a'+random(26)) as u8; if i%60 == 0 { large[i] = 10 } }
+                part = large[..34000]
+                lo = 0
+                hi = size
+            } else if k < 30 { kind = StepKind.Typing; hi = lo; part = "a"[..]; if random(2) == 0 { lo = s.caret; hi = lo } }
+            let done = s.done
+            if lo == hi && part.len == 0 { continue }
+            if !text_replace(&s,lo,hi,part,kind) { check(false,"random replacement with history"); return }
+            model_replace(lo,hi,part)
+            // A letter can go to the step before it.
+            if s.done != done { now += 1 } else if kind != StepKind.Typing { check(false,"a step of its own"); return }
+            if saved > now || (saved == now && s.done != done) { saved = -1 }
+            last = now
+            versions[now] = number_of(model[..size])
+        }
+        if k < 15 {
+            // What the text is now has to be that version, byte for byte.
+            size = text_size(&s)
+            if size > MODEL_MAX { check(false,"size after Undo"); return }
+            text_read(&s,0,size,&model)
+            if number_of(model[..size]) != versions[now] { check(false,"Undo and Redo give the same bytes"); return }
+        } else if !same(model[..size]) { check(false,"text with history"); return }
+        cut = now-s.done
+        if s.step_count-s.done != last-now || (cut <= saved && text_unsaved(&s) != (saved != now)) { check(false,"steps and what is saved"); return }
+        if round%64 == 0 && !blocks_right() { check(false,"a block went too early"); return }
+    }
+    check(cut > 0,"the oldest steps went")
+    // All the way, both ways.
+    var ok = blocks_right()
+    for back in [true,false] {
+        loop {
+            if back { if !text_undo(&s) { break }; now -= 1 } else { if !text_redo(&s) { break }; now += 1 }
+            let n = text_size(&s)
+            text_read(&s,0,n,&model)
+            if number_of(model[..n]) != versions[now] { ok = false; break }
+        }
+    }
+    check(ok && now == last,"all kept steps, byte for byte")
+}
+fn kept_bytes() {
+    let n = 1 << 20
+    let bytes = heap_alloc(8*n)
+    if bytes == null { check(false,"memory"); return }
+    defer heap_free(bytes)
+    mem_set_bytes(bytes,'a',8*n)
+    // Replace all, Undo, and again.
+    bytes[0] = 'z'
+    bytes[8*n-1] = 'z'
+    load(bytes[..8*n])
+    text_search(&s,"z"[..],true)
+    for i in 0..16 {
+        check(text_replace_all(&s,"x"[..]) == 2,"replaced")
+        text_undo(&s)
+    }
+    check(s.store.size <= 3*8*n,"what cannot be done again goes after Replace all")
+    text_redo(&s)
+    check(text_part(&s,0)[0] == 'x' && text_part(&s,8*n-1)[0] == 'x',"the last one can")
+    text_undo(&s)
+    check(text_part(&s,0)[0] == 'z' && text_part(&s,8*n-1)[0] == 'z' && blocks_right(),"and is undone")
+    text_search(&s,""[..],false)
+    // Paste, Undo, and again.
+    load(""[..])
+    for i in 0..128 { text_paste(&s,bytes[..n]); text_undo(&s) }
+    check(s.store.size <= 2*n && s.step_count == 1,"nor does a paste that was undone")
+    // Smaller ones share blocks. The one in use begins again.
+    load(""[..])
+    for i in 0..500 { text_paste(&s,bytes[..30000]); text_undo(&s) }
+    check(s.store.size <= 4*STORE_BLOCK,"short ones do not add up")
+    // Steps that are too old.
+    load("start"[..])
+    for i in 0..12000 { text_replace(&s,0,text_size(&s),bytes[..1000],StepKind.Other) }
+    check(s.store.size < STEP_LIMIT*1000*5/4 && blocks_right(),"nor does the text of the oldest steps")
+    // An edit that fails leaves nothing.
+    load(bytes[..8*n])
+    let before = s.store.size
+    let step = Step { kind:StepKind.Other }
+    var p = step
+    check(store_add(&s.store,bytes[..8*n],&p.new) && s.store.size == 2*before,"a block of an edit")
+    check(!step_failed(&s,&p) && s.store.size == before && blocks_right() && text_size(&s) == 8*n,"goes when it fails")
+    load(""[..])
+}
+
 // ---- Editing ----
 
 fn type_word(text: []const u8) { for i in 0..text.len { text_type(&s,text[i..i+1]) } }
@@ -241,6 +385,53 @@ fn finding() {
     text_replace(&s,0,0,model[..5],StepKind.Other)
     check(text_find_count(&s) == 1 && find_backward(&s,text_size(&s),&r) && r.lo == 65538,"over the window")
     check(!find_backward(&s,65543,&r) && find_forward(&s,65538,65539,&r) && !find_forward(&s,65539,text_size(&s),&r),"bounds of a search")
+}
+
+// How much Find looks at.
+fn find_work() {
+    let n = 200000
+    let bytes = heap_alloc(2*n)
+    if bytes == null { check(false,"memory"); return }
+    defer heap_free(bytes)
+    for i in 0..n { bytes[2*i] = 'x'; bytes[2*i+1] = 10 }
+    load(bytes[..2*n])
+    // Nothing found: every place once, and the count is known.
+    text_set(&s,100000,false)
+    text_search(&s,"q"[..],true)
+    find_steps = 0
+    check(!text_find_here(&s) && text_find_count(&s) == 0 && find_steps == 2*n,"a miss looks at each place once")
+    // One behind the start, reaching over the place where the search began.
+    text_replace(&s,99999,99999,"qrs"[..],StepKind.Other)
+    text_set(&s,100000,false)
+    text_search(&s,"qrs"[..],true)
+    check(text_find_count(&s) == 1 && text_find_next(&s,false) && s.anchor == 99999,"over the place where it began")
+    text_undo(&s)
+    check(text_find_count(&s) == 0 && !text_find_next(&s,false),"gone with Undo")
+    text_redo(&s)
+    check(text_find_count(&s) == 1,"and back")
+    text_undo(&s)
+    // Back from the end: no counting from the start.
+    text_search(&s,"x"[..],false)
+    text_set(&s,0,false)
+    text_find_next(&s,true)
+    check(text_find_count(&s) == n && text_find_number(&s) == n,"the last one")
+    find_steps = 0
+    for i in 0..10 { text_find_next(&s,true); if text_find_number(&s) != n-1-i { check(false,"one less each time") } }
+    check(find_steps < 10*(4*FIND_WINDOW),"a step back does not count everything again")
+    // The same numbers as counting from the start, also for matches that overlap.
+    size = 0
+    while size < 30000 { size += put(size,piece(3+random(7))); for i in 0..random(6) { size += put(size,"aA"[..]) } }
+    load(model[..size])
+    text_search(&s,"aaa"[..],false)
+    for i in 0..600 {
+        text_set(&s,text_stop(&s,random(size),false),false)
+        if !text_find_next(&s,random(2) == 0) { check(false,"there is one"); return }
+        var r: TextRange
+        var at: i64
+        var want: i64
+        while find_forward(&s,at,selection_start(&s)+1,&r) { want += 1; at = r.hi }
+        if text_find_number(&s) != want { check(false,"the number of a match"); return }
+    }
 }
 
 // ---- Rows ----
@@ -446,6 +637,10 @@ fn restyled() {
         check(caret_box(&s).w > 0,"cursor in sight after another look")
     }
 }
+fn broken() {
+    let part = "ab\xff\xff\xffc\xc3\xa4\xc3"[..]
+    check(broken_run(part,0) == 0 && broken_run(part,2) == 3 && broken_run(part,6) == 0 && broken_run(part,8) == 1,"broken bytes that follow each other")
+}
 fn put(at: i64, part: []const u8) -> i64 { mem_copy_bytes(&model[at],part.ptr,part.len); return part.len }
 fn max_one(n: i64) -> i64 { if n < 1 { return 1 }; return n }
 
@@ -453,9 +648,13 @@ fn main() -> i64 {
     seed = 20260801
     check(resolve(Appearance { scale:100 },&theme) && image(600,400,1.0,&paper),"picture")
     random_edits()
+    history()
+    kept_bytes()
     undo_steps()
     editing()
     finding()
+    find_work()
+    broken()
     rows()
     directions()
     long_line()

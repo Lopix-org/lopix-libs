@@ -156,8 +156,11 @@ fn join_letter(c: u32, mark: u32) -> u32 {
 
 // ---- Life ----
 
+// Tests: how often there was new memory for cells.
+var cells_made: i64
 fn new_cells(n: i64) -> *Cell {
     if n < 1 || n > 2*SIDE_LIMIT { return null }
+    cells_made += 1
     return heap_alloc_zeroed(n*sizeof(Cell)) as *Cell
 }
 fn new_lines(n: i64) -> *Line {
@@ -514,10 +517,12 @@ fn reveal_line(c: *Cells, line: i64) {
 
 // ---- Another size ----
 
-struct Flow { lines: *Line, count: i64, room: i64, now: *Cell, len: i64, cols: i64, bad: bool }
+// The new rows. Only the last ones can be past or screen, so there is room for most
+// of them, and then each one takes the place of the oldest.
+struct Flow { lines: *Line, count: i64, room: i64, most: i64, now: *Cell, len: i64, cols: i64, bad: bool }
 fn flow_push(f: *Flow, l: Line) {
-    if f.count == f.room {
-        let more = max_i64(256,f.room*2)
+    if f.count == f.room && f.room < f.most {
+        let more = min_i64(f.most,max_i64(256,f.room*2))
         let p = new_lines(more)
         if p == null {
             f.bad = true
@@ -531,13 +536,20 @@ fn flow_push(f: *Flow, l: Line) {
         f.lines = p
         f.room = more
     }
-    f.lines[f.count] = l
+    let to = &f.lines[f.count%f.room]
+    if to.cells != null { heap_free(to.cells as *u8) }
+    *to = l
     f.count += 1
 }
 fn flow_end(f: *Flow, wrapped: bool) {
     var l = Line { room:f.len,wrapped:wrapped }
     if f.len > 0 {
-        l.cells = new_cells(f.len)
+        // The row that goes now gives its cells, when they are as many.
+        if f.count >= f.most && f.room == f.most && f.lines[f.count%f.room].room == f.len {
+            let old = &f.lines[f.count%f.room]
+            l.cells = old.cells
+            *old = Line {}
+        } else { l.cells = new_cells(f.len) }
         if l.cells == null { l.room = 0; f.bad = true }
         else { mem_copy_bytes(l.cells as *u8,f.now as *const u8,f.len*sizeof(Cell)) }
     }
@@ -572,7 +584,7 @@ fn resize_cells(c: *Cells, cols: i64, rows: i64) -> bool {
     let second = new_lines(nr)
     if second == null { free_lines(next,nr); return false }
     let now = new_cells(nc+2)
-    var f = Flow { cols:nc,now:now }
+    var f = Flow { cols:nc,now:now,most:c.limit+nr }
     if now == null { free_lines(next,nr); heap_free(second as *u8); return false }
     var last = row
     for i in last..c.rows { if used(&main[i]) > 0 { last = i } }
@@ -606,6 +618,8 @@ fn resize_cells(c: *Cells, cols: i64, rows: i64) -> bool {
         }
         if here && col > n { at_row = f.count; at_col = min_i64(nc-1,f.len+col-n) }
         if !l.wrapped || i == total-1 { flow_end(&f,false) }
+        // Old and new past need not be there at the same time.
+        if i < c.kept { if l.cells != null { heap_free(l.cells as *u8) }; *l = Line {} }
     }
     heap_free(now as *u8)
     if full { top = max_i64(0,f.count-nr) } else { top = max_i64(top,f.count-nr) }
@@ -615,8 +629,8 @@ fn resize_cells(c: *Cells, cols: i64, rows: i64) -> bool {
     c.past = past
     c.kept = 0
     c.first = 0
-    for i in 0..f.count {
-        let l = &f.lines[i]
+    for i in max_i64(0,f.count-f.room)..f.count {
+        let l = &f.lines[i%f.room]
         if i < top && i >= top-c.limit && past != null { past[c.kept] = *l; c.kept += 1; continue }
         if i >= top && i < top+nr {
             let to = &next[i-top]
