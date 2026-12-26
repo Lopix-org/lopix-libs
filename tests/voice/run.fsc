@@ -1,0 +1,334 @@
+// The screen reader's side of a window, without a display: a private bus, a registry
+// that is part of this test, and a window as a web browser has it. Many random steps
+// with a fixed seed, controls that cannot be described, and a bus that goes away.
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import lopix.access.bridge as at
+import lopix.access.wire
+import lopix.app.kit as kit
+import lopix.app.menu as menu
+import lopix.app.tab_list
+import lopix.app.trial as trial
+import lopix.app.voice as voice
+import lopix.draw.canvas
+import lopix.service.bus
+import lopix.ui.commands
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.menu as items
+import lopix.ui.push_button
+import lopix.ui.state
+import lopix.ui.tab_rows
+
+extern "libsystemd.so.0" fn sd_bus_request_name(b: *void, name: *const u8, flags: u64) -> i32
+const SOCKET = "/tmp/home/accessible"
+const ADDRESS = "unix:path=/tmp/home/accessible"
+const ROOT = "/org/a11y/atspi/accessible/root"
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+
+// ---- The bus, the registry and a reader ----
+
+struct Desk { daemon: *Process, bus: *void, quiet: bool, apps: i64, answer: *void }
+var desk: Desk
+fn begin() -> bool {
+    let _ = fs_unlink(SOCKET)
+    let args = ["/usr/bin/dbus-daemon","--session","--nofork","--nopidfile","--address=unix:path=/tmp/home/accessible"]
+    desk.daemon = proc_spawn(args[..],null)
+    if desk.daemon == null { return false }
+    for i in 0..500 {
+        if fs_exists(SOCKET) && sd_bus_new(&desk.bus) >= 0 {
+            if sd_bus_set_address(desk.bus,ADDRESS) >= 0 && sd_bus_set_bus_client(desk.bus,1) >= 0 && sd_bus_start(desk.bus) >= 0 &&
+                sd_bus_request_name(desk.bus,at.REGISTRY,0) >= 0 { return true }
+            sd_bus_close_unref(desk.bus)
+            desk.bus = null
+        }
+        os_sleep_ms(5)
+    }
+    return false
+}
+fn end_bus() {
+    sd_bus_message_unref(desk.answer)
+    sd_bus_close_unref(desk.bus)
+    if desk.daemon != null { proc_kill(desk.daemon); proc_close(desk.daemon) }
+    desk = Desk {}
+}
+fn serve() -> bool {
+    if desk.bus == null || desk.quiet { return false }
+    var q: *void
+    let rc = sd_bus_process(desk.bus,&q)
+    defer sd_bus_message_unref(q)
+    if q != null && sd_bus_message_is_method_call(q,"org.a11y.atspi.Socket","Embed") > 0 {
+        var m: *void
+        var name: *const u8
+        sd_bus_get_unique_name(desk.bus,&name)
+        if sd_bus_message_new_method_return(q,&m) >= 0 { reference(m,name,ROOT); sd_bus_send(desk.bus,m,null) }
+        sd_bus_message_unref(m)
+        desk.apps += 1
+    }
+    return rc > 0
+}
+// Both sides, until the registry knows the window or a time has passed.
+fn meet(w: *kit.Window, ms: i64) -> bool {
+    let end = kit.now()+ms
+    while kit.now() < end {
+        let some = voice.pump(w)
+        if !serve() && !some { os_sleep_ms(1) }
+        if w.repaint { trial.settle(w); voice.publish(w) }
+        if w.voice.online && w.voice.bridge.ready { return true }
+    }
+    return false
+}
+fn got(m: *void, data: *void, error: *void) -> i32 { desk.answer = sd_bus_message_ref(m); return 1 }
+// What the reader is told when it asks for this text.
+fn text_is(w: *kit.Window, k: ControlKey, want: *const u8) -> bool {
+    let n = at.access_find_key(&w.voice.bridge,k)
+    if n == null { return false }
+    var q: *void
+    if sd_bus_message_new_method_call(desk.bus,&q,w.voice.bridge.unique,n.path,"org.a11y.atspi.Text","GetText") < 0 { return false }
+    defer sd_bus_message_unref(q)
+    if !integer(q,0) || !integer(q,-1) || sd_bus_call_async(desk.bus,null,q,got,null,5000000) < 0 { return false }
+    while desk.answer == null { if !serve() && !voice.pump(w) { os_sleep_ms(1) } }
+    var s: *const u8
+    let ok = sd_bus_message_get_error(desk.answer) == null && sd_bus_message_read_basic(desk.answer,'s',&s) > 0 && str_equal(s,want)
+    sd_bus_message_unref(desk.answer)
+    desk.answer = null
+    return ok
+}
+
+// ---- The window ----
+
+enum Id { Back = 1, Address, Lock, Star, Links, Tabs, Edge, Odd, Row }
+const TABS = 40
+struct Model {
+    tabs: [TABS]i64, count: i64, next: i64, chosen: i64, list: TabState, typing: bool, address: FieldState,
+    wide: i64, rows: i64, odd: at.NativeRole, page: *const u8, name: *const u8,
+}
+var model: Model
+var app: kit.App
+fn paint(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {}
+fn use(data: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool { return false }
+fn put(w: *kit.Window, id: i64, b: Box, name: *const u8, role: at.NativeRole, value: *const u8) {
+    let a = kit.Area { name:name,draw:paint,input:use,keys:kit.Keys.Some,role:role,value:value }
+    kit.area(w,id,b,&a)
+}
+fn view(data: *void, w: *kit.Window) {
+    let s = data as *Model
+    var room = w.area
+    var bar = kit.cut_top(w,&room,40)
+    for i in 0..3 {
+        kit.place_button(w,kit.key(Id.Back as i64,i+1),kit.cut_start(w,&bar,36),PushButton { name:["Back","Forward","Again"][i],plain:true },null)
+    }
+    let b = kit.cut_start(w,&bar,300)
+    if s.typing { kit.field_as(w,b,FieldSpec { key:kit.key(Id.Address as i64,1),name:"Address",clearable:true,clear_name:"Clear" },&s.address) }
+    else {
+        put(w,Id.Address as i64,b,"Address",at.NativeRole.Entry,s.page)
+        put(w,Id.Lock as i64,Box { x:b.x+2,y:b.y+2,w:24,h:24 },"About this website",at.NativeRole.Command,null)
+        if s.chosen%2 == 0 { put(w,Id.Star as i64,Box { x:b.x+260,y:b.y+2,w:24,h:24 },"Add a bookmark",at.NativeRole.Command,null) }
+    }
+    put(w,Id.Links as i64,kit.cut_top(w,&room,30),"Bookmarks",at.NativeRole.Group,null)
+    if s.odd as i64 != 0 { put(w,Id.Odd as i64,kit.cut_top(w,&room,30),s.name,s.odd,null) }
+    var side = kit.cut_start(w,&room,s.wide)
+    var rows: [TABS+2]SideRow
+    var n: i64
+    for i in 0..s.count {
+        if i == s.count/3 {
+            rows[n] = SideRow { kind:TabKind.Line,row:1,tail:"Clear" }
+            rows[n+1] = SideRow { kind:TabKind.New,row:2,name:"New tab" }
+            n += 2
+        }
+        rows[n] = SideRow { row:s.tabs[i],name:"A tab",busy:s.tabs[i]%5 == 0 }
+        n += 1
+    }
+    let spec = TabSpec { name:"Tabs",rows:rows[..n],chosen:s.chosen,picks:true }
+    kit.tab_list(w,Id.Tabs as i64,side,&spec,&s.list)
+    for i in 0..s.rows { put(w,Id.Row as i64+i,kit.cut_top(w,&room,3),"Row",at.NativeRole.Item,null) }
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+fn open() -> *kit.Window {
+    model = Model { count:4,next:14,chosen:10,wide:220,page:"example.org/way" }
+    for i in 0..4 { model.tabs[i] = 10+i }
+    let p = kit.Program { id:"org.example.Heard",name:"Heard",view:view,act:act }
+    let w = trial.open(&app,&p,&model as *void,900,600)
+    voice.open(w)
+    show(w)
+    return w
+}
+fn close(w: *kit.Window) { voice.close(w); trial.close(w) }
+fn show(w: *kit.Window) { kit.refresh(w); trial.settle(w); voice.publish(w) }
+
+// Every control is known to the bridge, once, below the right one and in order.
+fn told(w: *kit.Window) -> bool {
+    let v = &w.voice
+    if !v.online || v.bridge.failed { return false }
+    for i, &t in v.items[..v.count] {
+        let n = at.access_find_key(&v.bridge,t.p.key)
+        if n == null || n.native.role != t.p.role { return false }
+        var place: i64
+        for &o in v.items[..i] { if o.up == t.up { place += 1 } }
+        if n.index != place { return false }
+        if t.up >= 0 { if !same_key(n.parent.native.key,v.items[t.up].p.key) { return false } } else if n.parent != at.content(&v.bridge) { return false }
+    }
+    return true
+}
+
+// ---- Many steps ----
+
+var seed: u64
+var menus: i64
+fn any(n: i64) -> i64 {
+    seed = (seed*1103515245+12345) & 0x7fffffffu64
+    return ((seed >> 8) as i64)%n
+}
+fn new_tab(s: *Model, i: i64) {
+    if s.count == TABS { return }
+    for j in i..s.count rev { s.tabs[j+1] = s.tabs[j] }
+    s.tabs[i] = s.next
+    s.next += 1
+    s.count += 1
+}
+fn step(w: *kit.Window) -> *const u8 {
+    let s = &model
+    match any(14) {
+        0 => { new_tab(s,0); return "a tab at the top" }
+        1 => { new_tab(s,any(s.count+1)); s.chosen = s.next-1; return "a tab between others" }
+        2,3 => {
+            if s.count > 0 { let i = any(s.count); s.count -= 1; for j in i..s.count { s.tabs[j] = s.tabs[j+1] } }
+            return "a tab goes"
+        }
+        4 => { if s.count > 1 { let i = any(s.count-1); let t = s.tabs[i]; s.tabs[i] = s.tabs[s.count-1]; s.tabs[s.count-1] = t }; return "another order" }
+        5 => { if s.count > 0 { s.chosen = s.tabs[any(s.count)] }; return "another tab" }
+        6,7 => { s.typing = !s.typing; if s.typing { kit.focus(w,Id.Address as i64) }; return "the address" }
+        8,9 => {
+            let more = [items.MenuItem { target:kit.key(60,1),name:"One" },items.MenuItem { target:kit.key(60,2),name:"Two" }]
+            let all = [items.MenuItem { target:kit.key(50,1),name:"Mute" },items.MenuItem { target:kit.key(50,2),name:"Move to",role:items.MenuRole.Submenu },items.MenuItem { target:kit.key(50,3),name:"Close" }]
+            kit.menu(w,Id.Tabs as i64,all[any(2)..])
+            kit.submenu(w,50,2,more[..])
+            return "a menu"
+        }
+        10 => { for i in 0..any(4) { trial.key(w,[0xff54u32,0xff53,0xff51,0xff1b][any(4)],0); menu.tell(w) }; return "keys" }
+        11 => { trial.key(w,0xff09,0); return "Tab" }
+        12 => { s.wide = 120+any(200); s.rows = any(40); return "another size" }
+        _ => { menu.close(w.app); return "no menu" }
+    }
+}
+fn many(quiet: bool) {
+    let w = open()
+    desk.quiet = quiet
+    for i in 0..3000 {
+        // Its registry answers late, in the middle of it.
+        if i == 1000 { desk.quiet = false }
+        let what = step(w)
+        // Sometimes several pictures come before the bus is looked at.
+        show(w)
+        menus += (kinds(w,at.NativeRole.MenuItem) > 0) as i64
+        if !told(w) {
+            io_eprint("FAIL after: "); io_eprintln(what)
+            failures += 1
+            break
+        }
+        if any(3) > 0 { for j in 0..20 { if !voice.pump(w) && !serve() { break } } }
+    }
+    check(meet(w,5000),"the reader still knows the window")
+    close(w)
+}
+fn address() {
+    let w = open()
+    check(told(w),"an address that nobody types in is told")
+    check(meet(w,5000),"the registry answers")
+    check(text_is(w,kit.key(Id.Address as i64,1),"example.org/way"),"the reader reads the address")
+    model.typing = true
+    show(w)
+    check(told(w) && text_is(w,kit.key(Id.Address as i64,1),""),"it is a field now")
+    model.typing = false
+    show(w)
+    check(told(w) && text_is(w,kit.key(Id.Address as i64,1),"example.org/way"),"and at rest again")
+    close(w)
+}
+// One control that breaks a rule is left out, and its window is told as before.
+var long: [3000]u8
+fn odd() {
+    for &c in long[..2999] { *c = 'x' }
+    let w = open()
+    check(meet(w,5000),"the registry answers")
+    let first = w.voice.bridge.unique
+    let roles = [at.NativeRole.Command,at.NativeRole.Slider,at.NativeRole.TableCell,at.NativeRole.Entry]
+    for i, r in roles {
+        model.odd = r
+        model.name = ["","Volume","Cell",&long[0]][i]
+        show(w)
+        let n = at.access_find_key(&w.voice.bridge,kit.key(Id.Odd as i64,1))
+        // Without a name it gets one.
+        check((n != null) == (i == 0) && !w.voice.bridge.failed,"only the odd one is left out")
+        check(at.access_find_key(&w.voice.bridge,kit.key(Id.Tabs as i64,1)) != null,"what comes after it is told")
+    }
+    // The bus would end the connection for these bytes.
+    model.odd = at.NativeRole.Command
+    model.name = "Broken \xff\xc3"
+    show(w)
+    check(told(w),"a name that is not UTF-8")
+    model.odd = at.NativeRole.Entry
+    model.page = "caf\xc3\xa9 \xff"
+    show(w)
+    check(text_is(w,kit.key(Id.Address as i64,1),"caf\xc3\xa9 \xef\xbf\xbd"),"a text that is not UTF-8")
+    model.page = &long
+    show(w)
+    check(at.access_find_key(&w.voice.bridge,kit.key(Id.Address as i64,1)).entry.count == 1024,"a very long address is cut")
+    check(meet(w,1000) && first == w.voice.bridge.unique && w.voice.online,"the connection stays")
+    close(w)
+}
+fn kinds(w: *kit.Window, r: at.NativeRole) -> i64 {
+    var n: i64
+    for &t in w.voice.bridge.nodes { if t.path != null && t.native.role == r { n += 1 } }
+    return n
+}
+// The bus goes and comes back. Pauses are cut short here.
+fn again() {
+    let w = open()
+    check(meet(w,5000),"the registry answers")
+    let rows = [items.MenuItem { target:kit.key(50,1),name:"Mute" }]
+    kit.menu(w,Id.Tabs as i64,rows[..])
+    show(w)
+    end_bus()
+    for i in 0..500 { if !w.voice.online { break }; show(w); voice.pump(w); os_sleep_ms(1) }
+    check(!w.voice.online && w.voice.pause == 1000 && w.voice.retry > kit.now(),"a short pause after the bus went")
+    check(!voice.pump(w),"nothing happens in the pause")
+    let _ = fs_unlink(SOCKET)
+    for i in 0..10 {
+        let old = w.voice.pause
+        w.voice.retry = 1
+        let start = kit.now()
+        voice.pump(w)
+        check(!w.voice.online && kit.now()-start < 100,"trying does not hold up the window")
+        check(w.voice.pause == layout_clamp(old*2,1000,60000) && w.voice.retry > kit.now()+w.voice.pause-100,"the pause grows and has an end")
+    }
+    for i in 0..5 { let _ = step(w); show(w) }
+    check(begin(),"a new bus")
+    w.voice.retry = 1
+    check(meet(w,5000) && told(w),"the window is back")
+    check(model.typing || text_is(w,kit.key(Id.Address as i64,1),"example.org/way"),"and is read as before")
+    close(w)
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") { return 1 }
+    let _ = env_set("AT_SPI_BUS_ADDRESS",ADDRESS)
+    if !begin() { io_eprintln("FAIL no bus"); return 2 }
+    address()
+    seed = 43
+    many(false)
+    many(true)
+    check(menus > 100,"menus were told, too")
+    odd()
+    again()
+    end_bus()
+    return (failures > 0) as i64
+}

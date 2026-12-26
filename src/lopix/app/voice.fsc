@@ -34,50 +34,81 @@ import lopix.ui.popup
 import lopix.ui.scroll as scrolls
 import lopix.ui.splitter
 import lopix.ui.state
+import lopix.ui.text_store
 
 const SLOTS = 1024
 const ITEMS = 900
 enum Extra { Rows = 90, Group = 92, Wrong }
 // Up is the index of the parent in this list, or -1 for the window.
-struct Item { p: at.Publication, up: i64, children: i64, field: *const parts.Part }
+struct Item { p: at.Publication, up: i64, children: i64, field: *const parts.Part, out: bool }
 struct Voice {
     bridge: at.Bridge, slots: *at.Node, online: bool, revision: i64,
     memory: [2]memory.Memory, bank: i64, items: []Item, count: i64,
     keys: [ITEMS]ControlKey, known: i64, page: *pages.Page,
+    // When to connect again, zero for never, and how long to wait the next time.
+    retry: i64, pause: i64, since: i64, told: bool,
 }
+const PAUSE = 1000
+const PAUSE_MOST = 60000
 
 fn open(w: *kit.Window) {
+    var address: [512]u8
+    // Without a bus at the start nobody listens on this desktop.
+    if surface.reader_address(w.app,address[..]) > 0 && !connect(w) { lost(w) }
+}
+fn connect(w: *kit.Window) -> bool {
     let v = &w.voice
     var address: [512]u8
-    if surface.reader_address(w.app,address[..]) == 0 { return }
-    v.slots = heap_alloc_zeroed(SLOTS*sizeof(at.Node)) as *at.Node
-    if v.slots == null { return }
+    // A new bus has another address.
+    if surface.reader_address(w.app,address[..]) == 0 { return false }
+    if v.slots == null { v.slots = heap_alloc_zeroed(SLOTS*sizeof(at.Node)) as *at.Node }
+    if v.slots == null { return false }
     var name = w.program.name
     if name == null { name = w.program.id }
+    v.known = 0
+    v.since = kit.now()
     v.online = at.open_keyed(&v.bridge,&address,name,v.slots[..SLOTS],request,w as *void)
-    if v.online && !at.enable_clipboard(&v.bridge,clipboard) { offline(w) }
+    return v.online && at.enable_clipboard(&v.bridge,clipboard)
 }
 fn offline(w: *kit.Window) {
     if w.voice.online { at.close(&w.voice.bridge) }
     w.voice.online = false
 }
+// The window goes on without a reader and tries again later, each time after a longer
+// pause, until a connection has held for a while.
+fn lost(w: *kit.Window) {
+    let v = &w.voice
+    offline(w)
+    let now = kit.now()
+    if now-v.since > PAUSE_MOST { v.pause = 0 }
+    v.pause = layout_clamp(v.pause*2,PAUSE,PAUSE_MOST)
+    v.retry = now+v.pause
+    if !v.told { io_eprintln("lopix.app: screen reader connection lost, trying again") }
+    v.told = true
+}
 fn close(w: *kit.Window) {
     let v = &w.voice
     offline(w)
+    v.retry = 0
     if v.slots != null { heap_free(v.slots as *u8); v.slots = null }
     for &m in v.memory { memory.memory_close(m) }
 }
 // True when there was something to do.
 fn pump(w: *kit.Window) -> bool {
     var busy = false
+    let v = &w.voice
+    if !v.online && v.retry != 0 && kit.now() >= v.retry {
+        v.retry = 0
+        // The next picture tells everything anew.
+        if connect(w) { w.repaint = true } else { lost(w) }
+        busy = true
+    }
     for i in 0..16 {
         if !w.voice.online { break }
         let n = at.pump(&w.voice.bridge)
         if n < 0 {
-            // The window goes on without a reader.
-            offline(w)
-            io_eprintln("lopix.app: screen reader connection lost")
-            break
+            lost(w)
+            return true
         }
         if n == 0 { break }
         busy = true
@@ -375,7 +406,7 @@ fn popup_items(w: *kit.Window) {
 
 fn publish(w: *kit.Window) {
     let v = &w.voice
-    if !v.online { return }
+    if !v.online || v.bridge.failed { return }
     v.bank = 1-v.bank
     v.revision += 1
     let m = &v.memory[v.bank]
@@ -392,10 +423,8 @@ fn publish(w: *kit.Window) {
     popup_items(w)
     let ok = tell(w)
     w.state.focus = focus
-    if !ok {
-        io_eprintln("lopix.app: a control could not be described to the screen reader")
-        v.bridge.failed = true
-    }
+    // Pump connects again.
+    if !ok { v.bridge.failed = true }
 }
 fn tell(w: *kit.Window) -> bool {
     let v = &w.voice
@@ -413,81 +442,122 @@ fn tell(w: *kit.Window) -> bool {
     for j, &i in items { v.keys[j] = i.p.key }
     var first = 0
     for &i in items {
-        // New controls go between the others. Only a changed order takes some away.
-        var owner = at.content(b)
+        if i.up >= 0 && items[i.up].out { i.out = true; continue }
         var index = first
-        if i.up >= 0 {
-            owner = at.access_find_key(b,i.p.parent)
-            index = items[i.up].children
-            items[i.up].children += 1
-        } else { first += 1 }
-        if owner == null { return false }
-        let old = at.access_find_key(b,i.p.key)
-        if old != null && (old.parent != owner || old.native.role != i.p.role) && !at.remove_key(b,i.p.key) { return false }
-        let known = at.access_find_key(b,i.p.key) != null
-        if !known { at.insert_at(b,index) }
-        while known && owner.count > index {
-            let child = at.child(b,owner,index)
-            if child == null { return false }
-            if same_key(child.native.key,i.p.key) { break }
-            if !at.remove_key(b,child.native.key) { return false }
+        if i.up >= 0 { index = items[i.up].children }
+        let same = at.access_find_key(b,i.p.key)
+        if same != null && same.seen == v.revision {
+            // The first one stays.
+            at.say_refused(&i.p,"another control has the same id")
+            i.out = true
+            continue
         }
-        if !same_key(i.p.labelled_by,ControlKey {}) {
-            let label = at.access_find_key(b,i.p.labelled_by)
-            if label == null || label.native.role != at.NativeRole.Label { i.p.labelled_by = ControlKey {} }
+        if !item(w,i,index) {
+            if !at.leave_out(b,&i.p) { return false }
+            i.out = true
+            continue
         }
-        // A control that appears with the focus says nothing. So it gets it after.
-        if i.p.state.focused && at.access_find_key(b,i.p.key) == null {
-            if i.field != null {
-                let focus = w.state.focus
-                w.state.focus = ControlKey {}
-                let ok = surface.say_field(w,b,i.field,character,mutate)
-                w.state.focus = focus
-                if !ok { return false }
-            } else {
-                var quiet = i.p
-                quiet.state.focused = false
-                quiet.state.selected = false
-                if !at.publish_key(b,quiet) { return false }
-            }
-        }
-        if i.field != null {
-            // The words stay with the control, and are said once when they are new.
-            let wrong = parts.field_of(i.field).spec.error
-            let node = at.access_find_key(b,i.p.key)
-            let fresh = known && node != null && wrong != null && !input.same_text(node.native.error,wrong)
-            if !surface.say_field(w,b,i.field,character,mutate) { return false }
-            if fresh && !at.access_signal(b,at.access_find_key(b,i.p.key),at.EVENT,"Announcement","",2,0,null,wrong) { return false }
-        }
-        else if i.p.area.reply != null && !text_areas.tell(w,i.p.key) { return false }
-        else if !at.publish_key(b,i.p) { return false }
+        at.access_find_key(b,i.p.key).seen = v.revision
+        if i.up >= 0 { items[i.up].children += 1 } else { first += 1 }
     }
     let c2 = kit.picture(w)
     for &p in c2.parts[..c2.count] {
-        if p.kind == parts.Kind.Area && p.area.read != null && !read(w,p) { return false }
+        if p.kind == parts.Kind.Area && p.area.read != null { read(w,p) }
     }
-    return menu.tell(w)
+    return !b.failed && menu.tell(w)
+}
+// One control at this place among its siblings. False as in at.publish_key.
+fn item(w: *kit.Window, i: *Item, index: i64) -> bool {
+    let b = &w.voice.bridge
+    // New controls go between the others. Only a changed order takes some away.
+    var owner = at.content(b)
+    if i.up >= 0 { owner = at.access_find_key(b,i.p.parent) }
+    if owner == null { return at.refuse(b,"what it is in is not there") }
+    let old = at.access_find_key(b,i.p.key)
+    if old != null && (old.parent != owner || old.native.role != i.p.role) && !at.remove_key(b,i.p.key) { return false }
+    let known = at.access_find_key(b,i.p.key) != null
+    if !known { at.insert_at(b,index) }
+    while known && owner.count > index {
+        let child = at.child(b,owner,index)
+        if child == null { return at.refuse(b,"its place is not there") }
+        if same_key(child.native.key,i.p.key) { break }
+        if !at.remove_key(b,child.native.key) { return false }
+    }
+    if !same_key(i.p.labelled_by,ControlKey {}) {
+        let label = at.access_find_key(b,i.p.labelled_by)
+        if label == null || label.native.role != at.NativeRole.Label { i.p.labelled_by = ControlKey {} }
+    }
+    // A control that appears with the focus says nothing. So it gets it after.
+    if i.p.state.focused && !known {
+        if i.field != null {
+            let focus = w.state.focus
+            w.state.focus = ControlKey {}
+            let ok = surface.say_field(w,b,i.field,character,mutate)
+            w.state.focus = focus
+            if !ok { return false }
+        } else {
+            var quiet = i.p
+            quiet.state.focused = false
+            quiet.state.selected = false
+            if !plain(w,quiet) { return false }
+        }
+    }
+    if i.field == null { return (i.p.area.reply == null || text_areas.tell(w,i.p.key)) && plain(w,i.p) }
+    // The words stay with the control, and are said once when they are new.
+    let wrong = parts.field_of(i.field).spec.error
+    let node = at.access_find_key(b,i.p.key)
+    let fresh = known && node != null && wrong != null && !input.same_text(node.native.error,wrong)
+    return surface.say_field(w,b,i.field,character,mutate) &&
+        (!fresh || at.access_signal(b,at.access_find_key(b,i.p.key),at.EVENT,"Announcement","",2,0,null,wrong))
+}
+fn plain(w: *kit.Window, p: at.Publication) -> bool {
+    let b = &w.voice.bridge
+    if p.role != at.NativeRole.Entry || p.area.reply != null { return at.publish_key(b,p) }
+    // An area that looks like a field, as an address that nobody types in. What stands
+    // there is its text. The bridge has to know the text of every entry.
+    let old = at.access_find_key(b,p.key)
+    // It was a field until now, with a button to clear it.
+    while old != null && old.native.character != null && old.count > 0 {
+        if !at.remove_key(b,at.child(b,old,old.count-1).native.key) { return false }
+    }
+    var m: EditModel
+    if p.value != null {
+        let n = str_len(p.value)
+        let clean = memory.memory_take(&w.voice.memory[w.voice.bank],n*3+1)
+        if clean == null { return at.refuse(b,"there is no memory") }
+        var size = utf8_clean(p.value[..n],clean)
+        if size > EDIT_LIMIT {
+            size = EDIT_LIMIT
+            while size > 0 && (clean[size] & 0xc0) == 0x80 { size -= 1 }
+        }
+        mem_copy_bytes(&m.line.text.bytes,clean,size)
+        m.line.text.len = size
+    }
+    var q = p
+    q.value = null
+    // Mutate changes nothing without a field.
+    return at.publish_entry(b,q,&m,mutate)
 }
 fn blank(v: *Voice) -> bool {
     v.page = pages.new_page()
     return v.page != null
 }
-fn read(w: *kit.Window, p: *const parts.Part) -> bool {
+fn read(w: *kit.Window, p: *const parts.Part) {
     let b = &w.voice.bridge
-    if at.access_find_key(b,p.key) == null { return true }
+    if at.access_find_key(b,p.key) == null { return }
     let v = &w.voice
-    if !blank(v) { return true }
+    if !blank(v) { return }
     p.area.read(p.area.data,w,v.page)
     // From here on it is the bridge's.
     let page = v.page
     v.page = null
-    return at.publish_page(b,p.key,page)
+    at.publish_page(b,p.key,page)
 }
 // Only the lines of this area.
 fn say(w: *kit.Window, k: ControlKey) {
     if !w.voice.online { return }
     let p = parts.of(w,k)
-    if p != null && p.kind == parts.Kind.Area && p.area.read != null && !read(w,p) { w.voice.bridge.failed = true }
+    if p != null && p.kind == parts.Kind.Area && p.area.read != null { read(w,p) }
 }
 
 // ---- What a reader asks for ----
