@@ -1,8 +1,9 @@
 // Optional PipeWire output. Only PCM crosses from a decoder to this side.
-// The owner's event loop serializes open/close. PipeWire's non-RT processing
-// callback and the client share the thread-loop lock, including on seeks.
+// The owner's event loop serializes open/close. Serialize the PCM ring
+// with the non-RT processing callback independently of PipeWire's API lock.
 import std.math
 import std.mem
+import std.sync
 
 @link_name("dlopen")
 extern "libc.so.6" fn sound_open(name: *const u8, flags: i32) -> *void
@@ -64,12 +65,14 @@ fn available() -> bool {
 const ROOM = 16384
 struct Output {
     thread:*void, stream:*void, queue:*void, properties:*void, events:Events, started:bool, on:bool, level:i64,
-    pcm:[ROOM*2]i16, offered:i64, played:i64,
+    ring:Mutex, pcm:[ROOM*2]i16, offered:i64, played:i64,
 }
 struct Position { queued:i64, played:i64 }
 // The ring stores stereo frames. Silence during a buffer underrun must not
 // advance the media clock.
 fn render(s: *Output, dst: *i16, frames: i64) {
+    mutex_lock(&s.ring)
+    defer mutex_unlock(&s.ring)
     var n = 0
     if s.on { n = min_i64(frames,s.offered-s.played) }
     for i in 0..n {
@@ -82,9 +85,13 @@ fn render(s: *Output, dst: *i16, frames: i64) {
 }
 fn process(data: *void) {
     let s = data as *Output
-    let p = api.take(s.stream)
+    mutex_lock(&s.ring)
+    let stream = s.stream
+    mutex_unlock(&s.ring)
+    if stream == null { return }
+    let p = api.take(stream)
     if p == null { return }
-    defer { let _ = api.give(s.stream,p) }
+    defer { let _ = api.give(stream,p) }
     if p.buffer == null || p.buffer.count == 0 || p.buffer.planes == null { return }
     let plane = p.buffer.planes
     if plane.chunk == null || plane.data == null { return }
@@ -96,7 +103,12 @@ fn process(data: *void) {
 }
 fn close(s: *Output) {
     if s.started { api.stop(s.thread) }
-    if s.stream != null { api.release(s.stream) }
+    // Retire the published pointer after the final callback has returned.
+    mutex_lock(&s.ring)
+    let stream = s.stream
+    s.stream = null
+    mutex_unlock(&s.ring)
+    if stream != null { api.release(stream) }
     if s.thread != null { api.destroy(s.thread) }
     *s = Output {}
 }
@@ -108,7 +120,10 @@ fn open(s: *Output) -> bool {
     s.events = Events { version:2,process:process }
     s.queue = api.get(s.thread)
     s.properties = api.props("media.type=Audio media.category=Playback media.role=Movie node.latency=512/48000")
-    s.stream = new_stream(s)
+    let stream = new_stream(s)
+    mutex_lock(&s.ring)
+    s.stream = stream
+    mutex_unlock(&s.ring)
     s.properties = null
     if s.stream == null { close(s); return false }
     // SPA_PARAM_EnumFormat. Each property has a key, flags, the size and
@@ -130,8 +145,8 @@ fn open(s: *Output) -> bool {
 }
 fn put(s: *Output, pcm: []const i16) -> bool {
     if !s.started || pcm.len%2 != 0 { return false }
-    api.lock(s.thread)
-    defer api.unlock(s.thread)
+    mutex_lock(&s.ring)
+    defer mutex_unlock(&s.ring)
     let frames = pcm.len/2
     if frames > ROOM-(s.offered-s.played) { return false }
     let at = s.offered%ROOM
@@ -145,13 +160,18 @@ fn state(s: *Output, on: bool, level: i64, reset: bool) -> Position {
     if !s.started { return Position {} }
     api.lock(s.thread)
     defer api.unlock(s.thread)
-    if reset {
-        let _ = api.flush(s.stream,false)
-        s.played = 0; s.offered = 0
-    }
+    // Always acquire the loop before the ring. Avoid calling into PipeWire
+    // with the ring held, even during activation or a seek.
+    if reset { let _ = api.flush(s.stream,false) }
+    mutex_lock(&s.ring)
+    if reset { s.played = 0; s.offered = 0 }
+    let change = s.on != on
+    s.on = on
     s.level = max_i64(0,min_i64(100,level))
-    if s.on != on { s.on = on; let _ = api.active(s.stream,on) }
-    return Position { queued:s.offered-s.played,played:s.played }
+    let result = Position { queued:s.offered-s.played,played:s.played }
+    mutex_unlock(&s.ring)
+    if change { let _ = api.active(s.stream,on) }
+    return result
 }
 // The PipeWire stream takes ownership of its properties, even on failure.
 fn new_stream(s: *Output) -> *void {

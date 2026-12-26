@@ -64,3 +64,9 @@ media-remote: $(BUILD)/tests/media/remote
 	$(ISOLATE) --chdir /tmp/home --setenv PATH /usr/bin --symlink usr/bin /bin \
 		--dir /tmp/run --perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime \
 		/usr/bin/timeout 30 /usr/bin/dbus-run-session -- /suite/tests/media/remote
+
+.PHONY: media-audio
+media-audio: $(BUILD)/tests/media/speaker $(BUILD)/tests/media/sink
+	$(ISOLATE) --chdir /tmp/home --setenv PATH /usr/bin --symlink usr/bin /bin \
+		--setenv LOPIX_TEST_AUDIO 1 --perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime \
+		/usr/bin/timeout 20 /usr/bin/dbus-run-session -- /suite/tests/media/sink
