@@ -6,7 +6,7 @@ import lopix.media.ff_abi
 import lopix.media.ff_input as input
 
 struct Decoder {
-    width: i64, height: i64, duration_us: i64, audio: bool,
+    width: i64, height: i64, duration_us: i64, has_audio: bool, audio: bool,
     video_us: i64, next_us: i64, audio_us: i64,
     v: input.Cursor, a: input.Cursor, current: *Frame, bgra: *Frame,
     scale: *void, pixel_format: i32, ahead: bool, displayed: bool,
@@ -14,14 +14,18 @@ struct Decoder {
     rate: i32, channels: i32, sample_format: i32,
 }
 fn prepare() -> bool { return load() }
+fn close_audio(d: *Decoder) {
+    if d.swr != null { swr_free(&d.swr) }
+    if d.pcm != null { release(d.pcm); d.pcm = null }
+    input.close(&d.a)
+    d.audio = false
+}
 fn close(d: *Decoder) {
     if d.current != null { frame_free(&d.current) }
     if d.bgra != null { frame_free(&d.bgra) }
     if d.scale != null { scale_free(&d.scale) }
-    if d.swr != null { swr_free(&d.swr) }
-    if d.pcm != null { release(d.pcm) }
     input.close(&d.v)
-    input.close(&d.a)
+    close_audio(d)
     *d = Decoder {}
 }
 
@@ -30,8 +34,7 @@ fn initialize(d: *Decoder, bytes: []const u8) -> bool {
     if !available || !input.open(&d.v,bytes,0) { return false }
     d.width = d.v.track.params.width as i64
     d.height = d.v.track.params.height as i64
-    d.duration_us = d.v.format.duration
-    if d.duration_us <= 0 { d.duration_us = input.microseconds(&d.v,d.v.track.duration) }
+    d.duration_us = input.duration(&d.v)
     if d.duration_us <= 0 || d.duration_us > input.MAX_US { return false }
     d.pixel_format = pixel_format("bgra")
     d.current = frame_alloc()
@@ -42,12 +45,15 @@ fn initialize(d: *Decoder, bytes: []const u8) -> bool {
     d.v.origin = d.v.timestamp
     d.v.timestamp = 0
     d.ahead = true
-    if audio_available && input.select(&d.v,1) != null && input.open(&d.a,bytes,1) {
+    d.has_audio = input.has_audio(&d.v)
+    if d.has_audio && audio_available && input.select(&d.v,1) != null && input.open(&d.a,bytes,1) {
         d.a.origin = d.v.origin
         d.pcm = allocate(CAPACITY*4)
-        d.audio = d.pcm != null
+        // Validate actual PCM output before advertising playback. Keep the
+        // first converted block for sound() instead of losing its samples.
+        d.audio = d.pcm != null && fill(d) > 0
     }
-    if !d.audio { input.close(&d.a) }
+    if !d.audio { close_audio(d) }
     return true
 }
 fn open(d: *Decoder, bytes: []const u8) -> bool {
@@ -63,7 +69,7 @@ fn seek(d: *Decoder, target_us: i64) -> bool {
     d.ahead = false
     d.next_us = 0
     if d.audio {
-        if !input.jump(&d.a,max_i64(0,target_us-100000)) { return false }
+        if !input.jump(&d.a,max_i64(0,target_us-100000)) { close_audio(d); return true }
         if d.swr != null { swr_free(&d.swr) }
         d.skip_to = target_us
         d.have = 0
@@ -133,8 +139,7 @@ fn convert_audio(d: *Decoder) -> bool {
     d.block_us = d.a.timestamp
     return d.have >= 0
 }
-fn sound(d: *Decoder, samples: []i16) -> i64 {
-    if !d.audio || samples.len < 2 { return -1 }
+fn fill(d: *Decoder) -> i64 {
     while d.used >= d.have {
         d.used = 0
         let status = input.next(&d.a)
@@ -148,7 +153,12 @@ fn sound(d: *Decoder, samples: []i16) -> i64 {
         } else if !convert_audio(d) { return -1 }
         if d.block_us < d.skip_to { d.used = rescale(d.skip_to-d.block_us,48000,1000000) }
     }
-    let count = min_i64(d.have-d.used,samples.len/2)
+    return d.have-d.used
+}
+fn sound(d: *Decoder, samples: []i16) -> i64 {
+    if !d.audio || samples.len < 2 { return -1 }
+    let count = min_i64(fill(d),samples.len/2)
+    if count <= 0 { return count }
     d.audio_us = d.block_us+rescale(d.used,1000000,48000)
     mem_copy_bytes(samples.ptr as *u8,d.pcm+d.used*4,count*4)
     d.used += count

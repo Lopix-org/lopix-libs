@@ -67,6 +67,14 @@ fn supported(params: *const Parameters) -> bool {
     return str_equal(name,"opus") || str_equal(name,"aac") || str_equal(name,"vorbis") ||
         str_equal(name,"mp3") || str_equal(name,"flac") || str_equal(name,"pcm_s16le")
 }
+// Report the presence of audio separately from decoder and resampler support.
+fn has_audio(r: *const Cursor) -> bool {
+    for i in 0..r.format.count as i64 {
+        let track = r.format.streams[i]
+        if track != null && track.params != null && track.params.kind == 1 { return true }
+    }
+    return false
+}
 fn select(r: *Cursor, kind: i64) -> *Stream {
     var chosen: *Stream
     for i in 0..r.format.count as i64 {
@@ -124,13 +132,50 @@ fn microseconds(r: *const Cursor, ticks: i64) -> i64 {
 }
 fn jump(r: *Cursor, target: i64) -> bool {
     let base = r.track.base
-    let pts = rescale(target+r.origin,base.den as i64,base.num as i64*1000000)
-    if pts == NOPTS || seek_frame(r.format,r.track.index,pts,1) < 0 { return false }
+    let time = target+r.origin
+    var pts = rescale(time,base.den as i64,base.num as i64*1000000)
+    if pts == NOPTS { return false }
+    // AVSEEK_FLAG_BACKWARD must never round up to a future keyframe.
+    if microseconds(r,pts) > time { pts -= 1 }
+    if seek_frame(r.format,r.track.index,pts,1) < 0 { return false }
     flush(r.codec)
     frame_unref(r.frame)
     r.draining = false
     r.eof = false
     return true
+}
+// Some locally saved WebM and fragmented movies omit their duration.
+// Bound the fallback scan and keep only the two greatest distinct video
+// timestamps, since packet order may differ from presentation order.
+fn duration(r: *Cursor) -> i64 {
+    if r.format.duration > 0 { return r.format.duration }
+    if r.track.duration > 0 { return microseconds(r,r.track.duration) }
+    var first = NOPTS
+    var last = NOPTS
+    var previous = NOPTS
+    var tail = 0
+    for i in 0..1000000 {
+        let got = read_packet(r.format,r.packet)
+        if got == EOF {
+            if first == NOPTS { return -1 }
+            if tail <= 0 && previous != NOPTS { tail = last-previous }
+            if tail <= 0 || tail > MAX_US || !jump(r,first) { return -1 }
+            return last-first+tail
+        }
+        if got < 0 { return -1 }
+        if r.packet.stream == r.track.index && r.packet.pts != NOPTS {
+            let time = microseconds(r,r.packet.pts)
+            if time < -MAX_US || time > 2*MAX_US { return -1 }
+            if first == NOPTS || time < first { first = time }
+            if time > last {
+                previous = last
+                last = time
+                tail = microseconds(r,r.packet.duration)
+            } else if time < last && time > previous { previous = time }
+        }
+        packet_unref(r.packet)
+    }
+    return -1
 }
 // Return 1 for a decoded frame, 0 after draining and -1 on error.
 fn next(r: *Cursor) -> i64 {

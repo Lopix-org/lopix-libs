@@ -28,6 +28,7 @@ fn generated() {
     check(!ff.open(&d,"not a media file"[..]),"unrecognized container")
     check(!ff.open(&d,"1234ftypbad data"[..]),"broken MP4")
     if !ff.open(&d,f.data[..f.n]) { check(false,"open AVC in Matroska"); return }
+    check(d.has_audio && d.audio == abi.audio_available,"present audio and usable converter")
     check(d.width == 16 && d.height == 16 && d.duration_us == 20000,"display dimensions and duration")
     check(!ff.video(&d,0,pixels[..255]) && !ff.video(&d,-1,pixels[..]),"output and time bounds")
     check(!ff.seek(&d,20001),"seek beyond duration")
@@ -56,6 +57,11 @@ fn generated() {
     check(!ff.open(&d,""[..]) && d.width == 0 && !ff.video(&d,0,pixels[..]),
         "failed reopen releases old content")
     ff.close(&d)
+    let converter = abi.audio_available
+    abi.audio_available = false
+    check(ff.open(&d,f.data[..f.n]) && d.has_audio && !d.audio && ff.video(&d,0,pixels[..]),
+        "audio metadata stays visible when the optional converter is unavailable")
+    abi.audio_available = converter
 }
 
 fn near(pixel: u32, expected: i64) -> bool {
@@ -74,12 +80,25 @@ fn containers(vp8: []const u8) {
     defer ff.close(&d)
     var mp4: mkv.File
     mkv.progressive(&mp4)
-    check(ff.open(&d,mp4.data[..mp4.n]) && !d.audio && ff.video(&d,0,pixels[..]) &&
+    check(ff.open(&d,mp4.data[..mp4.n]) && !d.has_audio && !d.audio && ff.video(&d,0,pixels[..]) &&
         pixels[0] == 0xff000000u32 && ff.video(&d,10000,pixels[..]) &&
         pixels[0] == 0xffffffffu32,"progressive AVC MP4")
+    check(ff.seek(&d,9999) && ff.video(&d,9999,pixels[..]) && d.video_us == 0 &&
+        pixels[0] == 0xff000000u32,"seek immediately before sync timestamp")
+    var alternate = mkv.File { big_endian:true }
+    mkv.make(&alternate,""[..])
+    check(ff.open(&d,alternate.data[..alternate.n]) && d.has_audio && !d.audio &&
+        ff.sound(&d,samples[..]) < 0 && ff.video(&d,0,pixels[..]) &&
+        ff.seek(&d,10000) && ff.video(&d,10000,pixels[..]) &&
+        pixels[0] == 0xffffffffu32,"video stays usable with unselected big-endian PCM")
+    var unknown = mkv.File { omit_duration:true }
+    mkv.make(&unknown,""[..])
+    check(ff.open(&d,unknown.data[..unknown.n]) && d.duration_us == 20000 &&
+        ff.video(&d,0,pixels[..]) && ff.seek(&d,10000) &&
+        ff.video(&d,10000,pixels[..]) && pixels[0] == 0xffffffffu32,"missing container duration")
     var webm: mkv.File
     mkv.make(&webm,vp8)
-    check(ff.open(&d,webm.data[..webm.n]) && !d.audio && d.width == 96 && d.height == 64 &&
+    check(ff.open(&d,webm.data[..webm.n]) && !d.has_audio && !d.audio && d.width == 96 && d.height == 64 &&
         ff.video(&d,0,pixels[..]) && near(pixels[16*96+24],0xff0000) &&
         near(pixels[16*96+72],0x00ff00) && near(pixels[48*96+24],0x0000ff) &&
         near(pixels[48*96+72],0xffffff),"WebM VP8 color quadrants")
@@ -90,7 +109,7 @@ fn recording(bytes: []const u8, sound: bool) {
     defer ff.close(&d)
     if !ff.open(&d,bytes) { check(false,"open Recorder file"); return }
     check(d.width == 480 && d.height == 270 && d.duration_us > 2000000 &&
-        d.audio == (sound && abi.audio_available),"Recorder streams")
+        d.has_audio == sound && d.audio == (sound && abi.audio_available),"Recorder streams")
     check(ff.video(&d,0,pixels[..]) && matches(80,90,0xcc3030) && matches(240,90,0x30cc30) &&
         matches(400,90,0x3030cc) && matches(80,240,0xcc3030),"Recorder primary colors")
     var frames = 1
