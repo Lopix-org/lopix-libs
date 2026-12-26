@@ -9,6 +9,7 @@ import lopix.app.kit as kit
 import lopix.app.menu as menu
 import lopix.app.parts as parts
 import lopix.app.surface as surface
+import lopix.app.tab_list as tabs
 import lopix.draw.canvas
 import lopix.draw.xcb as render
 import lopix.theme.index
@@ -27,13 +28,14 @@ import lopix.x11.shape
 const WIDTH = 320
 const GAP = 6
 struct Tip {
-    state: TooltipState, window: *kit.Window, frame: TooltipFrame, title: [256]u8, keys: [64]u8, reason: [512]u8,
+    state: TooltipState, window: *kit.Window, frame: TooltipFrame, title: [1024]u8, keys: [64]u8, reason: [512]u8,
     // On the root, and what is shown there.
     bounds: Box, shown: i64, id: u32, composited: bool, visual: PopupVisual, asked: bool, shapes: bool,
     // The control that was pressed. It has no name again until something else was meant.
     used: ControlKey,
-    // The keyboard went there last, not the pointer.
-    by_keys: bool,
+    // The keyboard went there last, not the pointer. Stood is where it was after the last
+    // key, which counts within a list of tabs.
+    by_keys: bool, stood: ControlKey, edge: PopupEdge,
 }
 
 // ---- What is meant ----
@@ -43,11 +45,13 @@ fn heard(w: *kit.Window, e: *const input.Event, focus: ControlKey) {
     let q = &w.app.tip
     match e.kind {
         InputKind.Move => { q.by_keys = false }
-        InputKind.Down => { q.by_keys = false; use_up(w,parts.hit(w,e.x,e.y)) }
+        InputKind.Down => { q.by_keys = false; use_up(w,tabs.tip_key(w,parts.hit(w,e.x,e.y),false)); q.stood = tabs.tip_key(w,w.state.focus,true) }
         InputKind.KeyDown => {
             if modifier_key(e.sym) { return }
-            q.by_keys = !same_key(focus,w.state.focus)
-            use_up(w,w.state.focus)
+            let now = tabs.tip_key(w,w.state.focus,true)
+            q.by_keys = !same_key(focus,w.state.focus) || (!same_key(now,w.state.focus) && !same_key(now,q.stood))
+            q.stood = now
+            use_up(w,now)
             if q.by_keys { q.used = ControlKey {} }
         }
         _ => {}
@@ -71,12 +75,12 @@ fn target(w: *kit.Window) -> ControlKey {
     if w.done || !w.native.mapped || w.popup.kind != input.PopupKind.None || menu.shown(w) || valid_key(w.state.capture) ||
         dragging.active(w.app) { return ControlKey {} }
     if q.by_keys {
-        if w.native.active && focus_shown() { return w.state.focus }
+        if w.native.active && focus_shown() { return tabs.tip_key(w,w.state.focus,true) }
         return ControlKey {}
     }
     if !w.drag.known { return ControlKey {} }
     // Not the hover, which leaves out what cannot be used now.
-    return parts.hit(w,w.drag.rx-w.native.client.x,w.drag.ry-w.native.client.y)
+    return tabs.tip_key(w,parts.hit(w,w.drag.rx-w.native.client.x,w.drag.ry-w.native.client.y),false)
 }
 fn put(out: []u8, s: *const u8) -> bool {
     var from = s
@@ -109,7 +113,8 @@ fn turn(a: *kit.App, now: i64) {
         if put(q.reason[..],h.reason) { other = true }
         let was = q.state.visible && same_key(q.state.target,k)
         let place = input.screen(w,h.box)
-        let content = TooltipContent { title:&q.title,shortcut:&q.keys,body:&q.reason }
+        let content = TooltipContent { title:&q.title,shortcut:&q.keys,body:&q.reason,whole:h.edge != PopupEdge.Below }
+        q.edge = h.edge
         let moved = place.x != q.state.anchor.x || place.y != q.state.anchor.y
         tooltip_hover(&q.state,now,k,place,content,default_tooltip_timing())
         if was && (other || moved) { q.state.revision += 1 }
@@ -163,8 +168,11 @@ fn arrange(a: *kit.App) -> bool {
     // Measure first, then place in root pixels and arrange at the origin.
     if !arrange_tooltip(c,&w.theme,v,1,1,v.clip,Box {},q.state.content,WIDTH,&q.frame) { return false }
     let size = q.frame.placement.bounds
-    let at = place_popup(PopupMeasure { monitor:1,topology:1,work:work,anchor:q.state.anchor,rtl:w.view.rtl,
-        width:snap_edge(size.w,p),height:snap_edge(size.h,p),edge:PopupEdge.Below,gap:snap_edge(GAP,p) })
+    var anchor = q.state.anchor
+    // Beside something, it stands at its middle.
+    if q.edge >= PopupEdge.Trailing { anchor.y += (anchor.h-snap_edge(size.h,p))/2 }
+    let at = place_popup(PopupMeasure { monitor:1,topology:1,work:work,anchor:anchor,rtl:w.view.rtl,
+        width:snap_edge(size.w,p),height:snap_edge(size.h,p),edge:q.edge,gap:snap_edge(GAP,p) })
     if !at.ok || at.scroll_x || at.scroll_y { return false }
     v.clip = Box { w:size.w,h:size.h }
     q.bounds = at.bounds

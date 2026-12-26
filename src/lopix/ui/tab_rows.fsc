@@ -26,9 +26,17 @@ struct SideRow {
     fixed: bool,
     // The small button at the end of a line, such as "Clear".
     tail: *const u8,
+    // It stopped working, such as a website whose process ended.
+    crashed: bool,
 }
+enum TabHeight { Normal, Compact, Large }
+// Icons shows no names. End: the list stands at the end of the window, so what points to
+// the page points the other way.
+struct TabLayout { icons: bool, end: bool, height: TabHeight }
+// Row is how high a tab is, and icon the side of its picture.
 struct TabView {
     view: Viewport, box: Box, rows: []const SideRow, tops: []i64, high: i64, offset: i64, bar: ScrollView, extra: i64, face: u32,
+    look: TabLayout, row: i64, icon: i64,
 }
 enum TabPiece { None, Row, Close, Sound, Tail }
 struct TabHit { index: i64, piece: TabPiece }
@@ -43,18 +51,47 @@ const TAB_BUTTON = 26
 const TAB_ICON = 18
 const TAB_GAP = 10
 const TAB_CARRIED = 230
+const TAB_BADGE = 14
+const TAB_ARROW = 10
 
 // ---- Places ----
 
+fn tab_extra(t: *const Theme) -> i64 { return max_i64(0,t.text_size-14) }
+fn tab_high(t: *const Theme, h: TabHeight) -> i64 {
+    match h {
+        TabHeight.Compact => { return 28+tab_extra(t) }
+        TabHeight.Large => { return 44+tab_extra(t) }
+        _ => { return TAB_HIGH+tab_extra(t) }
+    }
+}
+// How wide a list of icons is.
+fn tab_narrow(t: *const Theme, h: TabHeight) -> i64 { return 2*TAB_SIDE+max_i64(TAB_HIGH,tab_high(t,h)) }
+fn line_high(h: TabHeight) -> i64 {
+    match h { TabHeight.Compact => { return 24 } TabHeight.Large => { return 32 } _ => { return TAB_LINE } }
+}
+fn icon_side(h: TabHeight) -> i64 {
+    match h { TabHeight.Compact => { return 16 } TabHeight.Large => { return 22 } _ => { return TAB_ICON } }
+}
+fn tab_text(t: *const Theme, role: TypeRole, h: TabHeight) -> TextStyle {
+    var s = text_style(t,role)
+    if h == TabHeight.Compact { s.size = max_i64(min_i64(12,s.size),s.size-1) }
+    if h == TabHeight.Large { s.size += 1 }
+    return s
+}
+// Icons at the end of the window are arranged from its edge. A row with a name reads as ever.
+fn facing(v: *const TabView) -> Viewport {
+    var o = v.view
+    if v.look.icons && v.look.end { o.rtl = !o.rtl }
+    return o
+}
 // Tops has room for one more than there are rows.
-fn arrange_tabs(v: *TabView, t: *const Theme, view: Viewport, box: Box, rows: []const SideRow, tops: []i64, offset: *i64, face: u32) -> bool {
-    *v = TabView { view:view,box:box,rows:rows,tops:tops,extra:max_i64(0,t.text_size-14),face:face }
+fn arrange_tabs(v: *TabView, t: *const Theme, view: Viewport, box: Box, rows: []const SideRow, tops: []i64, offset: *i64, face: u32, look: TabLayout) -> bool {
+    *v = TabView { view:view,box:box,rows:rows,tops:tops,extra:tab_extra(t),face:face,look:look,row:tab_high(t,look.height),icon:icon_side(look.height) }
     if tops.len <= rows.len || box.w < 2*TAB_SIDE+TAB_HIGH || box.h < 1 { return false }
     var y: i64
     for i, &r in rows {
         tops[i] = y
-        y += TAB_HIGH+v.extra
-        if r.kind == TabKind.Line { y += TAB_LINE-TAB_HIGH }
+        if r.kind == TabKind.Line { y += line_high(look.height)+v.extra } else { y += v.row }
     }
     tops[rows.len] = y
     v.high = y
@@ -64,7 +101,7 @@ fn arrange_tabs(v: *TabView, t: *const Theme, view: Viewport, box: Box, rows: []
 // Also without a new arrangement.
 fn scroll_tabs(v: *TabView, offset: *i64) {
     *offset = layout_clamp(*offset,0,max_i64(0,v.high-v.box.h))
-    let track = leading_part(v.view,v.box,v.box.w-TAB_SIDE,v.box.y,TAB_SIDE,v.box.h).logical
+    let track = leading_part(facing(v),v.box,v.box.w-TAB_SIDE,v.box.y,TAB_SIDE,v.box.h).logical
     v.bar = arrange_scroll(v.view,track,v.high,*offset,24,false)
     v.offset = *offset
 }
@@ -90,6 +127,8 @@ fn tab_end(v: *const TabView, i: i64, from_end: i64) -> Box {
 fn tab_tail(v: *const TabView, c: *const Canvas, t: *const Theme, i: i64) -> Box {
     let b = tab_place(v,i)
     if v.rows[i].tail == null { return Box {} }
+    // Without room for its word the whole line is the button.
+    if v.look.icons { return b }
     let n = min_i64(b.w/2,measure_text(c,v.rows[i].tail,text_style(t,TypeRole.Auxiliary),TextOptions { rtl:v.view.rtl }).logical.w+1)
     return leading_part(v.view,b,b.w-n-12,b.y,n+12,b.h).logical
 }
@@ -105,7 +144,7 @@ fn tab_hit(v: *const TabView, c: *const Canvas, t: *const Theme, x: i64, y: i64)
         if in_box(tab_tail(v,c,t,i),x,y) { return TabHit { index:i,piece:TabPiece.Tail } }
         return TabHit { index:i }
     }
-    if r.kind == TabKind.Tab {
+    if r.kind == TabKind.Tab && !v.look.icons {
         if in_box(tab_end(v,i,0),x,y) { return TabHit { index:i,piece:TabPiece.Close } }
         if r.sound != TabSound.None && in_box(tab_end(v,i,1),x,y) { return TabHit { index:i,piece:TabPiece.Sound } }
     }
@@ -248,8 +287,11 @@ fn drop_line(c: *const Canvas, t: *const Theme, v: *const TabView, s: *const Tab
     var start = TAB_START
     if s.inside { start = TAB_INSIDE }
     let w = v.box.w-2*TAB_SIDE
+    var end = TAB_END
+    // Within a folder as wide as the icons, else as the rows.
+    if v.look.icons { start = 2; if s.inside { start = (w-v.icon)/2 }; end = start }
     let y = layout_clamp(v.box.y+v.tops[s.gap]-v.offset-1,v.box.y,v.box.y+v.box.h-2)
-    let b = leading_part(v.view,Box { x:v.box.x+TAB_SIDE,y:y,w:w,h:2 },start,y,w-start-TAB_END,2).logical
+    let b = leading_part(v.view,Box { x:v.box.x+TAB_SIDE,y:y,w:w,h:2 },start,y,w-start-end,2).logical
     device_round(c,snapped(b,v.view.percent),v.view.percent,1,indicator_ink(v.face,t.key))
 }
 fn faint(ink: u32, bg: u32, off: bool) -> u32 { if off { return tint(bg,ink,90) }; return ink }
@@ -265,12 +307,15 @@ fn paint_tab(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const Tab
     if chosen || target { bg = wash(t,v.face,Wash.Tint) } else if hot { bg = wash(t,v.face,Wash.Press) }
     if target { edge_fill(c,b,p,t.radius,2,indicator_ink(v.face,t.key),bg) }
     else if bg != v.face { device_round(c,snapped(b,p),p,t.radius,bg) }
-    if chosen { device_round(c,snapped(leading_part(v.view,b,0,b.y+9,3,b.h-18).logical,p),p,2,faint(indicator_ink(bg,t.key),bg,off)) }
+    if chosen { device_round(c,snapped(leading_part(facing(v),b,0,b.y+(b.h-v.extra)/4,3,b.h-2*((b.h-v.extra)/4)).logical,p),p,2,faint(indicator_ink(bg,t.key),bg,off)) }
     if l.focus == r.row { focus_outline(c,t,inset(b,2),t.radius,bg) }
+    if v.look.icons { paint_alone(c,t,v,l,i,b,bg,off); return }
     var start = TAB_START
     if r.inside { start = TAB_INSIDE }
     let sub = readable_ink(bg,t.sub)
-    start += paint_mark(c,t,v.view,r,b,start,bg,l.turn,off)+TAB_GAP
+    let from = start
+    start += paint_mark(c,t,v.view,r,b,start,v.icon,bg,l.turn,off)+TAB_GAP
+    if r.crashed && !off { paint_badge(c,v.view,b,from,v.icon,bg,icons.Icon.Warning as i64,indicator_ink(bg,t.error)) }
     var stop = b.w-TAB_END
     // Its place stays the same, so that no cross comes below a pointer on the sound.
     if r.sound != TabSound.None {
@@ -285,19 +330,56 @@ fn paint_tab(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const Tab
         if !r.open { icon = icons.Icon.Forward }
         paint_piece(c,t,v,tab_end(v,i,0),icon as i64,13,false,bg,off)
     }
-    var style = text_style(t,TypeRole.Body)
-    if chosen { style = text_style(t,TypeRole.Emphasis) }
+    var style = tab_text(t,TypeRole.Body,v.look.height)
+    if chosen { style = tab_text(t,TypeRole.Emphasis,v.look.height) }
     var ink = readable_ink(bg,t.ink)
     if r.asleep { ink = sub }
     paint_row_text(c,v.view,style,b,start,stop-start,r.name,TextAlign.Leading,faint(ink,bg,off))
 }
+// A row without its name: the icon in the middle. What a person cannot read there is in
+// small marks around it.
+fn paint_alone(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const TabLook, i: i64, b: Box, bg: u32, off: bool) {
+    let r = &v.rows[i]
+    let p = v.view.percent
+    var side = v.icon
+    if r.kind == TabKind.New { side -= 2 }
+    // Halfway between the icon and the edge on the side of the page.
+    let rail = b.w-(b.w-v.icon)/4
+    let ink = faint(indicator_ink(bg,t.sub),bg,off)
+    if r.inside {
+        // A rail below the arrow of the folder, through all that is in it.
+        device_fill(c,snapped(leading_part(facing(v),b,rail-1,b.y,2,b.h).logical,p),p,wash(t,bg,Wash.Frame))
+    }
+    if r.kind == TabKind.Folder {
+        var icon = icons.Icon.Dropdown
+        if !r.open { icon = icons.Icon.Forward }
+        paint_arrow(c,facing(v),leading_part(facing(v),b,rail-TAB_ARROW/2,b.y+(b.h-TAB_ARROW)/2,TAB_ARROW,TAB_ARROW).logical,icon as i64,ink)
+    }
+    let start = (b.w-side)/2
+    paint_mark(c,t,v.view,r,b,start,v.icon,bg,l.turn,off)
+    // On the side of the edge of the window, so away from the rail.
+    var out = facing(v)
+    out.rtl = !out.rtl
+    if r.crashed && !off { paint_badge(c,out,b,start,side,bg,icons.Icon.Warning as i64,indicator_ink(bg,t.error)) }
+    else if r.sound != TabSound.None && !off {
+        var icon = icons.Icon.Volume
+        if r.sound == TabSound.Muted { icon = icons.Icon.VolumeMuted }
+        paint_badge(c,out,b,start,side,bg,icon as i64,indicator_ink(bg,t.ink))
+    }
+}
+// At the lower corner of the picture, with the ground around it.
+fn paint_badge(c: *const Canvas, view: Viewport, b: Box, start: i64, side: i64, bg: u32, icon: i64, ink: u32) {
+    let q = leading_part(view,b,start+side-TAB_BADGE/2-2,b.y+(b.h+side)/2-TAB_BADGE/2-2,TAB_BADGE,TAB_BADGE).logical
+    device_round(c,snapped(q,view.percent),view.percent,TAB_BADGE/2,bg)
+    paint_arrow(c,view,inset(q,1),icon,ink)
+}
 // The picture at the start. Returns how wide it is.
-fn paint_mark(c: *const Canvas, t: *const Theme, view: Viewport, r: *const SideRow, b: Box, start: i64, bg: u32, turn: f64, off: bool) -> i64 {
-    var side = TAB_ICON
-    if r.kind == TabKind.New { side = 16 }
+fn paint_mark(c: *const Canvas, t: *const Theme, view: Viewport, r: *const SideRow, b: Box, start: i64, room: i64, bg: u32, turn: f64, off: bool) -> i64 {
+    var side = room
+    if r.kind == TabKind.New { side = max_i64(16,room-2) }
     let m = leading_part(view,b,start,b.y+(b.h-side)/2,side,side).logical
     var alpha = 1.0
-    if off { alpha = 0.35 } else if r.asleep { alpha = 0.6 }
+    if off { alpha = 0.35 } else if r.asleep || r.crashed { alpha = 0.6 }
     if r.busy {
         // One unit wider than a line of an icon.
         icons.paint_ring(c,m,2.0,wash(t,bg,Wash.Frame),indicator_ink(bg,t.key),turn)
@@ -331,6 +413,22 @@ fn paint_line(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const Ta
     let r = &v.rows[i]
     let b = tab_place(v,i)
     let p = v.view.percent
+    if v.look.icons {
+        if l.focus == r.row { focus_outline(c,t,inset(b,2),t.radius,v.face) }
+        // Its button shows below the pointer or the keyboard. The tooltip has the word.
+        if r.tail != null && (hot || l.focus == r.row) {
+            var bg = v.face
+            if hot { bg = wash(t,v.face,Wash.Press); device_round(c,snapped(inset(b,1),p),p,t.radius,bg) }
+            var icon = r.icon
+            if icon == 0 { icon = icons.Icon.Close as i64 }
+            paint_piece(c,t,v,b,icon,12,false,bg,false)
+            return
+        }
+        var d = snapped(Box { x:b.x+8,y:b.y+b.h/2,w:b.w-16,h:1 },p)
+        d.h = max_i64(1,snap_edge(1,p))
+        device_fill(c,d,p,wash(t,v.face,Wash.Frame))
+        return
+    }
     var stop = b.w-6
     if r.tail != null {
         let tail = tab_tail(v,c,t,i)
@@ -348,7 +446,7 @@ fn paint_line(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const Ta
     device_fill(c,d,p,wash(t,v.face,Wash.Line))
 }
 // What hangs at the pointer.
-fn paint_carried(c: *const Canvas, t: *const Theme, view: Viewport, r: *const SideRow, b: Box, composited: bool) {
+fn paint_carried(c: *const Canvas, t: *const Theme, view: Viewport, r: *const SideRow, b: Box, h: TabHeight, composited: bool) {
     let p = view.percent
     var radius = t.radius
     if composited {
@@ -356,7 +454,7 @@ fn paint_carried(c: *const Canvas, t: *const Theme, view: Viewport, r: *const Si
         if t.contact_alpha > 0 { shadow_layer(c,t,b,t.radius,2,8,t.contact_alpha) }
     } else { radius = 0 }
     edge_fill(c,b,p,radius,1,indicator_ink(t.control,t.key),t.control)
-    let n = paint_mark(c,t,view,r,b,TAB_START,t.control,0.0,false)
+    let n = paint_mark(c,t,view,r,b,TAB_START,icon_side(h),t.control,0.0,false)
     let start = TAB_START+n+TAB_GAP
-    paint_row_text(c,view,text_style(t,TypeRole.Body),b,start,b.w-start-TAB_START,r.name,TextAlign.Leading,readable_ink(t.control,t.ink))
+    paint_row_text(c,view,tab_text(t,TypeRole.Body,h),b,start,b.w-start-TAB_START,r.name,TextAlign.Leading,readable_ink(t.control,t.ink))
 }

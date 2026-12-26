@@ -19,6 +19,7 @@ import lopix.ui.commands as strip
 import lopix.ui.control
 import lopix.ui.cue
 import lopix.ui.layout
+import lopix.ui.popup
 import lopix.ui.scroll as scrolls
 import lopix.ui.state
 import lopix.ui.tab_rows
@@ -40,6 +41,9 @@ struct TabSpec {
     // Which tabs these are, such as the number of a space. When it changes, the old list
     // slides away and this one comes in, from the end, or from the start with way below zero.
     set: i64, way: i64,
+    // Icons shows no names, only a tooltip with them. Give the list the width of
+    // kit.narrow_tabs. End is true when the list stands at the end of the window.
+    icons: bool, end: bool, height: TabHeight,
 }
 enum TabDrag { None, Held, Carry, Bar }
 // The application's, begins with zeros and stays where it is.
@@ -66,9 +70,12 @@ fn place(w: *kit.Window, id: i64, box: Box, spec: *const TabSpec, s: *TabState) 
     if tops.len <= own.len || own.len < spec.rows.len { return }
     if own.len > 0 { mem_copy_bytes(own.ptr as *u8,spec.rows.ptr as *const u8,own.len*sizeof(SideRow)) }
     *h = TabList { state:s,spec:*spec,id:id,theme:w.theme,box:box,sheet:w.panels.now }
-    let offset = s.offset
     h.spec.rows = own
-    if !arrange_tabs(&s.view,&w.theme,w.view,box,own,tops,&s.offset,parts.ground(w)) { return }
+    // With rows of another height the same ones stay in sight.
+    let high = tab_high(&w.theme,spec.height)
+    if s.view.row > 0 && s.view.row != high { s.offset = s.offset*high/s.view.row }
+    let offset = s.offset
+    if !arrange_tabs(&s.view,&w.theme,w.view,box,own,tops,&s.offset,parts.ground(w),TabLayout { icons:spec.icons,end:spec.end,height:spec.height }) { return }
     if s.chosen != spec.chosen {
         s.chosen = spec.chosen
         let i = tab_index(own,spec.chosen)
@@ -136,6 +143,42 @@ fn point(w: *kit.Window, h: *const TabList) -> bool {
     s.piece = q.piece
     return !same
 }
+// The row as wide as the whole list, for what stands beside it.
+fn whole_row(w: *kit.Window, h: *const TabList, row: i64) -> Box {
+    let b = tab_place(&h.state.view,tab_index(h.spec.rows,row))
+    if b.w == 0 { return Box {} }
+    return intersect_device(snapped(Box { x:h.box.x,y:b.y,w:h.box.w,h:b.h },w.view.percent),snapped(h.box,w.view.percent))
+}
+// On the side where the page is.
+fn page_side(h: *const TabList) -> PopupEdge { if h.spec.end { return PopupEdge.Leading }; return PopupEdge.Trailing }
+
+// ---- Names in a tooltip ----
+
+// A list of icons has one for each row: that below the pointer, or with the keyboard.
+fn tip_key(w: *kit.Window, k: ControlKey, by_keys: bool) -> ControlKey {
+    let p = parts.of(w,k)
+    if p == null || p.tabs == null || !p.tabs.spec.icons { return k }
+    let h = p.tabs
+    if by_keys { return piece_key(h.id,max_i64(1,h.state.now)) }
+    let q = tab_hit(&h.state.view,w.canvas,&w.theme,(w.drag.rx-w.native.client.x)*100/w.view.percent,(w.drag.ry-w.native.client.y)*100/w.view.percent)
+    if q.index < 0 { return ControlKey {} }
+    return piece_key(h.id,max_i64(1,h.spec.rows[q.index].row))
+}
+// No box when it is another control, or has nothing to say.
+fn hint(w: *kit.Window, k: ControlKey) -> parts.Hint {
+    if k.part != PIECE { return parts.Hint {} }
+    let h = find(w,k.name)
+    if h == null || !h.spec.icons { return parts.Hint {} }
+    let i = tab_index(h.spec.rows,k.object)
+    if i < 0 { return parts.Hint {} }
+    var name = h.spec.rows[i].name
+    if h.spec.rows[i].kind == TabKind.Line { name = h.spec.rows[i].tail }
+    if name == null || name[0] == 0 { return parts.Hint {} }
+    let b = whole_row(w,h,k.object)
+    if b.h <= 0 { return parts.Hint {} }
+    return parts.Hint { name:name,box:b,edge:page_side(h) }
+}
+
 fn touch_row(w: *kit.Window, h: *const TabList, row: i64) {
     let b = tab_place(&h.state.view,tab_index(h.spec.rows,row))
     if b.w > 0 { parts.touch(w,h.id,Box { x:b.x-h.box.x,y:b.y-h.box.y,w:b.w,h:b.h }) }
@@ -192,7 +235,10 @@ fn timer(w: *kit.Window, id: i64) -> bool {
 // ---- What the application hears ----
 
 fn act(w: *kit.Window, h: *const TabList, kind: kit.ActionKind, row: i64, value: i64) {
+    // A menu that is asked for now opens towards the page.
+    w.drag.leftward = kind == kit.ActionKind.Context && h.spec.end
     parts.act(w,kit.Action { kind:kind,id:h.id,row:row,key:kit.key(h.id,max_i64(1,row)),value:value })
+    w.drag.leftward = false
 }
 fn press(w: *kit.Window, h: *const TabList, r: *const SideRow) {
     if r.kind == TabKind.Folder { act(w,h,kit.ActionKind.Toggle,r.row,!r.open as i64) }
@@ -220,9 +266,9 @@ fn use(d: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
         kit.AreaKind.Leave => { hover(w,&h) }
         kit.AreaKind.Wheel => {
             if e.button > 5 { return false }
-            rolled(w,&h,e.wheel*2*(TAB_HIGH+s.view.extra))
+            rolled(w,&h,e.wheel*2*s.view.row)
         }
-        kit.AreaKind.Scroll => { rolled(w,&h,scrolling.take(w,kit.key(h.id,1),e.scroll_y*(2*(TAB_HIGH+s.view.extra)) as f64,false)) }
+        kit.AreaKind.Scroll => { rolled(w,&h,scrolling.take(w,kit.key(h.id,1),e.scroll_y*(2*s.view.row) as f64,false)) }
         kit.AreaKind.Key => { return key(w,&h,e) }
         kit.AreaKind.Blur => { stop(w,&h) }
         _ => { return false }
@@ -324,8 +370,9 @@ fn aim(w: *kit.Window, h: *const TabList) {
     s.spot = tab_target(h.spec.rows,from,i,part)
     // Far away from the list it falls nowhere.
     if s.mx < v.box.x-80 || s.mx > v.box.x+v.box.w+80 { s.spot = TabSpot { into:-1,gap:-1 } }
-    var b = Box { x:s.mx+10,y:s.my+8,w:TAB_CARRIED,h:TAB_HIGH+v.extra }
-    if w.view.rtl { b.x = s.mx-10-b.w }
+    var b = Box { x:s.mx+10,y:s.my+8,w:TAB_CARRIED,h:v.row }
+    // It hangs towards the page.
+    if w.view.rtl != h.spec.end { b.x = s.mx-10-b.w }
     w.panels.places[panels.Sheet.Carry as i64] = panels.Place { on:true,id:h.id,box:Placement { logical:b,device:snapped(b,w.view.percent) } }
     parts.touch(w,h.id,Box {})
 }
@@ -335,7 +382,7 @@ fn paint_sheet(w: *kit.Window, c: *const Canvas, composited: bool) {
     let h = find(w,q.id)
     if h == null { return }
     let i = tab_index(h.spec.rows,h.state.row)
-    if i >= 0 { paint_carried(c,&w.theme,w.view,&h.spec.rows[i],q.box.logical,composited) }
+    if i >= 0 { paint_carried(c,&w.theme,w.view,&h.spec.rows[i],q.box.logical,h.spec.height,composited) }
 }
 
 // ---- Keys ----
@@ -371,7 +418,7 @@ fn key(w: *kit.Window, h: *const TabList, e: *const kit.AreaEvent) -> bool {
         else if r.inside && sym == back { for j in 0..i rev { if rows[j].kind == TabKind.Folder { go(w,h,j); break } } }
         return true
     }
-    let page = max_i64(1,s.view.box.h/(TAB_HIGH+s.view.extra)-1)
+    let page = max_i64(1,s.view.box.h/s.view.row-1)
     match sym {
         0xff52 => { step(w,h,i,-1) }
         0xff54 => { step(w,h,i,1) }
@@ -443,6 +490,7 @@ fn describe(w: *kit.Window, q: *const parts.Part) {
     }
 }
 fn said(r: *const SideRow) -> *const u8 {
+    if r.crashed { return "Stopped working" }
     if r.calls { return "Wants attention" }
     if r.busy { return "Loading" }
     if r.sound == TabSound.Playing { return "Plays sound" }

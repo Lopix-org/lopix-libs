@@ -21,6 +21,10 @@ import lopix.ui.paint as style
 import lopix.ui.state
 import lopix.ui.tab_rows
 
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+extern "libcairo.so.2" fn cairo_surface_mark_dirty(s: *void)
+
 // Index is among the rows of this picture. From is how far below its place it began, and
 // alpha how much of it was there.
 struct TabActor { index: i64, from: f64, alpha: f64 }
@@ -32,7 +36,8 @@ struct TabGhost { gap: i64, y: i64, high: i64, source: i64 }
 struct TabMoves { start: i64, ms: i64, way: i64, actors: []TabActor, ghosts: []TabGhost }
 // The list as it was on the screen before the movement. Owned by the window.
 const SHOTS = 2
-struct TabShot { id: i64, surface: *void }
+// Ground is the color below the rows in it, until clear_ground took it out.
+struct TabShot { id: i64, surface: *void, wide: i64, high: i64, ground: u32, clear: bool }
 
 fn runs(m: *const TabMoves, now: i64) -> bool { return m.ms > 0 && now < m.start+m.ms }
 
@@ -49,7 +54,7 @@ fn shot_of(w: *kit.Window, id: i64) -> *void {
     return null
 }
 // False when they are not to be had, such as those of a sheet that was just opened.
-fn keep(w: *kit.Window, h: *const tab_list.TabList) -> bool {
+fn keep(w: *kit.Window, h: *const tab_list.TabList, ground: u32) -> bool {
     let b = snapped(h.box,w.view.percent)
     var from: sheets.Pixels
     if !sheets.pixels(w,h.sheet,&from) || b.w <= 0 || b.h <= 0 { return false }
@@ -64,9 +69,68 @@ fn keep(w: *kit.Window, h: *const tab_list.TabList) -> bool {
     cairo_destroy(cr)
     if !ok { cairo_surface_destroy(s); return false }
     done(w,h.id)
-    for &q in w.shots { if q.id == 0 { *q = TabShot { id:h.id,surface:s }; return true } }
+    for &q in w.shots { if q.id == 0 { *q = TabShot { id:h.id,surface:s,wide:b.w,high:b.h,ground:ground }; return true } }
     cairo_surface_destroy(s)
     return false
+}
+// Takes the ground out of the kept pixels, so that the old rows slide over the color that the
+// window has now. Each pixel becomes as clear as it can be while it still looks the same on
+// its old ground, so the soft edges of letters stay right.
+fn clear_ground(w: *kit.Window, id: i64) {
+    for &q in w.shots {
+        if q.id != id || q.surface == null || q.clear { continue }
+        let b = Box { w:q.wide,h:q.high }
+        if b.h <= 0 { return }
+        let page = cairo_image_surface_create(0,b.w as i32,b.h as i32)
+        defer cairo_surface_destroy(page)
+        copy_all(page,q.surface)
+        cairo_surface_flush(page)
+        let dots = cairo_image_surface_get_data(page)
+        if dots == null { return }
+        let step = cairo_image_surface_get_stride(page) as i64/4
+        var last = q.ground & 0xffffff
+        var clear: u32
+        for y in 0..b.h {
+            let line = dots+y*step
+            for x in 0..b.w {
+                let p = line[x] & 0xffffff
+                if p != last { last = p; clear = without(p,q.ground) }
+                line[x] = clear
+            }
+        }
+        cairo_surface_mark_dirty(page)
+        let s = ed.cairo_surface_create_similar(q.surface,0x3000,b.w as i32,b.h as i32)
+        if !copy_all(s,page) { cairo_surface_destroy(s); return }
+        cairo_surface_destroy(q.surface)
+        q.surface = s
+        q.clear = true
+    }
+}
+fn copy_all(to: *void, from: *void) -> bool {
+    let cr = cairo_create(to)
+    images.cairo_set_source_surface(cr,from,0.0,0.0)
+    style.cairo_set_operator(cr,1)
+    cairo_paint(cr)
+    let ok = cairo_status(cr) == 0
+    cairo_destroy(cr)
+    return ok
+}
+// Premultiplied, with the least alpha that gives this color on that ground.
+fn without(p: u32, ground: u32) -> u32 {
+    var a: i64
+    for i in 0..3 {
+        let v = ((p >> (8*i) as u32) & 255) as i64
+        let g = ((ground >> (8*i) as u32) & 255) as i64
+        if v > g { a = max_i64(a,((v-g)*255+254-g)/(255-g)) }
+        if v < g { a = max_i64(a,((g-v)*255+g-1)/g) }
+    }
+    var out = (a as u32) << 24
+    for i in 0..3 {
+        let v = ((p >> (8*i) as u32) & 255) as i64
+        let g = ((ground >> (8*i) as u32) & 255) as i64
+        out = out|((layout_clamp(v-(g*(255-a)+127)/255,0,a) as u32) << (8*i) as u32)
+    }
+    return out
 }
 
 // ---- What moves ----
@@ -121,10 +185,17 @@ fn follow(w: *kit.Window, h: *tab_list.TabList, offset: i64) {
     let ms = clock.length(w,clock.ROWS_MS)
     if old == null || ms == 0 || old.sheet != h.sheet { return }
     if old.box.x != h.box.x || old.box.y != h.box.y || old.box.w != h.box.w || old.box.h != h.box.h { return }
-    if old.view.view.percent != w.view.percent || old.view.extra != h.view.extra || w.native.resized { return }
+    if old.view.view.percent != w.view.percent || old.view.row != h.view.row || old.view.look.icons != h.view.look.icons || w.native.resized { return }
     let now = clock.time(w.app)
     if old.spec.set != h.spec.set {
-        if !keep(w,h) { return }
+        if !keep(w,h,old.view.face) { return }
+        if old.view.face != h.view.face {
+            // Below the last row there is only ground, unless rows were still on their way.
+            for &q in w.shots {
+                if q.id == h.id && !runs(&old.moves,w.clock.painted) { q.high = min_i64(q.high,snap_edge(old.view.high-offset,w.view.percent)+2) }
+            }
+            clear_ground(w,h.id)
+        }
         var way = 1
         if h.spec.way < 0 { way = -1 }
         if w.view.rtl { way = -way }
@@ -133,8 +204,11 @@ fn follow(w: *kit.Window, h: *tab_list.TabList, offset: i64) {
         return
     }
     // In other colors a kept row does not fit between the new ones. A whole old list does.
-    if old.view.face != h.view.face { return }
     let was = &old.moves
+    if old.view.face != h.view.face {
+        if was.way == 0 || !runs(was,now) { return }
+        clear_ground(w,h.id)
+    }
     if same_places(&old.view,&h.view) || (was.way != 0 && runs(was,now)) {
         if !runs(was,now) { return }
         h.moves = *was
@@ -166,11 +240,11 @@ fn follow(w: *kit.Window, h: *tab_list.TabList, offset: i64) {
         var q = TabActor { index:i,from:(from.tops[j]-v.tops[i]) as f64+shift(was,j,done_part)+drift,alpha:1.0 }
         if a != null { q.alpha = a.alpha+(1.0-a.alpha)*done_part }
         // What was far out of sight comes from right behind the edge.
-        let far = (v.box.h+TAB_HIGH) as f64
+        let far = (v.box.h+v.row) as f64
         if q.from > far { q.from = far } else if q.from < -far { q.from = -far }
         if q.from != 0.0 || q.alpha < 1.0 { actors[n] = q; n += 1 }
     }
-    let shot = keep(w,h)
+    let shot = keep(w,h,old.view.face)
     var g: i64
     near = 0
     var gap = -1
@@ -257,6 +331,8 @@ fn paint(w: *kit.Window, c: *const Canvas, t: *const Theme, h: *const tab_list.T
     if m.way != 0 {
         let by = m.way*round(box.w as f64*part)
         let old = intersect_device(area,Box { x:box.x-by,y:box.y,w:box.w,h:box.h })
+        // Both lists lie on the ground of the window as it is now.
+        device_fill(c,area,p,v.face)
         if shot != null { paint_shot(c,shot,old,old.x-(box.x-by),old.y-box.y,1.0,p) }
         v.view.clip = v.box
         v.box.x += m.way*round(v.box.w as f64*(1.0-part))
@@ -296,7 +372,7 @@ fn paint(w: *kit.Window, c: *const Canvas, t: *const Theme, h: *const tab_list.T
         restore(c)
     }
     for i in seen.first..seen.end { if actor(m,i) == null { one(c,t,&v,l,i,0,area,carried) } }
-    let near = (TAB_HIGH*3/2) as f64
+    let near = (v.row*3/2) as f64
     for far in 0..2 {
         for q in m.actors {
             if (q.alpha < 1.0 && q.from == 0.0) || (abs_f64(q.from) > near) != (far == 1) { continue }
