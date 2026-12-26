@@ -1,0 +1,116 @@
+// Two sealed frame slots and a bounded chunk of interleaved stereo PCM.
+// One request may be outstanding. Its slot stays private to the decoder
+// until the matching reply. The receiver validates all lengths and times.
+import std.mem
+import std.os
+import std.process
+import lopix.pictures.decoder as jobs
+import lopix.pictures.kinds as pictures
+
+const OPTION = "--lopix-media-worker"
+const PIXELS = 8192*4320
+const SAMPLES = 4096
+const FRAME_BYTES = PIXELS*4
+const AUDIO_AT = FRAME_BYTES*2
+const SIZE = AUDIO_AT+4*SAMPLES
+const DAY = 86400000000
+const READY = 1
+const MISSING = 2
+const UNSUPPORTED = 3
+const BROKEN = 4
+const NO_WORKER = 5
+const TIMEOUT = 6
+const WAIT = 0
+
+struct Order {
+    generation:i64, position:i64, slot:i64, video:bool, sound:bool, seek:bool,
+}
+struct Reply {
+    code:i64, generation:i64, width:i64, height:i64, duration:i64,
+    stamp:i64, next:i64, audio_time:i64, count:i64, audio:bool,
+}
+struct Session {
+    child:*Process, socket:i64, memory:*u8, order:Order, busy:bool, until:i64,
+}
+fn dimensions(w:i64, h:i64) -> bool {
+    return w > 0 && h > 0 && w <= 32768 && h <= 32768 && w*h <= PIXELS
+}
+fn valid(r: *const Reply, o:*const Order) -> bool {
+    if r.generation != o.generation || !dimensions(r.width,r.height) ||
+        r.duration <= 0 || r.duration > 365*DAY || r.count < -1 || r.count > SAMPLES { return false }
+    if r.count != 0 && (!o.sound || !r.audio) { return false }
+    if r.count > 0 && (r.audio_time < -DAY || r.audio_time > r.duration+DAY) { return false }
+    return !o.video || (r.stamp >= 0 && r.stamp <= r.duration && r.next >= r.stamp && r.next <= r.duration)
+}
+fn error_text(code:i64) -> *const u8 {
+    match code {
+        MISSING => { return "Compatible FFmpeg libraries are unavailable on this system." }
+        UNSUPPORTED => { return "This file has no supported video track or its header is damaged." }
+        BROKEN => { return "This part of the video could not be decoded." }
+        TIMEOUT => { return "The video decoder stopped responding." }
+        _ => { return "The video worker is unavailable or stopped unexpectedly." }
+    }
+}
+fn close(s: *Session) {
+    if s.child != null {
+        @syscall(3,s.socket)
+        let _ = proc_kill(s.child)
+        jobs.leave(s.child)
+    }
+    if s.memory != null { @syscall(11,s.memory,SIZE) }
+    *s = Session {}
+    jobs.reap()
+}
+fn open(s: *Session, path:*const u8) -> bool {
+    close(s)
+    var why: pictures.Why
+    let source = jobs.picture_open(path,&why)
+    if source < 0 { return false }
+    defer { let _ = os_close(source) }
+    let fd = @syscall(319,"lopix-media",3)
+    if fd < 0 { return false }
+    defer { let _ = os_close(fd) }
+    if @syscall(77,fd,SIZE) != 0 || @syscall(72,fd,1033,7) < 0 { return false }
+    var pair: [2]i32
+    if @syscall(53,1,0x80005,0,&pair) != 0 { return false }
+    defer { let _ = os_close(pair[1] as i64) }
+    let args = ["/proc/self/exe",OPTION]
+    let how = ProcOpts { stdin_mode:PROC_STDIO_FD,stdin_fd:source,stdout_mode:PROC_STDIO_FD,
+        stdout_fd:pair[1] as i64,stderr_mode:PROC_STDIO_FD,stderr_fd:fd }
+    let start = jobs.decoder_spawn
+    if start != null { s.child = start(args[..],&how) }
+    else { s.child = proc_spawn(args[..],&how) }
+    s.socket = pair[0] as i64
+    if s.child == null { let _ = os_close(s.socket); return false }
+    let memory = @syscall(9,0,SIZE,1,1,fd,0)
+    if memory < 0 { close(s); return false }
+    s.memory = memory as *u8
+    return true
+}
+fn ask(s: *Session, o:Order, now:i64) -> bool {
+    if s.busy || s.child == null || o.slot < 0 || o.slot > 1 || o.position < 0 { return false }
+    if @syscall(44,s.socket,&o,sizeof(Order),0x4040,0,0) != sizeof(Order) { return false }
+    s.busy = true; s.order = o; s.until = now+15000
+    return true
+}
+fn poll(s:*Session, reply:*Reply, now:i64) -> i64 {
+    if !s.busy { return WAIT }
+    let n = @syscall(45,s.socket,reply,sizeof(Reply),0x60,0,0)
+    if n == -4 || n == -11 {
+        if now >= s.until { return TIMEOUT }
+        return WAIT
+    }
+    s.busy = false
+    if n != sizeof(Reply) { return NO_WORKER }
+    if reply.code != READY {
+        if reply.code >= MISSING && reply.code <= NO_WORKER { return reply.code }
+        return BROKEN
+    }
+    if !valid(reply,&s.order) { return BROKEN }
+    return READY
+}
+fn pixels(s:*const Session, slot:i64) -> *const u32 {
+    if s.memory == null || slot < 0 || slot > 1 { return null }
+    return (s.memory+slot*FRAME_BYTES) as *const u32
+}
+fn sound(s:*const Session) -> *const i16 { return (s.memory+AUDIO_AT) as *const i16 }

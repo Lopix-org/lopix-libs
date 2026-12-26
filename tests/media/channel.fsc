@@ -1,0 +1,64 @@
+import std.env
+import std.os
+import std.io
+import std.mem
+import std.fs
+import lopix.media.worker as worker
+import lopix.media.channel as ch
+import lopix.pictures.decoder as jobs
+
+fn response(s:*ch.Session, r:*ch.Reply) -> i64 {
+    loop {
+        let code = ch.poll(s,r,jobs.now_ms())
+        if code != ch.WAIT { return code }
+        os_sleep_ms(2)
+    }
+}
+fn checks() -> bool {
+    let o = ch.Order { generation:8,video:true,sound:true }
+    var r = ch.Reply { code:ch.READY,generation:8,width:480,height:270,audio:true,count:960,duration:500 }
+    if !ch.valid(&r,&o) { return false }
+    r.generation = 7
+    if ch.valid(&r,&o) { return false }
+    r.generation = 8; r.width = 0x7fffffffffffffff
+    if ch.valid(&r,&o) { return false }
+    r.width = 480; r.count = ch.SAMPLES+1
+    if ch.valid(&r,&o) { return false }
+    r.count = 0; r.next = 600
+    if ch.valid(&r,&o) { return false }
+    var s: ch.Session
+    defer ch.close(&s)
+    if ch.open(&s,"/tmp") || ch.open(&s,"/tmp/absent") { return false }
+    let fd = os_open("/tmp/broken",OS_O_WRONLY_CREAT_TRUNC,384)
+    if fd < 0 { return false }
+    let n = os_write(fd,"broken",6)
+    let _ = os_close(fd)
+    if n != 6 || !ch.open(&s,"/tmp/broken") || !ch.ask(&s,o,jobs.now_ms()) { return false }
+    let code = response(&s,&r)
+    io_print("invalid file status "); io_print_i64(code); io_println("")
+    if code != ch.MISSING && code != ch.UNSUPPORTED { return false }
+    if !fs_exists("/suite/colors.mp4") { return true }
+    if !ch.open(&s,"/suite/colors.mp4") || !ch.ask(&s,o,jobs.now_ms()) { return false }
+    if ch.ask(&s,o,jobs.now_ms()) { return false }
+    let first = response(&s,&r)
+    io_print("worker status "); io_print_i64(first); io_println("")
+    if first != ch.READY || r.width != 480 || r.height != 270 || !r.audio || r.count <= 0 { return false }
+    let before = ch.pixels(&s,0)
+    let red = before[200*480+55]
+    if (red >> 16 & 255) < 150 || (red & 255) > 95 { return false }
+    let move = ch.Order { generation:9,slot:1,video:true,sound:true,seek:true,position:r.duration*3/4 }
+    if !ch.ask(&s,move,jobs.now_ms()) || response(&s,&r) != ch.READY { return false }
+    let white = ch.pixels(&s,1)[200*480+55]
+    if (white & 255) < 150 || before[200*480+55] != red || r.audio_time < move.position-100000 { return false }
+    // Stop while a request is in flight, then reopen the file.
+    if !ch.ask(&s,o,jobs.now_ms()) { return false }
+    ch.close(&s)
+    return s.memory == null && s.child == null && ch.open(&s,"/suite/colors.mp4")
+}
+fn main() -> i64 {
+    worker.helper()
+    if !env_has("LOPIX_ISOLATED") { return 1 }
+    defer jobs.decoder_end()
+    if !checks() { return 2 }
+    return 0
+}

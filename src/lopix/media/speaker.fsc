@@ -1,0 +1,159 @@
+// Optional PipeWire output. Only PCM crosses from a decoder to this side.
+// The owner's event loop serializes open/close. PipeWire's non-RT processing
+// callback and the client share the thread-loop lock, including on seeks.
+import std.math
+import std.mem
+
+@link_name("dlopen")
+extern "libc.so.6" fn sound_open(name: *const u8, flags: i32) -> *void
+@link_name("dlsym")
+extern "libc.so.6" fn sound_find(lib: *void, name: *const u8) -> *void
+
+struct Chunk { offset:u32, bytes:u32, stride:i32, flags:i32 }
+struct Plane { kind:u32,flags:u32, fd:i64, offset:u32, capacity:u32, data:*i16, chunk:*Chunk }
+struct Buffer { meta_count:u32, count:u32, metas:*void, planes:*Plane }
+struct Packet { buffer:*Buffer, user:*void, frames:u64, requested:u64 }
+struct Events {
+    version:u32, destroy:*void, state:*void, control:*void, io:*void, param:*void, add:*void, remove:*void,
+    process:extern fn(*void), drained:*void, command:*void, done:*void,
+}
+struct API {
+    init:extern fn(*void,*void),
+    make:extern fn(*const u8,*void) -> *void,
+    get:extern fn(*void) -> *void, start:extern fn(*void) -> i32, stop:extern fn(*void),
+    lock:extern fn(*void), unlock:extern fn(*void), destroy:extern fn(*void),
+    props:extern fn(*const u8) -> *void,
+    stream:extern fn(*void,*const u8,*void,*const Events,*void) -> *void,
+    connect:extern fn(*void,i32,u32,u32,**const u32,u32) -> i32,
+    active:extern fn(*void,bool) -> i32, flush:extern fn(*void,bool) -> i32,
+    release:extern fn(*void), take:extern fn(*void) -> *Packet,
+    give:extern fn(*void,*Packet) -> i32,
+}
+var api: API
+var tried: bool
+var loaded: bool
+fn available() -> bool {
+    if tried { return loaded }
+    tried = true
+    let lib = sound_open("libpipewire-0.3.so.0",2)
+    if lib == null { return false }
+    api.init = sound_find(lib,"pw_init") as extern fn(*void,*void)
+    api.make = sound_find(lib,"pw_thread_loop_new") as extern fn(*const u8,*void) -> *void
+    api.get = sound_find(lib,"pw_thread_loop_get_loop") as extern fn(*void) -> *void
+    api.start = sound_find(lib,"pw_thread_loop_start") as extern fn(*void) -> i32
+    api.stop = sound_find(lib,"pw_thread_loop_stop") as extern fn(*void)
+    api.lock = sound_find(lib,"pw_thread_loop_lock") as extern fn(*void)
+    api.unlock = sound_find(lib,"pw_thread_loop_unlock") as extern fn(*void)
+    api.destroy = sound_find(lib,"pw_thread_loop_destroy") as extern fn(*void)
+    api.props = sound_find(lib,"pw_properties_new_string") as extern fn(*const u8) -> *void
+    api.stream = sound_find(lib,"pw_stream_new_simple") as extern fn(*void,*const u8,*void,*const Events,*void) -> *void
+    api.connect = sound_find(lib,"pw_stream_connect") as extern fn(*void,i32,u32,u32,**const u32,u32) -> i32
+    api.active = sound_find(lib,"pw_stream_set_active") as extern fn(*void,bool) -> i32
+    api.flush = sound_find(lib,"pw_stream_flush") as extern fn(*void,bool) -> i32
+    api.release = sound_find(lib,"pw_stream_destroy") as extern fn(*void)
+    api.take = sound_find(lib,"pw_stream_dequeue_buffer") as extern fn(*void) -> *Packet
+    api.give = sound_find(lib,"pw_stream_queue_buffer") as extern fn(*void,*Packet) -> i32
+    loaded = api.init != null && api.make != null && api.get != null && api.start != null &&
+        api.stop != null && api.lock != null && api.unlock != null && api.destroy != null &&
+        api.props != null && api.stream != null && api.connect != null && api.active != null &&
+        api.flush != null && api.release != null && api.take != null && api.give != null
+    if loaded { api.init(null,null) }
+    return loaded
+}
+
+const ROOM = 16384
+struct Output {
+    thread:*void, stream:*void, queue:*void, properties:*void, events:Events, started:bool, on:bool, level:i64,
+    pcm:[ROOM*2]i16, offered:i64, played:i64,
+}
+struct Position { queued:i64, played:i64 }
+// The ring stores stereo frames. Silence during a buffer underrun must not
+// advance the media clock.
+fn render(s: *Output, dst: *i16, frames: i64) {
+    var n = 0
+    if s.on { n = min_i64(frames,s.offered-s.played) }
+    for i in 0..n {
+        let at = (s.played+i)%ROOM*2
+        dst[i*2] = ((s.pcm[at] as i64)*s.level/100) as i16
+        dst[i*2+1] = ((s.pcm[at+1] as i64)*s.level/100) as i16
+    }
+    s.played += n
+    if n < frames { mem_set_bytes((dst+n*2) as *u8,0,(frames-n)*4) }
+}
+fn process(data: *void) {
+    let s = data as *Output
+    let p = api.take(s.stream)
+    if p == null { return }
+    defer { let _ = api.give(s.stream,p) }
+    if p.buffer == null || p.buffer.count == 0 || p.buffer.planes == null { return }
+    let plane = p.buffer.planes
+    if plane.chunk == null || plane.data == null { return }
+    var n = (plane.capacity as i64)/4
+    if p.requested > 0 && p.requested < n as u64 { n = p.requested as i64 }
+    render(s,plane.data,n)
+    *plane.chunk = Chunk { bytes:(n*4) as u32,stride:4 }
+    p.frames = n as u64
+}
+fn close(s: *Output) {
+    if s.started { api.stop(s.thread) }
+    if s.stream != null { api.release(s.stream) }
+    if s.thread != null { api.destroy(s.thread) }
+    *s = Output {}
+}
+fn open(s: *Output) -> bool {
+    close(s)
+    if !available() { return false }
+    s.thread = api.make("Lopix sound",null)
+    if s.thread == null { close(s); return false }
+    s.events = Events { version:2,process:process }
+    s.queue = api.get(s.thread)
+    s.properties = api.props("media.type=Audio media.category=Playback media.role=Movie node.latency=512/48000")
+    s.stream = new_stream(s)
+    s.properties = null
+    if s.stream == null { close(s); return false }
+    // SPA_PARAM_EnumFormat. Each property has a key, flags, the size and
+    // type of its value, then its body padded to the next eight bytes.
+    let format: [42]u32 = [
+        160,15,0x40003,3,
+        1,0,4,3,1,0, 2,0,4,3,1,0,
+        0x10001,0,4,3,0x103,0, 0x10003,0,4,4,48000,0, 0x10004,0,4,4,2,0,
+        0x10005,0,16,13,4,3,3,4,
+    ]
+    var param = &format as *const u32
+    // Output, any sink, autoconnect, initially inactive, mapped buffers.
+    if api.connect(s.stream,1,0xffffffffu32,7,&param,1) < 0 || api.start(s.thread) < 0 {
+        close(s)
+        return false
+    }
+    s.started = true
+    return true
+}
+fn put(s: *Output, pcm: []const i16) -> bool {
+    if !s.started || pcm.len%2 != 0 { return false }
+    api.lock(s.thread)
+    defer api.unlock(s.thread)
+    let frames = pcm.len/2
+    if frames > ROOM-(s.offered-s.played) { return false }
+    let at = s.offered%ROOM
+    let n = min_i64(frames,ROOM-at)
+    if n > 0 { mem_copy_bytes(&s.pcm[at*2] as *u8,pcm.ptr as *const u8,n*4) }
+    if n < frames { mem_copy_bytes(&s.pcm as *u8,(pcm.ptr+2*n) as *const u8,(frames-n)*4) }
+    s.offered += frames
+    return true
+}
+fn state(s: *Output, on: bool, level: i64, reset: bool) -> Position {
+    if !s.started { return Position {} }
+    api.lock(s.thread)
+    defer api.unlock(s.thread)
+    if reset {
+        let _ = api.flush(s.stream,false)
+        s.played = 0; s.offered = 0
+    }
+    s.level = max_i64(0,min_i64(100,level))
+    if s.on != on { s.on = on; let _ = api.active(s.stream,on) }
+    return Position { queued:s.offered-s.played,played:s.played }
+}
+// The PipeWire stream takes ownership of its properties, even on failure.
+fn new_stream(s: *Output) -> *void {
+    return api.stream(s.queue,"Movie",s.properties,&s.events,s as *void)
+}

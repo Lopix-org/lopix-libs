@@ -1,0 +1,68 @@
+// Invoked before startup of the window system. 0 is the only source,
+// 1 carries fixed-size commands, and 2 is the shared output mapping.
+import std.mem
+import std.os
+import std.math
+import lopix.media.channel as ch
+import lopix.media.ffmpeg as ff
+import lopix.pictures.fence as fence
+import lopix.pictures.helper as maps
+
+fn helper() {
+    var cmd: [4096]u8
+    let fd = os_open("/proc/self/cmdline",0,0)
+    if fd < 0 { return }
+    let n = os_read(fd,&cmd,4095)
+    let _ = os_close(fd)
+    var i = 0
+    while i < n && cmd[i] != 0 { i += 1 }
+    if i+1 < n && str_equal(&cmd[i+1],ch.OPTION) { os_exit(serve()) }
+}
+fn fail(code: i64) -> i64 {
+    let r = ch.Reply { code:code }
+    let _ = os_write(1,&r as *const u8,sizeof(ch.Reply))
+    return 1
+}
+fn serve() -> i64 {
+    if @syscall(436,3,0xffffffff,0) != 0 { return fail(ch.NO_WORKER) }
+    // A peer that closes a packet socket with an unread order can discard
+    // its error reply. Consume the opening order before reporting failures.
+    var o: ch.Order
+    if @syscall(0,1,&o,sizeof(ch.Order)) != sizeof(ch.Order) { return 1 }
+    var st: [18]i64
+    if @syscall(5,0,&st) != 0 || (st[3]&0xf000) != 0x8000 || st[6] <= 0 { return fail(ch.UNSUPPORTED) }
+    let length = st[6]
+    if @syscall(5,2,&st) != 0 || st[6] != ch.SIZE { return fail(ch.NO_WORKER) }
+    let input = maps.map(length,0,false)
+    let memory = maps.map(ch.SIZE,2,true)
+    if input == null || memory == null { return fail(ch.NO_WORKER) }
+    @syscall(3,0); @syscall(3,2)
+    maps.go_first()
+    if !ff.prepare() { return fail(ch.MISSING) }
+    // Preload the optional shared libraries before restricting access. No
+    // input byte goes to the demuxer until the child has relinquished I/O.
+    if !fence.fence_memory(maps.used()+1536*1024*1024) || !fence.fence(false) { return fail(ch.NO_WORKER) }
+    var d: ff.Decoder
+    if !ff.open(&d,input[..length]) { return fail(ch.UNSUPPORTED) }
+    defer ff.close(&d)
+    if !ch.dimensions(d.width,d.height) || d.duration_us <= 0 || d.duration_us > 365*ch.DAY { return fail(ch.UNSUPPORTED) }
+    let sound = (memory+ch.AUDIO_AT) as *i16
+    loop {
+        if o.slot < 0 || o.slot > 1 || o.position < 0 { return fail(ch.BROKEN) }
+        let at = min_i64(o.position,d.duration_us-1)
+        if o.seek && !ff.seek(&d,at) { return fail(ch.BROKEN) }
+        var r = ch.Reply { code:ch.READY,generation:o.generation,width:d.width,height:d.height,duration:d.duration_us,audio:d.audio }
+        if o.video {
+            let out = (memory+o.slot*ch.FRAME_BYTES) as *u32
+            if !ff.video(&d,at,out[..d.width*d.height]) { return fail(ch.BROKEN) }
+            r.stamp = d.video_us; r.next = d.next_us
+        }
+        if o.sound && d.audio {
+            r.count = ff.sound(&d,sound[..ch.SAMPLES*2])
+            r.audio_time = d.audio_us
+        }
+        if @syscall(1,1,&r,sizeof(ch.Reply)) != sizeof(ch.Reply) { return 1 }
+        if @syscall(0,1,&o,sizeof(ch.Order)) != sizeof(ch.Order) { break }
+    }
+    return 0
+}
