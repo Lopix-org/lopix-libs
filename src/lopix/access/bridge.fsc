@@ -87,12 +87,15 @@ struct Node {
     info: SettingInfo, parent: *Node, index: i64, count: i64,
     storage: [64]u8, path: *const u8,
     owed: Owed,
-    // For the publisher: the last list that had it.
-    seen: i64,
+    // For the publisher: the last list that had it, and the last one that names it.
+    seen: i64, listed: i64,
+    // One more than the next slot in the same bucket, zero at the end.
+    chain: i64,
 }
 // What a reader may have missed about a node while the registry had not
 // answered yet: a change of something it could already read, or the whole node.
 enum Owed { Nothing, Change, Node }
+const ACCESS_BUCKETS = 256
 struct Bridge {
     // One more than the index of the next new control, see insert_at.
     place: i64,
@@ -104,6 +107,8 @@ struct Bridge {
     asked: bool,
     patience: pt.Patience,
     root: Node, nodes: []Node, serial: i64, app_id: i32,
+    // Where each key is: the first slot of a chain, and one more. Only insert and erase change it.
+    buckets: [ACCESS_BUCKETS]i32,
     window: Node, active: bool, showing: bool,
     keyed: KeyDispatch,
     context: *void, dispatch: Dispatch, screen_x: i64, screen_y: i64, scale: f64,
@@ -576,7 +581,7 @@ fn insert(b: *Bridge, parent: *Node, info: SettingInfo) -> *Node {
 fn insert_at(b: *Bridge, index: i64) { b.place = index+1 }
 fn access_insert_node(b: *Bridge, parent: *Node, info: SettingInfo, native: *const Publication) -> *Node {
     if info.state.name == null || b.serial == 9223372036854775807 { return null }
-    for &n in b.nodes {
+    for i, &n in b.nodes {
         if n.path != null { continue }
         *n = Node { kind: Kind.Widget, info: info, parent: parent, index: parent.count }
         if b.place > 0 && b.place <= parent.count {
@@ -587,7 +592,7 @@ fn access_insert_node(b: *Bridge, parent: *Node, info: SettingInfo, native: *con
         }
         b.place = 0
         if group(parent) { n.kind = Kind.Option }
-        if native != null { n.kind = Kind.Keyed; n.native = *native }
+        if native != null { n.kind = Kind.Keyed; n.native = *native; access_index_key(b,i) }
         b.serial += 1
         let prefix = "/org/a11y/atspi/accessible/n"
         let length = str_len(prefix)
@@ -601,6 +606,25 @@ fn access_insert_node(b: *Bridge, parent: *Node, info: SettingInfo, native: *con
     b.why = "there are too many controls"
     return null
 }
+fn access_bucket(k: ControlKey) -> i64 {
+    let n = (k.name ^ (k.name >> 8)) ^ (k.object ^ (k.object >> 8)) ^ (k.part*5 & 255)
+    return n & (ACCESS_BUCKETS-1)
+}
+fn access_index_key(b: *Bridge, slot: i64) {
+    let at = access_bucket(b.nodes[slot].native.key)
+    b.nodes[slot].chain = b.buckets[at] as i64
+    b.buckets[at] = (slot+1) as i32
+}
+fn access_forget_key(b: *Bridge, n: *Node) {
+    let at = access_bucket(n.native.key)
+    var i = b.buckets[at] as i64
+    if i > 0 && &b.nodes[i-1] == n { b.buckets[at] = n.chain as i32; return }
+    while i > 0 {
+        let q = &b.nodes[i-1]
+        if q.chain > 0 && &b.nodes[q.chain-1] == n { q.chain = n.chain; return }
+        i = q.chain
+    }
+}
 fn erase(b: *Bridge, n: *Node) -> bool {
     let ok = emit(b, n.parent, "ChildrenChanged", "remove", n.index, n) && cache_change(b, n, false)
     n.parent.count -= 1
@@ -608,6 +632,7 @@ fn erase(b: *Bridge, n: *Node) -> bool {
         if other.path != null && other.parent == n.parent && other.index > n.index { other.index -= 1 }
     }
     if b.pending.call != null && same_key(n.native.key,b.pending.request.key) { b.pending.stale = true }
+    if n.kind == Kind.Keyed { access_forget_key(b,n) }
     n.path = null
     release_entry(n)
     return ok
@@ -1136,8 +1161,11 @@ fn access_attributes(m: *void, n: *Node) -> bool {
 }
 fn access_find_key(b: *Bridge, key: ControlKey) -> *Node {
     if !valid_key(key) { return null }
-    for &n in b.nodes {
-        if n.path != null && n.kind == Kind.Keyed && same_key(n.native.key, key) { return n }
+    var i = b.buckets[access_bucket(key)] as i64
+    while i > 0 {
+        let n = &b.nodes[i-1]
+        if same_key(n.native.key, key) { return n }
+        i = n.chain
     }
     return null
 }
