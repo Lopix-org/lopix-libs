@@ -63,7 +63,13 @@ struct TabSpec {
     picks: bool,
     // Optional: each tab has a card beside the list, for the pointer.
     card: CardOf,
+    // Optional. Takes tabs beside the list. Asked at every step while one is carried there, and
+    // returns the place it would have, which gets a mark. Without a width it takes nothing. It
+    // changes nothing: the drop is Move with move.out.
+    out: fn(*void, *kit.Window, *const TabOut) -> Box,
 }
+// X and y are the pointer, logical, from the corner of the window. Picked: all picked ones go.
+struct TabOut { row: i64, picked: bool, x: i64, y: i64 }
 enum TabDrag { None, Held, Carry, Bar }
 // The application's, begins with zeros and stays where it is.
 struct TabState {
@@ -83,6 +89,8 @@ struct TabState {
     mods: u32,
     // Grows with each arrangement.
     seen: i64,
+    // The place beside the list that would take the carried tab.
+    landing: Box,
 }
 // Lives as long as the picture.
 // View is how it was arranged, without what was scrolled since.
@@ -231,6 +239,7 @@ fn again(w: *kit.Window, h: *const TabList) {
 fn tick(data: *void, w: *kit.Window) {
     let h = *(data as *const TabList)
     let s = h.state
+    if s.drag == TabDrag.Carry && !same_key(w.state.capture,kit.key(h.id,1)) { stop(w,&h) }
     if s.drag == TabDrag.Carry {
         let by = rules.edge_step(s.my-h.box.y,h.box.h)
         if by != 0 && scroll_by(w,&h,by) { aim(w,&h) }
@@ -339,10 +348,17 @@ fn down(w: *kit.Window, h: *const TabList, e: *const kit.AreaEvent) {
 fn up(w: *kit.Window, h: *const TabList, e: *const kit.AreaEvent) {
     let s = h.state
     let was = s.drag
-    let spot = s.spot
     if e.button != 1 && e.button != 2 { return }
+    // The mark is where the button went up, also when the pointer was fast.
+    if e.button == 1 && was == TabDrag.Carry && h.spec.out != null { aim(w,h) }
+    let spot = s.spot
+    let landing = s.landing
     if e.button == 1 { stop(w,h) }
-    if was == TabDrag.Carry { if e.button == 1 { move(w,h,spot.move) }; return }
+    if was == TabDrag.Carry {
+        if e.button != 1 { return }
+        if landing.w > 0 { drop_out(w,h) } else { move(w,h,spot.move) }
+        return
+    }
     if was == TabDrag.Bar || (e.button == 1 && was != TabDrag.Held) { return }
     let q = tab_hit(&s.view,w.canvas,&w.theme,s.mx,s.my)
     if q.index < 0 || s.row == 0 || h.spec.rows[q.index].row != s.row { return }
@@ -359,7 +375,11 @@ fn up(w: *kit.Window, h: *const TabList, e: *const kit.AreaEvent) {
 }
 fn stop(w: *kit.Window, h: *const TabList) {
     let s = h.state
-    if s.drag == TabDrag.Carry { w.panels.places[panels.Sheet.Carry as i64] = panels.Place {}; w.repaint = true }
+    if s.drag == TabDrag.Carry {
+        for i in [panels.Sheet.Carry,panels.Sheet.Mark] { w.panels.places[i as i64] = panels.Place {} }
+        w.repaint = true
+    }
+    s.landing = Box {}
     s.drag = TabDrag.None
     s.spot = TabSpot { into:-1,gap:-1 }
 }
@@ -406,11 +426,34 @@ fn aim(w: *kit.Window, h: *const TabList) {
     s.spot = tab_target(h.spec.rows,from,i,part)
     // Far away from the list it falls nowhere.
     if s.mx < v.box.x-80 || s.mx > v.box.x+v.box.w+80 { s.spot = TabSpot { into:-1,gap:-1 } }
+    s.landing = landing_of(w,h)
+    if s.landing.w > 0 { s.spot = TabSpot { into:-1,gap:-1 } }
+    let mark = &w.panels.places[panels.Sheet.Mark as i64]
+    *mark = panels.Place {}
+    if s.landing.w > 0 { *mark = panels.Place { on:true,id:h.id,box:place_box(w.view,s.landing) } }
     var b = Box { x:s.mx+10,y:s.my+8,w:TAB_CARRIED,h:v.row }
     // It hangs towards the page.
     if w.view.rtl != h.spec.end { b.x = s.mx-10-b.w }
     w.panels.places[panels.Sheet.Carry as i64] = panels.Place { on:true,id:h.id,box:Placement { logical:b,device:snapped(b,w.view.percent) } }
     parts.touch(w,h.id,Box {})
+}
+// What the application would do with it beside the list, and beside the sheet that the list lies on.
+fn landing_of(w: *kit.Window, h: *const TabList) -> Box {
+    let s = h.state
+    if h.spec.out == null || in_box(h.box,s.mx,s.my) || !in_box(w.area,s.mx,s.my) { return Box {} }
+    if h.sheet != panels.Sheet.None && in_box(w.panels.places[h.sheet as i64].box.logical,s.mx,s.my) { return Box {} }
+    let at_row = out_of(h)
+    let b = h.spec.out(w.data,w,&at_row)
+    if b.w <= 0 || b.h <= 0 { return Box {} }
+    return b
+}
+fn out_of(h: *const TabList) -> TabOut {
+    let s = h.state
+    return TabOut { row:s.row,picked:picked_along(h.spec.rows,tab_index(h.spec.rows,s.row)) > 0,x:s.mx,y:s.my }
+}
+fn drop_out(w: *kit.Window, h: *const TabList) {
+    let q = out_of(h)
+    parts.act(w,kit.Action { kind:kit.ActionKind.Move,id:h.id,row:q.row,key:kit.key(h.id,q.row),x:q.x,y:q.y,move:TabMove { ok:true,out:true,row:q.row,picked:q.picked } })
 }
 // On its own sheet, see sheets.fsc.
 fn paint_sheet(w: *kit.Window, c: *const Canvas, composited: bool) {

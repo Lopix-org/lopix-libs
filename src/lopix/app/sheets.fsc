@@ -26,6 +26,7 @@ import lopix.ui.motion
 import lopix.ui.paint as style
 import lopix.ui.popup
 import lopix.ui.state
+import lopix.ui.tab_rows
 import lopix.x11.core as x
 import lopix.x11.events as ev
 import lopix.x11.grabs
@@ -39,7 +40,8 @@ import lopix.x11.wheels
 
 // Bounds are on the root, without the shadow. The one at the side keeps its pixels, to
 // slide, and is there without its place while it slides away.
-struct Shown { id: u32, bounds: Box, composited: bool, kept: Canvas, wide: i64, high: i64, leaving: bool, end: bool }
+// A mark is only looked at.
+struct Shown { mark: bool, id: u32, bounds: Box, composited: bool, kept: Canvas, wide: i64, high: i64, leaving: bool, end: bool }
 struct Sheets {
     items: [panels.SHEETS]Shown, lease: ActiveGrabs,
     // Another program has the keyboard. A question then waits out of sight.
@@ -73,13 +75,13 @@ fn draw_part(w: *kit.Window, c: *const Canvas, s: panels.Sheet, composited: bool
         shift(c,m-b.device.x,m-b.device.y)
         paint_drop_ground(c,t,b.logical,composited)
         cairo_restore(c.cr)
-    } else if s == panels.Sheet.Carry {
+    } else if s == panels.Sheet.Carry || s == panels.Sheet.Mark {
         cairo_save(c.cr)
         style.cairo_set_operator(c.cr,0)
         cairo_paint(c.cr)
         style.cairo_set_operator(c.cr,2)
         shift(c,m-b.device.x,m-b.device.y)
-        tab_lists.paint_sheet(w,c,composited)
+        if s == panels.Sheet.Carry { tab_lists.paint_sheet(w,c,composited) } else { paint_landing(c,t,b.device,w.view.percent,composited) }
         cairo_restore(c.cr)
         shift(c,0,0)
         return
@@ -109,12 +111,12 @@ fn show(w: *kit.Window, whole: bool, ink: Box) -> Submission {
     var out = Submission.Idle
     var fresh = false
     // The later ones lie above.
-    for s in [panels.Sheet.Side,panels.Sheet.Ask,panels.Sheet.Panel,panels.Sheet.Drop,panels.Sheet.Carry] {
+    for s in [panels.Sheet.Side,panels.Sheet.Ask,panels.Sheet.Panel,panels.Sheet.Drop,panels.Sheet.Mark,panels.Sheet.Carry] {
         let p = &w.panels.places[s as i64]
         let q = &w.sheets.items[s as i64]
         if !p.on || !w.native.mapped || (s == panels.Sheet.Ask && w.sheets.away) {
             if s == panels.Sheet.Side && slides_away(w,q) { if q.id != 0 && w.clock.slid { let _ = put(w,q,Box {}); out = Submission.Copied }; continue }
-            if w.native.mapped && q.id != 0 && s != panels.Sheet.Carry { surface.leave(w,q.id); q.id = 0 }
+            if w.native.mapped && q.id != 0 && s != panels.Sheet.Carry && !q.mark { surface.leave(w,q.id); q.id = 0 }
             drop(w,q)
             continue
         }
@@ -127,14 +129,16 @@ fn show(w: *kit.Window, whole: bool, ink: Box) -> Submission {
         let again = fresh
         // Before a new one is there, so that no raise is missed.
         if w.sheets.frame == 0 { listen(w); lift(w) }
+        q.mark = s == panels.Sheet.Mark
         if new && !open(w,q,b) { drop(w,q); return Submission.Failed }
         if new {
-            fresh = true
+            // It comes and goes while the tab above it stays.
+            if q.mark && w.sheets.frame != 0 { lift(w) } else { fresh = true }
             panels.shown_again(w,s)
             let r = popup_window(b,w.view.percent,q.composited)
             if s == panels.Sheet.Side { let _ = slide(w,q,1.0) }
             // One that only came above another one is not new to a person.
-            else if !again && s != panels.Sheet.Carry { let _ = surface.come(w,q.id,r.x,r.y) }
+            else if !again && s != panels.Sheet.Carry && !q.mark { let _ = surface.come(w,q.id,r.x,r.y) }
         }
         let same = same_box(q.bounds,b)
         if !same && !place(w,q,b) { drop(w,q); return Submission.Failed }
@@ -178,12 +182,22 @@ fn open(w: *kit.Window, q: *Shown, b: Box) -> bool {
     if q.id != 0 { let _ = pinch_select_with(&c.pinch,d,q.id,wheel_events(&c.wheels)) }
     return q.id != 0 && region(w,q) && prop.put32(d,q.id,68,33,(&w.native.id)[..1])
 }
-// The shadow takes no clicks.
+// The shadow takes no clicks, and a mark nothing at all.
 fn region(w: *kit.Window, q: *const Shown) -> bool {
+    let d = &w.app.native.display
+    if q.mark {
+        if !w.app.glass.shapes { return true }
+        let n = snap_edge(LANDING_EDGE,w.view.percent)
+        let b = q.bounds
+        let edge = [Rectangle { w:b.w as u16,h:n as u16 },Rectangle { y:(b.h-n) as i16,w:b.w as u16,h:n as u16 },
+            Rectangle { w:n as u16,h:b.h as u16 },Rectangle { x:(b.w-n) as i16,w:n as u16,h:b.h as u16 }]
+        if !q.composited && window_region(d,q.id,edge[..]) != 0 { return false }
+        return input_region(d,q.id,edge[..0]) == 0
+    }
     if !q.composited { return true }
     let m = snap_edge(style.POPUP_MARGIN,w.view.percent)
     let one = [Rectangle { x:m as i16,y:m as i16,w:q.bounds.w as u16,h:q.bounds.h as u16 }]
-    return input_region(&w.app.native.display,q.id,one[..]) == 0
+    return input_region(d,q.id,one[..]) == 0
 }
 fn place(w: *kit.Window, q: *Shown, b: Box) -> bool {
     q.bounds = b
@@ -330,7 +344,7 @@ fn listen(w: *kit.Window) {
 // The server says nothing when they are there already.
 fn lift(w: *kit.Window) {
     if w.sheets.frame == 0 { return }
-    for s in [panels.Sheet.Carry,panels.Sheet.Drop,panels.Sheet.Panel,panels.Sheet.Ask,panels.Sheet.Side] {
+    for s in [panels.Sheet.Carry,panels.Sheet.Mark,panels.Sheet.Drop,panels.Sheet.Panel,panels.Sheet.Ask,panels.Sheet.Side] {
         let id = w.sheets.items[s as i64].id
         if id != 0 { let _ = win.stack(&w.app.native.display,id,w.sheets.frame,0) }
     }
@@ -370,7 +384,7 @@ fn focused(w: *kit.Window, e: *const ev.Event) {
     w.repaint = true
 }
 fn sheet_of(w: *const kit.Window, id: u32) -> panels.Sheet {
-    for s in [panels.Sheet.Panel,panels.Sheet.Ask,panels.Sheet.Drop,panels.Sheet.Side,panels.Sheet.Carry] { if id != 0 && w.sheets.items[s as i64].id == id { return s } }
+    for s in [panels.Sheet.Panel,panels.Sheet.Ask,panels.Sheet.Drop,panels.Sheet.Side,panels.Sheet.Carry,panels.Sheet.Mark] { if id != 0 && w.sheets.items[s as i64].id == id { return s } }
     return panels.Sheet.None
 }
 fn within(w: *kit.Window, e: *ev.Event) {
