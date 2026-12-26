@@ -1,0 +1,351 @@
+// What a move of the pointer paints, without a display: nothing while the same thing is
+// below it, and otherwise the old and the new control. After each change of one control the
+// picture is compared with a new one of the whole window, pixel by pixel.
+import std.io
+import std.math
+import std.mem
+import browse as show
+import layouts as ready
+import lopix.app.clock as clock
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.links as links
+import lopix.app.panels as panels
+import lopix.app.parts as parts
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.theme.index
+import lopix.ui.choice as pick
+import lopix.ui.collection
+import lopix.ui.commands
+import lopix.ui.cue
+import lopix.ui.edit
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.numeric
+import lopix.ui.push_button
+import lopix.ui.slider
+import lopix.ui.splitter
+import lopix.ui.state
+import lopix.ui.switch
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *const u8
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+
+var failures: i64
+var app: kit.App
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+fn number(name: *const u8, n: i64) {
+    io_eprint(name)
+    if n < 0 { io_eprint("-") }
+    var digits: [24]u8
+    var at = 22
+    var left = abs_i64(n)
+    loop { digits[at] = '0'+(left%10) as u8; left /= 10; if left == 0 { break }; at -= 1 }
+    io_eprint(&digits[at])
+}
+
+// ---- A window with every kind of control ----
+
+enum Id { Bar = 1, Save, Print, Plain, Main, Symbol, Off, Name, Search, Count, Bold, Round, Joined, Colour, Night, Loud, Size, List, Pane, Link, Drawn, Note }
+struct Model { name: FieldState, search: FieldState, count: FieldState, offset: i64, wide: i64, area_moves: i64, still: bool, presses: i64 }
+var model: Model
+fn command(id: Id, part: CommandPart, name: *const u8, icon: i64) -> Command { return Command { key:kit.key(id as i64,1),part:part as i64,name:name,icon:icon } }
+// They look at the pointer, as those of an application may.
+fn lit(w: *kit.Window, c: *const Canvas, v: *const kit.AreaView, id: Id) {
+    var ink = v.theme.face
+    if w.state.hover.name == id as i64 { ink = v.theme.key }
+    fill(c,v.box,0,ink)
+}
+fn draw_badge(d: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) { lit(w,c,v,Id.Plain) }
+fn draw_area(d: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) { lit(w,c,v,Id.Drawn) }
+fn hear(d: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    model.area_moves += 1
+    if model.still { kit.still(w) }
+    return model.still
+}
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    let bar = [command(Id.Save,CommandPart.Context,"Save",icons.Icon.Files as i64),command(Id.Print,CommandPart.Context,"Print",icons.Icon.Display as i64)]
+    var room = kit.page(w,kit.commands(w,bar[..]))
+    let h = kit.line(w)
+    let gap = kit.gap(w)
+    let small = [CollectionItem { name:"Small",checked:true },CollectionItem { name:"Large" }]
+    kit.dropdown(w,Id.Size as i64,kit.cut_top(w,&room,h),"Size",small[..])
+    kit.cut_top(w,&room,gap)
+    var row = kit.cut_top(w,&room,h)
+    let b = kit.cut_start(w,&row,110)
+    kit.button(w,Id.Plain as i64,b,PushButton { name:"Cancel" },null)
+    kit.drawing(w,Box { x:b.x+b.w-10,y:b.y-4,w:20,h:12 },draw_badge,null)
+    kit.cut_start(w,&row,20)
+    kit.button(w,Id.Main as i64,kit.cut_start(w,&row,110),PushButton { name:"Send",primary:true },null)
+    kit.cut_start(w,&row,2)
+    kit.button(w,Id.Symbol as i64,kit.cut_start(w,&row,h),PushButton { name:"Files",icon:icons.Icon.Files as i64,symbol:true,plain:true },null)
+    kit.cut_start(w,&row,gap)
+    kit.button(w,Id.Off as i64,kit.cut_start(w,&row,90),PushButton { name:"Off" },"Not now")
+    kit.cut_top(w,&room,gap)
+    kit.field(w,Id.Name as i64,kit.cut_top(w,&room,h),"Name",&m.name)
+    kit.cut_top(w,&room,gap)
+    kit.field_as(w,kit.cut_top(w,&room,h),FieldSpec { key:kit.key(Id.Search as i64,1),role:FieldRole.Search,name:"Search",placeholder:"Find",clearable:true,clear_name:"Clear" },&m.search)
+    kit.cut_top(w,&room,gap)
+    kit.number(w,kit.cut_top(w,&room,h),SpinSpec { key:kit.key(Id.Count as i64,1),name:"Count",minimum:0,maximum:99,step:1,page:10,less:"Less",more:"More" },&m.count)
+    kit.cut_top(w,&room,gap)
+    kit.check(w,Id.Bold as i64,kit.cut_top(w,&room,h),"Bold",true)
+    let round = [pick.Choice { key:kit.key(Id.Round as i64,1),name:"Left",checked:true },pick.Choice { key:kit.key(Id.Round as i64,2),name:"Right" }]
+    kit.options(w,kit.cut_top(w,&room,h),pick.ChoiceRole.Radio,"Side",round[..])
+    let joined = [pick.Choice { key:kit.key(Id.Joined as i64,1),name:"Day",checked:true },pick.Choice { key:kit.key(Id.Joined as i64,2),name:"Week" },pick.Choice { key:kit.key(Id.Joined as i64,3),name:"Month" }]
+    kit.options(w,kit.cut_top(w,&room,h),pick.ChoiceRole.Joined,"Span",joined[..])
+    kit.cut_top(w,&room,gap)
+    let colours = [pick.Choice { key:kit.key(Id.Colour as i64,1),name:"Red",color:0xd05050,checked:true },pick.Choice { key:kit.key(Id.Colour as i64,2),name:"Green",color:0x50a050 }]
+    kit.options(w,kit.cut_top(w,&room,2*h),pick.ChoiceRole.Swatch,"Colour",colours[..])
+    kit.toggle(w,Id.Night as i64,kit.cut_top(w,&room,h),"Night light",true)
+    kit.slider(w,Id.Loud as i64,kit.cut_top(w,&room,h),SliderSpec { name:"Volume",maximum:100,value:40,tick_step:25,show_value:true })
+    kit.cut_top(w,&room,gap)
+    let some = [links.LinkRow { name:"Maps",icon:icons.Icon.Files as i64 },links.LinkRow { name:"Mail" }]
+    let spec = links.LinkSpec { name:"Links",rows:some[..] }
+    links.place(w,Id.Link as i64,kit.cut_top(w,&room,28),&spec)
+    kit.cut_top(w,&room,gap)
+    var low = room
+    let pane = kit.split(w,Id.Pane as i64,&low,"Places",SplitLimits { minimum:100,maximum:300,initial:180,content_min:100 },&m.wide)
+    let items = [CollectionItem { key:kit.key(Id.List as i64,1),name:"One" },CollectionItem { key:kit.key(Id.List as i64,2),name:"Two" },CollectionItem { key:kit.key(Id.List as i64,3),name:"Three" },
+        CollectionItem { key:kit.key(Id.List as i64,4),name:"Four" },CollectionItem { key:kit.key(Id.List as i64,5),name:"Five" },CollectionItem { key:kit.key(Id.List as i64,6),name:"Six" }]
+    kit.list(w,Id.List as i64,pane,"Rows",items[..],kit.key(Id.List as i64,2),&m.offset)
+    let a = kit.Area { name:"Drawn",draw:draw_area,input:hear }
+    kit.area(w,Id.Drawn as i64,kit.cut_top(w,&low,40),&a)
+    kit.label(w,Id.Note as i64,kit.cut_top(w,&low,h),"Nothing to press here")
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) { if a.kind == kit.ActionKind.Press { model.presses += 1 } }
+
+struct Look { light: bool, strong: bool, scale: i64, rtl: bool }
+var style: kit.Style
+fn open(l: Look, p: *const kit.Program, data: *void, w: i64, h: i64) -> *kit.Window {
+    style = kit.Style { rtl:l.rtl }
+    resolve(Appearance { light:l.light,high_contrast:l.strong,scale:l.scale,reduced_motion:true },&style.theme)
+    var own = *p
+    own.style = &style
+    return trial.open(&app,&own,data,w*l.scale/100,h*l.scale/100)
+}
+fn gallery(l: Look) -> *kit.Window {
+    model = Model {}
+    edit_text(&model.search,"moss"[..])
+    edit_text(&model.count,"7"[..])
+    let p = kit.Program { id:"org.example.Repaint",name:"Repaint",view:view,act:act }
+    return open(l,&p,&model as *void,560,900)
+}
+fn edit_text(s: *FieldState, t: []const u8) { edit_splice(&s.edit,0,0,t) }
+
+// ---- Counting ----
+
+struct Count { none: i64, part: i64, whole: i64 }
+fn event(w: *kit.Window, kind: InputKind, x: i64, y: i64, button: u8, state: u32) {
+    let e = input.Event { kind:kind,x:x,y:y,rx:x,ry:y,button:button,state:state,time:1000 }
+    input.event(w,&e)
+}
+fn move(w: *kit.Window, x: i64, y: i64, n: *Count) {
+    event(w,InputKind.Move,x,y,0,0)
+    if w.repaint || w.rebuild { n.whole += 1 } else if w.touched.w > 0 { n.part += 1 } else { n.none += 1 }
+    trial.settle(w)
+}
+fn moves(w: *kit.Window, b: Box) -> Count {
+    var n: Count
+    for i in 0..100 { move(w,b.x+2+i%max_i64(1,b.w-4),b.y+2+(i/7)%max_i64(1,b.h-4),&n) }
+    return n
+}
+fn middle(b: Box) -> Box { return Box { x:b.x+b.w/2,y:b.y+b.h/2 } }
+fn counts() {
+    let w = gallery(Look { scale:100 })
+    let size = Box { w:w.native.client.w,h:w.native.client.h }
+    let send = trial.spot(w,Id.Main as i64,1)
+    let empty = Box { x:send.x+300,y:send.y,w:100,h:send.h }
+    check(!valid_key(parts.hit(w,empty.x+2,empty.y+2)),"the ground is empty")
+    var n = moves(w,empty)
+    check(n.none == 100,"100 moves over empty ground paint nothing")
+    var first: Count
+    move(w,send.x+2,send.y+2,&first)
+    check(first.part == 1,"another control is a part")
+    n = moves(w,send)
+    check(n.none == 100,"100 moves within one button paint nothing")
+    event(w,InputKind.Move,empty.x+5,empty.y+5,0,0)
+    check(!w.repaint && !w.rebuild && w.touched.w >= send.w && w.touched.w < size.w/2 && w.touched.h < size.h/4 && w.touched.x < send.x && w.touched.y < send.y,"only the button and its outline")
+    // What another one asked for stays, whole or a part.
+    w.repaint = true
+    event(w,InputKind.Move,empty.x+6,empty.y+5,0,0)
+    check(w.repaint,"a repaint that was asked for stays")
+    trial.settle(w)
+    parts.touch_pixels(w,Box { x:3,y:4,w:5,h:6 })
+    event(w,InputKind.Move,empty.x+7,empty.y+5,0,0)
+    check(!w.repaint && w.touched.x == 3 && w.touched.y == 4 && w.touched.w == 5 && w.touched.h == 6,"and so does a part")
+    trial.settle(w)
+    // A button of the pointer that is down, wherever it was pressed.
+    event(w,InputKind.Move,empty.x+8,empty.y+5,0,256)
+    check(w.repaint,"with a button down it is the full way")
+    trial.settle(w)
+    event(w,InputKind.Down,send.x+5,send.y+5,1,0)
+    trial.settle(w)
+    event(w,InputKind.Move,send.x+6,send.y+5,0,256)
+    check(w.repaint,"and with a control pressed")
+    trial.settle(w)
+    event(w,InputKind.Up,send.x+6,send.y+5,1,256)
+    check(w.rebuild && model.presses == 1,"a click arranges again")
+    trial.settle(w)
+    // A part that the application draws may count on it.
+    // Beside the divider, which takes the pointer at its edge.
+    let drawn = inset(trial.spot(w,Id.Drawn as i64,1),12)
+    check(drawn.h > 10 && drawn.y+drawn.h < size.h,"the area has room")
+    n = moves(w,drawn)
+    check(n.whole == 100 && model.area_moves >= 100,"over an area of the application it is the full way")
+    model.still = true
+    n = moves(w,drawn)
+    check(n.whole == 0,"unless it is still")
+    event(w,InputKind.Move,empty.x+2,empty.y+5,0,0)
+    check(w.repaint,"an area that was left")
+    trial.settle(w)
+    trial.close(w)
+}
+
+// ---- Pixel by pixel ----
+
+const ROOM = 16777216
+struct Copy { bytes: *u8, size: i64 }
+struct Compared { before: Copy, sheet: Canvas, sheet_before: Copy, steps: i64, bad: i64, parts: i64 }
+var compared: Compared
+fn dots(c: *const Canvas, w: *kit.Window) -> []const u8 {
+    cairo_surface_flush(c.surface)
+    return cairo_image_surface_get_data(c.surface)[..cairo_image_surface_get_stride(c.surface) as i64*w.native.client.h]
+}
+fn keep(c: *Copy, s: []const u8) {
+    if c.bytes == null { c.bytes = heap_alloc(ROOM) }
+    c.size = 0
+    if c.bytes == null || s.len > ROOM { return }
+    c.size = s.len
+    mem_copy_bytes(c.bytes,s.ptr,s.len)
+}
+fn same(c: *const Copy, s: []const u8) -> bool { return c.size == s.len && mem_cmp_bytes(c.bytes,s.ptr,s.len) == 0 }
+// The panels, which on a display lie in windows of their own.
+fn paint_sheets(w: *kit.Window, part: Box) {
+    let c = &compared.sheet
+    var b = part
+    if b.w == 0 { b = Box { w:w.native.client.w,h:w.native.client.h } }
+    device_clip(c,b,w.view.percent)
+    clear(c,w.theme.base)
+    let old = w.touched
+    w.touched = part
+    for s in [panels.Sheet.Side,panels.Sheet.Ask,panels.Sheet.Panel,panels.Sheet.Drop] { if panels.on(w,s) { parts.paint_sheet(w,c,s) } }
+    w.touched = old
+    restore(c)
+}
+// Paints what was asked for, and then everything.
+fn paint_both(w: *kit.Window) -> bool {
+    let c = &w.native.backing.canvas
+    compared.steps += 1
+    if !w.repaint && !w.rebuild { compared.parts += 1 }
+    if w.repaint || w.rebuild { trial.settle(w); paint_sheets(w,Box {}); return true }
+    if w.touched.w > 0 { paint_sheets(w,w.touched) }
+    trial.settle(w)
+    keep(&compared.before,dots(c,w))
+    keep(&compared.sheet_before,dots(&compared.sheet,w))
+    w.repaint = true
+    trial.settle(w)
+    paint_sheets(w,Box {})
+    return same(&compared.before,dots(c,w)) && same(&compared.sheet_before,dots(&compared.sheet,w))
+}
+fn step(w: *kit.Window, x: i64, y: i64, k: ControlKey) {
+    event(w,InputKind.Move,x,y,0,0)
+    if paint_both(w) { return }
+    compared.bad += 1
+    if compared.bad < 6 { number("  other pixels: scale ",w.view.percent); number(" key ",k.name); number(" row ",k.object); number(" part ",k.part); io_eprintln("") }
+}
+// Over each control and from there to nothing, and from one to the next. With ring the
+// keyboard is on the control.
+fn compare(w: *kit.Window, name: *const u8, ring: bool) {
+    let c = &w.native.client
+    sheets_begin(c.w,c.h,w)
+    var keys: [512]ControlKey
+    var n: i64
+    for node in kit.nodes(w) { if n < 512 && parts.of(w,node.key) != null { keys[n] = node.key; n += 1 } }
+    check(n > 8,"there are controls")
+    compared.bad = 0
+    compared.steps = 0
+    compared.parts = 0
+    cue_keyboard(ring)
+    for k in keys[..n] {
+        let p = parts.of(w,k)
+        if p == null { continue }
+        let at = middle(input.part_box(w,p,k))
+        if ring { if !focus_input(&w.state,kit.nodes(w),k) { continue }; w.repaint = true; trial.settle(w); paint_sheets(w,Box {}) }
+        step(w,at.x,at.y,k)
+        if ring { step(w,1,1,k) }
+    }
+    cue_keyboard(false)
+    if compared.bad > 0 { io_eprint("in "); io_eprint(name); number(", steps with other pixels: ",compared.bad); io_eprintln("") }
+    check(compared.bad == 0,"a part looks like all of it")
+    check(compared.parts > compared.steps/3,"many of them are parts")
+}
+fn sheets_begin(w: i64, h: i64, q: *kit.Window) {
+    finish(&compared.sheet)
+    check(image(w as i32,h as i32,q.theme.scale,&compared.sheet),"a second picture")
+    paint_sheets(q,Box {})
+}
+fn cue_keyboard(on: bool) { if on { cue_key(0xff09) } else { cue_pointer() } }
+
+var files: ready.Example
+var web: show.Example
+fn all(l: Look, more: bool) {
+    let w = gallery(l)
+    compare(w,"the gallery",false)
+    compare(w,"the gallery with the keyboard",true)
+    // While it moves, and at both ends of that.
+    trial.motion(w,100)
+    let from = middle(trial.spot(w,Id.Main as i64,1))
+    let to = middle(trial.spot(w,Id.Joined as i64,2))
+    for at in [from,to,from] {
+        event(w,InputKind.Move,at.x,at.y,0,0)
+        for i in 0..8 { app.pulse.set += 16; w.clock.next = 0; clock_step(w); check(paint_both(w),"a part looks like all of it while it moves") }
+        check(!trial.moving(w),"it has arrived")
+    }
+    trial.close(w)
+    if !more { return }
+    files = ready.Example {}
+    ready.setup(&files,false)
+    var p = ready.program()
+    let f = open(l,&p,&files as *void,900,600)
+    compare(f,"the layouts",false)
+    trial.close(f)
+    ready.close_all(&files)
+    show.setup(&web)
+    p = show.program()
+    let b = open(l,&p,&web as *void,1000,600)
+    trial.click(b,show.Id.Site as i64,1)
+    check(panels.on(b,panels.Sheet.Panel),"a panel is open")
+    compare(b,"a panel",false)
+    // Its rows have buttons of their own, and stay lit below them.
+    kit.close_panel(b)
+    trial.settle(b)
+    trial.click(b,show.Id.Down as i64,1)
+    check(panels.on(b,panels.Sheet.Panel),"another panel is open")
+    compare(b,"rows of a panel",false)
+    compare(b,"a panel with the keyboard",true)
+    trial.close(b)
+}
+fn clock_step(w: *kit.Window) { clock.step(w); input.follow(w) }
+
+fn main() -> i64 {
+    counts()
+    for scale in [100,200] {
+        all(Look { scale:scale },true)
+        all(Look { scale:scale,light:true,rtl:true },scale == 100)
+        all(Look { scale:scale,strong:true },false)
+        all(Look { scale:scale,strong:true,light:true },false)
+    }
+    finish(&compared.sheet)
+    heap_free(compared.before.bytes)
+    heap_free(compared.sheet_before.bytes)
+    if failures > 0 { return 1 }
+    io_println("repaint: passed")
+    return 0
+}
