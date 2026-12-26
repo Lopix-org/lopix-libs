@@ -1,0 +1,463 @@
+// The looks of a list of tabs, without a display: icons only, at the end of the window,
+// and three heights, in examples/browse.fsc. Every look is dragged, driven by keys and
+// asked for its names. With a folder it writes pictures there instead.
+import std.io
+import std.mem
+import browse as show
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.menu as menu
+import lopix.app.panels as panels
+import lopix.app.parts as parts
+import lopix.app.side as side
+import lopix.app.tab_list as tabs
+import lopix.app.tab_moves as moves
+import lopix.app.tip as tips
+import lopix.app.trial as trial
+import lopix.access.bridge as at
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.commands
+import lopix.ui.cue
+import lopix.ui.layout
+import lopix.ui.push_button
+import lopix.ui.splitter
+import lopix.ui.state
+import lopix.ui.tab_rows
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *const u32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+
+var failures: i64
+var app: kit.App
+var model: show.Example
+var about: *const u8
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprint(about); io_eprint(": "); io_eprintln(name)
+    failures += 1
+}
+struct Kind { name: *const u8, icons: bool, end: bool, height: TabHeight, rtl: bool, scale: i64, light: bool }
+fn open(k: Kind) -> *kit.Window {
+    about = k.name
+    var style = kit.Style { rtl:k.rtl }
+    let scale = max_of(100,k.scale)
+    resolve(Appearance { light:k.light,scale:scale },&style.theme)
+    var p = show.program()
+    p.style = &style
+    show.setup(&model)
+    model.icons = k.icons
+    model.end = k.end
+    model.height = k.height
+    return trial.open(&app,&p,&model as *void,1100*scale/100,760*scale/100)
+}
+fn max_of(a: i64, b: i64) -> i64 { if a > b { return a }; return b }
+fn list_id() -> i64 { return show.Id.Tabs as i64 }
+fn row(w: *kit.Window, n: i64) -> Box { return tabs.row_box(w,list_id(),n) }
+fn event(w: *kit.Window, kind: InputKind, x: i64, y: i64, button: u8) {
+    var e = input.Event { kind:kind,time:1000,x:x,y:y,button:button }
+    e.rx = x+w.native.client.x
+    e.ry = y+w.native.client.y
+    input.event(w,&e)
+    trial.settle(w)
+}
+// Part is thousandths of the row from its top.
+fn go(w: *kit.Window, n: i64, part: i64, kind: InputKind, button: u8) {
+    let b = row(w,n)
+    event(w,kind,b.x+b.w/2,b.y+b.h*part/1000,button)
+}
+fn press(w: *kit.Window, n: i64, button: u8) {
+    go(w,n,500,InputKind.Move,0)
+    go(w,n,500,InputKind.Down,button)
+    if row(w,n).w > 0 { go(w,n,500,InputKind.Up,button) }
+}
+fn dot(w: *kit.Window, x: i64, y: i64) -> u32 {
+    let s = w.native.backing.canvas.surface
+    cairo_surface_flush(s)
+    return cairo_image_surface_get_data(s)[y*(cairo_image_surface_get_stride(s) as i64/4)+x] & 0xffffff
+}
+fn act(w: *kit.Window, kind: kit.ActionKind, id: i64, n: i64, value: i64) {
+    parts.act(w,kit.Action { kind:kind,id:id,row:n,value:value,key:kit.key(id,n) })
+    trial.settle(w)
+}
+const UP = 0xff52u32
+const DOWN = 0xff54u32
+const LEFT = 0xff51u32
+const RIGHT = 0xff53u32
+const ESCAPE = 0xff1bu32
+
+// ---- Every look ----
+
+fn places(k: Kind, w: *kit.Window) {
+    var high = 36
+    if k.height == TabHeight.Compact { high = 28 }
+    if k.height == TabHeight.Large { high = 44 }
+    high = high*w.view.percent/100
+    let b = row(w,1)
+    check(b.h == high && row(w,2).y == b.y+high && b.h >= 24*w.view.percent/100,"the height of a row")
+    let right = k.end != k.rtl
+    check((b.x > w.native.client.w/2) == right,"the side")
+    if k.icons { check(b.w >= high && b.w == (kit.narrow_tabs(w,k.height)-16)*w.view.percent/100,"the width of the kit") }
+    // Nothing of a row stands in the middle of the page.
+    let page = parts.of(w,kit.key(show.Id.Side as i64,1))
+    check(page != null,"the button of the side")
+}
+fn drags(k: Kind, w: *kit.Window) {
+    let s = &model.list_at
+    go(w,11,500,InputKind.Move,0)
+    go(w,11,500,InputKind.Down,1)
+    go(w,3,500,InputKind.Move,0)
+    let c = w.panels.places[panels.Sheet.Carry as i64].box.logical
+    check(s.drag == tabs.TabDrag.Carry && s.spot.into == 2,"held above a folder")
+    check((c.x > w.area.w/2) == (k.end != k.rtl) || c.x+c.w < w.area.w,"what is held hangs towards the page")
+    go(w,3,500,InputKind.Up,1)
+    let i = show.tab_of(&model,11)
+    check(i == 5 && model.tabs[i].inside,"it falls into the folder")
+    // Out again, before the first one.
+    go(w,11,500,InputKind.Down,1)
+    go(w,1,100,InputKind.Move,0)
+    check(s.spot.gap == 0,"a line above the first")
+    go(w,1,100,InputKind.Up,1)
+    check(show.tab_of(&model,11) == 0 && !model.tabs[0].inside,"and out of it")
+    go(w,11,500,InputKind.Down,1)
+    event(w,InputKind.Move,w.native.client.w/2,w.native.client.h/2,0)
+    event(w,InputKind.Up,w.native.client.w/2,w.native.client.h/2,1)
+    check(show.tab_of(&model,11) == 0 && !panels.on(w,panels.Sheet.Carry),"far away it falls nowhere")
+}
+fn keys(k: Kind, w: *kit.Window) {
+    let s = &model.list_at
+    kit.focus(w,list_id())
+    trial.settle(w)
+    for i in 0..12 { trial.key(w,UP,0) }
+    check(s.now == 11,"to the first one")
+    trial.key(w,DOWN,COMMAND_CTRL | COMMAND_SHIFT)
+    check(show.tab_of(&model,11) == 1,"moved by keys")
+    for i in 0..2 { trial.key(w,DOWN,0) }
+    var back = LEFT
+    var on = RIGHT
+    if k.rtl { back = RIGHT; on = LEFT }
+    check(s.now == 3,"on the folder")
+    trial.key(w,back,0)
+    check(row(w,4).w == 0,"it closes")
+    trial.key(w,on,0)
+    check(row(w,4).w > 0,"and opens")
+    trial.key(w,0xff0d,0)
+    trial.key(w,0xff0d,0)
+}
+fn names(k: Kind, w: *kit.Window) {
+    // Another one than that with the keyboard.
+    go(w,2,500,InputKind.Move,0)
+    let there = trial.wait_tip(w)
+    check(there == k.icons,"a tooltip for icons only")
+    if !k.icons { return }
+    check(str_equal(trial.tip(w).title,"Functions – FicshScript manual"),"it has the name")
+    let b = row(w,2)
+    let q = app.tip.bounds
+    if k.end != k.rtl { check(q.x+q.w <= b.x && q.x+q.w > b.x-30,"left of the row") }
+    else { check(q.x >= b.x+b.w && q.x < b.x+b.w+30,"right of the row") }
+    check(q.y+q.h/2 >= b.y+b.h/2-1 && q.y+q.h/2 <= b.y+b.h/2+1,"at its middle")
+    go(w,show.LINE,500,InputKind.Move,0)
+    check(trial.wait_tip(w) && str_equal(trial.tip(w).title,"Clear"),"the button of the line has one, too")
+    // By keys, once they were used.
+    cue_key(0xff09)
+    kit.focus(w,list_id())
+    trial.key(w,DOWN,0)
+    trial.key(w,UP,0)
+    let i = tab_index(tabs.find(w,list_id()).spec.rows,model.list_at.now)
+    check(trial.wait_tip(w) && str_equal(trial.tip(w).title,tabs.find(w,list_id()).spec.rows[i].name),"the one with the keyboard")
+    press(w,1,1)
+    check(model.shown == 1 && !trial.wait_tip(w),"none after a press")
+    go(w,2,500,InputKind.Move,0)
+    check(trial.wait_tip(w),"the next row has one again")
+}
+fn clicks(k: Kind, w: *kit.Window) {
+    // Where the cross is in a wide row, icons have none.
+    let b = row(w,2)
+    let tab = tab_hit(&model.list_at.view,w.canvas,&w.theme,(b.x+b.w/2)*100/w.view.percent,(b.y+b.h/2)*100/w.view.percent)
+    check(tab.piece == TabPiece.Row,"the middle of a row")
+    if k.icons {
+        for x in b.x..b.x+b.w {
+            let q = tab_hit(&model.list_at.view,w.canvas,&w.theme,x*100/w.view.percent,(b.y+b.h/2)*100/w.view.percent)
+            if q.index >= 0 && q.piece != TabPiece.Row { check(false,"nothing covers the icon"); break }
+        }
+    }
+    press(w,10,2)
+    check(show.tab_of(&model,10) < 0,"the middle button closes")
+    press(w,1,3)
+    check(menu.shown(w) && model.about == 1,"the menu")
+    let at_x = row(w,1).x+row(w,1).w/2
+    let m = app.menu.popup.views[0].bounds
+    // Within one pixel for the edge of the menu, whatever the side.
+    if k.end != k.rtl { check(m.x+m.w <= at_x+2,"it opens to the left") } else { check(m.x >= at_x-2,"it opens to the right") }
+    trial.key(w,ESCAPE,0)
+}
+fn renames(k: Kind, w: *kit.Window) {
+    press(w,3,3)
+    check(menu.shown(w) && trial.choose(w,show.Id.FolderName as i64,1),"the menu of the folder")
+    check(kit.panel_open(w,show.Id.NamePanel as i64) && panels.on(w,panels.Sheet.Panel),"a panel for its name")
+    let q = w.panels.places[panels.Sheet.Panel as i64].box.device
+    let b = row(w,3)
+    if k.icons {
+        if k.end != k.rtl { check(q.x+q.w <= b.x,"left of the icon") } else { check(q.x >= b.x+b.w,"right of the icon") }
+    } else { check(q.y >= b.y+b.h,"below the row") }
+    trial.write(w,show.Id.NameField as i64,"Trips"[..])
+    trial.submit(w,false)
+    let i = show.tab_of(&model,3)
+    check(i >= 0 && str_equal(model.tabs[i].name,"Trips") && !kit.panel_open(w,show.Id.NamePanel as i64),"another name")
+}
+fn every() {
+    let heights = [TabHeight.Compact,TabHeight.Normal,TabHeight.Large]
+    for i in 0..24 {
+        let k = Kind { name:names_of(i),icons:(i & 1) == 1,end:(i & 2) == 2,rtl:(i & 4) == 4 && i < 8,height:heights[i/4%3],scale:100+50*(i/12) }
+        let w = open(k)
+        places(k,w)
+        drags(k,w)
+        keys(k,w)
+        names(k,w)
+        clicks(k,w)
+        renames(k,w)
+        trial.close(w)
+    }
+}
+fn names_of(i: i64) -> *const u8 {
+    let n = ["wide, start","icons, start","wide, end","icons, end"]
+    return n[i & 3]
+}
+
+// ---- What a reader hears ----
+
+fn spoken() {
+    let w = open(Kind { name:"reader",icons:true,end:true })
+    model.tabs[1].crashed = true
+    kit.refresh(w)
+    trial.settle(w)
+    let rows = tabs.find(w,list_id()).spec.rows
+    check(rows.len == 10 && str_equal(rows[1].name,"Functions – FicshScript manual"),"the names stay whole")
+    check(str_equal(tabs.said(&rows[1]),"Stopped working"),"a tab that crashed")
+    trial.close(w)
+}
+
+// ---- The side slides at the end of the window ----
+
+fn page_part(w: *kit.Window) -> *parts.Part {
+    let k = kit.picture(w)
+    for &p in k.parts[..k.count] { if p.kind == parts.Kind.Drawing && p.area.data == &model as *void { return p } }
+    return null
+}
+fn sliding() {
+    let w = open(Kind { name:"sliding",end:true })
+    trial.motion(w,100)
+    trial.pass(w,400)
+    let small = page_part(w).box.logical
+    let ground = dot(w,1095,400)
+    act(w,kit.ActionKind.Press,show.Id.Side as i64,1,0)
+    let large = page_part(w).box.logical
+    check(large.w > small.w && kit.has(w,list_id()),"the page is large at once")
+    trial.pass(w,60)
+    let p = page_part(w)
+    let list = tabs.find(w,list_id()).box
+    check(p.box.logical.x == large.x && list.x > small.x+small.w && list.x < 1100,"the page stays and the list goes")
+    check(dot(w,1095,400) == ground && dot(w,list.x-4,400) != ground,"the list lies above the page")
+    check(parts.trimmed(w,p,p.box.device).w == list.x-p.box.device.x,"the page ends at the list")
+    check(same_key(parts.hit(w,1095,300),kit.key(list_id(),1)) || !same_key(parts.hit(w,1095,300),p.key),"and so does the pointer")
+    for i in 0..30 { if !trial.moving(w) { break }; trial.pass(w,16) }
+    check(!kit.has(w,list_id()) && page_part(w).box.logical.w == large.w,"it has gone")
+    // It comes at the edge on the same side.
+    event(w,InputKind.Move,1099,300,0)
+    check(model.peek && panels.on(w,panels.Sheet.Side) && row(w,1).x > 800,"it comes above the page")
+    model.peek = false
+    act(w,kit.ActionKind.Press,show.Id.Side as i64,1,0)
+    trial.pass(w,60)
+    check(page_part(w).box.logical.w == large.w,"one size on the way")
+    for i in 0..30 { if !trial.moving(w) { break }; trial.pass(w,16) }
+    check(page_part(w).box.logical.w == small.w && page_part(w).box.logical.x == small.x,"the small one at the end")
+    trial.close(w)
+    app.pulse.less = 0
+    app.pulse.set = 0
+}
+var width: i64
+fn split_view(data: *void, w: *kit.Window) {
+    var room = w.area
+    var fits: bool
+    let pane = kit.split_beside_at(w,1,&room,"Width",SplitLimits { minimum:100,maximum:400,initial:200,content_min:100 },&width,true,&fits,true)
+    kit.place_button(w,kit.key(2,1),pane,PushButton { name:"List" },null)
+    kit.place_button(w,kit.key(3,1),room,PushButton { name:"Page" },null)
+}
+fn nothing(data: *void, w: *kit.Window, a: *const kit.Action) {}
+fn dividing() {
+    about = "divider"
+    let p = kit.Program { id:"org.example.Split",name:"Split",width:600,height:400,view:split_view,act:nothing }
+    let w = trial.open(&app,&p,null,600,400)
+    let b = trial.spot(w,1,1)
+    check(trial.spot(w,2,1).x == 400 && trial.spot(w,3,1).x == 0 && b.x < 400 && b.x+b.w > 400,"at the start of the list")
+    event(w,InputKind.Move,400,200,0)
+    event(w,InputKind.Down,400,200,1)
+    event(w,InputKind.Move,350,200,1)
+    event(w,InputKind.Up,350,200,1)
+    check(width == 250 && trial.spot(w,2,1).x == 350,"to the left is wider")
+    kit.focus(w,1)
+    trial.settle(w)
+    trial.key(w,LEFT,0)
+    check(width > 250,"also by keys")
+    trial.close(w)
+}
+
+// ---- One ground below two sets of tabs ----
+
+// Each pixel of the ground between the rows is the color of the window, on both sides of
+// the edge between the lists, and the old rows are still there.
+fn ground() {
+    for i in 0..4 {
+        let w = open(Kind { name:"ground",icons:(i & 1) == 1,end:(i & 2) == 2 })
+        trial.motion(w,100)
+        trial.pass(w,400)
+        let old = w.theme.face
+        let list = tabs.find(w,list_id()).box
+        act(w,kit.ActionKind.Press,show.Id.Space as i64,2,0)
+        check(w.theme.face != old,"another color")
+        for step in 0..4 {
+            var wrong: i64
+            var ink: i64
+            for y in list.y..list.y+list.h { for x in list.x..list.x+list.w {
+                let q = dot(w,x,y)
+                if q == old { wrong += 1 }
+                if q != w.theme.face { ink += 1 }
+            } }
+            // A few dots of letters may have this color.
+            check(wrong < 20,"nothing of the old ground")
+            check(ink > 100 && dot(w,list.x+1,list.y+list.h-2) == w.theme.face && dot(w,list.x+list.w-1,list.y+list.h-2) == w.theme.face,"one ground, with rows on it")
+            trial.pass(w,20)
+        }
+        trial.close(w)
+        app.pulse.less = 0
+        app.pulse.set = 0
+    }
+    // What is taken out comes back on the old ground, and nearly nothing is lost.
+    for p in [0x1c1d20u32,0xffffff,0x000000,0xd08030,0x1d1e21,0xe2eeed] { for g in [0x1c1d20u32,0xffffff,0x000000,0xe2eeed] {
+        let q = moves.without(p,g)
+        let a = (q >> 24) as i64
+        for c in 0..3 {
+            let v = ((q >> (8*c) as u32) & 255) as i64
+            let back = v+(((g >> (8*c) as u32) & 255) as i64*(255-a)+127)/255
+            let want = ((p >> (8*c) as u32) & 255) as i64
+            check(v <= a && back >= want-1 && back <= want+1,"the same on the old ground")
+        }
+        check(p != g || q == 0,"the ground is clear")
+    } }
+}
+
+// ---- Many ----
+
+struct Crowd { rows: [2000]SideRow, state: tabs.TabState, height: TabHeight }
+var crowd: Crowd
+fn crowd_view(data: *void, w: *kit.Window) {
+    let s = tabs.TabSpec { name:"Many",rows:crowd.rows[..],chosen:1,icons:true,end:true,height:crowd.height }
+    kit.tab_list(w,1,w.area,&s,&crowd.state)
+}
+fn many() {
+    about = "2000"
+    for i, &r in crowd.rows { *r = SideRow { row:i+1,name:"A tab among many others",sound:(i%7 == 0) as TabSound } }
+    let p = kit.Program { id:"org.example.Many",name:"Many",width:60,height:900,view:crowd_view,act:nothing }
+    let w = trial.open(&app,&p,&crowd,60,900)
+    let start = kit.now()
+    for i in 0..100 { event(w,InputKind.Down,30,300,5) }
+    check(crowd.state.offset == 100*2*36,"the wheel")
+    check(kit.now()-start < 2000,"quick")
+    let first = crowd.state.offset/36
+    crowd.height = TabHeight.Large
+    kit.refresh(w)
+    trial.settle(w)
+    check(crowd.state.offset/44 == first,"another height shows the same tabs")
+    kit.focus(w,1)
+    trial.key(w,0xff57,0)
+    check(crowd.state.now == 2000 && crowd.state.offset == 2000*44-900,"to the last one")
+    trial.close(w)
+}
+
+// ---- Pictures ----
+
+var folder: *const u8
+fn save(w: *kit.Window, name: *const u8) {
+    var path: [512]u8
+    var n: i64
+    for s in [folder,"/",name,".png"] { for i in 0..str_len(s) { path[n] = s[i]; n += 1 } }
+    path[n] = 0
+    check(trial.picture(w,&path),"a picture")
+}
+fn states(w: *kit.Window) {
+    model.tabs[0].sound = TabSound.Playing
+    model.tabs[1].calls = true
+    model.tabs[3].busy = true
+    model.tabs[4].sound = TabSound.Muted
+    show.put_in(&model,10,show.Tab { row:12,badge:show.Badge.Chat,name:"Harbour chat",address:"chat.example",crashed:true })
+    show.put_in(&model,11,show.Tab { row:13,kind:TabKind.Folder,name:"Kitchen" })
+    kit.refresh(w)
+    trial.settle(w)
+    let b = row(w,2)
+    event(w,InputKind.Move,b.x+b.w/2,b.y+b.h/2,0)
+}
+fn pictures() {
+    let all = [Kind { name:"icons-start-dark",icons:true },Kind { name:"icons-end-dark",icons:true,end:true },
+        Kind { name:"icons-start-light",icons:true,light:true },Kind { name:"icons-end-light-150",icons:true,end:true,light:true,scale:150 },
+        Kind { name:"icons-start-compact",icons:true,height:TabHeight.Compact },Kind { name:"icons-start-large",icons:true,height:TabHeight.Large },
+        Kind { name:"icons-start-dark-150",icons:true,scale:150 },
+        Kind { name:"wide-compact",height:TabHeight.Compact },Kind { name:"wide-normal" },Kind { name:"wide-large",height:TabHeight.Large },
+        Kind { name:"wide-end-light",end:true,light:true },Kind { name:"wide-large-150",height:TabHeight.Large,scale:150 },
+        Kind { name:"wide-compact-150",height:TabHeight.Compact,scale:150,light:true }]
+    for k in all {
+        let w = open(k)
+        states(w)
+        if k.icons { trial.wait_tip(w) }
+        save(w,k.name)
+        trial.close(w)
+    }
+    var w = open(Kind { name:"drag",icons:true,end:true })
+    go(w,11,500,InputKind.Move,0)
+    go(w,11,500,InputKind.Down,1)
+    go(w,4,900,InputKind.Move,0)
+    save(w,"icons-drag")
+    trial.close(w)
+    w = open(Kind { name:"menu",icons:true,end:true })
+    press(w,3,3)
+    save(w,"icons-end-menu")
+    trial.choose(w,show.Id.FolderName as i64,1)
+    save(w,"icons-rename")
+    trial.close(w)
+    let slides = ["space-wide","space-icons","space-end-light"]
+    for i in 0..3 {
+        w = open(Kind { name:"space",icons:i == 1,end:i == 2,light:i == 2 })
+        trial.motion(w,100)
+        trial.pass(w,400)
+        act(w,kit.ActionKind.Press,show.Id.Space as i64,2,0)
+        trial.pass(w,24)
+        save(w,slides[i])
+        trial.close(w)
+        app.pulse.less = 0
+        app.pulse.set = 0
+    }
+    w = open(Kind { name:"side",end:true })
+    trial.motion(w,100)
+    trial.pass(w,400)
+    act(w,kit.ActionKind.Press,show.Id.Side as i64,1,0)
+    trial.pass(w,30)
+    save(w,"side-end-goes")
+    trial.close(w)
+    w = open(Kind { name:"keys",icons:true })
+    cue_key(0xff09)
+    kit.focus(w,list_id())
+    trial.key(w,UP,0)
+    trial.key(w,UP,0)
+    trial.wait_tip(w)
+    save(w,"icons-line-keys")
+    trial.close(w)
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc > 1 { folder = argv[1]; pictures(); return failures }
+    every()
+    spoken()
+    sliding()
+    dividing()
+    ground()
+    many()
+    return (failures > 0) as i64
+}

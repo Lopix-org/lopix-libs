@@ -15,7 +15,7 @@ NOTE := $(BUILD)/examples/note $(BUILD)/examples/text $(BUILD)/examples/shelf $(
 DESKTOP := $(BUILD)/tests/app/desktop
 HELD := $(BUILD)/tests/app/held
 $(DESKTOP): COMPILE += -I tests
-$(DESKTOP): tests/keyed_access/reader.fsc tests/app/portal_mock.fsc tests/app/shared.fsc tests/app/folder.fsc tests/app/pictures.fsc tests/app/open_again.fsc tests/app/window_parts.fsc tests/app/panels.fsc tests/app/starter.fsc
+$(DESKTOP): tests/keyed_access/reader.fsc tests/app/portal_mock.fsc tests/app/shared.fsc tests/app/folder.fsc tests/app/pictures.fsc tests/app/open_again.fsc tests/app/window_parts.fsc tests/app/panels.fsc tests/app/narrow.fsc tests/app/starter.fsc
 # With examples/folder.fsc instead: a list of 100000 files, and files copied to and
 # from a program of GTK 3 and Dolphin.
 #   make -f app.mk folder-sonic
@@ -59,7 +59,7 @@ pictures-measure-%: $(BUILD)/tests/pictures/measure
 # Movements on a server with a compositor, and what one picture of them costs. Pictures
 # go to build/app/motion, one folder for each part.
 .PHONY: motion-live
-motion-live: $(addprefix motion-live-,1 2 3 4 5)
+motion-live: $(addprefix motion-live-,1 2 3 4 5 6)
 $(BUILD)/tests/motion/live: COMPILE += -I tests
 motion-live-%: $(BUILD)/tests/motion/live
 	@mkdir -p build/app/motion/$*
