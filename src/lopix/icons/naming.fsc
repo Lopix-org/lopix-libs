@@ -437,12 +437,26 @@ fn mime_cache_close(mc: *MimeCache) {
     mutex_unlock(&mc.mtx)
 }
 
-// Extracts cache key from filename:
+fn write_hex_u64(v: u64, dst: []u8) {
+    let hex = "0123456789abcdef"
+    for i in 0..16 {
+        let shift = (60 - i * 4) as u64
+        dst[i] = hex[((v >> shift) & 15u64) as i64]
+    }
+}
+
+// Extracts cache key from filename + executable mode bit:
+// - prefixes '!' for executable mode so executable vs non-executable files cache cleanly
 // - up to 2 trailing dot segments (handles .tar.gz, .tar.bz2, .pkg.tar.zst, .d.ts, .C vs .c)
 // - exact filename for extensionless files (Makefile, README, Dockerfile, COPYING)
-// Returns key length (0 if uncacheable).
-fn extract_mime_key(name: []const u8, out: []u8) -> i64 {
+// - hashes overlong suffixes/extensionless names so NO valid filename spins uncached.
+fn extract_mime_key_mode(name: []const u8, mode: u32, out: []u8) -> i64 {
     if name.len == 0 || out.len < 64 { return 0 }
+    var off: i64 = 0
+    if (mode & 0x49u32) != 0u32 {
+        out[0] = '!'
+        off = 1
+    }
     var last_dot: i64 = -1
     var prev_dot: i64 = -1
     var third_dot: i64 = -1
@@ -454,12 +468,17 @@ fn extract_mime_key(name: []const u8, out: []u8) -> i64 {
         }
     }
     if last_dot < 0 {
-        // Extensionless filename: cache exact name if short (Makefile, README, etc.)
-        if name.len >= 60 { return 0 }
-        out[0] = '='
-        mem_copy_bytes(&out[1], name.ptr, name.len)
-        out[name.len + 1] = 0
-        return name.len + 1
+        // Extensionless filename: cache exact name if short, or hash if long.
+        if name.len < 60 {
+            out[off] = '='
+            mem_copy_bytes(&out[off + 1], name.ptr, name.len)
+            out[off + name.len + 1] = 0
+            return off + name.len + 1
+        }
+        out[off] = '#'
+        write_hex_u64(hash_fnv1a(name.ptr, name.len), out[off + 1..off + 17])
+        out[off + 17] = 0
+        return off + 17
     }
     var from = last_dot
     // Include compound second-to-last dot segment when short (e.g. ".tar.gz", ".tar.zst", ".d.ts").
@@ -473,31 +492,34 @@ fn extract_mime_key(name: []const u8, out: []u8) -> i64 {
         }
     }
     let slice = name[from..]
-    if slice.len >= 63 { return 0 }
-    mem_copy_bytes(&out[0], slice.ptr, slice.len)
-    out[slice.len] = 0
-    return slice.len
+    if slice.len < 62 {
+        mem_copy_bytes(&out[off], slice.ptr, slice.len)
+        out[off + slice.len] = 0
+        return off + slice.len
+    }
+    out[off] = '~'
+    write_hex_u64(hash_fnv1a(slice.ptr, slice.len), out[off + 1..off + 17])
+    out[off + 17] = 0
+    return off + 17
+}
+
+fn extract_mime_key(name: []const u8, out: []u8) -> i64 {
+    return extract_mime_key_mode(name, 0u32, out)
 }
 
 // Non-blocking lookup in MimeCache. Returns true on hit (populates out), false on miss.
-// Pass mode (or 0 if unknown); executable files bypass cached application/octet-stream entries.
 fn mime_cache_get_mode(mc: *MimeCache, name: []const u8, mode: u32, out: *IconNameList) -> bool {
     if mc == null { return false }
     var key: [64]u8
-    let klen = extract_mime_key(name, key[..])
+    let klen = extract_mime_key_mode(name, mode, key[..])
     if klen == 0 { return false }
     let h = hash_fnv1a(&key[0], klen)
-    let is_exec = (mode & 0x49u32) != 0u32
     mutex_lock(&mc.mtx)
     if mc.entries == null { mutex_unlock(&mc.mtx); return false }
     for i in 0..MIME_CACHE_CAP {
         let e = &mc.entries[i]
         if e.occupied && e.hash == h && e.key_len as i64 == klen &&
            mem_cmp_bytes(&e.key[0], &key[0], klen) == 0 {
-            if is_exec && (e.mime[0] == 0 || str_equal(&e.mime[0], "application/octet-stream")) {
-                mutex_unlock(&mc.mtx)
-                return false
-            }
             mc.tick += 1u64
             e.used_tick = mc.tick
             *out = e.icons
@@ -513,6 +535,34 @@ fn mime_cache_get(mc: *MimeCache, name: []const u8, out: *IconNameList) -> bool 
     return mime_cache_get_mode(mc, name, 0u32, out)
 }
 
+fn mime_cache_put_locked(mc: *MimeCache, key: []const u8, h: u64, mime_buf: [96]u8, out: *const IconNameList) {
+    if mc.entries == null { return }
+    var slot: i64 = -1
+    var oldest: u64 = 0xFFFFFFFFFFFFFFFFu64
+    for i in 0..MIME_CACHE_CAP {
+        let e = &mc.entries[i]
+        if !e.occupied { slot = i; break }
+        if e.hash == h && e.key_len as i64 == key.len && mem_cmp_bytes(&e.key[0], key.ptr, key.len) == 0 {
+            slot = i; break
+        }
+        if e.used_tick < oldest { oldest = e.used_tick; slot = i }
+    }
+    if slot >= 0 {
+        mc.tick += 1u64
+        var entry = MimeCacheEntry {
+            occupied: true,
+            hash: h,
+            key_len: key.len as u16,
+            icons: *out,
+            used_tick: mc.tick,
+        }
+        mem_copy_bytes(&entry.key[0], key.ptr, key.len)
+        entry.key[key.len] = 0
+        entry.mime = mime_buf
+        mc.entries[slot] = entry
+    }
+}
+
 // Resolves filename via GIO glob (exact case first, lowercase fallback) and stores in cache.
 // Call from background worker thread (never UI paint hot loop).
 fn mime_cache_resolve(mc: *MimeCache, name: []const u8, mode: u32, out: *IconNameList) {
@@ -525,49 +575,27 @@ fn mime_cache_resolve(mc: *MimeCache, name: []const u8, mode: u32, out: *IconNam
 
     var unsure: i32 = 0
     var guessed = g_content_type_guess(&cstr[0], null, 0, &unsure)
+    var mime_buf: [96]u8
     if (guessed == null || str_equal(guessed, "application/octet-stream")) && (mode & 0x49u32) != 0u32 {
         if guessed != null { g_free(guessed as *void) }
-        mime_icons("application/x-executable", false, out)
-        out.fallback_thing = kinds.thing_of(&cstr[0], "application/x-executable", mode)
-        return
+        itheme.copy_cstr_bounded(mime_buf[..], "application/x-executable"[..])
+        mime_icons(&mime_buf[0], false, out)
+        out.fallback_thing = kinds.thing_of(&cstr[0], &mime_buf[0], mode)
+    } else {
+        if guessed != null {
+            itheme.copy_cstr_bounded(mime_buf[..], guessed[..str_len(guessed)])
+            g_free(guessed as *void)
+        }
+        mime_icons(&mime_buf[0], false, out)
+        out.fallback_thing = kinds.thing_of(&cstr[0], &mime_buf[0], mode)
     }
-    var mime_buf: [96]u8
-    if guessed != null {
-        itheme.copy_cstr_bounded(mime_buf[..], guessed[..str_len(guessed)])
-        g_free(guessed as *void)
-    }
-    mime_icons(&mime_buf[0], false, out)
-    out.fallback_thing = kinds.thing_of(&cstr[0], &mime_buf[0], mode)
 
     if mc == null { return }
     var key: [64]u8
-    let klen = extract_mime_key(name, key[..])
+    let klen = extract_mime_key_mode(name, mode, key[..])
     if klen == 0 { return }
     let h = hash_fnv1a(&key[0], klen)
     mutex_lock(&mc.mtx)
-    if mc.entries == null { mutex_unlock(&mc.mtx); return }
-    var slot: i64 = -1
-    var oldest: u64 = 0xFFFFFFFFFFFFFFFFu64
-    for i in 0..MIME_CACHE_CAP {
-        let e = &mc.entries[i]
-        if !e.occupied { slot = i; break }
-        if e.hash == h && e.key_len as i64 == klen && mem_cmp_bytes(&e.key[0], &key[0], klen) == 0 {
-            slot = i; break
-        }
-        if e.used_tick < oldest { oldest = e.used_tick; slot = i }
-    }
-    if slot >= 0 {
-        mc.tick += 1u64
-        var entry = MimeCacheEntry {
-            occupied: true,
-            hash: h,
-            key_len: klen as u16,
-            icons: *out,
-            used_tick: mc.tick,
-        }
-        mem_copy_bytes(&entry.key[0], &key[0], klen + 1)
-        entry.mime = mime_buf
-        mc.entries[slot] = entry
-    }
+    mime_cache_put_locked(mc, key[..klen], h, mime_buf, out)
     mutex_unlock(&mc.mtx)
 }

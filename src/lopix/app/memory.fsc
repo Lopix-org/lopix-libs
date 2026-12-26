@@ -1,9 +1,13 @@
 // Cleared memory that is given back all at once. One owner, never copied.
 import std.mem
 
+extern "libcairo.so.2" fn cairo_surface_reference(s: *void) -> *void
+extern "libcairo.so.2" fn cairo_surface_destroy(s: *void)
+
 const MEMORY_BLOCK = 262144
 struct Block { next: *Block, size: i64, used: i64, pad: i64 }
-struct Memory { first: *Block, now: *Block }
+struct SurfNode { next: *SurfNode, surface: *void }
+struct Memory { first: *Block, now: *Block, surf_head: *SurfNode }
 
 fn block_new(size: i64) -> *Block {
     if size < 0 || size > 1 << 41 { return null }
@@ -37,8 +41,28 @@ fn max_one(n: i64) -> i64 {
     return n
 }
 
+fn release_surfaces(m: *Memory) {
+    var n = m.surf_head
+    m.surf_head = null
+    while n != null {
+        let next = n.next
+        if n.surface != null { cairo_surface_destroy(n.surface) }
+        n = next
+    }
+}
+fn memory_retain_surface(m: *Memory, s: *void) -> *void {
+    if m == null || s == null { return s }
+    let node = memory_take(m,sizeof(SurfNode)) as *SurfNode
+    if node == null { return null }
+    node.surface = cairo_surface_reference(s)
+    node.next = m.surf_head
+    m.surf_head = node
+    return s
+}
+
 // Everything from memory_take is gone. The first block stays for next time.
 fn memory_clear(m: *Memory) {
+    release_surfaces(m)
     if m.first == null { return }
     var b = m.first.next
     while b != null {
@@ -52,6 +76,7 @@ fn memory_clear(m: *Memory) {
     if m.first.size > MEMORY_BLOCK { memory_close(m) }
 }
 fn memory_close(m: *Memory) {
+    release_surfaces(m)
     var b = m.first
     while b != null {
         let next = b.next
