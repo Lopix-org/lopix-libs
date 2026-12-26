@@ -17,6 +17,7 @@ import lopix.app.surface as surface
 import lopix.app.trial as trial
 import lopix.draw.canvas
 import lopix.draw.icons as icons
+import lopix.draw.text as words
 import lopix.theme.index
 import lopix.ui.choice as pick
 import lopix.ui.collection
@@ -100,7 +101,7 @@ fn view(data: *void, w: *kit.Window) {
     kit.cut_top(w,&room,gap)
     kit.field_as(w,kit.cut_top(w,&room,h),FieldSpec { key:kit.key(Id.Search as i64,1),role:FieldRole.Search,name:"Search",placeholder:"Find",clearable:true,clear_name:"Clear" },&m.search)
     kit.cut_top(w,&room,gap)
-    kit.number(w,kit.cut_top(w,&room,h),SpinSpec { key:kit.key(Id.Count as i64,1),name:"Count",minimum:0,maximum:99,step:1,page:10,less:"Less",more:"More" },&m.count)
+    kit.number(w,kit.cut_top(w,&room,h),SpinSpec { key:kit.key(Id.Count as i64,1),name:"Count",unit:"min",error:"0 to 99",minimum:0,maximum:99,step:1,page:10,less:"Less",more:"More" },&m.count)
     kit.cut_top(w,&room,gap)
     kit.check(w,Id.Bold as i64,kit.cut_top(w,&room,h),"Bold",true)
     let round = [pick.Choice { key:kit.key(Id.Round as i64,1),name:"Left",checked:true },pick.Choice { key:kit.key(Id.Round as i64,2),name:"Right" }]
@@ -119,8 +120,9 @@ fn view(data: *void, w: *kit.Window) {
     kit.cut_top(w,&room,gap)
     var low = room
     let pane = kit.split(w,Id.Pane as i64,&low,"Places",SplitLimits { minimum:100,maximum:300,initial:180,content_min:100 },&m.wide)
-    let items = [CollectionItem { key:kit.key(Id.List as i64,1),name:"One" },CollectionItem { key:kit.key(Id.List as i64,2),name:"Two" },CollectionItem { key:kit.key(Id.List as i64,3),name:"Three" },
-        CollectionItem { key:kit.key(Id.List as i64,4),name:"Four" },CollectionItem { key:kit.key(Id.List as i64,5),name:"Five" },CollectionItem { key:kit.key(Id.List as i64,6),name:"Six" }]
+    // More than there is room for, so it has a scrollbar.
+    var items: [20]CollectionItem
+    for i in 0..20 { items[i] = CollectionItem { key:kit.key(Id.List as i64,i+1),name:"Row" } }
     kit.list(w,Id.List as i64,pane,"Rows",items[..],kit.key(Id.List as i64,2),&m.offset)
     let a = kit.Area { name:"Drawn",draw:draw_area,input:hear }
     kit.area(w,Id.Drawn as i64,kit.cut_top(w,&low,40),&a)
@@ -330,6 +332,14 @@ fn keep(c: *Copy, s: []const u8) {
     mem_copy_bytes(c.bytes,s.ptr,s.len)
 }
 fn same(c: *const Copy, s: []const u8) -> bool { return c.size == s.len && mem_cmp_bytes(c.bytes,s.ptr,s.len) == 0 }
+// Cairo rounds the edge of a curve a little differently where it is cut, so pictures that
+// were put together out of small pieces may be a few steps of color apart.
+fn near(c: *const Copy, s: []const u8) -> bool {
+    if same(c,s) { return true }
+    if c.size != s.len { return false }
+    for i, v in s { if abs_i64(v as i64-c.bytes[i] as i64) > 16 { return false } }
+    return true
+}
 // The panels, which on a display lie in windows of their own.
 fn paint_sheets(w: *kit.Window, part: Box) {
     let c = &compared.sheet
@@ -397,13 +407,87 @@ fn sheets_begin(w: i64, h: i64, q: *kit.Window) {
 }
 fn cue_keyboard(on: bool) { if on { cue_key(0xff09) } else { cue_pointer() } }
 
+// Every part of the window for itself, over pixels that must all be painted again, looks
+// like one picture of everything. Then the same for thin strips around each control.
+fn rubbish(w: *kit.Window, b: Box) {
+    let c = &w.native.backing.canvas
+    device_fill(c,b,w.view.percent,0xff00ff)
+    device_fill(&compared.sheet,b,w.view.percent,0xff00ff)
+}
+fn again(w: *kit.Window, b: Box) {
+    rubbish(w,b)
+    parts.touch_pixels(w,b)
+    paint_sheets(w,b)
+    trial.settle(w)
+}
+fn tiles(w: *kit.Window, name: *const u8) {
+    let c = &w.native.backing.canvas
+    let size = Box { w:w.native.client.w,h:w.native.client.h }
+    sheets_begin(size.w,size.h,w)
+    cue_keyboard(true)
+    w.repaint = true
+    trial.settle(w)
+    paint_sheets(w,Box {})
+    keep(&compared.before,dots(c,w))
+    keep(&compared.sheet_before,dots(&compared.sheet,w))
+    var y: i64
+    while y < size.h {
+        var x: i64
+        while x < size.w { again(w,intersect_device(Box { x:x,y:y,w:61,h:23 },size)); x += 61 }
+        y += 23
+    }
+    var ok = near(&compared.before,dots(c,w)) && near(&compared.sheet_before,dots(&compared.sheet,w))
+    let k = kit.picture(w)
+    for &p in k.parts[..k.count] {
+        if p.box.device.w <= 0 { continue }
+        let b = p.box.device
+        for d in [1,3,5] {
+            again(w,intersect_device(Box { x:b.x-d,y:b.y,w:1,h:b.h },size))
+            again(w,intersect_device(Box { x:b.x+b.w-1+d,y:b.y,w:1,h:b.h },size))
+            again(w,intersect_device(Box { x:b.x,y:b.y-d,w:b.w,h:1 },size))
+            again(w,intersect_device(Box { x:b.x,y:b.y+b.h-1+d,w:b.w,h:1 },size))
+        }
+    }
+    ok = ok && near(&compared.before,dots(c,w)) && near(&compared.sheet_before,dots(&compared.sheet,w))
+    cue_keyboard(false)
+    if !ok { io_eprint("in "); io_eprintln(name) }
+    check(ok,"parts of the window together are the window")
+}
+// How much work one of ten buttons is.
+fn view_ten(data: *void, w: *kit.Window) {
+    var room = kit.page(w,w.area)
+    for i in 0..10 { kit.button(w,i+1,kit.cut_top(w,&room,kit.line(w)),PushButton { name:"Button" },null); kit.cut_top(w,&room,12) }
+}
+fn ten() {
+    let p = kit.Program { id:"org.example.Ten",name:"Ten",view:view_ten,act:act }
+    let w = open(Look { scale:100 },&p,null,300,480)
+    let before = words.pango_layout_creates
+    parts.touch_key(w,kit.key(3,1))
+    trial.settle(w)
+    check(words.pango_layout_creates-before == 2,"one touched button of ten measures and writes one name")
+    w.repaint = true
+    trial.settle(w)
+    check(words.pango_layout_creates-before == 22,"all of them write ten")
+    trial.close(w)
+}
+
 var files: ready.Example
 var web: show.Example
 fn all(l: Look, more: bool) {
     let w = gallery(l)
     compare(w,"the gallery",false)
     compare(w,"the gallery with the keyboard",true)
+    for i, id in [Id.List,Id.Plain,Id.Main,Id.Search,Id.Count,Id.Bold,Id.Joined,Id.Colour,Id.Night,Id.Loud,Id.Size,Id.Save,Id.Pane,Id.Link] {
+        // All of them in two of the looks.
+        if !more && i > 2 { break }
+        let row = 1+(id == Id.List) as i64
+        check(focus_input(&w.state,kit.nodes(w),kit.key(id as i64,row)),"it takes the keyboard")
+        tiles(w,"the gallery in parts")
+    }
     // While it moves, and at both ends of that.
+    w.state.focus = ControlKey {}
+    w.repaint = true
+    trial.settle(w)
     trial.motion(w,100)
     let from = middle(trial.spot(w,Id.Main as i64,1))
     let to = middle(trial.spot(w,Id.Joined as i64,2))
@@ -419,11 +503,13 @@ fn all(l: Look, more: bool) {
     var p = ready.program()
     let f = open(l,&p,&files as *void,900,600)
     compare(f,"the layouts",false)
+    tiles(f,"the layouts")
     trial.close(f)
     ready.close_all(&files)
     show.setup(&web)
     p = show.program()
     let b = open(l,&p,&web as *void,1000,600)
+    tiles(b,"the browser")
     trial.click(b,show.Id.Site as i64,1)
     check(panels.on(b,panels.Sheet.Panel),"a panel is open")
     compare(b,"a panel",false)
@@ -433,6 +519,7 @@ fn all(l: Look, more: bool) {
     trial.click(b,show.Id.Down as i64,1)
     check(panels.on(b,panels.Sheet.Panel),"another panel is open")
     compare(b,"rows of a panel",false)
+    tiles(b,"rows of a panel")
     compare(b,"a panel with the keyboard",true)
     trial.close(b)
 }
@@ -442,6 +529,7 @@ fn main() -> i64 {
     counts()
     wheels()
     places()
+    ten()
     for scale in [100,200] {
         all(Look { scale:scale },true)
         all(Look { scale:scale,light:true,rtl:true },scale == 100)
