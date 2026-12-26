@@ -1,3 +1,5 @@
+import std.sync as sync
+
 // Public xcb.h, xproto.h and xcb_aux.h. Single-u32 cookies use their
 // SysV register representation. All XIDs and format-32 values stay u32.
 struct Screen {
@@ -6,7 +8,22 @@ struct Screen {
     min_maps: u16, max_maps: u16, visual: u32,
     backing: u8, save_unders: u8, depth: u8, depths: u8,
 }
-struct Display { conn: *void, screen: *Screen, visual: *void, number: i32, release: extern fn(*void) }
+// Event-thread protocol setup shares a bounded set of short atom names. A
+// borrowed display and these IDs live only until the owning disconnect.
+struct CachedAtom { name: [48]u8, len: i64, id: u32 }
+struct AtomCache { used: sync.AtomicBool, entries: [64]CachedAtom, count: i64 }
+struct Display { conn: *void, screen: *Screen, visual: *void, number: i32, release: extern fn(*void), atoms: *AtomCache }
+
+// Connections may be opened on different threads. Each exclusively borrows
+// one table, or just uses ordinary batched requests when all are taken.
+var atom_tables: [8]AtomCache
+fn borrow_atoms() -> *AtomCache {
+    for &table in atom_tables {
+        var unused = false
+        if sync.abool_cas(&table.used,&unused,true) { return table }
+    }
+    return null
+}
 
 extern "libxcb.so.1" fn xcb_connect(name: *const u8, screen: *i32) -> *void
 extern "libxcb.so.1" fn xcb_disconnect(c: *void)
@@ -32,7 +49,11 @@ fn connect(name: *const u8, out: *Display) -> bool {
         d.screen = xcb_aux_get_screen(d.conn, d.number)
         if d.screen != null {
             d.visual = xcb_aux_find_visual_by_id(d.screen, d.screen.visual)
-            if d.visual != null { *out = d; return true }
+            if d.visual != null {
+                d.atoms = borrow_atoms()
+                *out = d
+                return true
+            }
         }
     }
     xcb_disconnect(d.conn)
@@ -40,7 +61,14 @@ fn connect(name: *const u8, out: *Display) -> bool {
 }
 
 fn disconnect(d: *Display) {
-    if d.conn != null { xcb_disconnect(d.conn); *d = Display {} }
+    if d.conn != null {
+        xcb_disconnect(d.conn)
+        if d.atoms != null {
+            d.atoms.count = 0
+            sync.abool_store(&d.atoms.used,false)
+        }
+        *d = Display {}
+    }
 }
 
 // 0 success, positive X error, -1 broken transport.

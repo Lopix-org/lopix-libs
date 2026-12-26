@@ -30,11 +30,53 @@ fn owner(d: *const Display, selection: u32, out: *u32) -> bool {
 fn atom(d: *const Display, name: []const u8) -> u32 {
     if name.len == 0 || name.len > 65535 { return 0 }
     let seq = xcb_intern_atom(d.conn, 0, name.len as u16, name.ptr)
+    return take_atom(d,seq)
+}
+fn take_atom(d: *const Display, seq: u32) -> u32 {
     let r = xcb_intern_atom_reply(d.conn, seq, null)
     if r == null { return 0 }
     let id = r.atom
     d.release(r as *void)
     return id
+}
+
+// Issue a group before waiting. The name and destination are borrowed until
+// take_atoms. Only these protocol groups use the connection's cache, so
+// arbitrary calls to atom cannot fill it.
+struct AtomRequest { name: []const u8, dest: *u32, seq: u32, sent: bool }
+fn ask_atom(d: *const Display, name: []const u8, dest: *u32) -> AtomRequest {
+    var q = AtomRequest { name:name,dest:dest }
+    *dest = 0
+    if name.len <= 0 || name.len > 65535 { return q }
+    let cache = d.atoms
+    if cache != null {
+        for &a in cache.entries[..cache.count] {
+            if a.len == name.len && mem_cmp_bytes(&a.name,name.ptr,a.len) == 0 { *dest = a.id; return q }
+        }
+    }
+    q.seq = xcb_intern_atom(d.conn,0,name.len as u16,name.ptr)
+    q.sent = true
+    return q
+}
+fn take_atoms(d: *const Display, batch: []const AtomRequest) -> bool {
+    var ok = true
+    let cache = d.atoms
+    for &q in batch {
+        if q.sent {
+            let id = take_atom(d,q.seq)
+            *q.dest = id
+            if id != 0 && cache != null && cache.count < cache.entries[..].len && q.name.len <= cache.entries[0].name[..].len {
+                let a = &cache.entries[cache.count]
+                mem_copy_bytes(&a.name,q.name.ptr,q.name.len)
+                a.len = q.name.len
+                a.id = id
+                cache.count += 1
+            }
+        }
+        // Even a failed request must not strand the following replies.
+        if *q.dest == 0 { ok = false }
+    }
+    return ok
 }
 
 fn put8(d: *const Display, id: u32, key: u32, kind: u32, data: []const u8) -> bool {

@@ -45,6 +45,60 @@ fn expect_bytes(got: *u8, got_len: i64, want: *const u8, want_len: i64, name: *c
     return 0
 }
 
+// The cookie distance counts actual requests, including any cache misses.
+fn barrier(d: *const Display) -> u32 {
+    let seq = xcb_get_selection_owner(d.conn,1)
+    let r = xcb_get_selection_owner_reply(d.conn,seq,null)
+    if r == null { return 0 }
+    d.release(r as *void)
+    return seq
+}
+fn reuse(d: *Display, id: u32, aware: u32) -> bool {
+    var source: Source
+    let before = barrier(d)
+    if !source_init(&source,d,id) { return false }
+    defer close_source(&source)
+    if before == 0 || barrier(d)-before != 1 || source.aware != aware { return false }
+    let other = window(d,d.screen.root,0,0,1,1,0,PROPERTY,true)
+    if other == 0 { return false }
+    defer destroy(d,other)
+    var target: Target
+    if !target_init(&target,d,other) { return false }
+    defer close_target(&target)
+    var version: [1]u32
+    return get32(d,other,aware,4,version[..]) == 1 && version[0] == 5
+}
+fn reconnect() -> bool {
+    var d: Display
+    for i in 0..2 {
+        if !connect(":91",&d) { return false }
+        defer disconnect(&d)
+        var a: u32
+        var b: u32
+        var bad: u32
+        let first = [ask_atom(&d,"XdndEnter"[..],&a),ask_atom(&d,""[..],&bad),ask_atom(&d,"XdndLeave"[..],&b)]
+        if take_atoms(&d,first[..]) || !first[0].sent || !first[2].sent || a == 0 || b == 0 || a == b { return false }
+        let next_batch = [ask_atom(&d,"XdndLeave"[..],&bad)]
+        if !take_atoms(&d,next_batch[..]) || next_batch[0].sent || bad != b { return false }
+    }
+    return true
+}
+// Beyond the bounded cache, names still resolve on the calling connection.
+fn uncached() -> bool {
+    var displays: [9]Display
+    defer { for &d in displays { disconnect(d) } }
+    for &d in displays {
+        if !connect(":91",d) { return false }
+        if d.atoms == null {
+            var first: u32
+            var second: u32
+            let batch = [ask_atom(d,"XdndEnter"[..],&first),ask_atom(d,"XdndLeave"[..],&second)]
+            return take_atoms(d,batch[..]) && first != second
+        }
+    }
+    return false
+}
+
 fn main(argc: i64, argv: **u8) -> i64 {
     var server_args = ["/server",":91","--headless","--width","800","--height","600","--auth-out","/tmp/auth"]
     var server = proc_spawn(server_args[..], null)
@@ -75,6 +129,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if !source_init(&src, &src_display, src_win) { io_println("source init"); return 5 }
     var tgt: Target
     if !target_init(&tgt, &tgt_display, tgt_win) { io_println("target init"); return 6 }
+    if !reuse(&tgt_display,tgt_win,tgt.aware) || !uncached() || !reconnect() { io_println("per-connection atom reuse"); return 121 }
     // XdndAware v5 discovery.
     var aware_buf: [1]u32
     if get32(&tgt_display, tgt_win, tgt.aware, 4, aware_buf[..]) != 1 || aware_buf[0] != 5 { io_println("aware v5"); return 7 }
