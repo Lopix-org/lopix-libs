@@ -10,6 +10,7 @@ import lopix.pictures.decoder
 import lopix.pictures.fence as fence
 import lopix.pictures.helper as helper
 import lopix.pictures.kinds
+import lopix.pictures.room as room
 
 const FOLDER = "/pictures/"
 var failures: i64
@@ -140,6 +141,63 @@ fn moving() {
         job_stop(&j)
         picture_free(&p)
     }
+}
+
+// Both requests decode behind the fence. Compare the bytes, including
+// transparency at odd edges and the last (possibly incomplete) row.
+fn preview_of(name: *const u8, fd: i64, zoom: f64, wide: i64, high: i64) {
+    var j: Job
+    var full: Picture
+    var one: Picture
+    defer job_stop(&j)
+    defer picture_free(&full)
+    defer picture_free(&one)
+    var order = Order { zoom:zoom,wide:wide,high:high }
+    if !job_start(&j,fd,&order) || wait_job(&j) != READY || !job_take(&j,&full) {
+        check(false,name,"reference animation opens")
+        return
+    }
+    check(job_open(&j),name,"reference offers playback")
+    job_stop(&j)
+    order.first_frame = true
+    if !job_start(&j,fd,&order) || wait_job(&j) != READY || !job_take(&j,&one) {
+        check(false,name,"first frame opens")
+        return
+    }
+    var fit = zoom
+    if fit == 0.0 { fit = wide as f64/full.whole_wide as f64 }
+    let l = full.levels[best_level(&full,fit)]
+    check(!job_open(&j) && !job_next(&j) && one.count == 1 && one.step > 1 &&
+        one.bytes == room.room_size(4*l.wide*l.high) && one.bytes < full.bytes,name,"only the selected level, no playback")
+    check(one.wide == l.wide && one.high == l.high && one.clear == full.clear && one.cut_off == full.cut_off &&
+        mem_cmp_bytes(one.memory,full.memory+l.at*4,l.wide*l.high*4) == 0,name,"same first frame as the viewer")
+}
+fn previews() {
+    for name in ["moving.gif","moving.webp"] {
+        let path = path_of(name)
+        var why: Why
+        let fd = picture_open(&path,&why)
+        preview_of(name,fd,0.25,0,0)
+        @syscall(3,fd)
+    }
+    let n = read("moving.gif",bytes[..])
+    // Larger odd canvas with a clear surround and restore-previous disposal.
+    bytes[6] = 1; bytes[7] = 8; bytes[8] = 3; bytes[9] = 4
+    bytes[47] = 12
+    let fd = picture_bytes(&bytes,n)
+    preview_of("odd gif",fd,0.0,360,192)
+    @syscall(3,fd)
+    // Truncate the last frame, retaining the first and the animation header.
+    let cut = picture_bytes(&bytes,n-64)
+    preview_of("truncated gif",cut,0.09,0,0)
+    @syscall(3,cut)
+    var result = Told { news:READY,format:Format.Gif as i64,whole_wide:129,whole_high:69,wide:65,high:35,step:2,bytes:12288 }
+    check(frame_layout(&result),"one level","valid layout")
+    result.bytes += 4096
+    check(!frame_layout(&result),"one level","reject extra pages")
+    result.bytes -= 4096
+    result.high -= 1
+    check(!frame_layout(&result),"one level","reject inconsistent height")
 }
 
 // ---- Files that are none, broken ones, and lies ----
@@ -316,6 +374,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if argc == 3 { return fenced(argv[2][0]) }
     every_kind()
     moving()
+    previews()
     no_files()
     broken()
     lies()

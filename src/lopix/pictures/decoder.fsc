@@ -12,6 +12,7 @@
 // A program that uses it asks helper_asked() before all else in its main.
 import lopix.pictures.helper as helper
 import lopix.pictures.kinds
+import lopix.pictures.room as room
 import lopix.pictures.sheet
 import std.math
 import std.mem
@@ -31,7 +32,7 @@ struct Job {
     // It has been asked and has not answered.
     busy: bool,
     // The helper ended without a word.
-    fell: bool,
+    fell: bool, first_frame: bool,
 }
 // Tests name another program. Else it is this one.
 var decoder_program: *const u8
@@ -104,7 +105,7 @@ fn job_open(j: *const Job) -> bool { return j.child != null }
 // The file stays with the caller, who may close it at once.
 fn job_start(j: *Job, source: i64, order: *const Order) -> bool {
     job_stop(j)
-    *j = Job { talk:-1,memory:-1,why:Why.NoHelper }
+    *j = Job { talk:-1,memory:-1,why:Why.NoHelper,first_frame:order.first_frame && order.task == Task.Show }
     var o = *order
     o.room = max_i64(LEAST_ROOM,memory_free()*SHARE/100)
     o.size = o.room/4096*4096
@@ -165,6 +166,13 @@ fn decoder_end() {
 // When job_look is due even if nothing moves. Zero: never.
 fn job_deadline(j: *const Job) -> i64 { if j.child != null && j.busy { return j.due }; return 0 }
 fn gives_up(j: *Job, why: Why) -> i64 { job_stop(j); j.why = why; return FAILED }
+// After heard has bounded the dimensions and their product by the mapping.
+fn frame_layout(t: *const Told) -> bool {
+    return (t.format == Format.Gif as i64 || t.format == Format.Webp as i64) &&
+        t.moving == 0 && t.at == 0 && t.step > 0 && (t.step & (t.step-1)) == 0 &&
+        t.wide == parts_of(t.whole_wide,t.step) && t.high == parts_of(t.whole_high,t.step) &&
+        t.bytes == room.room_size(t.wide*t.high*4)
+}
 fn job_look(j: *Job) -> i64 {
     if j.child == null || !j.busy { return 0 }
     // Whole messages. A longer one is cut, and shorter ones do not count.
@@ -177,8 +185,10 @@ fn job_look(j: *Job) -> i64 {
     // It ended without a word: broken, or killed for lack of memory.
     if n != sizeof(Told) || !heard(&t,j.size) { j.fell = true; return gives_up(j,Why.Broken) }
     if t.news == FAILED { return gives_up(j,why_of(t.why)) }
+    if j.first_frame && t.news == READY && !frame_layout(&t) { return gives_up(j,Why.Broken) }
     j.told = t
     if t.news == FACTS {
+        j.first_frame = j.first_frame && t.moving != 0
         let dots = t.whole_wide as f64*t.whole_high as f64
         if dots < 1000000000000000.0 { j.due += dots as i64/DOTS_PER_MS }
         return FACTS
@@ -196,7 +206,7 @@ fn job_take(j: *Job, p: *Picture) -> bool {
     *p = Picture { memory:at as *u8,bytes:t.bytes,format:format_at(t.format),whole_wide:t.whole_wide,whole_high:t.whole_high,
         wide:t.wide,high:t.high,step:t.step,clear:t.clear != 0,limited:t.limited != 0,cut_off:t.cut_off != 0,zoom:t.zoom,x:t.x,y:t.y }
     if p.wide > 0 {
-        if p.format == Format.Svg { p.levels[0] = Level { wide:p.wide,high:p.high }; p.count = 1 }
+        if p.format == Format.Svg || j.first_frame { p.levels[0] = Level { wide:p.wide,high:p.high }; p.count = 1 }
         else if levels_of(p.wide,p.high,p.levels[..],&p.count)*4 > p.bytes { picture_free(p); return false }
     }
     if t.moving == 0 { job_stop(j) }
@@ -229,7 +239,5 @@ fn picture_free(p: *Picture) {
 // The copy that has at least as many dots as the screen shows of it, at so many
 // dots of the screen for one of the whole picture.
 fn best_level(p: *const Picture, zoom: f64) -> i64 {
-    var i = 0
-    while i+1 < p.count && p.levels[i+1].wide as f64 >= p.whole_wide as f64*zoom*0.999 { i += 1 }
-    return i
+    return level_for(p.levels[..p.count],p.whole_wide,zoom)
 }

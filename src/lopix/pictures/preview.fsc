@@ -1,0 +1,80 @@
+// A codec already has its full first frame. Read it in display order, then
+// halve pairs of rows exactly as add_levels would, rounding at every level.
+import lopix.pictures.room
+import lopix.pictures.sheet
+import std.math
+
+// Each step holds only the two rows needed by its parent. An upright
+// canvas supplies the first pair directly.
+fn row_bytes(wide: i64, turn: i64, halves: i64) -> i64 {
+    var n: i64
+    for i in 0..halves {
+        if i != 0 || turn != 1 { n += 8*parts_of(wide,1 << i) }
+    }
+    return n
+}
+
+// Inverse of turn_band. Orient before reducing so a spare edge is always
+// the last column or row in the image the viewer sees.
+fn turned_row(canvas: *const u32, w: i64, h: i64, turn: i64, y: i64, to: *u32) {
+    var at = y*w
+    var by = 1
+    match turn {
+        2 => { at = y*w+w-1; by = -1 }
+        3 => { at = (h-y)*w-1; by = -1 }
+        4 => { at = (h-1-y)*w }
+        5 => { at = y; by = w }
+        6 => { at = (h-1)*w+y; by = -w }
+        7 => { at = h*w-1-y; by = -w }
+        8 => { at = w-1-y; by = w }
+    }
+    var n = w
+    if turn >= 5 { n = h }
+    for x in 0..n { to[x] = canvas[at+x*by] }
+}
+
+struct Rows {
+    canvas: *const u32, wide: i64, high: i64, turn: i64,
+    levels: [LEVELS]Level, pairs: [LEVELS]*u32,
+}
+// One output row. The recursion is bounded by the number of display levels.
+fn reduce_row(r: *const Rows, level: i64, y: i64, to: *u32) {
+    let src = r.levels[level-1]
+    let n = min_i64(2,src.high-2*y)
+    if level == 1 && r.turn == 1 {
+        halve(r.canvas+2*y*src.wide,src.wide,n,to)
+        return
+    }
+    let pair = r.pairs[level-1]
+    for i in 0..n {
+        let dest = pair+i*src.wide
+        if level == 1 { turned_row(r.canvas,r.wide,r.high,r.turn,2*y+i,dest) }
+        else { reduce_row(r,level-1,2*y+i,dest) }
+    }
+    halve(pair,src.wide,n,to)
+}
+fn reduce(from: *const u32, wide: i64, high: i64, turn: i64, halves: i64, out: *u32) -> bool {
+    var r = Rows { canvas:from,wide:wide,high:high,turn:turn }
+    var w = wide
+    var h = high
+    if turn >= 5 { w = high; h = wide }
+    var count: i64
+    let _ = levels_of(w,h,r.levels[..],&count)
+    if halves < 1 || halves >= count { return false }
+    let bytes = row_bytes(w,turn,halves)
+    var space: *u8
+    if bytes > 0 {
+        space = room_take(bytes)
+        if space == null { return false }
+    }
+    defer room_give(space,bytes)
+    var at: i64
+    for i in 0..halves {
+        if i == 0 && turn == 1 { continue }
+        r.pairs[i] = (space+at) as *u32
+        at += 8*r.levels[i].wide
+    }
+    let last = r.levels[halves]
+    for y in 0..last.high { reduce_row(&r,halves,y,out+y*last.wide) }
+    return true
+}

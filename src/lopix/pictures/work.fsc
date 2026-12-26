@@ -6,6 +6,7 @@ import lopix.pictures.jpeg as jpeg
 import lopix.pictures.kinds
 import lopix.pictures.png as png
 import lopix.pictures.png_write as writer
+import lopix.pictures.preview as preview
 import lopix.pictures.room
 import lopix.pictures.sheet
 import lopix.pictures.svg as svg
@@ -17,6 +18,9 @@ struct Work {
     data: []const u8, format: Format, wide: i64, high: i64, turn: i64, moving: bool, loops: i64,
     png: png.Png, jpeg: jpeg.Jpeg, gif: gif.Gif, webp: webp.Webp, svg: svg.Svg,
     sheet: Sheet, step: i64, limited: bool, shown: i64, first_delay: i64,
+    // One output level. Halves counts the rounded reductions after decoding
+    // at step, exactly as for the corresponding level of a moving picture.
+    single: bool, preview_zoom: f64, halves: i64,
 }
 fn less(a: f64, b: f64) -> f64 { if a < b { return a }; return b }
 // A hair above a whole number is that number.
@@ -52,6 +56,18 @@ fn fit(w: *const Work, wide: i64, high: i64) -> f64 {
 }
 fn needs(w: *const Work, step: i64) -> i64 {
     var n = sheet_needs(w.wide,step)
+    if w.halves > 0 {
+        let width = parts_of(whole_wide(w),step)
+        var turn = w.turn
+        if step == 1 { n = 0 }
+        if step > 1 {
+            // A decoder step averages before turning. Only if an additional
+            // rounded level is wanted do we need that intermediate sheet.
+            n += room_size(width*parts_of(whole_high(w),step)*4)+PAGE
+            turn = 1
+        }
+        n += room_size(preview.row_bytes(width,turn,w.halves))+PAGE
+    }
     match w.format {
         Format.Png => { n += png.png_needs(&w.png) }
         Format.Jpeg => { n += jpeg.jpeg_needs(&w.jpeg,step) }
@@ -62,8 +78,13 @@ fn needs(w: *const Work, step: i64) -> i64 {
     return n
 }
 fn turned(w: *const Work, step: i64, levels: []Level, count: *i64) -> i64 {
+    if w.single {
+        let by = step << w.halves
+        return room_size(levels_of(parts_of(whole_wide(w),by),parts_of(whole_high(w),by),levels[..1],count)*4)
+    }
     return room_size(levels_of(parts_of(whole_wide(w),step),parts_of(whole_high(w),step),levels,count)*4)
 }
+fn playback(w: *const Work) -> bool { return w.moving && !w.single }
 // The step that is as fine as the zoom asks for, or the finest that fits into size
 // bytes. Out takes it, a moving picture twice. False when nothing fits.
 fn choose(w: *Work, zoom: f64, size: i64) -> bool {
@@ -72,11 +93,16 @@ fn choose(w: *Work, zoom: f64, size: i64) -> bool {
     var levels: [LEVELS]Level
     var count = 0
     var slots = 1
-    if w.moving { slots = 2 }
+    if playback(w) { slots = 2 }
     w.limited = false
+    w.halves = 0
     // Dots that even a number cannot hold.
     if w.wide > (1 << 60)/w.high { return false }
     while step <= STEP_MOST {
+        if w.single && w.moving && w.preview_zoom > 0.0 {
+            let _ = levels_of(parts_of(whole_wide(w),step),parts_of(whole_high(w),step),levels[..],&count)
+            w.halves = level_for(levels[..count],whole_wide(w),w.preview_zoom)
+        }
         let bytes = slots*turned(w,step,levels[..],&count)
         if bytes <= size && room_for(bytes+needs(w,step)) { w.step = step; return true }
         w.limited = true
@@ -85,6 +111,11 @@ fn choose(w: *Work, zoom: f64, size: i64) -> bool {
     return false
 }
 fn open_sheet(w: *Work, out: *u32) -> bool {
+    if w.halves > 0 && w.step == 1 {
+        // The codec canvas goes straight through the row reducer.
+        w.sheet = Sheet { out:out }
+        return true
+    }
     if w.format == Format.Jpeg {
         let inside = min_i64(w.step,8)
         return sheet_open(&w.sheet,parts_of(w.wide,inside),parts_of(w.high,inside),jpeg.left_step(w.step),w.turn,out)
@@ -114,7 +145,7 @@ fn work_draw(w: *Work, out: *u32, t: *Told) -> Why {
     if !ok { if room_over { return Why.TooLarge }; return Why.Broken }
     finish(w,out,t)
     if cut_off { t.cut_off = 1 }
-    if !w.moving { sheet_close(s) }
+    if !playback(w) { sheet_close(s) }
     return Why.None
 }
 fn finish(w: *Work, out: *u32, t: *Told) {
@@ -123,12 +154,12 @@ fn finish(w: *Work, out: *u32, t: *Told) {
     t.bytes = turned(w,w.step,levels[..],&count)
     t.wide = levels[0].wide
     t.high = levels[0].high
-    t.step = w.step
+    t.step = w.step << w.halves
     t.clear = 0
     if w.sheet.clear { t.clear = 1 }
     t.limited = 0
     if w.limited { t.limited = 1 }
-    add_levels(out,levels[..count],sheet_filled(&w.sheet))
+    if count > 1 { add_levels(out,levels[..count],sheet_filled(&w.sheet)) }
 }
 // One picture of an animation to the sheet. At the end it begins again.
 fn move_on(w: *Work, t: *Told, cut_off: *bool) -> bool {
@@ -154,6 +185,17 @@ fn move_on(w: *Work, t: *Told, cut_off: *bool) -> bool {
         if !webp.webp_more(&w.webp) { t.last = 1 }
     }
     let s = &w.sheet
+    if w.halves > 0 && w.step == 1 {
+        s.clear = !writer.all_there(from,w.wide*w.high)
+        return preview.reduce(from,w.wide,w.high,w.turn,w.halves,s.out)
+    }
+    let out = s.out
+    let bytes = s.out_wide*s.out_high*4
+    if w.halves > 0 {
+        s.out = room_take(bytes) as *u32
+        if s.out == null { return false }
+    }
+    defer { if w.halves > 0 { room_give(s.out as *u8,bytes); s.out = out } }
     s.clear = false
     for y in 0..w.high {
         let to = sheet_line(s)
@@ -161,6 +203,7 @@ fn move_on(w: *Work, t: *Told, cut_off: *bool) -> bool {
         if !s.clear && !writer.all_there(to,w.wide) { s.clear = true }
         sheet_next(s)
     }
+    if w.halves > 0 { return preview.reduce(s.out,s.out_wide,s.out_high,1,w.halves,out) }
     return true
 }
 // The next picture of an animation, to another place.
