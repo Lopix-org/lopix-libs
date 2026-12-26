@@ -1,0 +1,156 @@
+// Optional playback backend. Only prepare before restricting the worker.
+// Keep the Decoder and borrowed source at stable addresses until close.
+import std.math
+import std.mem
+import lopix.media.ff_abi
+import lopix.media.ff_input as input
+
+struct Decoder {
+    width: i64, height: i64, duration_us: i64, audio: bool,
+    video_us: i64, next_us: i64, audio_us: i64,
+    v: input.Cursor, a: input.Cursor, current: *Frame, bgra: *Frame,
+    scale: *void, pixel_format: i32, ahead: bool, displayed: bool,
+    swr: *void, pcm: *u8, used: i64, have: i64, block_us: i64, skip_to: i64,
+    rate: i32, channels: i32, sample_format: i32,
+}
+fn prepare() -> bool { return load() }
+fn close(d: *Decoder) {
+    if d.current != null { frame_free(&d.current) }
+    if d.bgra != null { frame_free(&d.bgra) }
+    if d.scale != null { scale_free(&d.scale) }
+    if d.swr != null { swr_free(&d.swr) }
+    if d.pcm != null { release(d.pcm) }
+    input.close(&d.v)
+    input.close(&d.a)
+    *d = Decoder {}
+}
+
+const CAPACITY = 32768
+fn initialize(d: *Decoder, bytes: []const u8) -> bool {
+    if !available || !input.open(&d.v,bytes,0) { return false }
+    d.width = d.v.track.params.width as i64
+    d.height = d.v.track.params.height as i64
+    d.duration_us = d.v.format.duration
+    if d.duration_us <= 0 { d.duration_us = input.microseconds(&d.v,d.v.track.duration) }
+    if d.duration_us <= 0 || d.duration_us > input.MAX_US { return false }
+    d.pixel_format = pixel_format("bgra")
+    d.current = frame_alloc()
+    d.bgra = frame_alloc()
+    d.scale = scale_alloc()
+    if d.pixel_format < 0 || d.current == null || d.bgra == null || d.scale == null ||
+        option(d.scale,"threads","1",0) < 0 || input.next(&d.v) != 1 { return false }
+    d.v.origin = d.v.timestamp
+    d.v.timestamp = 0
+    d.ahead = true
+    if audio_available && input.select(&d.v,1) != null && input.open(&d.a,bytes,1) {
+        d.a.origin = d.v.origin
+        d.pcm = allocate(CAPACITY*4)
+        d.audio = d.pcm != null
+    }
+    if !d.audio { input.close(&d.a) }
+    return true
+}
+fn open(d: *Decoder, bytes: []const u8) -> bool {
+    close(d)
+    if initialize(d,bytes) { return true }
+    close(d)
+    return false
+}
+fn seek(d: *Decoder, target_us: i64) -> bool {
+    if d.v.codec == null || target_us < 0 || target_us > d.duration_us { return false }
+    if !input.jump(&d.v,target_us) { return false }
+    d.displayed = false
+    d.ahead = false
+    d.next_us = 0
+    if d.audio {
+        if !input.jump(&d.a,max_i64(0,target_us-100000)) { return false }
+        if d.swr != null { swr_free(&d.swr) }
+        d.skip_to = target_us
+        d.have = 0
+        d.used = 0
+    }
+    return true
+}
+fn advance(d: *Decoder, target: i64) -> bool {
+    loop {
+        if !d.ahead {
+            let status = input.next(&d.v)
+            if status < 0 { return false }
+            if status == 0 { d.next_us = d.duration_us; return d.displayed }
+            d.ahead = true
+        }
+        if d.displayed && d.v.timestamp > target {
+            d.next_us = min_i64(d.v.timestamp,d.duration_us)
+            return true
+        }
+        if d.v.frame.width as i64 != d.width || d.v.frame.height as i64 != d.height { return false }
+        let swap = d.current
+        d.current = d.v.frame
+        d.v.frame = swap
+        d.displayed = true
+        d.ahead = false
+        d.video_us = max_i64(0,d.v.timestamp)
+        frame_unref(d.bgra)
+    }
+    return false
+}
+fn video(d: *Decoder, target_us: i64, pixels: []u32) -> bool {
+    if d.v.codec == null || target_us < 0 || target_us > d.duration_us || pixels.len < d.width*d.height { return false }
+    if d.displayed && target_us < d.video_us && !seek(d,target_us) { return false }
+    if !advance(d,target_us) { return false }
+    let image = d.bgra
+    if image.data[0] == null {
+        image.width = d.width as i32
+        image.height = d.height as i32
+        image.format = d.pixel_format
+        if scale_frame(d.scale,image,d.current) < 0 { return false }
+    }
+    if image.data[0] == null || image.pitch[0] as i64 < d.width*4 { return false }
+    for y in 0..d.height {
+        let row = (image.data[0]+y*image.pitch[0] as i64) as *u32
+        for x in 0..d.width { pixels[y*d.width+x] = row[x] | 0xff000000u32 }
+    }
+    return true
+}
+fn convert_audio(d: *Decoder) -> bool {
+    let frame = d.a.frame
+    if frame.samples <= 0 || frame.samples > CAPACITY ||
+        frame.rate < 8000 || frame.rate > 384000 || frame.extended == null ||
+        frame.layout.channels < 1 || frame.layout.channels > 16 { return false }
+    if d.swr == null {
+        let stereo = Layout { order:1,channels:2,mask:3 }
+        // AV_SAMPLE_FMT_S16, packed stereo.
+        if swr_setup(&d.swr,&stereo,1,48000,&frame.layout,frame.format,frame.rate,0,null) < 0 ||
+            swr_init(d.swr) < 0 { return false }
+        d.rate = frame.rate
+        d.channels = frame.layout.channels
+        d.sample_format = frame.format
+    }
+    if frame.rate != d.rate || frame.layout.channels != d.channels || frame.format != d.sample_format ||
+        output_count(d.swr,frame.samples) > CAPACITY { return false }
+    var out = d.pcm
+    d.have = convert(d.swr,&out,CAPACITY,frame.extended,frame.samples) as i64
+    d.block_us = d.a.timestamp
+    return d.have >= 0
+}
+fn sound(d: *Decoder, samples: []i16) -> i64 {
+    if !d.audio || samples.len < 2 { return -1 }
+    while d.used >= d.have {
+        d.used = 0
+        let status = input.next(&d.a)
+        if status < 0 { return -1 }
+        if status == 0 {
+            if d.swr == null { return 0 }
+            d.block_us += rescale(d.have,1000000,48000)
+            var out = d.pcm
+            d.have = convert(d.swr,&out,CAPACITY,null,0) as i64
+            if d.have <= 0 { return d.have }
+        } else if !convert_audio(d) { return -1 }
+        if d.block_us < d.skip_to { d.used = rescale(d.skip_to-d.block_us,48000,1000000) }
+    }
+    let count = min_i64(d.have-d.used,samples.len/2)
+    d.audio_us = d.block_us+rescale(d.used,1000000,48000)
+    mem_copy_bytes(samples.ptr as *u8,d.pcm+d.used*4,count*4)
+    d.used += count
+    return count
+}

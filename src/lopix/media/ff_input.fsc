@@ -1,0 +1,171 @@
+// One cursor per selected stream. Neither reader needs to queue the other's
+// packets. Source storage and the cursor address stay fixed until close.
+import std.mem
+import std.math
+import lopix.media.ff_abi
+
+const MAX_PIXELS = 16777216
+const MAX_US = 86400000000
+struct Cursor {
+    bytes: []const u8, at: i64, io: *IO, format: *Format, opened: bool,
+    track: *Stream, codec: *void, packet: *Packet, frame: *Frame,
+    draining: bool, eof: bool, origin: i64, timestamp: i64,
+}
+
+fn read(data: *void, dst: *u8, capacity: i32) -> i32 {
+    let r = data as *Cursor
+    let n = min_i64(capacity as i64,r.bytes.len-r.at)
+    if n <= 0 { return EOF as i32 }
+    mem_copy_bytes(dst,r.bytes.ptr+r.at,n)
+    r.at += n
+    return n as i32
+}
+fn position(data: *void, offset: i64, whence: i32) -> i64 {
+    let r = data as *Cursor
+    let how = whence as i64 & ~0x20000 // AVSEEK_FORCE
+    if how == 0x10000 { return r.bytes.len }
+    var base = 0
+    if how == 1 { base = r.at }
+    else if how == 2 { base = r.bytes.len }
+    else if how != 0 { return -1 }
+    if offset < -base || offset > r.bytes.len-base { return -1 }
+    r.at = base+offset
+    return r.at
+}
+fn deny(ctx: *void, io: **IO, url: *const u8, flags: i32, opts: **void) -> i32 { return -1 }
+
+fn close(r: *Cursor) {
+    if r.frame != null { frame_free(&r.frame) }
+    if r.packet != null { packet_free(&r.packet) }
+    if r.codec != null { codec_free(&r.codec) }
+    if r.format != null {
+        if r.opened { input_close(&r.format) }
+        else { input_free(r.format) }
+    }
+    if r.io != null {
+        // libavformat can replace the initial buffer.
+        release(r.io.buffer)
+        io_free(&r.io)
+    }
+    *r = Cursor {}
+}
+fn container(bytes: []const u8) -> *void {
+    if bytes.len < 12 { return null }
+    if mem_cmp_bytes(bytes.ptr+4,"ftyp",4) == 0 { return find_input("mov") }
+    if bytes[0] == 0x1a && bytes[1] == 0x45 && bytes[2] == 0xdf && bytes[3] == 0xa3 {
+        return find_input("matroska")
+    }
+    return null
+}
+fn supported(params: *const Parameters) -> bool {
+    let name = codec_name(params.id)
+    if name == null { return false }
+    if params.kind == 0 {
+        return str_equal(name,"h264") || str_equal(name,"hevc") || str_equal(name,"mpeg4") ||
+            str_equal(name,"vp8") || str_equal(name,"vp9") || str_equal(name,"av1")
+    }
+    return str_equal(name,"opus") || str_equal(name,"aac") || str_equal(name,"vorbis") ||
+        str_equal(name,"mp3") || str_equal(name,"flac") || str_equal(name,"pcm_s16le")
+}
+fn select(r: *Cursor, kind: i64) -> *Stream {
+    var chosen: *Stream
+    for i in 0..r.format.count as i64 {
+        let track = r.format.streams[i]
+        if track == null || track.params == null || track.params.kind as i64 != kind ||
+            track.base.num <= 0 || track.base.den <= 0 || (track.disposition & 1024) != 0 ||
+            !supported(track.params) { continue }
+        if chosen == null || (track.disposition & 1) != 0 { chosen = track }
+    }
+    return chosen
+}
+fn open(r: *Cursor, bytes: []const u8, kind: i64) -> bool {
+    let input = container(bytes)
+    if input == null { return false }
+    r.bytes = bytes
+    let buf = allocate(32768)
+    if buf == null { return false }
+    r.io = io_alloc(buf,32768,0,r,read,null,position)
+    if r.io == null { release(buf); return false }
+    r.format = format_alloc()
+    if r.format == null { return false }
+    r.format.io = r.io
+    r.format.flags |= 0x80 // AVFMT_FLAG_CUSTOM_IO
+    r.format.io_open = deny
+    r.format.max_streams = 64
+    if option(r.format,"protocol_whitelist","none",0) < 0 ||
+        input_open(&r.format,"",input,null) < 0 { return false }
+    r.opened = true
+    if r.format.count > 64 || r.format.streams == null { return false }
+    r.track = select(r,kind)
+    if r.track == null { return false }
+    let params = r.track.params
+    if kind == 0 {
+        let w = params.width as i64
+        let h = params.height as i64
+        if w <= 0 || h <= 0 || w > 8192 || h > 8192 || w*h > MAX_PIXELS { return false }
+    }
+    let implementation = decoder(params.id)
+    if implementation == null { return false }
+    r.codec = context(implementation)
+    if r.codec == null || configure(r.codec,params) < 0 { return false }
+    // Let the codec account for skipped Opus/AAC priming samples in pts.
+    let ctx = r.codec as *CodecContext
+    ctx.packet_base = r.track.base
+    if option(r.codec,"threads","1",0) < 0 || option(r.codec,"thread_type","0",0) < 0 ||
+        option(r.codec,"max_pixels","16777216",0) < 0 ||
+        codec_open(r.codec,implementation,null) < 0 { return false }
+    r.packet = packet_alloc()
+    r.frame = frame_alloc()
+    return r.frame != null && r.packet != null
+}
+fn microseconds(r: *const Cursor, ticks: i64) -> i64 {
+    let base = r.track.base
+    return rescale(ticks,base.num as i64*1000000,base.den as i64)
+}
+fn jump(r: *Cursor, target: i64) -> bool {
+    let base = r.track.base
+    let pts = rescale(target+r.origin,base.den as i64,base.num as i64*1000000)
+    if pts == NOPTS || seek_frame(r.format,r.track.index,pts,1) < 0 { return false }
+    flush(r.codec)
+    frame_unref(r.frame)
+    r.draining = false
+    r.eof = false
+    return true
+}
+// Return 1 for a decoded frame, 0 after draining and -1 on error.
+fn next(r: *Cursor) -> i64 {
+    if r.eof { return 0 }
+    loop {
+        let result = receive(r.codec,r.frame)
+        if result == 0 {
+            let frame = r.frame
+            if (frame.flags & 1) != 0 || frame.errors != 0 || frame.data[0] == null { return -1 }
+            var stamp = frame.timestamp
+            if stamp == NOPTS { stamp = frame.pts }
+            if stamp == NOPTS { return -1 }
+            let time = microseconds(r,stamp)
+            if time < -MAX_US || time > MAX_US*2 { return -1 }
+            r.timestamp = time-r.origin
+            return 1
+        }
+        if result == EOF { r.eof = true; return 0 }
+        if result != -11 || r.draining { return -1 }
+        loop {
+            let n = read_packet(r.format,r.packet)
+            if n == EOF {
+                r.draining = true
+                if send(r.codec,null) < 0 { return -1 }
+                break
+            }
+            if n < 0 { return -1 }
+            if r.packet.stream == r.track.index {
+                let sent = send(r.codec,r.packet)
+                packet_unref(r.packet)
+                if sent < 0 { return -1 }
+                break
+            }
+            packet_unref(r.packet)
+        }
+    }
+    return -1
+}
