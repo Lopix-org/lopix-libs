@@ -1,0 +1,233 @@
+// Joined buttons in a window without a display: pointer, keys, Tab, the screen reader, the
+// moving ground, and a narrow place. With a folder it writes a sheet of all states.
+import std.io
+import std.math
+import lopix.access.bridge as at
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.trial as trial
+import lopix.app.voice as voice
+import lopix.draw.canvas
+import lopix.draw.text
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.choice
+import lopix.ui.cue
+import lopix.ui.layout
+import lopix.ui.push_button
+import lopix.ui.state
+
+const TAB = 0xff09u32
+const LEFT = 0xff51u32
+const RIGHT = 0xff53u32
+enum Id { Before = 1, Rows, After }
+struct Model { value: i64, room: i64, off: bool, height: i64, wide: i64, changes: i64 }
+var failures: i64
+var model: Model
+var app: kit.App
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+fn words(value: i64, off: bool) -> [3]Choice {
+    let names = ["Compact","Normal","Large"]
+    var l: [3]Choice
+    for i in 0..3 {
+        l[i] = Choice { key:kit.key(Id.Rows,i+1),name:names[i],value:i,checked:i == value }
+        if off && i == 1 { l[i].reason = "Not now" }
+    }
+    return l
+}
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    let l = words(m.value,m.off)
+    m.wide = kit.options_width(w,ChoiceRole.Joined,l[..])
+    kit.button(w,Id.Before,Box { x:10,y:10,w:90,h:34 },PushButton { name:"Before" },null)
+    m.height = kit.options(w,Box { x:10,y:60,w:m.wide-m.room,h:34 },ChoiceRole.Joined,"Height of rows",l[..])
+    kit.button(w,Id.After,Box { x:10,y:200,w:90,h:34 },PushButton { name:"After" },null)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Model
+    if a.kind == kit.ActionKind.Change && a.id == Id.Rows { m.value = a.value; m.changes += 1 }
+}
+fn open(a: Appearance, rtl: bool) -> *kit.Window {
+    var s = kit.Style { rtl:rtl }
+    resolve(a,&s.theme)
+    app.pulse.set = 0
+    let p = kit.Program { id:"org.example.Joined",name:"Joined",width:500,height:260,view:view,act:act,style:&s }
+    return trial.open(&app,&p,&model,500*a.scale/100,260*a.scale/100)
+}
+fn group(w: *kit.Window) -> *ChoiceGroup { return parts.choices_of(parts.of(w,kit.key(Id.Rows,1))) }
+fn focus_row(w: *kit.Window) -> i64 { if w.state.focus.name != Id.Rows { return 0 }; return w.state.focus.object }
+
+fn hands(rtl: bool) {
+    model = Model { value:0,height:0 }
+    let w = open(Appearance { scale:100 },rtl)
+    let g = group(w)
+    check(g.joined && model.height == 34 && g.frame.logical.w == model.wide,"one frame, as wide as it says")
+    // No gap between them, and none at the edge.
+    for x in g.frame.device.x..g.frame.device.x+g.frame.device.w { check(valid_key(choice_hit(g,x,g.frame.device.y)),"the pointer finds one everywhere") }
+    trial.click(w,Id.Rows,3)
+    check(model.value == 2 && model.changes == 1 && group(w).frame.logical.w == model.wide,"a click, and nothing gets another width")
+    kit.focus(w,Id.Before)
+    trial.settle(w)
+    trial.key(w,TAB,0)
+    check(focus_row(w) == 3,"Tab goes to the chosen one")
+    var on = LEFT
+    if rtl { on = RIGHT }
+    trial.key(w,on,0)
+    check(model.value == 1 && focus_row(w) == 2,"an arrow chooses the next one")
+    trial.key(w,on^2,0)
+    trial.key(w,on^2,0)
+    check(model.value == 0 && focus_row(w) == 1,"and around the end")
+    trial.key(w,TAB,0)
+    check(kit.focused(w) == Id.After,"one stop for Tab")
+    model.off = true
+    kit.refresh(w)
+    trial.settle(w)
+    let was = model.changes
+    trial.click(w,Id.Rows,2)
+    check(model.changes == was,"one that is off")
+    kit.focus(w,Id.Before)
+    trial.settle(w)
+    trial.key(w,TAB,0)
+    trial.key(w,on^2,0)
+    check(model.value == 2,"arrows leave it out")
+    trial.close(w)
+}
+fn place_now(w: *kit.Window) -> Box { return joined_ground(group(w)) }
+fn moving() {
+    model = Model { value:0 }
+    var w = open(Appearance { scale:100 },false)
+    trial.motion(w,100)
+    trial.settle(w)
+    let start = place_now(w)
+    trial.click(w,Id.Rows,3)
+    check(model.value == 2 && place_now(w).x == start.x && trial.moving(w),"chosen at once, the ground is still there")
+    trial.pass(w,40)
+    let half = place_now(w)
+    check(half.x > start.x && half.x < snapped(group(w).items[2].mark,100).x,"on its way")
+    trial.click(w,Id.Rows,1)
+    check(place_now(w).x == half.x,"back from where it is")
+    for i in 0..30 { trial.pass(w,16) }
+    check(place_now(w).x == start.x && !trial.moving(w),"and at rest")
+    // Other words, or none chosen: nothing to glide from.
+    model.room = 40
+    kit.refresh(w)
+    trial.settle(w)
+    model.value = 2
+    kit.refresh(w)
+    trial.settle(w)
+    check(!trial.moving(w),"radio buttons do not glide")
+    trial.close(w)
+    model = Model { value:0 }
+    w = open(Appearance { scale:100,reduced_motion:true },false)
+    trial.motion(w,100)
+    trial.key(w,TAB,0)
+    trial.key(w,TAB,0)
+    trial.key(w,RIGHT,0)
+    check(model.value == 1 && !trial.moving(w) && place_now(w).x == snapped(group(w).items[1].mark,100).x,"with reduced motion at once")
+    trial.close(w)
+}
+fn sizes() {
+    for large in [false,true] { for percent in [100,125,150,200] {
+        model = Model { value:1 }
+        let w = open(Appearance { scale:percent,large_text:large },false)
+        let g = group(w)
+        check(g.joined,"side by side")
+        for i in 0..3 {
+            let word = measure_text(w.canvas,g.items[i].model.name,joined_style(&w.theme,true),TextOptions {})
+            check(word.logical.w <= g.items[i].text.w && word.logical.h <= g.items[i].mark.h,"the bold word has room")
+        }
+        model.room = 1
+        kit.refresh(w)
+        trial.settle(w)
+        check(!group(w).joined && model.height > g.metrics.field_height,"one unit too narrow: radio buttons, on two lines")
+        trial.click(w,Id.Rows,3)
+        check(model.value == 2,"which work the same")
+        trial.close(w)
+    } }
+}
+fn reader() {
+    model = Model { value:1 }
+    let w = open(Appearance { scale:100 },false)
+    var items: [8]voice.Item
+    w.voice.items = items[..]
+    voice.choices(w,parts.of(w,kit.key(Id.Rows,1)))
+    var seen: i64
+    for i in 0..w.voice.count {
+        let q = &items[i].p
+        if q.role == at.NativeRole.Group && str_same(q.name,"Height of rows") { seen += 10 }
+        if q.role == at.NativeRole.Radio { seen += 1; check(q.position == seen%10 && q.set_size == 3 && q.state.checked == (q.position == 2),"position and state") }
+    }
+    check(seen == 13,"a group with three radio buttons")
+    voice.close(w)
+    trial.close(w)
+}
+fn str_same(a: *const u8, b: *const u8) -> bool { var i = 0; while a[i] != 0 && a[i] == b[i] { i += 1 }; return a[i] == b[i] }
+
+// ---- Pictures ----
+
+fn sheet(folder: *const u8, name: *const u8, a: Appearance) {
+    var t: Theme
+    resolve(a,&t)
+    var c: Canvas
+    let p = a.scale
+    if !image((760*p/100) as i32,(560*p/100) as i32,t.scale,&c) { check(false,"a sheet"); return }
+    defer finish(&c)
+    let v = Viewport { percent:p,clip:Box { w:760,h:560 } }
+    // The colors of a page, and beside it of a window.
+    clear(&c,t.deep)
+    fill(&c,Box { x:470,w:290,h:560 },0,t.base)
+    let says = ["At rest","Pointer on Large","Pointer on Normal","Large pressed","Keyboard on Normal","Between Compact and Normal","Compact is off","All are off","Too narrow"]
+    for i, say in says {
+        var box = Box { x:190,y:12+i*56,w:260,h:34 }
+        for side in 0..2 {
+            var l = words(1,false)
+            for j in 0..3 { l[j].key = kit.key(Id.Rows,j+1); if i == 7 || (i == 6 && j == 0) { l[j].reason = "Not now" } }
+            var g: ChoiceGroup
+            measure_choices(&c,&t,v,false,ChoiceRole.Joined,"Height",l[..],&g)
+            box.h = g.metrics.field_height
+            box.w = g.preferred
+            if i == 8 { box.w -= 20 }
+            if side == 1 { box.x = 490 }
+            let line = measure_text(&c,"Ag",text_style(&t,TypeRole.Body),TextOptions {})
+            arrange_choices(&g,PropertyRow { editor:place_box(v,box),baseline:box.y+(box.h-ascent_of(line)-descent_of(line))/2+ascent_of(line) })
+            var s: InputState
+            if i == 1 || i == 3 { s.hover = l[2].key }
+            if i == 2 { s.hover = l[1].key }
+            if i == 3 { s.capture = l[2].key }
+            if i == 4 { cue_key(TAB) } else { cue_pointer() }
+            if i == 4 { s.focus = l[1].key }
+            if i == 5 { g.slide = 0.5 }
+            var nodes: [3]InputNode
+            choice_nodes(&g,s.focus,0,nodes[..])
+            paint_choices(&c,&t,&g,&s,nodes[..])
+        }
+        paint_text_centered(&c,Box { x:12,y:12+i*56,w:172,h:34 },12,say,text_style(&t,TypeRole.Auxiliary),TextOptions { width:172 },t.sub)
+    }
+    var path: [512]u8
+    var n: i64
+    for s in [folder,"/",name,".png"] { var i = 0; while s[i] != 0 && n < 511 { path[n] = s[i]; n += 1; i += 1 } }
+    check(cairo_surface_write_to_png(c.surface,&path) == 0,"a picture")
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    hands(false)
+    hands(true)
+    moving()
+    sizes()
+    reader()
+    if argc > 1 {
+        sheet(argv[1],"joined-dark-100",Appearance { scale:100 })
+        sheet(argv[1],"joined-dark-150",Appearance { scale:150 })
+        sheet(argv[1],"joined-light-100",Appearance { scale:100,light:true })
+        sheet(argv[1],"joined-light-150",Appearance { scale:150,light:true })
+        sheet(argv[1],"joined-contrast-100",Appearance { scale:100,high_contrast:true })
+        sheet(argv[1],"joined-large-text-100",Appearance { scale:100,large_text:true })
+    }
+    if failures > 0 { return 1 }
+    io_println("joined: passed")
+    return 0
+}

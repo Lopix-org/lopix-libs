@@ -5,12 +5,15 @@ import lopix.draw.icons as icons
 import lopix.theme.index
 import lopix.theme.metrics
 import lopix.theme.roles
+import lopix.ui.availability
 import lopix.ui.control as controls
 import lopix.ui.layout
+import lopix.ui.paint as style
 import lopix.ui.state
 
-// A dot is a round swatch.
-enum ChoiceRole { Radio, Swatch, Check, Dot }
+// A dot is a round swatch. Joined are radio buttons as words side by side in one frame.
+// Where they do not fit they are Radio.
+enum ChoiceRole { Radio, Swatch, Check, Dot, Joined }
 struct Choice {
     key: ControlKey, name: *const u8, value: i64, color: u32,
     checked: bool, selected: bool, reason: *const u8,
@@ -18,12 +21,18 @@ struct Choice {
     hollow: bool,
 }
 const CHOICE_LIMIT = 32
-struct ChoiceItem { model: Choice, width: i64, outer: Placement, mark: Box, text: Box, baseline: i64 }
+// Cell is the width of a joined one, and mark its ground.
+struct ChoiceItem { model: Choice, width: i64, cell: i64, outer: Placement, mark: Box, text: Box, baseline: i64 }
 struct ChoiceGroup {
     role: ChoiceRole, name: *const u8, view: Viewport, metrics: NativeMetrics,
     count: i64, minimum: i64, preferred: i64, height: i64,
     items: [CHOICE_LIMIT]ChoiceItem, caption: Placement, caption_width: i64, caption_baseline: i64,
+    // True when they stand in one frame. Then the ground of the chosen one lies at slide,
+    // which counts items and may be between two of them. Below zero there is none.
+    joined: bool, frame: Placement, slide: f64,
 }
+const JOINED_PAD = 13
+const JOINED_EDGE = 3
 struct ChoiceInfo {
     role: ChoiceRole, group: *const u8, option: Choice, state: InputSemantics, bounds: Box,
 }
@@ -39,7 +48,7 @@ fn choice_gap(g: *const ChoiceGroup) -> i64 {
 fn measure_choices(c: *const Canvas, t: *const Theme, view: Viewport, compact: bool,
                    role: ChoiceRole, name: *const u8, options: []const Choice, g: *ChoiceGroup) -> bool {
     if !valid_view(view) || t.scale != view.percent as f64/100.0 || name == null || name[0] == 0 ||
-        options.len < 1 || options.len > CHOICE_LIMIT || role < ChoiceRole.Radio || role > ChoiceRole.Dot { return false }
+        options.len < 1 || options.len > CHOICE_LIMIT || role < ChoiceRole.Radio || role > ChoiceRole.Joined { return false }
     *g = ChoiceGroup { role: role, name: name, view: view, count: options.len }
     var above: i64
     var below: i64
@@ -57,6 +66,13 @@ fn measure_choices(c: *const Canvas, t: *const Theme, view: Viewport, compact: b
         above = max_i64(above,ascent_of(line))
         below = max_i64(below,descent_of(line))
         g.items[i] = ChoiceItem { model: *o, width: line.logical.w }
+        // The bold name has room, so choosing one moves nothing.
+        if role == ChoiceRole.Joined {
+            for on in [false,true] {
+                let word = measure_text(c,o.name,joined_style(t,on),TextOptions { rtl: view.rtl })
+                g.items[i].cell = max_i64(g.items[i].cell,word.logical.w+2*JOINED_PAD)
+            }
+        }
         g.caption_width = max_i64(g.caption_width,line.logical.w)
     }
     let m = native_metrics(t,above+below,compact)
@@ -74,6 +90,43 @@ fn measure_choices(c: *const Canvas, t: *const Theme, view: Viewport, compact: b
         g.minimum = max_i64(g.minimum,g.caption_width)
         g.preferred += m.inline_gap+g.caption_width
     }
+    if role == ChoiceRole.Joined { g.preferred = joined_width(g) }
+    return true
+}
+// Smaller than the name of the setting beside it. The chosen one is bold.
+fn joined_style(t: *const Theme, on: bool) -> TextStyle {
+    var s = text_style(t,TypeRole.Auxiliary)
+    if on { s.weight = 600 }
+    return s
+}
+fn joined_width(g: *const ChoiceGroup) -> i64 {
+    var w = 2*JOINED_EDGE
+    for i in 0..g.count { w += g.items[i].cell }
+    return w
+}
+fn choice_checked(g: *const ChoiceGroup) -> i64 {
+    for i in 0..g.count { if g.items[i].model.checked { return i } }
+    return -1
+}
+// The cells reach to the edge of the frame, so there is no gap for the pointer.
+fn arrange_joined(g: *ChoiceGroup, a: Box) -> bool {
+    let h = g.metrics.field_height
+    let y = a.y+(a.h-h)/2
+    g.frame = leading_part(g.view,a,0,y,joined_width(g),h)
+    if g.frame.logical.w == 0 { return false }
+    var offset = JOINED_EDGE
+    for i in 0..g.count {
+        let item = &g.items[i]
+        var from = offset
+        var to = offset+item.cell
+        item.mark = leading_part(g.view,a,offset,y+JOINED_EDGE,item.cell,h-2*JOINED_EDGE).logical
+        item.text = leading_part(g.view,a,offset+JOINED_PAD/2,y,item.cell-JOINED_PAD/2*2,h).logical
+        offset = to
+        if i == 0 { from = 0 }
+        if i == g.count-1 { to += JOINED_EDGE }
+        item.outer = leading_part(g.view,a,from,y,to-from,h)
+    }
+    g.height = a.h
     return true
 }
 
@@ -82,6 +135,9 @@ fn arrange_choices(g: *ChoiceGroup, row: PropertyRow) -> bool {
     let a = row.editor.logical
     let m = g.metrics
     if g.count == 0 || !layout_box(a) || a.w < g.minimum || a.h < m.field_height { return false }
+    g.joined = g.role == ChoiceRole.Joined && joined_width(g) <= a.w
+    g.slide = choice_checked(g) as f64
+    if g.joined { return arrange_joined(g,a) }
     var offset: i64
     var y = a.y
     var baseline = row.baseline
@@ -184,6 +240,7 @@ fn choice_arrow(g: *const ChoiceGroup, s: *InputState, nodes: []const InputNode,
 
 fn paint_choices(c: *const Canvas, t: *const Theme, g: *const ChoiceGroup, s: *const InputState,
                  nodes: []const InputNode) {
+    if g.joined { paint_joined(c,t,g,s,nodes); return }
     let m = g.metrics
     let p = g.view.percent
     var corner = m.field_radius
@@ -208,7 +265,7 @@ fn paint_choices(c: *const Canvas, t: *const Theme, g: *const ChoiceGroup, s: *c
             fill(c,inset(mark,-1),corner+1,indicator_ink(bg,t.sub))
         }
         let slot = icons.measure_icon(mark.x,mark.y,mark.w,p)
-        if g.role == ChoiceRole.Radio {
+        if g.role == ChoiceRole.Radio || g.role == ChoiceRole.Joined {
             fill(c,mark,m.mark,indicator_ink(bg,edge))
             fill(c,inset(mark,1),m.mark,t.deep)
             if state.checked { icons.paint_icon(c,icons.Icon.Radio,slot,indicator_ink(t.deep,edge),false) }
@@ -254,5 +311,59 @@ fn paint_choices(c: *const Canvas, t: *const Theme, g: *const ChoiceGroup, s: *c
         paint_text(c,inset(text,-2),text.x,baseline,o.name,text_style(t,TypeRole.Body),
             TextOptions { width: text.w, rtl: g.view.rtl },readable_ink(bg,ink))
         restore(c)
+    }
+}
+
+// Where the ground of the chosen one is, in pixels, also between two of them.
+fn joined_ground(g: *const ChoiceGroup) -> Box {
+    if g.slide < 0.0 { return Box {} }
+    let i = min_i64(g.slide as i64,g.count-1)
+    let a = snapped(g.items[i].mark,g.view.percent)
+    let b = snapped(g.items[min_i64(i+1,g.count-1)].mark,g.view.percent)
+    let part = g.slide-i as f64
+    return Box { x:between(a.x,b.x,part),y:a.y,w:between(a.w,b.w,part),h:a.h }
+}
+fn between(a: i64, b: i64, part: f64) -> i64 { return a+floor_f64((b-a) as f64*part+0.5) as i64 }
+fn paint_joined(c: *const Canvas, t: *const Theme, g: *const ChoiceGroup, s: *const InputState, nodes: []const InputNode) {
+    let p = g.view.percent
+    let strong = t.frame == t.ink
+    let radius = max_i64(0,t.radius-1)
+    edge_fill(c,g.frame.logical,p,t.radius,max_i64(1,t.border),wash(t,t.base,Wash.Frame),t.base)
+    for pass in 0..2 {
+        // The ground of the chosen one lies over what the pointer lights, and below all words.
+        let chosen = choice_checked(g)
+        if pass == 1 && chosen >= 0 {
+            let b = joined_ground(g)
+            var bg = wash(t,t.base,Wash.Tint)
+            if g.items[chosen].model.reason != null { bg = disabled_fill(t,t.base) }
+            if strong {
+                device_round(c,b,p,radius,t.ink)
+                device_round(c,inset(b,max_i64(1,snap_edge(2,p))),p,max_i64(0,radius-2),bg)
+            } else { device_round(c,b,p,radius,bg) }
+        }
+        for i in 0..g.count {
+            let item = &g.items[i]
+            let state = describe_input(s,nodes,item.model.key)
+            var bg = state_fill(t,t.base,state.hovered,state.pressed)
+            if pass == 0 {
+                if bg != t.base && !state.checked { device_round(c,snapped(item.mark,p),p,radius,bg) }
+                continue
+            }
+            var ink = t.sub
+            if state.hovered || state.pressed { ink = t.ink }
+            if state.checked { ink = t.key; bg = wash(t,t.base,Wash.Tint) }
+            if !state.enabled {
+                ink = t.disabled_ink
+                if state.checked { bg = disabled_fill(t,t.base) }
+                if strong { paint_unavailable(c,g.view,snapped(item.mark,p),CueSpace.Tab,bg,indicator_ink(bg,ink)) }
+            }
+            let look = joined_style(t,state.checked)
+            let spare = item.text.w-measure_text(c,item.model.name,look,TextOptions { rtl: g.view.rtl }).logical.w
+            var text = item.text
+            if spare > 1 { text.x += spare/2; text.w -= spare/2*2 }
+            paint_text_centered(c,inset(text,-2),text.x,item.model.name,look,
+                TextOptions { width: text.w, rtl: g.view.rtl },readable_ink(bg,ink))
+            if state.ring { style.focus_outline(c,t,item.mark,radius,t.base) }
+        }
     }
 }
