@@ -1,0 +1,119 @@
+// Two displays side by side, HDMI-1 1920x1080+0+0 and eDP-1 1280x800+1920+280, on the
+// isolated X server. What a window opens stays on the display where it was asked for.
+import std.io
+import std.os
+import std.process
+import lopix.app.kit as kit
+import lopix.app.panels as panels
+import lopix.draw.canvas
+import lopix.ui.combo
+import lopix.ui.menu
+import lopix.ui.push_button
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XMoveWindow(d: *void, id: u64, x: i32, y: i32) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d: *void, id: u64, revert: i32, time: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libc.so.6" fn alarm(seconds: u32) -> u32
+
+enum Id { Page = 1, More, Row, Panel }
+fn left() -> Box { return Box { x:0,y:0,w:1920,h:1080 } }
+fn right() -> Box { return Box { x:1920,y:280,w:1280,h:800 } }
+struct Model { none: i64 }
+var m: Model
+var app: kit.App
+var other: *void
+
+fn view(data: *void, w: *kit.Window) {
+    var room = w.area
+    var top = kit.cut_top(w,&room,40)
+    kit.button(w,Id.More,kit.cut_end(w,&top,80),PushButton { name:"More" },null)
+    let page = kit.Area { name:"Page" }
+    kit.area(w,Id.Page,room,&page)
+    let at = panels.PanelAt { id:Id.Panel,name:"Panel",at:Id.More,width:300,height:200 }
+    var inside: Box
+    if kit.hanging_panel(w,&at,&inside) { kit.end_panel(w) }
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let rows = [MenuItem { target:kit.key(Id.Row,1),name:"A row with a name that takes some room" },
+        MenuItem { target:kit.key(Id.Row,2),name:"Another row" }]
+    if a.kind == kit.ActionKind.Context && a.id == Id.Page { kit.menu(w,0,rows[..]) }
+    if a.kind == kit.ActionKind.Press && a.id == Id.More { kit.open_panel(w,Id.Panel,Id.More,0) }
+}
+fn turns(n: i64) { for i in 0..n { kit.turn(&app,false); os_sleep_ms(1) } }
+fn fail(name: *const u8) -> bool { io_eprint("FAIL monitors: "); io_eprintln(name); return false }
+fn click(px: i64, py: i64, button: u32) {
+    XTestFakeMotionEvent(other,-1,px as i32,py as i32,0)
+    XTestFakeButtonEvent(other,button,1,0)
+    XTestFakeButtonEvent(other,button,0,0)
+    XSync(other,0)
+    turns(120)
+}
+fn within(b: Box, all: Box) -> bool { return b.w > 0 && b.x >= all.x && b.y >= all.y && b.x+b.w <= all.x+all.w && b.y+b.h <= all.y+all.h }
+fn put(w: *kit.Window, px: i64, py: i64) -> bool {
+    XMoveWindow(other,w.native.id as u64,px as i32,py as i32)
+    XSync(other,0)
+    for i in 0..400 { turns(1); if w.native.client.x == px && w.native.client.y == py { return true } }
+    return fail("the window moved")
+}
+fn menu_on(w: *kit.Window, px: i64, py: i64, all: Box, name: *const u8) -> bool {
+    click(px,py,3)
+    let p = &w.app.menu.popup
+    let ok = p.live && within(p.views[0].bounds,all)
+    if !ok {
+        io_print_i64(p.views[0].bounds.x); io_print(" to "); io_print_i64(p.views[0].bounds.x+p.views[0].bounds.w); io_println("")
+        return fail(name)
+    }
+    // A press beside it closes it.
+    click(w.native.client.x+20,w.native.client.y+w.native.client.h-10,1)
+    return !p.live || fail("the menu closed")
+}
+fn panel_on(w: *kit.Window, all: Box, name: *const u8) -> bool {
+    let c = w.native.client
+    click(c.x+c.w-20,c.y+20,1)
+    var b = w.panel.box.device
+    b.x += c.x
+    b.y += c.y
+    if !kit.panel_open(w,Id.Panel) || !within(b,all) { io_print_i64(b.x); io_print(" wide "); io_print_i64(b.w); io_println(""); return fail(name) }
+    kit.close_panel(w)
+    turns(20)
+    return true
+}
+fn all(w: *kit.Window) -> bool {
+    turns(100)
+    // Wholly on the left one, up to its edge. Then a menu at the pointer goes back.
+    if !put(w,1500,300) { return false }
+    if !menu_on(w,1895,500,left(),"a menu at the edge stays on the left display") ||
+        !panel_on(w,left(),"a panel at the edge stays on the left display") { return false }
+    // The larger part on the left, and the pointer on either side.
+    if !put(w,1690,300) { return false }
+    if !menu_on(w,1950,500,right(),"a menu asked for on the right display opens there") ||
+        !menu_on(w,1900,500,left(),"a menu asked for on the left display opens there") ||
+        !panel_on(w,right(),"a panel of a button on the right display opens there") { return false }
+    // Wholly on the right one, low down: a menu goes up again.
+    if !put(w,1920,560) { return false }
+    if !menu_on(w,2100,1050,right(),"a menu low on the right display stays there") { return false }
+    // The right display goes away while the window stays.
+    let args = ["/usr/bin/xrandr","--output","eDP-1","--off"]
+    let _ = proc_run(args[..],null,null)
+    for i in 0..400 { turns(1); if app.native.monitors.current.count == 1 { return true } }
+    return fail("a display that went away was heard")
+}
+fn main() -> i64 {
+    alarm(30)
+    other = XOpenDisplay(null)
+    if other == null { return 1 }
+    let p = kit.Program { id:"org.example.Monitors",name:"Monitors",width:400,height:500,view:view,act:act,forget:true,many:true }
+    if kit.start(&app,&p,&m,(null as **const u8)[0..0]) != 0 { return 2 }
+    let w = app.windows[0]
+    for i in 0..500 { turns(1); if w.native.mapped { break } }
+    XSetInputFocus(other,w.native.id as u64,2,0)
+    XSync(other,0)
+    let ok = all(w)
+    kit.stop(&app)
+    if !ok { return 3 }
+    io_println("PASS monitors")
+    return 0
+}

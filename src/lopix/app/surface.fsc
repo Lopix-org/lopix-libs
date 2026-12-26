@@ -90,6 +90,7 @@ struct Connection {
     across: u32, asked: bool,
     // Stands for all windows at the session manager. Never shown.
     leader: u32,
+    monitors: monitors.Watch,
 }
 struct Native {
     id: u32, client: Box, work: Box, backing: Backing, active: bool, mapped: bool, full: bool,
@@ -137,6 +138,7 @@ fn connect(a: *kit.App) -> bool {
     c.clock = prop.atom(d,"_LOPIX_APP_CLOCK"[..])
     let _ = fingers.pinch_open(&c.pinch,d)
     wheels.wheel_open(&c.wheels,&c.pinch)
+    let _ = monitors.follow_monitors(d,&c.monitors)
     return true
 }
 fn disconnect(a: *kit.App) {
@@ -264,8 +266,7 @@ fn create(w: *kit.Window) -> bool {
     var place = rules.Place { w:p.width,h:p.height }
     let known = !p.forget && single.place_load(p.id,&place)
     w.normal = place
-    var layout: monitors.Layout
-    monitors.screen_layout(d,&layout)
+    let layout = &c.monitors.current
     let width = min_i64(d.screen.width as i64,scaled(place.w,wanted))
     let height = min_i64(d.screen.height as i64,scaled(place.h,wanted))
     var px = 0
@@ -508,9 +509,23 @@ fn resize(w: *kit.Window, width: i64, height: i64) -> bool {
 }
 fn paper(w: *kit.Window) -> *const Canvas { return &w.native.backing.canvas }
 // The monitor of the window without panels.
-fn workarea(w: *kit.Window) -> Box {
+fn workarea(w: *kit.Window) -> Box { return usable(w,w.native.work) }
+// The monitor that shows this place of the root. A window can lie on two of them, and
+// what opens belongs to the one where it was asked for.
+fn monitor_at(w: *kit.Window, place: Box) -> Box {
+    if !w.app.native.open { return w.native.work }
+    let x = place.x+place.w/2
+    let y = place.y+place.h/2
+    let all = &w.app.native.monitors.current
+    for &m in all.items[..all.count] {
+        let b = Box { x:m.x as i64,y:m.y as i64,w:m.width as i64,h:m.height as i64 }
+        if x >= b.x && x < b.x+b.w && y >= b.y && y < b.y+b.h { return b }
+    }
+    return w.native.work
+}
+fn workarea_at(w: *kit.Window, place: Box) -> Box { return usable(w,monitor_at(w,place)) }
+fn usable(w: *kit.Window, b: Box) -> Box {
     let c = &w.app.native
-    let b = w.native.work
     if !c.open { return b }
     let d = &c.display
     var now: [1]u32
@@ -584,9 +599,8 @@ fn locate(w: *kit.Window) {
     root_place(w)
     let c = w.native.client
     let d = &w.app.native.display
-    var layout: monitors.Layout
+    let layout = &w.app.native.monitors.current
     w.native.work = Box { w:d.screen.width as i64,h:d.screen.height as i64 }
-    if !monitors.screen_layout(d,&layout) { return }
     var best = 0
     for m in layout.items[..layout.count] {
         let b = Box { x:m.x as i64,y:m.y as i64,w:m.width as i64,h:m.height as i64 }
@@ -947,12 +961,29 @@ fn pump(a: *kit.App, busy: *bool) -> bool {
     }
     return !a.failed
 }
+// A monitor came, went or has another place. What is open stood on the old ones.
+fn monitors_event(a: *kit.App, e: *const ev.Event) -> bool {
+    let c = &a.native
+    if !monitors.monitor_event(&c.monitors,e) { return false }
+    // The size of the root is also for others.
+    let only = e.kind != 22
+    if monitors.update_monitors(&c.display,&c.monitors,e) != 1 { return only }
+    for w in a.windows[..a.count] {
+        if w.done || w.native.id == 0 { continue }
+        if w.popup.kind != input.PopupKind.Question { input.dismiss(w) }
+        locate(w)
+        panels.moved(w)
+        w.repaint = true
+    }
+    return only
+}
 // One event for all that may want it. Next is the one after it, if it is known.
 fn one(a: *kit.App, given: *const ev.Event, next: *const ev.Event, pair: bool, repeated: bool) {
     let c = &a.native
     // Of a panel with a window of its own it becomes one of the window below.
     var own = *given
     let e = &own
+    if monitors_event(a,e) { return }
     if sheets.event(a,e) || aside.event(a,e) || tips.event(a,e) || file_board.event(a,e) || image_part.event(a,e) || stages.event(a,e) || menu.event(a,e) || dragging.event(a,e) || look_event(a,e) { return }
     if next != null && (e.kind == 6 || e.kind == 22) && next.kind == e.kind && next.window == e.window && next.state == e.state &&
         !e.synthetic && !next.synthetic { return }
