@@ -10,8 +10,10 @@ import lopix.ui.control
 import lopix.ui.state
 import lopix.ui.settings
 import lopix.draw.canvas
+import std.math
 import std.mem
 import std.os
+import std.io
 
 const ROOT = "/org/a11y/atspi/accessible/root"
 const FRAME = "/org/a11y/atspi/accessible/frame"
@@ -85,6 +87,8 @@ struct Node {
     info: SettingInfo, parent: *Node, index: i64, count: i64,
     storage: [64]u8, path: *const u8,
     owed: Owed,
+    // For the publisher: the last list that had it.
+    seen: i64,
 }
 // What a reader may have missed about a node while the registry had not
 // answered yet: a change of something it could already read, or the whole node.
@@ -95,6 +99,8 @@ struct Bridge {
     clipboard: tx.ClipboardDispatch, pending: PendingClipboard,
     root_bus: *const u8, root_path: *const u8,
     bus: *void, unique: *const u8, registration: *void, ready: bool, failed: bool,
+    // The rule that the last refused control broke. Nothing is wrong with the bus then.
+    why: *const u8,
     asked: bool,
     patience: pt.Patience,
     root: Node, nodes: []Node, serial: i64, app_id: i32,
@@ -372,7 +378,13 @@ fn cache_change(b: *Bridge, n: *Node, add: bool) -> bool {
     if add {
         if !cache_item(b, m, n) { return false }
     } else if !reference(m, b.unique, n.path) { return false }
-    return sd_bus_send(b.bus, m, null) >= 0
+    return send(b, m)
+}
+// Only this says that the connection itself is of no more use.
+fn send(b: *Bridge, m: *void) -> bool {
+    if sd_bus_send(b.bus, m, null) >= 0 { return true }
+    b.failed = true
+    return false
 }
 
 fn child(b: *Bridge, parent: *Node, index: i64) -> *Node {
@@ -461,7 +473,7 @@ fn access_signal(b: *Bridge, n: *Node, iface: *const u8, member: *const u8, deta
     } else if str_equal(member, "BoundsChanged") {
         if !container(m, 'v', "(iiii)") || !rectangle(m, rect(b, n, 0)) { return false }
     } else if !container(m, 'v', "i") || !integer(m, 0) { return false }
-    return end(m) && container(m, 'a', "{sv}") && end(m) && sd_bus_send(b.bus, m, null) >= 0
+    return end(m) && container(m, 'a', "{sv}") && end(m) && send(b, m)
 }
 fn changed(b: *Bridge, n: *Node, key: *const u8, old: bool, now: bool) -> bool {
     if old == now { return true }
@@ -586,6 +598,7 @@ fn access_insert_node(b: *Bridge, parent: *Node, info: SettingInfo, native: *con
         if !cache_change(b, n, true) || !emit(b, parent, "ChildrenChanged", "add", n.index, n) { return null }
         return n
     }
+    b.why = "there are too many controls"
     return null
 }
 fn erase(b: *Bridge, n: *Node) -> bool {
@@ -1171,29 +1184,74 @@ fn access_device_box(r: Box, x: i64, y: i64) -> bool {
 fn access_parent_box(r: Box, parent: Box) -> bool {
     return access_device_box(r,-parent.x,-parent.y)
 }
+// False with b.failed: the bus is gone. Else only this control is refused, and b.why
+// says for which rule. Then leave_out lets the others go on.
 fn publish_key(b: *Bridge, p: Publication) -> bool {
-    return (p.role != NativeRole.Entry || p.area.reply != null) && publish_native(b,p)
+    if p.role == NativeRole.Entry && p.area.reply == null { return refuse(b,"an entry needs its text") }
+    return publish_native(b,p)
+}
+fn refuse(b: *Bridge, why: *const u8) -> bool {
+    b.why = why
+    return false
+}
+// Each refused control is named once, and no more than these in one program.
+var left: [16]ControlKey
+var left_count: i64
+// Takes back what is known of a refused control and goes on. False when the bus is gone.
+fn leave_out(b: *Bridge, p: *const Publication) -> bool {
+    if b.failed { return false }
+    b.place = 0
+    say_refused(p,b.why)
+    return access_find_key(b,p.key) == null || remove_key(b,p.key)
+}
+// Without its words, which can be private. The id is name, object and part of the key.
+fn say_refused(p: *const Publication, why: *const u8) {
+    if left_count == left[..].len { return }
+    for k in left[..left_count] { if same_key(k,p.key) { return } }
+    left[left_count] = p.key
+    left_count += 1
+    var role = access_native_name(p.role)
+    if role == null { role = "control" }
+    io_eprint("lopix: left out for the screen reader: "); io_eprint(role)
+    io_eprint(" "); say_number(p.key.name); io_eprint("/"); say_number(p.key.object); io_eprint("/"); say_number(p.key.part)
+    io_eprint(", "); io_eprintln(access_optional_text(why))
+}
+fn say_number(n: i64) {
+    var text: [24]u8
+    var rest = n
+    var at = 23
+    loop {
+        at -= 1
+        text[at] = (48+abs_i64(rest%10)) as u8
+        rest /= 10
+        if rest == 0 { break }
+    }
+    if n < 0 { at -= 1; text[at] = '-' }
+    io_eprint(&text[at])
 }
 fn publish_native(b: *Bridge, p: Publication) -> bool {
     let s = p.state
     let r = p.device
-    if b.keyed == null || !valid_key(p.key) || access_native_name(p.role) == null ||
-       p.name == null || p.name[0] == 0 || !s.visible || (p.expanded && !p.expandable) ||
-       !access_device_box(r, b.screen_x, b.screen_y) { return false }
+    if b.keyed == null || !valid_key(p.key) { return refuse(b,"it has no valid id") }
+    if access_native_name(p.role) == null { return refuse(b,"its role is not known") }
+    if p.name == null || p.name[0] == 0 { return refuse(b,"it has no name") }
+    if !s.visible { return refuse(b,"it is not visible") }
+    if p.expanded && !p.expandable { return refuse(b,"it is open but cannot open") }
+    if !access_device_box(r, b.screen_x, b.screen_y) { return refuse(b,"its box is not valid") }
     var parent = content(b)
     if !same_key(p.parent, ControlKey {}) {
         parent = access_find_key(b, p.parent)
-        if parent == null || !access_parent_box(r,parent.native.device) { return false }
+        if parent == null || !access_parent_box(r,parent.native.device) { return refuse(b,"what it is in is not there") }
     }
     if !same_key(p.labelled_by, ControlKey {}) {
         let label = access_find_key(b, p.labelled_by)
-        if label == null || label.native.role != NativeRole.Label || same_key(p.key, p.labelled_by) { return false }
+        if label == null || label.native.role != NativeRole.Label || same_key(p.key, p.labelled_by) { return refuse(b,"its label is not there") }
     }
     let numeric = adjustable(p.role) || readonly_range(p.role)
     var text = p.value
     if p.combo_value_name {
         if p.role != NativeRole.Combo || !valid_key(p.labelled_by) || p.value == null ||
-           !str_equal(p.name,p.value) { return false }
+           !str_equal(p.name,p.value) { return refuse(b,"its name is not its choice") }
         text = null
     }
     if numeric && p.adjustment.separate_description { text = null }
@@ -1211,24 +1269,24 @@ fn publish_native(b: *Bridge, p: Publication) -> bool {
         // Keep every integer in the exposed interval exactly representable on D-Bus.
         if a.minimum < -9007199254740991 || a.maximum > 9007199254740991 ||
            a.current < a.minimum || a.current > a.maximum || a.step <= 0 || a.step > 9007199254740991 ||
-           (adjustable(p.role) && a.dispatch == null) || p.value == null || p.value[0] == 0 || a.unit == null { return false }
+           (adjustable(p.role) && a.dispatch == null) || p.value == null || p.value[0] == 0 || a.unit == null { return refuse(b,"its number or range is not valid") }
         info.low = a.minimum
         info.high = a.maximum
         info.step = a.step
         info.value = a.current
     }
-    if p.role == NativeRole.Table && (p.table_rows < 0 || p.table_cols < 0) { return false }
+    if p.role == NativeRole.Table && (p.table_rows < 0 || p.table_cols < 0) { return refuse(b,"its size is not valid") }
     if p.role == NativeRole.TableCell && (!valid_key(p.table_key) || access_find_key(b, p.table_key) == null ||
-       p.cell_row < 0 || p.cell_col < 0) { return false }
+       p.cell_row < 0 || p.cell_col < 0) { return refuse(b,"its place in the table is not valid") }
     let n = access_find_key(b, p.key)
     if n == null { return access_insert_node(b, parent, info, &p) != null }
     let old = n.native
-    if n.parent != parent || old.role != p.role { return false }
+    if n.parent != parent || old.role != p.role { return refuse(b,"its role or place changed") }
     // Children store absolute window offsets. Only direct children acquire
     // a different parent-relative origin when this node moves.
     if n.count > 0 && (old.device.x != r.x || old.device.y != r.y) {
         for &slot in b.nodes {
-            if slot.path != null && slot.parent == n && !access_parent_box(slot.native.device,r) { return false }
+            if slot.path != null && slot.parent == n && !access_parent_box(slot.native.device,r) { return refuse(b,"its box is not valid") }
         }
     }
     let showing = access_in_view(n)
@@ -1346,13 +1404,13 @@ fn allocate_entry(out: **tx.Entry) -> bool {
 }
 // Publish only committed input. Never retain the controller's model or its strings.
 fn publish_entry(b: *Bridge, p: Publication, model: *const EditModel, dispatch: tx.TextDispatch) -> bool {
-    if p.role != NativeRole.Entry || p.value != null || p.name == null || model == null { return false }
+    if p.role != NativeRole.Entry || p.value != null || p.name == null || model == null { return refuse(b,"its text is not valid") }
     var next: *tx.Entry
     if !allocate_entry(&next) { return false }
     if !tx.snapshot(next,model,dispatch) || !tx.copy_label(&next.name,p.name) ||
        !tx.copy_label(&next.reason,p.reason) || !tx.copy_label(&next.error,p.error) {
         heap_free(next as *u8)
-        return false
+        return refuse(b,"its words are too long or not valid")
     }
     var owned = p
     owned.name = &next.name.bytes
