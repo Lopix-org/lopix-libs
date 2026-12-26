@@ -58,3 +58,9 @@ service: $(addprefix $(BUILD)/,$(SERVICE_PROGRAMS)) $(BUILD)/tests/private $(BUI
 .PHONY: service-held
 service-held: $(BUILD)/tests/service/held
 	$(ISOLATE) --chdir /tmp/home --setenv PATH /usr/bin /usr/bin/timeout 30 /usr/bin/dbus-run-session -- /suite/tests/service/held
+
+.PHONY: media-remote
+media-remote: $(BUILD)/tests/media/remote
+	$(ISOLATE) --chdir /tmp/home --setenv PATH /usr/bin --symlink usr/bin /bin \
+		--dir /tmp/run --perms 0700 --dir /tmp/runtime --setenv XDG_RUNTIME_DIR /tmp/runtime \
+		/usr/bin/timeout 30 /usr/bin/dbus-run-session -- /suite/tests/media/remote

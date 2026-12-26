@@ -1,0 +1,54 @@
+// A request belongs to the connection that acquired it. Never send Close
+// to an unrelated portal that has since taken over the well-known name.
+import lopix.service.bus as sd
+import lopix.service.dial as dial
+import lopix.service.portal_client as portal
+import lopix.access.wire as wire
+
+extern "libsystemd.so.0" fn sd_bus_message_set_auto_start(m:*void, on:i32) -> i32
+
+struct Hold {
+    bus:*void, wanted:bool, pending:bool, failed:bool,
+    owner:[256]u8, handle:[512]u8,
+}
+
+fn release(h:*Hold) {
+    if h.handle[0] == 0 { return }
+    var m:*void
+    let sent = sd_bus_message_new_method_call(h.bus,&m,&h.owner,&h.handle,portal.REQUEST_IFACE,"Close") >= 0 &&
+        dial.sd_bus_message_set_expect_reply(m,0) >= 0 && wire.sd_bus_send(h.bus,m,null) >= 0
+    sd_bus_message_unref(m)
+    h.handle[0] = 0
+    // Disconnect if the release could not be queued.
+    if !sent { h.failed = true }
+}
+fn acquired(m:*void, data:*void, err:*void) -> i32 {
+    let h = data as *Hold
+    h.pending = false
+    if sd_bus_message_get_error(m) != null { return 1 }
+    var path:*const u8
+    let owner = sd.sd_bus_message_get_sender(m)
+    if owner == null || owner[0] != ':' || !portal.copy_bounded(&h.owner,255,owner) ||
+       sd_bus_message_has_signature(m,"o") <= 0 || sd_bus_message_read_basic(m,'o',&path) <= 0 ||
+       !portal.str_equal_prefix(path,"/org/freedesktop/portal/desktop/request/") ||
+       !portal.copy_bounded(&h.handle,511,path) {
+        h.failed = true
+    } else if !h.wanted { release(h) }
+    return 1
+}
+fn play(h:*Hold, bus:*void, playing:bool) {
+    if h.wanted == playing { return }
+    h.wanted = playing
+    if !playing { release(h); return }
+    if h.pending { return }
+    h.bus = bus
+    var m:*void
+    if sd_bus_message_new_method_call(bus,&m,portal.PORTAL_NAME,portal.PORTAL_PATH,
+        "org.freedesktop.portal.Inhibit","Inhibit") < 0 { return }
+    defer sd_bus_message_unref(m)
+    // IDLE only. A missing portal is optional and is not started on our behalf.
+    h.pending = sd_bus_message_set_auto_start(m,0) >= 0 && wire.string(m,"") && wire.word(m,8) &&
+        wire.container(m,'a',"{sv}") && wire.container(m,'e',"sv") && wire.string(m,"reason") &&
+        wire.container(m,'v',"s") && wire.string(m,"Playing a video") && wire.end(m) &&
+        wire.end(m) && wire.end(m) && sd_bus_call_async(bus,null,m,acquired,h,0xffffffffffffffffu64) >= 0
+}

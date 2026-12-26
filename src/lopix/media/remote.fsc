@@ -1,0 +1,338 @@
+// Optional, per-video MPRIS service. One private session bus connection
+// owned by the UI loop. No media paths, decoder objects or file descriptors
+// cross the service. All callbacks run inside step at a stable Remote address.
+import std.os
+import std.mem
+import std.math
+import lopix.service.bus
+import lopix.service.client as svc
+import lopix.service.portal_client as portal
+import lopix.access.wire as wire
+import lopix.media.remote_idle as idle
+
+const PATH = "/org/mpris/MediaPlayer2"
+const ROOT = "org.mpris.MediaPlayer2"
+const PLAYER = "org.mpris.MediaPlayer2.Player"
+const PROPS = "org.freedesktop.DBus.Properties"
+const INFO = "org.freedesktop.DBus.Introspectable"
+
+enum Kind { None, Play, Pause, Toggle, Stop, Seek, Volume }
+struct Command { kind:Kind, value:i64 }
+struct State {
+    playing:bool, ended:bool, position:i64, duration:i64,
+    audio:bool, volume:i64, generation:i64,
+}
+struct Interest { fd:i64, delay:i64 }
+struct Remote {
+    bus:*void, owned:bool, failed:bool, more:bool, hold:idle.Hold, state:State,
+    identity:[128]u8, desktop:[160]u8, title:[1024]u8, name:[256]u8, track:[128]u8,
+}
+
+var instance:i64
+fn named(m:*void, data:*void, err:*void) -> i32 {
+    let r = data as *Remote
+    var code:u32
+    r.owned = sd_bus_message_read_basic(m,'u',&code) > 0 && code == 1
+    r.failed = !r.owned
+    return 1
+}
+fn register(r:*Remote) -> bool {
+    if sd_bus_service_name_is_valid(&r.name) <= 0 || sd_bus_open_user(&r.bus) < 0 { return false }
+    var m:*void
+    if sd_bus_message_new_method_call(r.bus,&m,svc.DRIVER,svc.DRIVER_PATH,svc.DRIVER,"RequestName") < 0 { return false }
+    defer sd_bus_message_unref(m)
+    return wire.string(m,&r.name) && wire.word(m,4) && sd_bus_call_async(r.bus,null,m,named,r,3000000) >= 0
+}
+fn close(r:*Remote) {
+    idle.release(&r.hold)
+    sd_bus_close_unref(r.bus)
+    *r = Remote {}
+}
+fn open(r:*Remote, identity:*const u8, desktop_id:*const u8, title:*const u8) -> bool {
+    close(r)
+    if !portal.copy_bounded(&r.identity,127,identity) || !portal.copy_bounded(&r.desktop,159,desktop_id) ||
+       !portal.copy_bounded(&r.title,1023,title) { return false }
+    instance += 1
+    // The longest input is 159 bytes and decimal fields have at most 19 digits each.
+    var n = append(&r.name,"org.mpris.MediaPlayer2.")
+    n += append(&r.name[n],desktop_id)
+    n += append(&r.name[n],".instance")
+    n += decimal(&r.name[n],@syscall(39))
+    r.name[n] = '_'
+    let _ = decimal(&r.name[n+1],instance)
+    let prefix = append(&r.track,"/org/mpris/MediaPlayer2/track/")
+    let _ = decimal(&r.track[prefix],instance)
+    if !register(r) { close(r); return false }
+    r.more = true
+    return true
+}
+
+fn interest(r:*Remote) -> Interest {
+    var out = Interest { fd:-1,delay:-1 }
+    if r.bus == null { return out }
+    let events = sd_bus_get_events(r.bus)
+    let fd = sd_bus_get_fd(r.bus)
+    var deadline:u64
+    if fd < 0 || events < 0 || sd_bus_get_timeout(r.bus,&deadline) < 0 {
+        close(r)
+        return out
+    }
+    out.fd = fd as i64
+    if deadline != 0xffffffffffffffffu64 {
+        out.delay = max_i64(0,(deadline as i64 - os_clock_ns()/1000+999)/1000)
+    }
+    // The app watches readability. Retry queued writes with a short timer.
+    if (events & 4) != 0 && (out.delay < 0 || out.delay > 5) { out.delay = 5 }
+    if r.more { out.delay = 0 }
+    return out
+}
+
+fn append(dst:*u8, s:*const u8) -> i64 {
+    let n = str_len(s)
+    mem_copy_bytes(dst,s,n)
+    return n
+}
+fn decimal(dst:*u8, value:i64) -> i64 {
+    var n:i64
+    if value >= 10 { n = decimal(dst,value/10) }
+    dst[n] = (48+value%10) as u8
+    return n+1
+}
+
+fn micros(m:*void, ms:i64) -> bool {
+    let us = ms*1000
+    return sd_bus_message_append_basic(m,'x',&us) >= 0
+}
+fn begin(m:*void, key:*const u8, sig:*const u8) -> bool {
+    return wire.container(m,'e',"sv") && wire.string(m,key) && wire.container(m,'v',sig)
+}
+fn end(m:*void) -> bool { return wire.end(m) && wire.end(m) }
+fn status(s:State) -> *const u8 {
+    if s.ended { return "Stopped" }
+    if s.playing { return "Playing" }
+    return "Paused"
+}
+fn level(s:State) -> i64 {
+    if !s.audio { return 0 }
+    return s.volume
+}
+fn metadata(r:*Remote, m:*void) -> bool {
+    return wire.container(m,'a',"{sv}") &&
+        begin(m,"mpris:trackid","o") && sd_bus_message_append_basic(m,'o',&r.track) >= 0 && end(m) &&
+        begin(m,"mpris:length","x") && micros(m,r.state.duration) && end(m) &&
+        begin(m,"xesam:title","s") && wire.string(m,&r.title) && end(m) && wire.end(m)
+}
+fn value(r:*Remote, m:*void, key:*const u8) -> bool {
+    let s = r.state
+    if str_equal(key,"Identity") { return wire.container(m,'v',"s") && wire.string(m,&r.identity) }
+    if str_equal(key,"DesktopEntry") { return wire.container(m,'v',"s") && wire.string(m,&r.desktop) }
+    if str_equal(key,"SupportedUriSchemes") || str_equal(key,"SupportedMimeTypes") {
+        return wire.container(m,'v',"as") && wire.container(m,'a',"s") && wire.end(m)
+    }
+    if str_equal(key,"PlaybackStatus") { return wire.container(m,'v',"s") && wire.string(m,status(s)) }
+    if str_equal(key,"Metadata") { return wire.container(m,'v',"a{sv}") && metadata(r,m) }
+    if str_equal(key,"Position") { return wire.container(m,'v',"x") && micros(m,s.position) }
+    if str_equal(key,"Volume") { return wire.container(m,'v',"d") && wire.number(m,(level(s) as f64)/100.0) }
+    if str_equal(key,"Rate") || str_equal(key,"MinimumRate") || str_equal(key,"MaximumRate") {
+        return wire.container(m,'v',"d") && wire.number(m,1.0)
+    }
+    return wire.container(m,'v',"b") && wire.boolean(m,str_equal(key,"CanPlay") ||
+        str_equal(key,"CanPause") || str_equal(key,"CanControl") || str_equal(key,"CanSeek"))
+}
+fn entry(r:*Remote, m:*void, key:*const u8) -> bool {
+    return wire.container(m,'e',"sv") && wire.string(m,key) && value(r,m,key) && end(m)
+}
+fn properties(r:*Remote, m:*void, iface:*const u8, only:*const u8) -> bool {
+    let keys = ["CanQuit","CanRaise","HasTrackList","Identity","DesktopEntry","SupportedUriSchemes",
+        "SupportedMimeTypes","PlaybackStatus","Metadata","Position","Volume","Rate","MinimumRate",
+        "MaximumRate","CanGoNext","CanGoPrevious","CanPlay","CanPause","CanSeek","CanControl"]
+    var first:i64 = 0
+    var limit:i64 = 7
+    if str_equal(iface,PLAYER) { first = 7; limit = 20 }
+    else if !str_equal(iface,ROOT) { return false }
+    if only == null && !wire.container(m,'a',"{sv}") { return false }
+    for i in first..limit {
+        if only != null {
+            if str_equal(keys[i],only) { return value(r,m,keys[i]) && wire.end(m) }
+        } else if !entry(r,m,keys[i]) { return false }
+    }
+    return only == null && wire.end(m)
+}
+fn changed(r:*Remote, old:State) {
+    let play = !str_equal(status(r.state),status(old))
+    let volume = level(r.state) != level(old)
+    let length = r.state.duration != old.duration
+    if !play && !volume && !length { return }
+    var m:*void
+    if wire.sd_bus_message_new_signal(r.bus,&m,PATH,PROPS,"PropertiesChanged") < 0 { return }
+    defer sd_bus_message_unref(m)
+    if wire.string(m,PLAYER) && wire.container(m,'a',"{sv}") &&
+       (!play || entry(r,m,"PlaybackStatus")) && (!volume || entry(r,m,"Volume")) &&
+       (!length || entry(r,m,"Metadata")) && wire.end(m) && wire.container(m,'a',"s") && wire.end(m) {
+        wire.sd_bus_send(r.bus,m,null)
+    }
+}
+fn update(r:*Remote, current:State) {
+    if r.bus == null { return }
+    let old = r.state
+    r.state = current
+    r.state.duration = max_i64(0,min_i64(86400000,current.duration))
+    r.state.position = max_i64(0,min_i64(r.state.duration,current.position))
+    r.state.volume = max_i64(0,min_i64(100,current.volume))
+    idle.play(&r.hold,r.bus,current.playing && !current.ended)
+    if !r.owned { return }
+    changed(r,old)
+    if old.generation != current.generation && old.duration > 0 {
+        var m:*void
+        if wire.sd_bus_message_new_signal(r.bus,&m,PATH,PLAYER,"Seeked") < 0 { return }
+        defer sd_bus_message_unref(m)
+        if micros(m,r.state.position) { wire.sd_bus_send(r.bus,m,null) }
+    }
+}
+
+fn reject(q:*void, name:*const u8) -> bool {
+    let error = BusError { name:name,message:"Unavailable media player action or property" }
+    wire.sd_bus_reply_method_error(q,&error)
+    return false
+}
+const INVALID = "org.freedesktop.DBus.Error.InvalidArgs"
+const UNKNOWN = "org.freedesktop.DBus.Error.UnknownMethod"
+const UNSUPPORTED = "org.freedesktop.DBus.Error.NotSupported"
+fn property(r:*Remote, q:*void, m:*void, cmd:*Command) -> bool {
+    let get = wire.sd_bus_message_is_method_call(q,PROPS,"Get") > 0
+    let all = wire.sd_bus_message_is_method_call(q,PROPS,"GetAll") > 0
+    let set = wire.sd_bus_message_is_method_call(q,PROPS,"Set") > 0
+    if !all && !get && !set { return reject(q,UNKNOWN) }
+    var iface:*const u8
+    var key:*const u8
+    if (all && sd_bus_message_has_signature(q,"s") <= 0) ||
+       (get && sd_bus_message_has_signature(q,"ss") <= 0) ||
+       (set && sd_bus_message_has_signature(q,"ssv") <= 0) ||
+       sd_bus_message_read_basic(q,'s',&iface) <= 0 ||
+       (!all && sd_bus_message_read_basic(q,'s',&key) <= 0) { return reject(q,INVALID) }
+    if !set {
+        if properties(r,m,iface,key) { return true }
+        return reject(q,"org.freedesktop.DBus.Error.UnknownProperty")
+    }
+    if !str_equal(iface,PLAYER) || (!str_equal(key,"Volume") && !str_equal(key,"Rate")) {
+        return reject(q,"org.freedesktop.DBus.Error.PropertyReadOnly")
+    }
+    var number:f64
+    if sd_bus_message_enter_container(q,'v',"d") <= 0 || sd_bus_message_read_basic(q,'d',&number) <= 0 ||
+       number != number { return reject(q,INVALID) }
+    if str_equal(key,"Rate") {
+        if number == 0.0 { cmd.kind = Kind.Pause }
+        else if number != 1.0 { return reject(q,UNSUPPORTED) }
+    } else {
+        if !r.state.audio { return reject(q,UNSUPPORTED) }
+        cmd.kind = Kind.Volume
+        if number >= 1.0 { cmd.value = 100 }
+        else if number > 0.0 { cmd.value = (number*100.0+0.5) as i64 }
+    }
+    return true
+}
+
+fn control(r:*Remote, q:*void, cmd:*Command) -> bool {
+    let method = wire.sd_bus_message_get_member(q)
+    let absolute = str_equal(method,"SetPosition")
+    if absolute || str_equal(method,"Seek") {
+        var track:*const u8
+        var us:i64
+        if (absolute && (sd_bus_message_has_signature(q,"ox") <= 0 || sd_bus_message_read_basic(q,'o',&track) <= 0)) ||
+           (!absolute && sd_bus_message_has_signature(q,"x") <= 0) ||
+           sd_bus_message_read_basic(q,'x',&us) <= 0 { return reject(q,INVALID) }
+        if absolute && (!str_equal(track,&r.track) || us < 0 || us > r.state.duration*1000) { return true }
+        var ms = us/1000
+        if !absolute { ms += r.state.position }
+        cmd.kind = Kind.Seek
+        cmd.value = max_i64(0,min_i64(r.state.duration,ms))
+        return true
+    }
+    if sd_bus_message_has_signature(q,"") <= 0 { return reject(q,INVALID) }
+    if str_equal(method,"Play") { cmd.kind = Kind.Play }
+    else if str_equal(method,"Pause") { cmd.kind = Kind.Pause }
+    else if str_equal(method,"PlayPause") { cmd.kind = Kind.Toggle }
+    else if str_equal(method,"Stop") { cmd.kind = Kind.Stop }
+    else { return reject(q,UNSUPPORTED) }
+    return true
+}
+
+fn receive(r:*Remote, q:*void) -> Command {
+    var cmd:Command
+    if wire.sd_bus_message_is_method_call(q,null,null) <= 0 { return cmd }
+    if !str_equal(wire.sd_bus_message_get_path(q),PATH) {
+        let _ = reject(q,"org.freedesktop.DBus.Error.UnknownObject")
+        return cmd
+    }
+    var m:*void
+    if wire.sd_bus_message_new_method_return(q,&m) < 0 { return cmd }
+    defer sd_bus_message_unref(m)
+    var ok:bool
+    if wire.sd_bus_message_is_method_call(q,PROPS,null) > 0 { ok = property(r,q,m,&cmd) }
+    else if wire.sd_bus_message_is_method_call(q,PLAYER,null) > 0 { ok = control(r,q,&cmd) }
+    else if wire.sd_bus_message_is_method_call(q,INFO,"Introspect") > 0 { ok = introspect(m) }
+    else { let _ = reject(q,UNKNOWN) }
+    if ok { wire.sd_bus_send(r.bus,m,null) }
+    return cmd
+}
+fn step(r:*Remote) -> Command {
+    if r.bus == null { return Command {} }
+    r.more = true
+    for i in 0..8 {
+        var q:*void
+        let rc = sd_bus_process(r.bus,&q)
+        if rc < 0 || r.failed || r.hold.failed {
+            sd_bus_message_unref(q)
+            close(r)
+            break
+        }
+        if rc == 0 { r.more = false; break }
+        if q != null {
+            let cmd = receive(r,q)
+            sd_bus_message_unref(q)
+            if cmd.kind != Kind.None { return cmd }
+        }
+    }
+    return Command {}
+}
+
+// Include the standard properties interface for clients which build a proxy
+// from Introspect instead of using the MPRIS interface definitions directly.
+fn introspect(m:*void) -> bool {
+    let xml = [
+        "<node><interface name='org.freedesktop.DBus.Introspectable'>",
+        "<method name='Introspect'><arg type='s' direction='out'/></method></interface>",
+        "<interface name='org.freedesktop.DBus.Properties'>",
+        "<method name='Get'><arg type='s'/><arg type='s'/><arg type='v' direction='out'/></method>",
+        "<method name='GetAll'><arg type='s'/><arg type='a{sv}' direction='out'/></method>",
+        "<method name='Set'><arg type='s'/><arg type='s'/><arg type='v'/></method>",
+        "<signal name='PropertiesChanged'><arg type='s'/><arg type='a{sv}'/><arg type='as'/></signal></interface>",
+        "<interface name='org.mpris.MediaPlayer2'>",
+        "<property name='Identity' type='s' access='read'/><property name='DesktopEntry' type='s' access='read'/>",
+        "<property name='CanQuit' type='b' access='read'/><property name='CanRaise' type='b' access='read'/>",
+        "<property name='HasTrackList' type='b' access='read'/>",
+        "<property name='SupportedUriSchemes' type='as' access='read'/>",
+        "<property name='SupportedMimeTypes' type='as' access='read'/></interface>",
+        "<interface name='org.mpris.MediaPlayer2.Player'>",
+        "<method name='Play'/><method name='Pause'/><method name='PlayPause'/><method name='Stop'/>",
+        "<method name='Seek'><arg type='x'/></method>",
+        "<method name='SetPosition'><arg type='o'/><arg type='x'/></method>",
+        "<signal name='Seeked'><arg type='x'/></signal>",
+        "<property name='PlaybackStatus' type='s' access='read'/><property name='Metadata' type='a{sv}' access='read'/>",
+        "<property name='Position' type='x' access='read'>",
+        "<annotation name='org.freedesktop.DBus.Property.EmitsChangedSignal' value='false'/></property>",
+        "<property name='Volume' type='d' access='readwrite'/><property name='Rate' type='d' access='readwrite'/>",
+        "<property name='MinimumRate' type='d' access='read'/><property name='MaximumRate' type='d' access='read'/>",
+        "<property name='CanGoNext' type='b' access='read'/><property name='CanGoPrevious' type='b' access='read'/>",
+        "<property name='CanPlay' type='b' access='read'/><property name='CanPause' type='b' access='read'/>",
+        "<property name='CanSeek' type='b' access='read'/><property name='CanControl' type='b' access='read'/>",
+        "</interface></node>",
+    ]
+    var out:[4096]u8
+    var n:i64
+    for part in xml {
+        if n + str_len(part) >= 4096 { return false }
+        n += append(&out[n],part)
+    }
+    return wire.string(m,&out)
+}
