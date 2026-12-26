@@ -1,10 +1,15 @@
 // The kit against a server that is behind. Another program holds the server, so
 // a frame stays on the way: moves wait and nothing is painted, a key works.
+// Then the window goes elsewhere: nothing is painted, hardly anything is asked, and the
+// pixels that were off the screen are there again.
 // Runs inside tests/app/desktop.fsc, which starts the desktop.
 import std.io
 import std.os
 import lopix.app.kit as kit
+import lopix.app.surface as surface
 import lopix.ui.push_button
+import lopix.ui.state
+import lopix.x11.events as ev
 import lopix.x11.pace as pace
 
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
@@ -15,6 +20,14 @@ extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
 extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
 extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
 extern "libc.so.6" fn alarm(seconds: u32) -> u32
+
+extern "libX11.so.6" fn XMoveWindow(d: *void, w: u64, x: i32, y: i32) -> i32
+extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
+extern "libX11.so.6" fn XTranslateCoordinates(d: *void, w: u64, to: u64, x: i32, y: i32, rx: *i32, ry: *i32, child: *u64) -> i32
+extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, wide: u32, high: u32, planes: u64, format: i32) -> *void
+extern "libX11.so.6" fn XGetPixel(i: *void, x: i32, y: i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(i: *void) -> i32
+extern "libxcb.so.1" fn xcb_no_operation(c: *void) -> u32
 
 struct Model { bold: bool }
 var model: Model
@@ -27,6 +40,68 @@ fn view(data: *void, w: *kit.Window) {
 fn act(data: *void, w: *kit.Window, a: *const kit.Action) { if a.kind == kit.ActionKind.Change { model.bold = a.value != 0 } }
 fn turns(n: i64) { for i in 0..n { kit.turn(&app,false); os_sleep_ms(2) } }
 fn fail(name: *const u8) -> i64 { io_eprint("FAIL held server: "); io_eprintln(name); return 1 }
+// The corner as the server knows it.
+fn corner(other: *void, id: u32, x: *i64, y: *i64) {
+    var rx: i32
+    var ry: i32
+    var child: u64
+    XTranslateCoordinates(other,id as u64,XDefaultRootWindow(other),0,0,&rx,&ry,&child)
+    *x = rx as i64
+    *y = ry as i64
+}
+fn same_place(other: *void, w: *kit.Window) -> bool {
+    var x: i64
+    var y: i64
+    corner(other,w.native.id,&x,&y)
+    return x == w.native.client.x && y == w.native.client.y
+}
+fn moved_to(other: *void, w: *kit.Window, x: i64, y: i64) -> bool {
+    let old = w.native.client
+    XMoveWindow(other,w.native.id as u64,x as i32,y as i32)
+    XSync(other,0)
+    for i in 0..500 {
+        turns(1)
+        let c = w.native.client
+        if (c.x != old.x || c.y != old.y) && same_place(other,w) { return true }
+    }
+    return false
+}
+fn pixels(other: *void, w: *kit.Window) -> u64 {
+    let c = w.native.client
+    let i = XGetImage(other,w.native.id as u64,0,0,c.w as u32,c.h as u32,0xffffff,2)
+    if i == null { return 0 }
+    var n = 1469598103934665603u64
+    for y in 0..c.h { for x in 0..c.w { n = ((n << 5)|(n >> 59))^(XGetPixel(i,x as i32,y as i32) & 0xffffff) } }
+    XDestroyImage(i)
+    return n
+}
+fn elsewhere(other: *void, w: *kit.Window) -> *const u8 {
+    let c = w.native.client
+    if !moved_to(other,w,c.x+60,c.y+40) { return "the window goes elsewhere" }
+    turns(20)
+    let before = pixels(other,w)
+    if !w.voice.online { return "a screen reader" }
+    if before == 0 { return "a picture of the window" }
+    // Partly off the screen, and back again.
+    if !moved_to(other,w,-120,c.y+90) || !moved_to(other,w,c.x+30,c.y+50) { return "off the screen and back" }
+    var same: bool
+    for i in 0..200 { turns(2); if pixels(other,w) == before { same = true; break } }
+    if !same { return "what was off the screen is there again" }
+    if w.voice.bridge.screen_x != w.native.client.x || w.voice.bridge.screen_y != w.native.client.y { return "the screen reader knows the place" }
+    // What one place costs: the state is asked for, and nothing is painted.
+    let n = w.native.client
+    let d = &app.native.display
+    let e = ev.Event { kind:22,synthetic:true,window:w.native.id,x:n.x as i16+3,y:n.y as i16,width:n.w as u16,height:n.h as u16 }
+    let first = xcb_no_operation(d.conn)
+    surface.window_event(w,&e,ControlKey {})
+    if xcb_no_operation(d.conn)-first != 2 { return "one question for a place" }
+    if w.repaint || w.rebuild || w.native.client.x != n.x+3 { return "a place paints nothing" }
+    // An event of the server says less, so it asks.
+    let real = ev.Event { kind:22,window:w.native.id,width:n.w as u16,height:n.h as u16 }
+    surface.window_event(w,&real,ControlKey {})
+    if w.repaint || !same_place(other,w) { return "the place from the server" }
+    return null
+}
 fn main(argc: i64, argv: **u8) -> i64 {
     // Waiting for the server that is held would never end.
     alarm(20)
@@ -64,5 +139,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     for i in 0..500 { turns(1); if !w.repaint && w.state.hover.name != 0 { break } }
     // The place of the last move counts.
     if w.repaint || w.state.hover.name == 0 { return fail("goes on") }
+    let wrong = elsewhere(other,w)
+    if wrong != null { return fail(wrong) }
     return 0
 }

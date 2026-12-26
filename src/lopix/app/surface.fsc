@@ -597,6 +597,11 @@ fn beside_others(w: *kit.Window, class: []const u8, width: i64, height: i64, per
 }
 fn locate(w: *kit.Window) {
     root_place(w)
+    choose_monitor(w)
+}
+// The one that shows most of the window.
+fn choose_monitor(w: *kit.Window) {
+    if !w.app.native.open { return }
     let c = w.native.client
     let d = &w.app.native.display
     let layout = &w.app.native.monitors.current
@@ -610,6 +615,7 @@ fn locate(w: *kit.Window) {
 }
 fn read_state(w: *kit.Window) {
     let c = &w.app.native
+    if !c.open { return }
     var atoms: [32]u32
     let n = prop.get32(&c.display,w.native.id,c.state,4,atoms[..])
     var found = 0
@@ -699,7 +705,7 @@ fn paint(w: *kit.Window) -> bool {
     if hung == Submission.Failed { return false }
     if whole || hung == Submission.Copied || sent == Submission.Copied || over == Submission.Copied { w.app.native.sent = true }
     w.repaint = false
-    if whole { voice.publish(w) }
+    if whole { voice.publish(w) } else { voice.follow_place(w) }
     return true
 }
 
@@ -977,6 +983,13 @@ fn monitors_event(a: *kit.App, e: *const ev.Event) -> bool {
     }
     return only
 }
+// Of several moves or places in a row only the last one counts. One from the window manager
+// and one from the server say different things.
+fn joins(e: *const ev.Event, next: *const ev.Event) -> bool {
+    if (e.kind != 6 && e.kind != 22) || next.kind != e.kind || next.window != e.window || next.state != e.state { return false }
+    if !e.synthetic && !next.synthetic { return true }
+    return e.kind == 22 && e.synthetic && next.synthetic && e.width == next.width && e.height == next.height && e.border == next.border
+}
 // One event for all that may want it. Next is the one after it, if it is known.
 fn one(a: *kit.App, given: *const ev.Event, next: *const ev.Event, pair: bool, repeated: bool) {
     let c = &a.native
@@ -985,8 +998,7 @@ fn one(a: *kit.App, given: *const ev.Event, next: *const ev.Event, pair: bool, r
     let e = &own
     if monitors_event(a,e) { return }
     if sheets.event(a,e) || aside.event(a,e) || tips.event(a,e) || file_board.event(a,e) || image_part.event(a,e) || stages.event(a,e) || menu.event(a,e) || dragging.event(a,e) || look_event(a,e) { return }
-    if next != null && (e.kind == 6 || e.kind == 22) && next.kind == e.kind && next.window == e.window && next.state == e.state &&
-        !e.synthetic && !next.synthetic { return }
+    if next != null && joins(e,next) { return }
     if e.kind == ev.SCROLLED {
         let q = window_of(a,e.window)
         if q != null && !q.done && q.native.id == e.window {
@@ -1054,16 +1066,26 @@ fn window_event(w: *kit.Window, e: *const ev.Event, old: ControlKey) {
     match e.kind {
         21,22 => {
             let before = n.client
-            locate(w)
+            // The window manager names the place on the root, so there is nothing to ask. In
+            // an event of the server it is the place within the frame.
+            if e.kind == 22 && e.synthetic && e.border == 0 {
+                n.client.x = e.x as i64
+                n.client.y = e.y as i64
+                choose_monitor(w)
+            } else { locate(w) }
+            // Another place alone changes no pixel. What was covered comes back with Expose.
+            if e.kind == 21 { w.repaint = true }
             if e.kind == 22 && (e.width as i64 != n.client.w || e.height as i64 != n.client.h) {
                 if !resize(w,e.width as i64,e.height as i64) { w.app.failed = true }
+                w.repaint = true
             } else if before.x != n.client.x || before.y != n.client.y {
                 if w.popup.kind != input.PopupKind.Question { input.dismiss(w) }
                 panels.moved(w)
+                // The place is among what an application remembers.
+                again.touch(w)
             }
             input.replace_question(w)
             note_place(w)
-            w.repaint = true
         }
         33 => {
             if e.detail == 32 && e.atom == c.protocols && e.raw.words[3] == c.delete && w.popup.kind != input.PopupKind.Question {
