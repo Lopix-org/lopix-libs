@@ -1,7 +1,8 @@
 // Dragging out of a window of this program with XDND: which window lies below
 // the pointer, what it answers, and the drop. The protocol is in lopix.x11.xdnd.
 // One position is on the way at a time. A newer one waits for the answer, so a
-// slow program never gets a queue of them.
+// slow program never gets a queue of them. The same position is not sent twice,
+// except now and then, so that a target does not give up a drag that rests.
 import lopix.x11.core
 import lopix.x11.events
 import lopix.x11.places as places
@@ -16,6 +17,7 @@ extern "libxcb.so.1" fn xcb_query_pointer_reply(c: *void, seq: u32, err: **u8) -
 const DRAG_COPY = 1
 const DRAG_MOVE = 2
 const DRAG_REPLY_MS = 3000           // for the answer to a position
+const DRAG_AGAIN_MS = 2000           // a resting drag says again where it is
 const DRAG_FETCH_MS = 60000          // for a program to take what was dropped
 const DRAG_DEEPEST = 16
 
@@ -29,6 +31,8 @@ struct DragSource {
     offered: i64,
     // When the open position was sent, zero for none. A newer one waits.
     asked: i64, owed: bool, owed_x: i64, owed_y: i64,
+    // The last position that was sent, when, and the actions with it.
+    sent: i64, sent_x: i64, sent_y: i64, sent_for: i64, wish: i64,
     // The button is up, the answer is not there yet. Then: the other has it.
     dropping: bool, dropped: bool,
     // The target speaks a version that cannot say how a drop went.
@@ -125,27 +129,34 @@ fn drag_source_actions(s: *DragSource, which: i64) {
 fn drag_source_over(s: *DragSource, w: *const DragFound, x: i64, y: i64, which: i64) -> bool {
     let p = &s.protocol
     if w.window == 0 || s.count == 0 { drag_source_leave(s); return false }
-    if p.active && (s.dropped || p.target_win != w.window) { drag_source_leave(s) }
+    if p.active && (s.dropped || p.target_win != w.window || p.proxy != w.proxy) { drag_source_leave(s) }
     drag_source_actions(s,which)
+    s.wish = which
     let action = p.action
     let new = !p.active
     if new {
         p.proxy = w.proxy
         p.version = w.version
         if !dnd.source_begin(p,w.window,s.stamp,action,s.entries,s.count) { dnd.clear_source_session(p); return false }
-        s.asked = 0; s.owed = false
+        s.asked = 0; s.owed = false; s.sent = 0
     }
+    if s.sent != 0 && s.sent_x == x && s.sent_y == y && s.sent_for == which && !drag_source_stale(s,drag_now()) { s.owed = false; return new }
     if s.asked != 0 { s.owed = true; s.owed_x = x; s.owed_y = y } else { drag_source_send(s,x,y) }
     return new
+}
+// The target has answered, and its patience with a drag that rests is not endless.
+fn drag_source_stale(s: *const DragSource, now: i64) -> bool {
+    return s.protocol.active && !s.dropped && !s.dropping && s.asked == 0 && s.sent != 0 && now-s.sent >= DRAG_AGAIN_MS
 }
 fn drag_source_send(s: *DragSource, x: i64, y: i64) {
     s.owed = false
     s.asked = drag_now()
+    s.sent = s.asked; s.sent_x = x; s.sent_y = y; s.sent_for = s.wish
     if !dnd.source_position(&s.protocol,x as i16,y as i16) { drag_source_forget(s) }
 }
 fn drag_source_forget(s: *DragSource) {
     dnd.clear_source_session(&s.protocol)
-    s.asked = 0; s.owed = false; s.dropping = false; s.dropped = false
+    s.asked = 0; s.owed = false; s.sent = 0; s.dropping = false; s.dropped = false
 }
 // Not the other program any more. After the drop it still gets the data, until
 // the next drag begins.
@@ -158,11 +169,12 @@ fn drag_source_leave(s: *DragSource) {
 fn drag_source_taken(s: *const DragSource) -> bool { return s.protocol.active && s.protocol.status_accepted }
 fn drag_source_copies(s: *const DragSource) -> bool { return s.protocol.status_action == s.protocol.action_copy }
 
-// The button is up. False when nobody is there to take it.
+// The button is up. The answer to this place may be old, so the target says it once
+// more before the drop. False when nobody is there to take it.
 fn drag_source_drop(s: *DragSource) -> bool {
     if !s.protocol.active { return false }
     s.dropping = true
-    if s.asked == 0 { drag_source_let_go(s) }
+    if s.asked == 0 { drag_source_send(s,s.sent_x,s.sent_y) }
     return s.protocol.active
 }
 // The answer to the last position is there, and the button is up.
@@ -209,5 +221,6 @@ fn drag_source_tick(s: *DragSource, now: i64) -> bool {
     let was = s.dropped || s.dropping
     if s.dropped && now >= s.protocol.deadline { drag_source_forget(s) }
     if s.dropping && s.asked != 0 && now-s.asked > DRAG_REPLY_MS { drag_source_leave(s) }
+    if drag_source_stale(s,now) { drag_source_send(s,s.sent_x,s.sent_y) }
     return was && !s.protocol.active
 }

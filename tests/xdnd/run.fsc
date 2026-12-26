@@ -3,6 +3,7 @@ import lopix.x11.core
 import lopix.x11.properties
 import lopix.x11.events
 import lopix.x11.windows
+import lopix.platform.drag_source
 import std.io
 import std.mem
 import std.os
@@ -361,6 +362,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if code != 0 { return code }
 
     close_source(&src)
+    let rest = resting(&src_display, src_win, &tgt)
+    if rest != 0 { return rest }
     close_target(&tgt)
     disconnect(&src_display)
     disconnect(&tgt_display)
@@ -373,6 +376,79 @@ fn hover(s: *Source, t: *Target, kind: u32, text: []const u8, time: u32) -> bool
     if !source_begin(s, t.win, time, s.action_copy, e, 1) || !source_position(s, 10, 20) { return false }
     pump_both(s, t, 30)
     return true
+}
+
+// Both sides once more, with the positions that arrive. As in a program: each answer asks
+// again for the same place.
+fn hold(s: *DragSource, t: *Target, f: *const DragFound, x: i64, which: i64, seen: *i64) {
+    for i in 0..30 {
+        var ev: Event
+        var progress = false
+        while next(s.display, false, &ev) == 1 {
+            progress = true
+            if drag_source_event(s, &ev) == DragNews.Answered { drag_source_over(s, f, x, 20, which) }
+        }
+        while next(t.display, false, &ev) == 1 {
+            var m: Message
+            if message32(&ev, &m) && m.atom == t.position { *seen += 1 }
+            target_handle_event(t, &ev)
+            progress = true
+        }
+        if !progress { os_sleep_ms(2) }
+    }
+}
+// A drag that rests says once where it is, and now and then again, until it is let go.
+fn resting(d: *Display, id: u32, t: *Target) -> i64 {
+    let file = "file:///tmp/a.desktop\r\n"[..]
+    var s: DragSource
+    t.only = FILES
+    if !drag_source_open(&s, d, id) { return 110 }
+    defer drag_source_close(&s)
+    let give = [Entry { target: s.protocol.uri, data: file.ptr as *u8, len: file.len }]
+    drag_source_give(&s, give[..], 9500)
+    let found = DragFound { window: t.win, version: 5 }
+    var seen: i64
+    drag_source_over(&s, &found, 10, 20, DRAG_COPY)
+    hold(&s, t, &found, 10, DRAG_COPY, &seen)
+    if seen != 1 || !drag_source_taken(&s) { io_println("a resting drag says it once"); return 111 }
+    // Another key or proxy is news without a move.
+    drag_source_over(&s, &found, 10, 20, DRAG_MOVE)
+    hold(&s, t, &found, 10, DRAG_MOVE, &seen)
+    if seen != 2 || t.pending_action != t.action_move { io_println("another action"); return 112 }
+    // There and back while the target thinks: what it was asked still holds.
+    drag_source_over(&s, &found, 11, 20, DRAG_MOVE)
+    drag_source_over(&s, &found, 12, 20, DRAG_MOVE)
+    drag_source_over(&s, &found, 11, 20, DRAG_MOVE)
+    hold(&s, t, &found, 11, DRAG_MOVE, &seen)
+    if seen != 3 { io_println("there and back"); return 113 }
+    drag_source_over(&s, &found, 12, 20, DRAG_MOVE)
+    drag_source_over(&s, &found, 13, 20, DRAG_MOVE)
+    hold(&s, t, &found, 13, DRAG_MOVE, &seen)
+    if seen != 5 { io_println("the last move counts"); return 114 }
+    // Longer than a target waits, in steps of the clock.
+    for i in 0..4 {
+        s.sent -= DRAG_AGAIN_MS
+        t.deadline = clock_ms() + 1000
+        drag_source_tick(&s, clock_ms())
+        drag_source_tick(&s, clock_ms())
+        hold(&s, t, &found, 13, DRAG_MOVE, &seen)
+        if seen != 6+i || t.deadline < clock_ms() + 3000 { io_println("a long rest"); return 115 }
+    }
+    // The answer is asked for once more, and it counts.
+    if !drag_source_drop(&s) || s.dropped { io_println("the last question"); return 116 }
+    hold(&s, t, &found, 13, DRAG_MOVE, &seen)
+    if seen != 10 || !t.result_valid || t.result_target != t.uri { io_println("drop after a long rest"); return 117 }
+    if drag_source_outcome(&s) != DRAG_MOVE { io_println("outcome"); return 118 }
+    target_clear_result(t)
+    // It takes nothing any more, so the drop is none.
+    drag_source_give(&s, give[..], 9600)
+    drag_source_over(&s, &found, 10, 20, DRAG_COPY)
+    hold(&s, t, &found, 10, DRAG_COPY, &seen)
+    t.refused = true
+    if !drag_source_taken(&s) || !drag_source_drop(&s) { return 119 }
+    hold(&s, t, &found, 10, DRAG_COPY, &seen)
+    if seen != 12 || t.result_valid || t.active || drag_source_busy(&s) { io_println("refused at the end"); return 120 }
+    return 0
 }
 
 fn file_target(s: *Source, t: *Target) -> i64 {
