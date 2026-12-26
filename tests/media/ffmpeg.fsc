@@ -1,0 +1,149 @@
+
+// Load optional private fixtures and system libraries first. Run all
+// demux, seek and decode calls with the same restriction as playback.
+import std.io
+import std.os
+import media.ff_fixture as mkv
+import lopix.media.ffmpeg as ff
+import lopix.media.ff_abi as abi
+import lopix.pictures.fence as sandbox
+
+var colors: [1048576]u8
+var silent: [1048576]u8
+var pixels: [129600]u32
+var samples: [8192]i16
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+
+fn generated() {
+    var f: mkv.File
+    mkv.make(&f,""[..])
+    var d: ff.Decoder
+    defer ff.close(&d)
+    check(!ff.open(&d,f.data[..16]),"truncated EBML")
+    check(!ff.open(&d,"not a media file"[..]),"unrecognized container")
+    check(!ff.open(&d,"1234ftypbad data"[..]),"broken MP4")
+    if !ff.open(&d,f.data[..f.n]) { check(false,"open AVC in Matroska"); return }
+    check(d.width == 16 && d.height == 16 && d.duration_us == 20000,"display dimensions and duration")
+    check(!ff.video(&d,0,pixels[..255]) && !ff.video(&d,-1,pixels[..]),"output and time bounds")
+    check(!ff.seek(&d,20001),"seek beyond duration")
+    check(ff.video(&d,0,pixels[..256]) && d.video_us == 0 && d.next_us == 10000 &&
+        pixels[0] == 0xff000000u32 && pixels[255] == pixels[0],"first picture and time range")
+    pixels[0] = 0
+    check(ff.video(&d,9999,pixels[..256]) && pixels[0] == 0xff000000u32,"redraw same picture")
+    check(ff.video(&d,10000,pixels[..256]) && d.video_us == 10000 && d.next_us == 20000 &&
+        pixels[0] == 0xffffffffu32 && pixels[255] == pixels[0],"advance on boundary")
+    check(ff.video(&d,20000,pixels[..256]) && pixels[0] == 0xffffffffu32,"retain final picture")
+    if abi.audio_available {
+        check(d.audio && ff.sound(&d,samples[..1]) < 0,"whole stereo frames only")
+        check(ff.sound(&d,samples[..960]) == 480 && d.audio_us == 0,"independent audio cursor")
+        for i in 0..480 {
+            if samples[2*i] != 1000 || samples[2*i+1] != -1000 {
+                check(false,"signed interleaved stereo"); break
+            }
+        }
+        check(ff.sound(&d,samples[..]) == 480 && d.audio_us == 10000,"remainder of decoded block")
+        check(ff.sound(&d,samples[..]) == 0 && ff.sound(&d,samples[..]) == 0,"audio drained")
+        check(ff.seek(&d,15000) && ff.sound(&d,samples[..]) == 240 && d.audio_us == 15000,
+            "discard audio before seek target")
+    }
+    check(ff.seek(&d,0) && ff.video(&d,0,pixels[..]) && pixels[0] == 0xff000000u32,
+        "seek after end of stream")
+    check(!ff.open(&d,""[..]) && d.width == 0 && !ff.video(&d,0,pixels[..]),
+        "failed reopen releases old content")
+    ff.close(&d)
+}
+
+fn near(pixel: u32, expected: i64) -> bool {
+    let actual = pixel as i64
+    for shift in [0,8,16] {
+        let delta = ((actual >> shift) & 255)-((expected >> shift) & 255)
+        if delta < -8 || delta > 8 { return false }
+    }
+    return actual >> 24 == 255
+}
+fn matches(x: i64, y: i64, expected: i64) -> bool {
+    return near(pixels[y*480+x],expected)
+}
+fn containers(vp8: []const u8) {
+    var d: ff.Decoder
+    defer ff.close(&d)
+    var mp4: mkv.File
+    mkv.progressive(&mp4)
+    check(ff.open(&d,mp4.data[..mp4.n]) && !d.audio && ff.video(&d,0,pixels[..]) &&
+        pixels[0] == 0xff000000u32 && ff.video(&d,10000,pixels[..]) &&
+        pixels[0] == 0xffffffffu32,"progressive AVC MP4")
+    var webm: mkv.File
+    mkv.make(&webm,vp8)
+    check(ff.open(&d,webm.data[..webm.n]) && !d.audio && d.width == 96 && d.height == 64 &&
+        ff.video(&d,0,pixels[..]) && near(pixels[16*96+24],0xff0000) &&
+        near(pixels[16*96+72],0x00ff00) && near(pixels[48*96+24],0x0000ff) &&
+        near(pixels[48*96+72],0xffffff),"WebM VP8 color quadrants")
+}
+
+fn recording(bytes: []const u8, sound: bool) {
+    var d: ff.Decoder
+    defer ff.close(&d)
+    if !ff.open(&d,bytes) { check(false,"open Recorder file"); return }
+    check(d.width == 480 && d.height == 270 && d.duration_us > 2000000 &&
+        d.audio == (sound && abi.audio_available),"Recorder streams")
+    check(ff.video(&d,0,pixels[..]) && matches(80,90,0xcc3030) && matches(240,90,0x30cc30) &&
+        matches(400,90,0x3030cc) && matches(80,240,0xcc3030),"Recorder primary colors")
+    var frames = 1
+    while d.next_us < d.duration_us {
+        let target = d.next_us
+        if !ff.video(&d,target,pixels[..]) || d.video_us != target || d.next_us <= target {
+            check(false,"sequential presentation timestamps")
+            return
+        }
+        frames += 1
+    }
+    check(frames >= 30 && matches(80,240,0xe0e0e0),"Recorder end and changed pixels")
+    check(ff.seek(&d,0) && ff.video(&d,0,pixels[..]) && matches(80,240,0xcc3030),
+        "Recorder rewind")
+    if d.audio {
+        check(ff.sound(&d,samples[..]) == 648 && d.audio_us == 0 &&
+            ff.sound(&d,samples[..]) == 960 && d.audio_us == 13500,"Opus pre-skip applied once")
+    }
+    check(ff.seek(&d,2000000) && ff.video(&d,2000000,pixels[..]) &&
+        d.video_us <= 2000000 && d.next_us > 2000000 && matches(80,240,0xe0e0e0),
+        "seek to changed picture between timestamps")
+    if d.audio {
+        check(ff.sound(&d,samples[..]) > 0 && d.audio_us == 2000000,"seek audio to video target")
+    }
+    io_print("Recorder frames "); io_print_i64(frames); io_println("")
+}
+fn read(path: *const u8, storage: []u8) -> i64 {
+    let fd = os_open(path,0,0)
+    if fd < 0 { return 0 }
+    defer os_close(fd)
+    return os_read(fd,storage.ptr,storage.len)
+}
+fn main() -> i64 {
+    var d: ff.Decoder
+    var unprepared: mkv.File
+    mkv.progressive(&unprepared)
+    if ff.open(&d,unprepared.data[..unprepared.n]) ||
+        abi.library("liblopix-missing-format.so","avformat_version",63) != null ||
+        abi.library("libavutil.so.61","avutil_version",62) != null { return 1 }
+    // The kit's lossily compressed WebP contains a standalone VP8 keyframe.
+    var picture: [154]u8
+    if read("/pictures/plain.webp",picture[..]) != 154 { return 1 }
+    let a = read("/suite/colors.mp4",colors[..])
+    let b = read("/suite/silent.mp4",silent[..])
+    if !ff.prepare() {
+        io_println("SKIP optional FFmpeg libraries unavailable")
+        return 0
+    }
+    if !ff.prepare() || !sandbox.fence(false) { return 1 }
+    generated()
+    containers(picture[20..])
+    if a > 0 { recording(colors[..a],true) }
+    if b > 0 { recording(silent[..b],false) }
+    if failures != 0 { return 1 }
+    return 0
+}

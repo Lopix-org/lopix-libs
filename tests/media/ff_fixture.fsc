@@ -1,0 +1,189 @@
+// A self-contained Matroska sample built in memory. Two 16x16 AVC I_PCM
+// pictures and 20 ms of signed left/right PCM with known sample values.
+import std.mem
+struct File { data: [8192]u8, n: i64 }
+
+fn put(f: *File, n: i64, size: i64) {
+    for i in 0..size rev {
+        f.data[f.n] = (n >> (8*i)) as u8
+        f.n += 1
+    }
+}
+fn begin(f: *File, code: i64) -> i64 {
+    if code < 256 { put(f,code,1) }
+    else if code < 65536 { put(f,code,2) }
+    else if code < 16777216 { put(f,code,3) }
+    else { put(f,code,4) }
+    f.n += 2
+    return f.n-2
+}
+fn end(f: *File, pos: i64) {
+    let size = f.n-pos-2
+    f.data[pos] = (0x40 | (size >> 8)) as u8
+    f.data[pos+1] = size as u8
+}
+fn number(f: *File, code: i64, value: i64, size: i64) {
+    let at = begin(f,code)
+    put(f,value,size)
+    end(f,at)
+}
+fn word(f: *File, code: i64, value: *const u8) {
+    let at = begin(f,code)
+    let n = str_len(value)
+    mem_copy_bytes(&f.data[f.n],value,n)
+    f.n += n
+    end(f,at)
+}
+fn avcc(f: *File) {
+    put(f,0x0142c00a,4); put(f,0xffe10006,4)
+    // Baseline, one reference, picture order type 2, no crop.
+    put(f,0x6742c00ada79,6)
+    put(f,0x010004,3); put(f,0x68ce3c80,4)
+}
+fn tracks(f: *File) {
+    let all = begin(f,0x1654ae6b)
+    let video = begin(f,0xae)
+    number(f,0xd7,1,1); number(f,0x73c5,1,1); number(f,0x83,1,1)
+    word(f,0x86,"V_MPEG4/ISO/AVC")
+    let config = begin(f,0x63a2)
+    avcc(f)
+    end(f,config)
+    let dimensions = begin(f,0xe0)
+    number(f,0xb0,16,1); number(f,0xba,16,1)
+    end(f,dimensions)
+    end(f,video)
+    let audio = begin(f,0xae)
+    number(f,0xd7,2,1); number(f,0x73c5,2,1); number(f,0x83,2,1)
+    word(f,0x86,"A_PCM/INT/LIT")
+    let sound = begin(f,0xe1)
+    number(f,0xb5,0x473b8000,4) // 48000.0
+    number(f,0x9f,2,1); number(f,0x6264,16,1)
+    end(f,sound)
+    end(f,audio)
+    end(f,all)
+}
+fn idr(f: *File, luma: i64) {
+    put(f,390,4) // one length-prefixed IDR
+    put(f,0x65b84a0d00,5)
+    for i in 0..256 { put(f,luma,1) }
+    for i in 0..128 { put(f,128,1) }
+    put(f,0x80,1)
+}
+fn frame(f: *File, time: i64, luma: i64) {
+    let block = begin(f,0xa3)
+    put(f,0x81,1); put(f,time,2); put(f,0x80,1)
+    idr(f,luma)
+    end(f,block)
+}
+fn make(f: *File, vp8: []const u8) {
+    let header = begin(f,0x1a45dfa3)
+    if vp8.len == 0 { word(f,0x4282,"matroska") }
+    else { word(f,0x4282,"webm") }
+    number(f,0x4287,4,1); number(f,0x4285,2,1)
+    end(f,header)
+    let segment = begin(f,0x18538067)
+    let info = begin(f,0x1549a966)
+    number(f,0x2ad7b1,1000000,3)
+    number(f,0x4489,0x41a00000,4) // 20.0 ms
+    word(f,0x4d80,"kit"); word(f,0x5741,"kit")
+    end(f,info)
+    if vp8.len == 0 { tracks(f) }
+    else {
+        let all = begin(f,0x1654ae6b)
+        let video = begin(f,0xae)
+        number(f,0xd7,1,1); number(f,0x73c5,1,1); number(f,0x83,1,1)
+        word(f,0x86,"V_VP8")
+        let dimensions = begin(f,0xe0)
+        number(f,0xb0,96,1); number(f,0xba,64,1)
+        end(f,dimensions); end(f,video); end(f,all)
+    }
+    let cluster = begin(f,0x1f43b675)
+    number(f,0xe7,0,1)
+    if vp8.len == 0 {
+        frame(f,0,16)
+        let block = begin(f,0xa3)
+        put(f,0x82000080,4)
+        for i in 0..960 { put(f,0xe80318fc,4) }
+        end(f,block)
+        frame(f,10,235)
+    } else {
+        let block = begin(f,0xa3)
+        put(f,0x81000080,4)
+        mem_copy_bytes(&f.data[f.n],vp8.ptr,vp8.len)
+        f.n += vp8.len
+        end(f,block)
+    }
+    end(f,cluster)
+    end(f,segment)
+}
+
+// Progressive MP4. One chunk holds both pictures, moov at the end.
+fn box(f: *File, name: *const u8) -> i64 {
+    let at = f.n
+    mem_copy_bytes(&f.data[at+4],name,4)
+    f.n += 8
+    return at
+}
+fn finish(f: *File, at: i64) {
+    let stop = f.n
+    f.n = at
+    put(f,stop-at,4)
+    f.n = stop
+}
+fn matrix(f: *File) {
+    put(f,65536,4); f.n += 12
+    put(f,65536,4); f.n += 12
+    put(f,0x40000000,4)
+}
+fn progressive(f: *File) {
+    let ftyp = box(f,"ftyp")
+    put(f,0x69736f6d,4); put(f,0,4); put(f,0x69736f6d,4)
+    finish(f,ftyp)
+    let mdat = box(f,"mdat")
+    idr(f,16); idr(f,235)
+    finish(f,mdat)
+    let moov = box(f,"moov")
+    let mvhd = box(f,"mvhd")
+    f.n += 12; put(f,1000,4); put(f,20,4); put(f,65536,4)
+    put(f,256,2); f.n += 10; matrix(f); f.n += 24; put(f,2,4)
+    finish(f,mvhd)
+    let trak = box(f,"trak")
+    let tkhd = box(f,"tkhd")
+    put(f,3,4); f.n += 8; put(f,1,4); f.n += 4
+    put(f,20,4); f.n += 16; matrix(f); put(f,16 << 16,4); put(f,16 << 16,4)
+    finish(f,tkhd)
+    let media = box(f,"mdia")
+    let mdhd = box(f,"mdhd")
+    f.n += 12; put(f,1000,4); put(f,20,4); f.n += 4
+    finish(f,mdhd)
+    let hdlr = box(f,"hdlr")
+    f.n += 8; put(f,0x76696465,4); f.n += 13
+    finish(f,hdlr)
+    let minf = box(f,"minf")
+    let vmhd = box(f,"vmhd")
+    put(f,1,4); f.n += 8
+    finish(f,vmhd)
+    let stbl = box(f,"stbl")
+    let stsd = box(f,"stsd")
+    put(f,0,4); put(f,1,4)
+    let avc1 = box(f,"avc1")
+    f.n += 6; put(f,1,2); f.n += 16; put(f,16,2); put(f,16,2)
+    put(f,72 << 16,4); put(f,72 << 16,4); f.n += 4; put(f,1,2); f.n += 32
+    put(f,24,2); put(f,65535,2)
+    let config = box(f,"avcC")
+    avcc(f)
+    finish(f,config); finish(f,avc1); finish(f,stsd)
+    let times = box(f,"stts")
+    put(f,0,4); put(f,1,4); put(f,2,4); put(f,10,4)
+    finish(f,times)
+    let chunks = box(f,"stsc")
+    put(f,0,4); put(f,1,4); put(f,1,4); put(f,2,4); put(f,1,4)
+    finish(f,chunks)
+    let sizes = box(f,"stsz")
+    put(f,0,4); put(f,394,4); put(f,2,4)
+    finish(f,sizes)
+    let offsets = box(f,"stco")
+    put(f,0,4); put(f,1,4); put(f,mdat+8,4)
+    finish(f,offsets)
+    finish(f,stbl); finish(f,minf); finish(f,media); finish(f,trak); finish(f,moov)
+}
