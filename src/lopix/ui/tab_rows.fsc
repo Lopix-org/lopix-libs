@@ -28,7 +28,14 @@ struct SideRow {
     tail: *const u8,
     // It stopped working, such as a website whose process ended.
     crashed: bool,
+    // One of several tabs that were picked. The application says which. Only for a tab.
+    picked: bool,
+    // The page of this tab is visible, too, beside that of the chosen one.
+    shown: bool,
 }
+// What a key asks for in a list with TabSpec.picks: this tab more or less, all from where the
+// choice began up to this one and no others, or all in sight of its section.
+enum TabPick { None, One, UpTo, All }
 enum TabHeight { Normal, Compact, Large }
 // Icons shows no names. End: the list stands at the end of the window, so what points to
 // the page points the other way.
@@ -165,7 +172,8 @@ fn tab_reveal(v: *const TabView, i: i64) -> i64 {
 
 // Take the row out and put it before the row Before, or with zero at the end of Folder,
 // or, without a folder, at the end of the section below Line, zero for the first one.
-struct TabMove { ok: bool, row: i64, folder: i64, before: i64, line: i64 }
+// Picked: all picked ones go there, in their order. Before is none of them then.
+struct TabMove { ok: bool, row: i64, folder: i64, before: i64, line: i64, picked: bool }
 // And where that shows: a frame around the folder at Into, or a line above Gap.
 struct TabSpot { move: TabMove, into: i64, gap: i64, inside: bool }
 
@@ -174,6 +182,27 @@ fn tab_block(rows: []const SideRow, from: i64) -> i64 {
     var n = 1
     if rows[from].kind == TabKind.Folder { while from+n < rows.len && rows[from+n].inside { n += 1 } }
     return n
+}
+// It goes along when a picked one is dragged.
+fn goes_along(r: *const SideRow) -> bool { return r.picked && r.kind == TabKind.Tab && !r.fixed }
+// How many go when this row is dragged, if it is one of several picked ones, else zero.
+fn picked_along(rows: []const SideRow, from: i64) -> i64 {
+    if from < 0 || from >= rows.len || !goes_along(&rows[from]) { return 0 }
+    var n: i64
+    for &r in rows { n += goes_along(r) as i64 }
+    if n < 2 { return 0 }
+    return n
+}
+fn first_picked(rows: []const SideRow) -> i64 {
+    for i, &r in rows { if goes_along(r) { return i } }
+    return -1
+}
+// The rows between two lines, for TabPick.All. The line above is the first of them.
+fn tab_section(rows: []const SideRow, i: i64) -> TabRange {
+    var s = TabRange { first:min_i64(i,rows.len),end:max_i64(0,i+1) }
+    while s.first > 0 && rows[s.first].kind != TabKind.Line { s.first -= 1 }
+    while s.end < rows.len && rows[s.end].kind != TabKind.Line { s.end += 1 }
+    return s
 }
 fn folder_of(rows: []const SideRow, gap: i64) -> i64 {
     for i in 0..gap rev {
@@ -214,14 +243,38 @@ fn tab_move(rows: []const SideRow, from: i64, gap: i64, inside: bool) -> TabMove
     for i in 0..gap { if rows[i].kind == TabKind.Line { m.line = rows[i].row } }
     return m
 }
+// The same for all picked ones. Not ok when they stand there already.
+fn tab_move_picked(rows: []const SideRow, from: i64, gap: i64, inside: bool) -> TabMove {
+    let n = picked_along(rows,from)
+    if n == 0 || !gap_fits(rows,gap,inside) { return TabMove {} }
+    let first = first_picked(rows)
+    var together = first
+    while together < rows.len && goes_along(&rows[together]) && rows[together].inside == inside { together += 1 }
+    if together == first+n && gap >= first && gap <= together { return TabMove {} }
+    var m = TabMove { ok:true,row:rows[from].row,picked:true }
+    if inside { m.folder = folder_of(rows,gap) }
+    var k = gap
+    while k < rows.len && goes_along(&rows[k]) && rows[k].inside == inside { k += 1 }
+    if k < rows.len && rows[k].inside == inside && (rows[k].kind == TabKind.Tab || rows[k].kind == TabKind.Folder) && (!inside || rows[k].kind == TabKind.Tab) { m.before = rows[k].row }
+    for i in 0..gap { if rows[i].kind == TabKind.Line { m.line = rows[i].row } }
+    return m
+}
+// Every one of them is in the folder at this place.
+fn picked_in(rows: []const SideRow, at: i64) -> bool {
+    let end = at+tab_block(rows,at)
+    for i, &r in rows { if goes_along(r) && (i <= at || i >= end) { return false } }
+    return true
+}
 // The pointer is Part thousandths down in row At, or behind the last one.
 fn tab_target(rows: []const SideRow, from: i64, at: i64, part: i64) -> TabSpot {
     var s = TabSpot { into:-1,gap:-1 }
+    let many = picked_along(rows,from) > 0
     let folder = rows[from].kind == TabKind.Folder
     if at < rows.len && rows[at].kind == TabKind.Folder && !folder && part >= 250 && part < 750 {
-        if at < from && rows[from].inside && folder_of(rows,from) == rows[at].row { return s }
+        if many { if picked_in(rows,at) { return s } }
+        else if at < from && rows[from].inside && folder_of(rows,from) == rows[at].row { return s }
         s.into = at
-        s.move = TabMove { ok:true,row:rows[from].row,folder:rows[at].row }
+        s.move = TabMove { ok:true,row:rows[from].row,folder:rows[at].row,picked:many }
         for i in 0..at { if rows[i].kind == TabKind.Line { s.move.line = rows[i].row } }
         return s
     }
@@ -235,7 +288,7 @@ fn tab_target(rows: []const SideRow, from: i64, at: i64, part: i64) -> TabSpot {
     if at < rows.len && rows[at].kind == TabKind.New && !new_leads(rows,at) { by = -1 }
     while gap > 0 && gap < rows.len && !gap_fits(rows,gap,inside) { gap += by }
     if !gap_fits(rows,gap,inside) && gap == rows.len && gap > 0 { gap -= 1 }
-    s.move = tab_move(rows,from,gap,inside)
+    if many { s.move = tab_move_picked(rows,from,gap,inside) } else { s.move = tab_move(rows,from,gap,inside) }
     if s.move.ok { s.gap = gap; s.inside = inside }
     return s
 }
@@ -263,22 +316,26 @@ fn tab_step(rows: []const SideRow, from: i64, down: bool) -> TabMove {
 // ---- Pixels ----
 
 // Rows are named by their number. Turn is the angle of what is loading.
-struct TabLook { chosen: i64, hover: i64, piece: TabPiece, focus: i64, carried: i64, spot: TabSpot, turn: f64 }
+// Many: all picked rows are dragged, not only the carried one.
+struct TabLook { chosen: i64, hover: i64, piece: TabPiece, focus: i64, carried: i64, many: bool, spot: TabSpot, turn: f64 }
 
+// Whether this row is in the hand of the person, with the one that is dragged.
+fn tab_away(rows: []const SideRow, l: *const TabLook, i: i64) -> bool {
+    if l.carried == 0 { return false }
+    if l.many { return goes_along(&rows[i]) }
+    let from = tab_index(rows,l.carried)
+    return from >= 0 && i >= from && i < from+tab_block(rows,from)
+}
 fn paint_tabs(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const TabLook, dirty: Box) {
     let area = intersect_device(intersect_device(snapped(v.box,v.view.percent),snapped(v.view.clip,v.view.percent)),dirty)
     if area.w <= 0 || area.h <= 0 { return }
     device_clip(c,area,v.view.percent)
     defer restore(c)
     let seen = tabs_seen(v)
-    var from = -1
-    if l.carried != 0 { from = tab_index(v.rows,l.carried) }
-    var n: i64
-    if from >= 0 { n = tab_block(v.rows,from) }
     for i in seen.first..seen.end {
         let b = snapped(tab_place(v,i),v.view.percent)
         if b.y >= area.y+area.h || b.y+b.h <= area.y { continue }
-        paint_tab(c,t,v,l,i,from >= 0 && i >= from && i < from+n)
+        paint_tab(c,t,v,l,i,tab_away(v.rows,l,i))
     }
     if l.spot.gap >= 0 && l.carried != 0 { drop_line(c,t,v,&l.spot) }
     if v.bar.enabled { popup_thumb(c,t,v.bar.thumb,4,false,v.face) }
@@ -294,6 +351,10 @@ fn drop_line(c: *const Canvas, t: *const Theme, v: *const TabView, s: *const Tab
     let b = leading_part(v.view,Box { x:v.box.x+TAB_SIDE,y:y,w:w,h:2 },start,y,w-start-end,2).logical
     device_round(c,snapped(b,v.view.percent),v.view.percent,1,indicator_ink(v.face,t.key))
 }
+fn pick_edge(t: *const Theme, face: u32) -> u32 {
+    if t.key == t.ink { return t.ink }
+    return tint(face,indicator_ink(face,t.key),0x88)
+}
 fn faint(ink: u32, bg: u32, off: bool) -> u32 { if off { return tint(bg,ink,90) }; return ink }
 fn paint_tab(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const TabLook, i: i64, off: bool) {
     let r = &v.rows[i]
@@ -302,10 +363,17 @@ fn paint_tab(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const Tab
     let hot = l.hover == r.row && !off && l.carried == 0
     if r.kind == TabKind.Line { paint_line(c,t,v,l,i,hot); return }
     var bg = v.face
-    let chosen = l.chosen == r.row && r.kind == TabKind.Tab
+    let chosen = (l.chosen == r.row || r.shown) && r.kind == TabKind.Tab
+    let picked = r.picked && r.kind == TabKind.Tab
+    // Only one row has its cross without the pointer.
+    let crossed = hot || l.chosen == r.row
     let target = l.spot.into == i && l.carried != 0
-    if chosen || target { bg = wash(t,v.face,Wash.Tint) } else if hot { bg = wash(t,v.face,Wash.Press) }
+    if chosen || target { bg = wash(t,v.face,Wash.Tint) }
+    else if picked { bg = wash(t,v.face,Wash.Pick); if hot { bg = wash(t,bg,Wash.Hover) } }
+    else if hot { bg = wash(t,v.face,Wash.Press) }
     if target { edge_fill(c,b,p,t.radius,2,indicator_ink(v.face,t.key),bg) }
+    // The edge is there without any color, too. A gap keeps it apart from that of the next row.
+    else if picked { edge_fill(c,Box { x:b.x,y:b.y+1,w:b.w,h:b.h-2 },p,t.radius,1,faint(pick_edge(t,v.face),v.face,off),bg) }
     else if bg != v.face { device_round(c,snapped(b,p),p,t.radius,bg) }
     if chosen { device_round(c,snapped(leading_part(facing(v),b,0,b.y+(b.h-v.extra)/4,3,b.h-2*((b.h-v.extra)/4)).logical,p),p,2,faint(indicator_ink(bg,t.key),bg,off)) }
     if l.focus == r.row { focus_outline(c,t,inset(b,2),t.radius,bg) }
@@ -323,8 +391,8 @@ fn paint_tab(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const Tab
         if r.sound == TabSound.Muted { icon = icons.Icon.VolumeMuted }
         paint_piece(c,t,v,tab_end(v,i,1),icon as i64,15,hot && l.piece == TabPiece.Sound,bg,off)
         stop -= 2*TAB_BUTTON
-    } else if r.kind == TabKind.Folder || (r.kind == TabKind.Tab && (hot || chosen)) { stop -= TAB_BUTTON }
-    if r.kind == TabKind.Tab && !off && (hot || chosen) { paint_piece(c,t,v,tab_end(v,i,0),icons.Icon.Close as i64,12,hot && l.piece == TabPiece.Close,bg,off) }
+    } else if r.kind == TabKind.Folder || (r.kind == TabKind.Tab && crossed) { stop -= TAB_BUTTON }
+    if r.kind == TabKind.Tab && !off && crossed { paint_piece(c,t,v,tab_end(v,i,0),icons.Icon.Close as i64,12,hot && l.piece == TabPiece.Close,bg,off) }
     if r.kind == TabKind.Folder {
         var icon = icons.Icon.Dropdown
         if !r.open { icon = icons.Icon.Forward }
@@ -445,8 +513,8 @@ fn paint_line(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const Ta
     d.h = max_i64(1,snap_edge(1,p))
     device_fill(c,d,p,wash(t,v.face,Wash.Line))
 }
-// What hangs at the pointer.
-fn paint_carried(c: *const Canvas, t: *const Theme, view: Viewport, r: *const SideRow, b: Box, h: TabHeight, composited: bool) {
+// What hangs at the pointer. Count is how many go along, if there are several.
+fn paint_carried(c: *const Canvas, t: *const Theme, view: Viewport, r: *const SideRow, b: Box, h: TabHeight, composited: bool, count: i64) {
     let p = view.percent
     var radius = t.radius
     if composited {
@@ -456,5 +524,19 @@ fn paint_carried(c: *const Canvas, t: *const Theme, view: Viewport, r: *const Si
     edge_fill(c,b,p,radius,1,indicator_ink(t.control,t.key),t.control)
     let n = paint_mark(c,t,view,r,b,TAB_START,icon_side(h),t.control,0.0,false)
     let start = TAB_START+n+TAB_GAP
-    paint_row_text(c,view,tab_text(t,TypeRole.Body,h),b,start,b.w-start-TAB_START,r.name,TextAlign.Leading,readable_ink(t.control,t.ink))
+    var stop = b.w-TAB_START
+    if count > 1 {
+        var digits: [24]u8
+        var at = 23
+        var left = count
+        while left > 0 { at -= 1; digits[at] = ('0' as i64+left%10) as u8; left /= 10 }
+        let style = text_style(t,TypeRole.Auxiliary)
+        let high = 20+tab_extra(t)
+        let wide = max_i64(high,measure_text(c,&digits[at],style,TextOptions { rtl:view.rtl }).logical.w+12)
+        stop -= wide
+        device_round(c,snapped(leading_part(view,b,stop,b.y+(b.h-high)/2,wide,high).logical,p),p,high/2,t.action)
+        paint_row_text(c,view,style,b,stop,wide,&digits[at],TextAlign.Center,readable_ink(t.action,t.on_action))
+        stop -= 6
+    }
+    paint_row_text(c,view,tab_text(t,TypeRole.Body,h),b,start,stop-start,r.name,TextAlign.Leading,readable_ink(t.control,t.ink))
 }

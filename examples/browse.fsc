@@ -71,7 +71,7 @@ fn known() -> [6]Known {
         Known { badge:Badge.Book,name:"Splitting text",address:"ficshscript.example/manual/text",late:"3 Dec" },
         Known { badge:Badge.Notes,name:"A shorter way to the lookout",address:"notes.example/lookout",late:"1 Dec" }]
 }
-struct Tab { row: i64, kind: TabKind, badge: Badge, name: *const u8, address: *const u8, inside: bool, open: bool, asleep: bool, busy: bool, calls: bool, sound: TabSound, crashed: bool }
+struct Tab { row: i64, kind: TabKind, badge: Badge, name: *const u8, address: *const u8, inside: bool, open: bool, asleep: bool, busy: bool, calls: bool, sound: TabSound, crashed: bool, picked: bool }
 const TABS = 64
 const LINE = 7
 const NEW = 8
@@ -84,6 +84,8 @@ struct Example {
     address: FieldState, list: drops.DropState, typed: [128]u8, typed_len: i64,
     // Which row of the list stands for what. The page that is shown.
     targets: [16]*const u8, target_count: i64, page: [256]u8,
+    // Where a choice of several tabs began, and the tab that a split view shows as well.
+    anchor: i64, second: i64,
     asks: bool, notify: i64, place: i64, zoom: i64, load: i64, pinned: [4]bool, offset: i64, news: *const u8,
 }
 var example: Example
@@ -134,8 +136,53 @@ fn block_end(s: *Example, i: i64) -> i64 {
     while end < s.tab_count && s.tabs[end].inside { end += 1 }
     return end
 }
+
+// Several tabs. The list says what a key or a click wants, and which ones are picked is here.
+fn picks(s: *const Example) -> i64 {
+    var n: i64
+    for &t in s.tabs[..s.tab_count] { n += t.picked as i64 }
+    return n
+}
+fn end_picks(s: *Example) {
+    for &t in s.tabs[..] { t.picked = false }
+    s.anchor = 0
+}
+fn pick(s: *Example, row: i64, what: TabPick) {
+    let i = tab_of(s,row)
+    if i < 0 { return }
+    // The tab that is shown is the first one.
+    if picks(s) == 0 { s.anchor = s.shown; let c = tab_of(s,s.shown); if c >= 0 { s.tabs[c].picked = true } }
+    if what == TabPick.One {
+        s.tabs[i].picked = !s.tabs[i].picked
+        s.anchor = row
+        if picks(s) == 1 && s.tabs[max_i64(0,tab_of(s,s.shown))].picked { end_picks(s) }
+        return
+    }
+    var from = max_i64(0,tab_of(s,s.anchor))
+    var to = i
+    if what == TabPick.All {
+        from = i
+        while from > 0 && s.tabs[from].kind != TabKind.Line { from -= 1 }
+        while to < s.tab_count-1 && s.tabs[to+1].kind != TabKind.Line { to += 1 }
+    }
+    var shut = false
+    for j, &t in s.tabs[..s.tab_count] {
+        if t.kind == TabKind.Folder { shut = !t.open }
+        t.picked = t.kind == TabKind.Tab && j >= min_i64(from,to) && j <= max_i64(from,to) && !(t.inside && shut)
+    }
+}
+// All of them at once, in their order.
+fn move_picked(s: *Example, m: TabMove) {
+    var held: [TABS]Tab
+    var n: i64
+    var i: i64
+    while i < s.tab_count { if s.tabs[i].picked { held[n] = take_out(s,i); n += 1 } else { i += 1 } }
+    let at = place_of(s,m)
+    for k in 0..n { held[k].inside = m.folder != 0; put_in(s,at+k,held[k]) }
+}
 // The list says where a row goes, and here it does. A folder takes its tabs along.
 fn move_tab(s: *Example, m: TabMove) {
+    if m.picked { move_picked(s,m); return }
     let from = tab_of(s,m.row)
     if from < 0 { return }
     var held: [TABS]Tab
@@ -143,6 +190,10 @@ fn move_tab(s: *Example, m: TabMove) {
     if s.tabs[from].kind == TabKind.Folder { n = block_end(s,from)-from }
     for i in 0..n { held[i] = take_out(s,from) }
     if n == 1 { held[0].inside = m.folder != 0 }
+    let at = place_of(s,m)
+    for i in 0..n { put_in(s,at+i,held[i]) }
+}
+fn place_of(s: *Example, m: TabMove) -> i64 {
     var at = s.tab_count
     if m.before != 0 { at = tab_of(s,m.before) }
     else if m.folder != 0 { at = block_end(s,tab_of(s,m.folder)) }
@@ -151,7 +202,7 @@ fn move_tab(s: *Example, m: TabMove) {
         while at < s.tab_count && s.tabs[at].kind != TabKind.Line { at += 1 }
     }
     if at < 0 { at = s.tab_count }
-    for i in 0..n { put_in(s,at+i,held[i]) }
+    return at
 }
 fn show_tab(s: *Example, row: i64) {
     let i = tab_of(s,row)
@@ -205,12 +256,12 @@ fn side_list(s: *Example, w: *kit.Window, box: Box) {
         if s.space > 0 && t.kind == TabKind.Tab && t.row%3 != s.space { continue }
         if t.inside && shut { continue }
         shut = t.kind == TabKind.Folder && !t.open
-        rows_of[n] = SideRow { kind:t.kind,row:t.row,name:t.name,inside:t.inside,open:t.open,asleep:t.asleep,busy:t.busy,calls:t.calls,sound:t.sound,crashed:t.crashed }
+        rows_of[n] = SideRow { kind:t.kind,row:t.row,name:t.name,inside:t.inside,open:t.open,asleep:t.asleep,busy:t.busy,calls:t.calls,sound:t.sound,crashed:t.crashed,picked:t.picked,shown:t.row == s.second }
         if t.kind == TabKind.Tab { rows_of[n].picture = badge(t.badge) }
         if t.kind == TabKind.Line { rows_of[n].tail = "Clear" }
         n += 1
     }
-    let spec = TabSpec { name:"Tabs",rows:rows_of[..n],chosen:s.shown,set:s.space,way:s.space_way,icons:s.icons,end:s.end,height:s.height }
+    let spec = TabSpec { name:"Tabs",rows:rows_of[..n],chosen:s.shown,set:s.space,way:s.space_way,icons:s.icons,end:s.end,height:s.height,picks:true }
     kit.tab_list(w,Id.Tabs as i64,room,&spec,&s.list_at)
 }
 // What is in a folder of bookmarks.
@@ -529,6 +580,7 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
             else if s.typed_len > 0 { let _ = kit.complete(&s.address,s.typed[..s.typed_len],s.typed_len) }
         }
         kit.ActionKind.Pick => {
+            if a.id == Id.Tabs { pick(s,a.row,a.value as TabPick); return }
             if s.targets[a.row-1] != null { go(s,s.targets[a.row-1]) } else { s.typed[min_i64(127,s.typed_len)] = 0; go(s,&s.typed) }
             s.news = "Opened here"
             if (a.mods & COMMAND_CTRL) != 0 { s.news = "Opened in a new tab" }
@@ -555,7 +607,7 @@ fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
                 MenuItem { target:kit.key(Id.TabClose as i64,1),name:"Close tab",icon:icons.Icon.Close as i64,shortcut:"Ctrl+W" }]
             kit.menu(w,0,items[..])
         }
-        kit.ActionKind.Escape => { if a.id == Id.Peek { s.peek = false } }
+        kit.ActionKind.Escape => { if a.id == Id.Peek { s.peek = false }; if a.id == Id.Tabs { end_picks(s) } }
         kit.ActionKind.Start => { kit.private_window(w,s.kept_private); if s.surface { open_paper(s,w) } }
         _ => {}
     }
@@ -578,7 +630,9 @@ fn press(s: *Example, w: *kit.Window, a: *const kit.Action) {
                 show_tab(s,s.next)
             } else if a.row == LINE {
                 for i in tab_of(s,LINE)..s.tab_count rev { if s.tabs[i].kind == TabKind.Tab && s.tabs[i].row != s.shown { take_out(s,i) } }
-            } else { show_tab(s,a.row) }
+            } else if (a.mods & COMMAND_CTRL) != 0 { pick(s,a.row,TabPick.One) }
+            else if (a.mods & COMMAND_SHIFT) != 0 { pick(s,a.row,TabPick.UpTo) }
+            else { end_picks(s); show_tab(s,a.row) }
         }
         Id.FolderName => {
             let name = s.tabs[max_i64(0,tab_of(s,s.about))].name

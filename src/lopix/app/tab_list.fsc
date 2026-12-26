@@ -44,6 +44,8 @@ struct TabSpec {
     // Icons shows no names, only a tooltip with them. Give the list the width of
     // kit.narrow_tabs. End is true when the list stands at the end of the window.
     icons: bool, end: bool, height: TabHeight,
+    // Several tabs can be picked: keys for it come as Pick, and a screen reader hears of it.
+    picks: bool,
 }
 enum TabDrag { None, Held, Carry, Bar }
 // The application's, begins with zeros and stays where it is.
@@ -60,6 +62,8 @@ struct TabState {
     // The ground of the last picture that was painted. One that was only arranged, while the
     // display was busy, may have had another.
     ground: u32,
+    // The keys that were down when the button went down.
+    mods: u32,
 }
 // Lives as long as the picture.
 // View is how it was arranged, without what was scrolled since.
@@ -129,7 +133,7 @@ fn draw(d: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) {
     else if s.drag == TabDrag.None { point(w,h) }
     var look = TabLook { chosen:h.spec.chosen,hover:s.hover,piece:s.piece,spot:s.spot }
     if a.focused && a.active && focus_shown() { look.focus = s.now }
-    if s.drag == TabDrag.Carry { look.carried = s.row }
+    if s.drag == TabDrag.Carry { look.carried = s.row; look.many = picked_along(h.spec.rows,tab_index(h.spec.rows,s.row)) > 0 }
     if a.theme.motion_ms > 0 { look.turn = (kit.now()%1000) as f64*6.283185307179586/1000.0 }
     var dirty = snapped(a.box,a.percent)
     if w.touched.w > 0 { dirty = intersect_device(dirty,w.touched) }
@@ -238,15 +242,16 @@ fn timer(w: *kit.Window, id: i64) -> bool {
 
 // ---- What the application hears ----
 
-fn act(w: *kit.Window, h: *const TabList, kind: kit.ActionKind, row: i64, value: i64) {
+fn act(w: *kit.Window, h: *const TabList, kind: kit.ActionKind, row: i64, value: i64) { act_with(w,h,kind,row,value,0) }
+fn act_with(w: *kit.Window, h: *const TabList, kind: kit.ActionKind, row: i64, value: i64, mods: u32) {
     // A menu that is asked for now opens towards the page.
     w.drag.leftward = kind == kit.ActionKind.Context && h.spec.end
-    parts.act(w,kit.Action { kind:kind,id:h.id,row:row,key:kit.key(h.id,max_i64(1,row)),value:value })
+    parts.act(w,kit.Action { kind:kind,id:h.id,row:row,key:kit.key(h.id,max_i64(1,row)),value:value,mods:mods })
     w.drag.leftward = false
 }
-fn press(w: *kit.Window, h: *const TabList, r: *const SideRow) {
+fn press(w: *kit.Window, h: *const TabList, r: *const SideRow, mods: u32) {
     if r.kind == TabKind.Folder { act(w,h,kit.ActionKind.Toggle,r.row,!r.open as i64) }
-    else { act(w,h,kit.ActionKind.Press,r.row,0) }
+    else { act_with(w,h,kit.ActionKind.Press,r.row,0,mods) }
 }
 fn move(w: *kit.Window, h: *const TabList, m: TabMove) {
     if m.ok { parts.act(w,kit.Action { kind:kit.ActionKind.Move,id:h.id,row:m.row,key:kit.key(h.id,m.row),move:m }) }
@@ -274,6 +279,8 @@ fn use(d: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
         }
         kit.AreaKind.Scroll => { rolled(w,&h,scrolling.take(w,kit.key(h.id,1),e.scroll_y*(2*s.view.row) as f64,false)) }
         kit.AreaKind.Key => { return key(w,&h,e) }
+        // The space bar is a letter for the kit.
+        kit.AreaKind.Text => { return e.sym == 0x20 && key(w,&h,e) }
         kit.AreaKind.Blur => { stop(w,&h) }
         _ => { return false }
     }
@@ -300,6 +307,7 @@ fn down(w: *kit.Window, h: *const TabList, e: *const kit.AreaEvent) {
     }
     s.pressed = tab_hit(v,w.canvas,&w.theme,s.mx,s.my)
     s.row = 0
+    s.mods = e.mods
     if s.pressed.index >= 0 { s.row = h.spec.rows[s.pressed.index].row }
     if s.row > 0 && stands(&h.spec.rows[s.pressed.index]) { s.now = s.row }
     if e.button == 1 && s.row > 0 { s.drag = TabDrag.Held }
@@ -321,7 +329,8 @@ fn up(w: *kit.Window, h: *const TabList, e: *const kit.AreaEvent) {
     match q.piece {
         TabPiece.Close => { act(w,h,kit.ActionKind.Close,r.row,0) }
         TabPiece.Sound => { act(w,h,kit.ActionKind.Toggle,r.row,(r.sound == TabSound.Playing) as i64) }
-        TabPiece.Row,TabPiece.Tail => { press(w,h,r) }
+        // Only now, so that dragging a picked row does not end the choice first.
+        TabPiece.Row,TabPiece.Tail => { press(w,h,r,s.mods) }
         _ => {}
     }
 }
@@ -385,8 +394,10 @@ fn paint_sheet(w: *kit.Window, c: *const Canvas, composited: bool) {
     let q = &w.panels.places[panels.Sheet.Carry as i64]
     let h = find(w,q.id)
     if h == null { return }
-    let i = tab_index(h.spec.rows,h.state.row)
-    if i >= 0 { paint_carried(c,&w.theme,w.view,&h.spec.rows[i],q.box.logical,h.spec.height,composited) }
+    var i = tab_index(h.spec.rows,h.state.row)
+    let n = picked_along(h.spec.rows,i)
+    if n > 0 { i = first_picked(h.spec.rows) }
+    if i >= 0 { paint_carried(c,&w.theme,w.view,&h.spec.rows[i],q.box.logical,h.spec.height,composited,n) }
 }
 
 // ---- Keys ----
@@ -412,13 +423,15 @@ fn key(w: *kit.Window, h: *const TabList, e: *const kit.AreaEvent) -> bool {
         act(w,h,kit.ActionKind.Context,s.now,0)
         return true
     }
-    if e.mods != 0 || i < 0 { return false }
+    if sym == 0xff1b && e.mods == 0 && any_picked(rows) { act(w,h,kit.ActionKind.Escape,s.now,0); return true }
+    if i < 0 { return false }
     let r = &rows[i]
+    if e.mods != 0 { return h.spec.picks && pick(w,h,e,sym,i) }
     var back = 0xff51u32
     var on = 0xff53u32
     if w.view.rtl { back = 0xff53; on = 0xff51 }
     if sym == back || sym == on {
-        if r.kind == TabKind.Folder { if r.open == (sym == back) { press(w,h,r) } }
+        if r.kind == TabKind.Folder { if r.open == (sym == back) { press(w,h,r,0) } }
         else if r.inside && sym == back { for j in 0..i rev { if rows[j].kind == TabKind.Folder { go(w,h,j); break } } }
         return true
     }
@@ -430,10 +443,47 @@ fn key(w: *kit.Window, h: *const TabList, e: *const kit.AreaEvent) -> bool {
         0xff56 => { step(w,h,i,page) }
         0xff50 => { step(w,h,i,-rows.len) }
         0xff57 => { step(w,h,i,rows.len) }
-        0xff0d,0xff8d,0x20 => { if !e.repeat { press(w,h,r) } }
+        0xff0d,0xff8d,0x20 => { if !e.repeat { press(w,h,r,0) } }
         0xffff,0xff9f => { if r.kind == TabKind.Tab { act(w,h,kit.ActionKind.Close,r.row,0) } }
         _ => { return false }
     }
+    return true
+}
+fn any_picked(rows: []const SideRow) -> bool {
+    for &r in rows { if r.picked && r.kind == TabKind.Tab { return true } }
+    return false
+}
+// Keys for several tabs. The application owns which ones are picked, and gets told what is wanted.
+fn pick(w: *kit.Window, h: *const TabList, e: *const kit.AreaEvent, sym: u32, i: i64) -> bool {
+    let rows = h.spec.rows
+    let r = &rows[i]
+    if (e.mods&strip.COMMAND_ALT) != 0 { return false }
+    let ctrl = e.mods == strip.COMMAND_CTRL
+    if sym == 0xff0d || sym == 0xff8d || (sym == 0x20 && !ctrl) { if !e.repeat { press(w,h,r,e.mods) }; return true }
+    if ctrl {
+        match sym {
+            0xff52 => { step(w,h,i,-1) }
+            0xff54 => { step(w,h,i,1) }
+            0x20 => { if !e.repeat && r.kind == TabKind.Tab { act_with(w,h,kit.ActionKind.Pick,r.row,TabPick.One as i64,e.mods) } }
+            'a','A' => { if !e.repeat { act_with(w,h,kit.ActionKind.Pick,r.row,TabPick.All as i64,e.mods) } }
+            _ => { return false }
+        }
+        return true
+    }
+    if e.mods != strip.COMMAND_SHIFT { return false }
+    // Only tabs can be picked, so these keys pass over the other rows.
+    var to = -1
+    match sym {
+        0xff52 => { for j in 0..i rev { if rows[j].kind == TabKind.Tab { to = j; break } } }
+        0xff54 => { for j in i+1..rows.len { if rows[j].kind == TabKind.Tab { to = j; break } } }
+        0xff50 => { for j in 0..i+1 { if rows[j].kind == TabKind.Tab { to = j; break } } }
+        0xff57 => { for j in i..rows.len rev { if rows[j].kind == TabKind.Tab { to = j; break } } }
+        _ => { return false }
+    }
+    if to < 0 { return true }
+    let row = rows[to].row
+    go(w,h,to)
+    act_with(w,h,kit.ActionKind.Pick,row,TabPick.UpTo as i64,e.mods)
     return true
 }
 fn step(w: *kit.Window, h: *const TabList, from: i64, by: i64) {
@@ -461,13 +511,15 @@ fn go(w: *kit.Window, h: *const TabList, i: i64) {
 // ---- Screen reader ----
 
 fn piece_key(id: i64, row: i64) -> ControlKey { var k = kit.key(id,row); k.part = PIECE; return k }
-// Only the rows in sight, the one with the keyboard and the chosen one.
+// Only the rows in sight, the one with the keyboard and the chosen one. Where several can be
+// picked, the picked ones are selected, and the chosen one, too.
 fn describe(w: *kit.Window, q: *const parts.Part) {
     let h = q.tabs
     let s = h.state
     let rows = h.spec.rows
     let focused = voice.state_of(w,q.key).focused
     var root = voice.seen(q.key,at.NativeRole.Tabs,h.spec.name,q.box.device)
+    root.many = h.spec.picks
     let up = voice.push(w,-1,root)
     if up < 0 { return }
     let seen = tabs_seen(&s.view)
@@ -481,7 +533,7 @@ fn describe(w: *kit.Window, q: *const parts.Part) {
         if (i < seen.first || i >= seen.end) && i != now && i != chosen { continue }
         if !stands(r) { continue }
         var p = at.Publication { key:piece_key(h.id,r.row),role:at.NativeRole.Tab,name:r.name,
-            state:InputSemantics { visible:true,enabled:true,actionable:true,selected:i == chosen,focused:focused && i == now } }
+            state:InputSemantics { visible:true,enabled:true,actionable:true,selected:i == chosen || (r.picked && r.kind == TabKind.Tab),focused:focused && i == now } }
         p.device = intersect_device(snapped(tab_place(&s.view,i),w.view.percent),q.box.device)
         if p.device.w <= 0 || p.device.h <= 0 { p.device = Box { x:q.box.device.x,y:q.box.device.y } }
         match r.kind {
@@ -500,6 +552,7 @@ fn said(r: *const SideRow) -> *const u8 {
     if r.sound == TabSound.Playing { return "Plays sound" }
     if r.sound == TabSound.Muted { return "Muted" }
     if r.asleep { return "Not loaded" }
+    if r.shown { return "Shown as well" }
     return null
 }
 // False when it is another control.
@@ -511,7 +564,7 @@ fn request(w: *kit.Window, k: ControlKey, r: at.Request) -> bool {
     let i = tab_index(h.spec.rows,k.object)
     if i < 0 || input_target(&w.state,kit.nodes(w),kit.key(h.id,1)) < 0 { return false }
     match r {
-        at.Request.Activate => { press(w,&h,&h.spec.rows[i]) }
+        at.Request.Activate => { press(w,&h,&h.spec.rows[i],0) }
         at.Request.Focus => {
             if !focus_input(&w.state,kit.nodes(w),kit.key(h.id,1)) { return false }
             go(w,&h,i)
