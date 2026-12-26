@@ -1,0 +1,124 @@
+// Compare a damaged frame against the original full-window passes, including
+// the final alpha blend of the two rows under the pointer.
+import std.mem
+import std.testing
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text as text
+import lopix.platform.popup_menu as pm
+import lopix.theme.index
+import lopix.ui.cue
+import lopix.ui.menu
+import lopix.ui.motion
+import lopix.ui.popup
+import lopix.ui.state
+import lopix.x11.rounding as pixels
+
+var popup_state: pm.PopupMenu
+fn surface(b: Box, c: *Canvas) -> bool {
+    return begin(cairo_image_surface_create(0,b.w as i32,b.h as i32),popup_state.theme.scale,c)
+}
+fn equal(a: *const Canvas, b: *const Canvas, bounds: Box) -> bool {
+    if !flush(a) || !flush(b) { return false }
+    return mem_cmp_bytes(pixels.cairo_image_surface_get_data(a.surface),
+        pixels.cairo_image_surface_get_data(b.surface),bounds.w*bounds.h*4) == 0
+}
+fn frame(percent: i64, shadow: bool, scroll: bool) {
+    let p = &popup_state
+    p.percent = percent
+    let a = &p.levels[0]
+    a.composited = shadow
+    defer finish(&a.panel)
+    let v = &p.views[0]
+    test_expect(resolve(Appearance { scale:percent,light:scroll },&p.theme),"theme")
+    var items: [12]MenuItem
+    for i, &row in items {
+        row.target = pm.pm_anchor()
+        row.target.name = i+10
+        row.name = "Open"
+        row.shortcut = "Ctrl+O"
+        row.icon = icons.Icon.Files
+    }
+    items[2].danger = true
+    var work = Box { w:1600,h:1400 }
+    if scroll { work.h = 250*percent/100 }
+    let r = PopupRequest { token:3,anchor:pm.pm_anchor(),measure:PopupMeasure {
+        monitor:1,topology:1,work:work,anchor:Box { x:100,y:10,w:1,h:1 },rtl:scroll } }
+    var tiny: Canvas
+    test_expect(image(1,1,p.theme.scale,&tiny),"measurement surface")
+    defer finish(&tiny)
+    if !arrange_menu(&tiny,&p.theme,percent,false,r,items[..],false,v) { test_expect(false,"arrange"); return }
+    if scroll { menu_scroll(v,13) }
+    let b = popup_window(v.bounds,percent,shadow)
+    let dx = v.bounds.x-b.x
+    let dy = v.bounds.y-b.y
+    var actual: Canvas
+    var reference: Canvas
+    test_expect(surface(b,&actual) && surface(b,&reference),"frame surfaces")
+    defer finish(&actual)
+    defer finish(&reference)
+    p.input = InputState { scope:3,hover:v.nodes[2].key }
+    a.hot = p.input.hover
+    p.glows = Motions {}
+    p.now = 25
+    let _ = motion_go(&p.glows,v.nodes[1].key,0,1.0,0.0,80,0)
+    let _ = motion_go(&p.glows,v.nodes[2].key,0,0.0,1.0,80,0)
+    var area = menu_box(v,1).device
+    area.h += menu_box(v,2).device.h
+    area.x += dx
+    area.y += dy
+    area.w -= 3
+    area.y += 2
+    area.h -= 4
+    pm.pm_clip(&actual,area)
+    cairo_scale(actual.cr,p.theme.scale,p.theme.scale)
+    text.reset_text_counters()
+    test_expect(pm.pm_paint_glows(p,0,&actual,b,area,true),"two glows")
+    test_eq_i64(text.pango_layout_creates,8,"two labels and shortcuts on base, one of each per overlay")
+    var none = p.input
+    none.hover = ControlKey {}
+    pm.pm_clip(&reference,area)
+    cairo_scale(reference.cr,p.theme.scale,p.theme.scale)
+    paint_menu_window(&reference,&p.theme,v,&none,ControlKey {},shadow)
+    for i in 1..3 {
+        var over: Canvas
+        test_expect(surface(b,&over),"full overlay")
+        defer finish(&over)
+        var lit = p.input
+        lit.hover = v.nodes[i].key
+        paint_menu_window(&over,&p.theme,v,&lit,ControlKey {},shadow)
+        var row = menu_box(v,i).device
+        row.x += dx
+        row.y += dy
+        cairo_save(reference.cr)
+        pm.pm_clip(&reference,row)
+        pm.cairo_set_source_surface(reference.cr,over.surface,0.0,0.0)
+        pm.cairo_paint_with_alpha(reference.cr,motion_at(&p.glows,lit.hover,0,p.now,0.0))
+        cairo_restore(reference.cr)
+    }
+    test_expect(equal(&actual,&reference,b),"identical to full overlay")
+    // Damage touches the ring above the focused row and the scrollbar.
+    v.keyboard = true
+    p.input.focus = v.nodes[2].key
+    let _ = cue_key(0xff54)
+    let strip = Box { x:0,y:menu_box(v,2).device.y+dy-2,w:b.w,h:2 }
+    var ring: Canvas
+    var full: Canvas
+    test_expect(surface(b,&ring) && surface(b,&full),"ring surfaces")
+    defer finish(&ring)
+    defer finish(&full)
+    pm.pm_clip(&ring,strip)
+    cairo_scale(ring.cr,p.theme.scale,p.theme.scale)
+    pm.pm_layer(p,0,&ring,b,&p.input,ControlKey {},strip,Box {})
+    pm.pm_clip(&full,strip)
+    cairo_scale(full.cr,p.theme.scale,p.theme.scale)
+    paint_menu_window(&full,&p.theme,v,&p.input,ControlKey {},shadow)
+    test_expect(equal(&ring,&full,b),"ring overhang and thumb")
+}
+fn main() -> i64 {
+    for percent in [100,125,150,200] {
+        frame(percent,false,false)
+        frame(percent,true,true)
+    }
+    return test_finish()
+}

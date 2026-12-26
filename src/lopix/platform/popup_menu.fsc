@@ -105,6 +105,8 @@ struct PopupMenuLevel {
     stale: bool, whole: bool, area: Box,
     // The row that the last picture showed below the pointer.
     hot: ControlKey,
+    // Panel and shadow only. Rows, scroll thumb and backdrop stay live.
+    panel: Canvas,
 }
 
 struct PopupMenuStamp {
@@ -204,7 +206,8 @@ fn pm_paint(p: *PopupMenu, level: i64) -> bool {
 fn pm_paint_stale(p: *PopupMenu, level: i64) -> bool {
     let a = &p.levels[level]
     let part = !a.whole
-    var area = a.area
+    var area: Box
+    if part { area = a.area }
     a.stale = false
     a.whole = false
     a.area = Box {}
@@ -230,7 +233,9 @@ fn pm_paint_stale(p: *PopupMenu, level: i64) -> bool {
         cairo_scale(whole.cr,p.theme.scale,p.theme.scale)
         pm_clip(&c,area)
     }
-    if !pm_paint_glows(p,level,&whole,b,area,part) { paint_menu_window(&whole,&p.theme,v,&p.input,pm_child(p,level),a.composited) }
+    if !pm_paint_glows(p,level,&whole,b,area,part) {
+        pm_layer(p,level,&whole,b,&p.input,pm_child(p,level),area,Box {})
+    }
     if a.composited && p.request.layer != 0 && !pm_backdrop(p,&whole,b) { return false }
     cairo_identity_matrix(c.cr)
     cairo_set_source_surface(c.cr,whole.surface,0.0,0.0)
@@ -247,7 +252,11 @@ fn pm_hot(p: *PopupMenu, level: i64) -> ControlKey {
     let v = &p.views[level]
     // What the keyboard does is there at once.
     if v.keyboard { return ControlKey {} }
-    for i in 0..v.count { if describe_menu(v,&p.input,v.nodes[i].key,pm_child(p,level)).hot { return v.nodes[i].key } }
+    let child = pm_child(p,level)
+    for i in 0..v.count {
+        let key = v.nodes[i].key
+        if (same_key(key,p.input.hover) || same_key(key,child)) && describe_menu(v,&p.input,key,child).hot { return key }
+    }
     return ControlKey {}
 }
 fn pm_glow(p: *PopupMenu) {
@@ -270,6 +279,33 @@ fn pm_glow_step(p: *PopupMenu, now: i64) {
     for q in p.glows.items { if q.used { for i in 0..p.level_count { pm_stale_row(p,i,q.key) } } }
     motion_settle(&p.glows,-1,now)
 }
+// Area and crop start at the window. The menu's origin is inside its shadow.
+// Set the surface offset too, so icons drawn in device space move with text.
+fn pm_layer(p: *PopupMenu, level: i64, c: *const Canvas, b: Box, s: *const InputState,
+            child: ControlKey, area: Box, crop: Box) {
+    let a = &p.levels[level]
+    let v = &p.views[level]
+    let dx = v.bounds.x-b.x
+    let dy = v.bounds.y-b.y
+    var damage = area
+    damage.x -= dx
+    damage.y -= dy
+    if a.panel.surface == null {
+        popup_begin(c,&p.theme,v.bounds,a.composited,p.theme.base)
+    } else {
+        cairo_save(c.cr)
+        cairo_identity_matrix(c.cr)
+        cairo_set_source_surface(c.cr,a.panel.surface,-crop.x as f64,-crop.y as f64)
+        cairo_set_operator(c.cr,1)
+        cairo_paint(c.cr)
+        cairo_restore(c.cr)
+        cairo_save(c.cr)
+        cairo_surface_set_device_offset(c.surface,(dx-crop.x) as f64,(dy-crop.y) as f64)
+    }
+    paint_menu_rows_in(c,&p.theme,v,s,child,damage)
+    popup_end(c)
+}
+
 // The menu without the rows on their way, and over it more and more of each. Not a group of
 // cairo, see above. False when nothing is on its way here.
 fn pm_paint_glows(p: *PopupMenu, level: i64, whole: *const Canvas, b: Box, area: Box, part: bool) -> bool {
@@ -279,10 +315,15 @@ fn pm_paint_glows(p: *PopupMenu, level: i64, whole: *const Canvas, b: Box, area:
     var any = false
     for i in 0..v.count { if motion_find(&p.glows,v.nodes[i].key,0) != null { any = true } }
     if !any { return false }
+    if a.panel.surface == null {
+        if !begin(cairo_surface_create_similar(whole.surface,0x3000,b.w as i32,b.h as i32),p.theme.scale,&a.panel) { return false }
+        popup_begin(&a.panel,&p.theme,v.bounds,a.composited,p.theme.base)
+        popup_end(&a.panel)
+    }
     var none = p.input
     none.hover = ControlKey {}
-    if valid_key(a.hot) && motion_find(&p.glows,a.hot,0) == null { paint_menu_window(whole,&p.theme,v,&p.input,pm_child(p,level),a.composited) }
-    else { paint_menu_window(whole,&p.theme,v,&none,ControlKey {},a.composited) }
+    if valid_key(a.hot) && motion_find(&p.glows,a.hot,0) == null { pm_layer(p,level,whole,b,&p.input,pm_child(p,level),area,Box {}) }
+    else { pm_layer(p,level,whole,b,&none,ControlKey {},area,Box {}) }
     for i in 0..v.count {
         let q = motion_find(&p.glows,v.nodes[i].key,0)
         if q == null { continue }
@@ -292,16 +333,14 @@ fn pm_paint_glows(p: *PopupMenu, level: i64, whole: *const Canvas, b: Box, area:
         if part { on = intersect_device(on,area) }
         if on.w <= 0 || on.h <= 0 { continue }
         var over: Canvas
-        if !begin(cairo_surface_create_similar(whole.surface,0x3000,b.w as i32,b.h as i32),p.theme.scale,&over) { return true }
+        if !begin(cairo_surface_create_similar(whole.surface,0x3000,on.w as i32,on.h as i32),p.theme.scale,&over) { return true }
         defer finish(&over)
-        pm_clip(&over,on)
-        cairo_scale(over.cr,p.theme.scale,p.theme.scale)
         var lit = p.input
         lit.hover = q.key
-        paint_menu_window(&over,&p.theme,v,&lit,ControlKey {},a.composited)
+        pm_layer(p,level,&over,b,&lit,ControlKey {},on,on)
         cairo_save(whole.cr)
         pm_clip(whole,on)
-        cairo_set_source_surface(whole.cr,over.surface,0.0,0.0)
+        cairo_set_source_surface(whole.cr,over.surface,on.x as f64,on.y as f64)
         cairo_paint_with_alpha(whole.cr,motion_value(q,p.now))
         cairo_restore(whole.cr)
     }
@@ -362,6 +401,7 @@ fn pm_show(p: *PopupMenu) -> bool {
 }
 
 fn pm_arrange(p: *PopupMenu, level: i64, token: i64, anchor: ControlKey, box: Box, edge: i64, keyboard: bool) -> bool {
+    finish(&p.levels[level].panel)
     let n = p.model.rows(p.model.data,level,p.levels[level].target,p.items[..])
     if n <= 0 || n > COMMAND_LIMIT { return false }
     var c: Canvas
@@ -447,6 +487,7 @@ fn pm_end(p: *PopupMenu) {
     p.live = false
     if !p.request.dry { pace_forget(&p.moves,p.display) }
     for i in 0..PM_LEVELS {
+        finish(&p.levels[i].panel)
         if p.levels[i].window != 0 { let _ = pm_gone(p,&p.levels[i]) }
         p.levels[i] = PopupMenuLevel {}
     }
@@ -469,6 +510,7 @@ fn pm_apply(p: *PopupMenu, change: PopupChange) -> bool {
         for j in 0..p.level_count {
             let a = &p.levels[j]
             if a.window == 0 || p.views[j].request.token != change.closed[i] { continue }
+            finish(&a.panel)
             if !pm_gone(p,a) { ok = false }
             a.window = 0
         }
