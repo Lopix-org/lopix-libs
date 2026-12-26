@@ -1,0 +1,93 @@
+// ISO BMFF boxes. Limit every read to its parent, including extended sizes.
+// The worker borrows a read-only descriptor or a slice for one scan.
+import std.math
+
+const PAGE = 4096
+const VISIT_LIMIT = 1000000
+const MAX = 9223372036854775807
+struct Source {
+    bytes: []const u8, file: i64, size: i64,
+    page: [PAGE]u8, base: i64, have: i64, failed: bool, visits: i64,
+}
+struct Box { kind: i64, start: i64, at: i64, end: i64 }
+enum Step { Next, Cut, Bad }
+
+fn code(name: *const u8) -> i64 {
+    return (name[0] as i64) << 24 | (name[1] as i64) << 16 | (name[2] as i64) << 8 | name[3] as i64
+}
+fn read_at(file: i64, offset: i64, dst: []u8) -> bool {
+    if offset < 0 || dst.len > MAX-offset { return false }
+    var n = 0
+    while n < dst.len {
+        let got = @syscall(17,file,dst.ptr+n,dst.len-n,offset+n)
+        if got == -4 { continue }
+        if got <= 0 { return false }
+        n += got
+    }
+    return true
+}
+// A nonnegative integer, or -1 when a size or timestamp does not fit in i64.
+fn number(s: *Source, at: i64, n: i64) -> i64 {
+    if at < 0 || n < 1 || n > 8 || n > s.size-at { return -1 }
+    var a = s.bytes.ptr
+    var i = at
+    if s.file >= 0 {
+        if at < s.base || at-s.base > s.have-n {
+            let want = min_i64(PAGE,s.size-at)
+            if !read_at(s.file,at,s.page[..want]) { s.failed = true; return -1 }
+            s.base = at
+            s.have = want
+        }
+        a = &s.page
+        i = at-s.base
+    }
+    var v: u64
+    for j in 0..n { v = v << 8 | a[i+j] as u64 }
+    if v > (MAX as u64) { return -1 }
+    return v as i64
+}
+fn take(s: *Source, b: *Box, n: i64) -> i64 {
+    if n > b.end-b.at { return -1 }
+    let v = number(s,b.at,n)
+    if v >= 0 { b.at += n }
+    return v
+}
+fn field(s: *Source, b: *const Box, from: i64, n: i64) -> i64 {
+    if from < 0 || from > b.end-b.at || n > b.end-b.at-from { return -1 }
+    return number(s,b.at+from,n)
+}
+fn next(s: *Source, parent: *Box, child: *Box) -> Step {
+    s.visits += 1
+    if s.visits > VISIT_LIMIT { return Step.Bad }
+    let start = parent.at
+    let left = parent.end-start
+    if left < 8 { return Step.Cut }
+    var len = number(s,start,4)
+    let kind = number(s,start+4,4)
+    var head = 8
+    if len == 1 {
+        if left < 16 { return Step.Cut }
+        len = number(s,start+8,8)
+        head = 16
+    } else if len == 0 { len = s.size-start }
+    if len < head || kind < 0 { return Step.Bad }
+    if len > left { return Step.Cut }
+    *child = Box { kind:kind,start:start,at:start+head,end:start+len }
+    parent.at = child.end
+    return Step.Next
+}
+// Require exactly one instance. A truncated child invalidates the entire parent.
+fn child_of(s: *Source, parent: Box, name: *const u8, out: *Box) -> bool {
+    var rest = parent
+    var found = false
+    let kind = code(name)
+    while rest.at < rest.end {
+        var b: Box
+        if next(s,&rest,&b) != Step.Next { return false }
+        if b.kind != kind { continue }
+        if found { return false }
+        *out = b
+        found = true
+    }
+    return found
+}

@@ -1,0 +1,154 @@
+// Build tiny fragmented MP4 metadata independently. The placeholder NAL
+// units and packets are for exercising offsets, not codec conformance.
+struct Clip {
+    bytes: [4096]u8, n: i64, wrapper: i64, video_scale: i64, avc_profile: i64,
+    sps_length: i64, mapping: i64, first_run: i64, first_data: i64,
+    first_end: i64, second_time: i64, second_size: i64, audio_offset: i64,
+}
+fn patch(c: *Clip, pos: i64, value: i64, n: i64) {
+    for i in 0..n { c.bytes[pos+i] = (value >> (8*(n-1-i))) as u8 }
+}
+fn put(c: *Clip, value: i64, n: i64) { patch(c,c.n,value,n); c.n += n }
+fn tag(c: *Clip, name: *const u8) {
+    for i in 0..4 { c.bytes[c.n+i] = name[i] }
+    c.n += 4
+}
+fn start(c: *Clip, name: *const u8) -> i64 {
+    let pos = c.n
+    put(c,0,4)
+    tag(c,name)
+    return pos
+}
+fn end(c: *Clip, pos: i64) { patch(c,pos,c.n-pos,4) }
+fn visual(c: *Clip) {
+    let avc1 = start(c,"avc1")
+    c.n += 24
+    put(c,480,2); put(c,270,2)
+    c.n += 50
+    let avcc = start(c,"avcC")
+    put(c,1,1)
+    c.avc_profile = c.n
+    put(c,66,1); put(c,0xc0,1); put(c,30,1); put(c,255,1); put(c,0xe1,1)
+    c.sps_length = c.n
+    put(c,2,2); put(c,0x6742,2); put(c,1,1); put(c,2,2); put(c,0x68ce,2)
+    end(c,avcc)
+    end(c,avc1)
+}
+fn sound(c: *Clip) {
+    let opus = start(c,"Opus")
+    c.n += 28
+    let dops = start(c,"dOps")
+    put(c,0,1); put(c,2,1); put(c,312,2); put(c,48000,4); put(c,0xff00,2)
+    c.mapping = c.n
+    put(c,0,1)
+    end(c,dops)
+    end(c,opus)
+}
+fn track(c: *Clip, id: i64) {
+    let trak = start(c,"trak")
+    let tkhd = start(c,"tkhd")
+    c.n += 12; put(c,id,4)
+    end(c,tkhd)
+    let mdia = start(c,"mdia")
+    let mdhd = start(c,"mdhd")
+    put(c,0x1000000,4); c.n += 16
+    if id == 1 { c.video_scale = c.n; put(c,90000,4) }
+    else { put(c,48000,4) }
+    end(c,mdhd)
+    let hdlr = start(c,"hdlr")
+    c.n += 8
+    if id == 1 { tag(c,"vide") }
+    else { tag(c,"soun") }
+    end(c,hdlr)
+    let minf = start(c,"minf")
+    let stbl = start(c,"stbl")
+    let stsd = start(c,"stsd")
+    put(c,0,4); put(c,1,4)
+    if id == 1 { visual(c) }
+    else { sound(c) }
+    end(c,stsd); end(c,stbl); end(c,minf); end(c,mdia); end(c,trak)
+}
+fn defaults(c: *Clip, id: i64) {
+    let trex = start(c,"trex")
+    put(c,0,4); put(c,id,4); put(c,1,4)
+    put(c,960,4); put(c,3,4); put(c,0,4)
+    end(c,trex)
+}
+fn frame(c: *Clip, second: bool, audio: bool) {
+    let moof = start(c,"moof")
+    let mfhd = start(c,"mfhd")
+    put(c,0,4)
+    if second { put(c,2,4) } else { put(c,1,4) }
+    end(c,mfhd)
+    let traf = start(c,"traf")
+    let tfhd = start(c,"tfhd")
+    put(c,0x20020,4); put(c,1,4); put(c,0x1010000,4)
+    end(c,tfhd)
+    let tfdt = start(c,"tfdt")
+    put(c,0x1000000,4)
+    if second { c.second_time = c.n; put(c,6200,8) }
+    else { put(c,200,8) }
+    end(c,tfdt)
+    let trun = start(c,"trun")
+    if !second { c.first_run = trun }
+    put(c,0x305,4); put(c,2,4)
+    let relative = c.n
+    put(c,0,4); put(c,0x2000000,4)
+    put(c,2900,4)
+    if second { c.second_size = c.n }
+    put(c,6,4); put(c,3100,4); put(c,5,4)
+    end(c,trun)
+    end(c,traf)
+    if audio {
+        let a = start(c,"traf")
+        let h = start(c,"tfhd")
+        put(c,0x20000,4); put(c,2,4); end(c,h)
+        let t = start(c,"tfdt")
+        put(c,0,4)
+        if second { put(c,960,4) } else { put(c,0,4) }
+        end(c,t)
+        let r = start(c,"trun")
+        put(c,1,4); put(c,1,4)
+        c.audio_offset = c.n
+        put(c,0,4)
+        end(c,r); end(c,a)
+    }
+    end(c,moof)
+    let mdat = start(c,"mdat")
+    patch(c,relative,c.n-moof,4)
+    if !second { c.first_data = c.n }
+    put(c,2,4); put(c,0x6588,2)
+    put(c,1,4); put(c,0x41,1)
+    if audio {
+        patch(c,c.audio_offset,c.n-moof,4)
+        put(c,0xfcfffe,3)
+    }
+    end(c,mdat)
+    if !second { c.first_end = c.n }
+}
+fn make(c: *Clip, audio: bool, wrapped: bool) {
+    *c = Clip {}
+    let ftyp = start(c,"ftyp")
+    tag(c,"isom"); put(c,512,4); tag(c,"iso6")
+    end(c,ftyp)
+    if wrapped {
+        c.wrapper = start(c,"mdat")
+        patch(c,c.wrapper,1,4)
+        put(c,0,8)
+    }
+    let moov = start(c,"moov")
+    track(c,1)
+    if audio { track(c,2) }
+    let mvex = start(c,"mvex")
+    defaults(c,1)
+    if audio { defaults(c,2) }
+    end(c,mvex)
+    end(c,moov)
+    frame(c,false,audio)
+    frame(c,true,audio)
+    if wrapped {
+        patch(c,c.wrapper+8,c.n-c.wrapper,8)
+        let final_index = start(c,"moov")
+        end(c,final_index)
+    }
+}

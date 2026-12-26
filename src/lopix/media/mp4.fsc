@@ -1,0 +1,335 @@
+// Local fragmented Recorder MP4. Metadata and sample ranges only.
+// No path access, decoder, heap allocation or ownership of the source.
+import std.fs
+import lopix.media.boxes as b
+
+enum Status { Ready, Partial, Truncated, Bad, Unsupported, NoRoom, Limit, ReadFailed }
+
+struct Sample {
+    offset: i64, size: i64, time: i64, duration: i64,
+    sync: i64, // index of the preceding sync sample, including this sample
+}
+struct Track {
+    id: i64, scale: i64, count: i64, end: i64,
+    config: i64, config_size: i64,
+    width: i64, height: i64, profile: i64, level: i64, length_bytes: i64,
+    channels: i64, pre_skip: i64, input_rate: i64, gain_q8: i64,
+}
+struct Movie { video: Track, audio: Track, fragments: i64 }
+struct Defaults { duration: i64, size: i64, flags: i64, found: bool }
+struct Init { video: Defaults, audio: Defaults }
+
+// Check the length and kind of each sequence/picture parameter set. A decoder
+// still has to validate the contents before using any encoded dimensions.
+fn parameters(s: *b.Source, box: *b.Box, count: i64, kind: i64) -> bool {
+    if count <= 0 { return false }
+    for i in 0..count {
+        let size = b.take(s,box,2)
+        if size < 1 || size > box.end-box.at || (b.field(s,box,0,1) & 0x9f) != kind { return false }
+        box.at += size
+    }
+    return true
+}
+fn avc(s: *b.Source, entry: b.Box, t: *Track) -> Status {
+    if entry.kind != b.code("avc1") { return Status.Unsupported }
+    if entry.end-entry.at < 78 { return Status.Bad }
+    t.width = b.field(s,&entry,24,2)
+    t.height = b.field(s,&entry,26,2)
+    if t.width <= 0 || t.height <= 0 { return Status.Bad }
+    var rest = entry
+    rest.at += 78
+    var c: b.Box
+    if !b.child_of(s,rest,"avcC",&c) || c.end-c.at < 7 { return Status.Bad }
+    t.config = c.at
+    t.config_size = c.end-c.at
+    t.profile = b.field(s,&c,1,1)
+    t.level = b.field(s,&c,3,1)
+    if b.field(s,&c,0,1) != 1 || t.profile != 66 { return Status.Unsupported }
+    t.length_bytes = (b.field(s,&c,4,1) & 3)+1
+    if t.length_bytes == 3 { return Status.Bad }
+    let count = b.field(s,&c,5,1) & 31
+    c.at += 6
+    if !parameters(s,&c,count,7) { return Status.Bad }
+    let pictures = b.take(s,&c,1)
+    if !parameters(s,&c,pictures,8) || c.at != c.end { return Status.Bad }
+    return Status.Ready
+}
+fn opus(s: *b.Source, entry: b.Box, t: *Track) -> Status {
+    if entry.kind != b.code("Opus") { return Status.Unsupported }
+    if entry.end-entry.at < 28 { return Status.Bad }
+    var rest = entry
+    rest.at += 28
+    var c: b.Box
+    if !b.child_of(s,rest,"dOps",&c) || c.end-c.at < 11 { return Status.Bad }
+    t.config = c.at
+    t.config_size = c.end-c.at
+    t.channels = b.field(s,&c,1,1)
+    t.pre_skip = b.field(s,&c,2,2)
+    t.input_rate = b.field(s,&c,4,4)
+    t.gain_q8 = b.field(s,&c,8,2)
+    if t.gain_q8 >= 32768 { t.gain_q8 -= 65536 }
+    if b.field(s,&c,0,1) != 0 || b.field(s,&c,10,1) != 0 ||
+        t.channels > 2 || t.scale != 48000 { return Status.Unsupported }
+    if t.channels < 1 || c.end-c.at != 11 { return Status.Bad }
+    return Status.Ready
+}
+// Both tkhd.track_ID and mdhd.timescale follow versioned creation/modification times.
+fn after_dates(s: *b.Source, box: *const b.Box) -> i64 {
+    let v = b.field(s,box,0,1)
+    if v < 0 || v > 1 { return -1 }
+    return b.field(s,box,12+8*v,4)
+}
+fn track(s: *b.Source, trak: b.Box, m: *Movie) -> Status {
+    var tkhd: b.Box
+    var mdia: b.Box
+    var mdhd: b.Box
+    var hdlr: b.Box
+    var minf: b.Box
+    var stbl: b.Box
+    var stsd: b.Box
+    var entry: b.Box
+    if !b.child_of(s,trak,"tkhd",&tkhd) || !b.child_of(s,trak,"mdia",&mdia) ||
+        !b.child_of(s,mdia,"mdhd",&mdhd) || !b.child_of(s,mdia,"hdlr",&hdlr) ||
+        !b.child_of(s,mdia,"minf",&minf) || !b.child_of(s,minf,"stbl",&stbl) ||
+        !b.child_of(s,stbl,"stsd",&stsd) { return Status.Bad }
+    if b.take(s,&stsd,4) != 0 || b.take(s,&stsd,4) != 1 { return Status.Unsupported }
+    if b.next(s,&stsd,&entry) != b.Step.Next || stsd.at != stsd.end { return Status.Bad }
+    let id = after_dates(s,&tkhd)
+    let scale = after_dates(s,&mdhd)
+    if id < 1 || scale < 1 || id == m.video.id || id == m.audio.id { return Status.Bad }
+    let kind = b.field(s,&hdlr,8,4)
+    if kind == b.code("vide") && m.video.id == 0 {
+        m.video = Track { id:id,scale:scale }
+        return avc(s,entry,&m.video)
+    }
+    if kind == b.code("soun") && m.audio.id == 0 {
+        m.audio = Track { id:id,scale:scale }
+        return opus(s,entry,&m.audio)
+    }
+    return Status.Unsupported
+}
+fn initialize(s: *b.Source, moov: b.Box, m: *Movie, init: *Init) -> Status {
+    var mvex: b.Box
+    if !b.child_of(s,moov,"mvex",&mvex) { return Status.Unsupported }
+    var rest = moov
+    while rest.at < rest.end {
+        var box: b.Box
+        if b.next(s,&rest,&box) != b.Step.Next { return Status.Bad }
+        if box.kind == b.code("trak") {
+            let status = track(s,box,m)
+            if status != Status.Ready { return status }
+        }
+    }
+    if m.video.id == 0 { return Status.Unsupported }
+    while mvex.at < mvex.end {
+        var box: b.Box
+        if b.next(s,&mvex,&box) != b.Step.Next { return Status.Bad }
+        if box.kind != b.code("trex") { continue }
+        if box.end-box.at != 24 || b.take(s,&box,4) != 0 { return Status.Bad }
+        let id = b.take(s,&box,4)
+        if b.take(s,&box,4) != 1 { return Status.Unsupported }
+        var d = &init.video
+        if id == m.audio.id && id > 0 { d = &init.audio }
+        else if id != m.video.id { return Status.Bad }
+        if d.found { return Status.Bad }
+        d.found = true
+        d.duration = b.take(s,&box,4)
+        d.size = b.take(s,&box,4)
+        d.flags = b.take(s,&box,4)
+    }
+    if !init.video.found || (m.audio.id != 0 && !init.audio.found) { return Status.Bad }
+    return Status.Ready
+}
+
+// Recorder uses one explicit, moof-relative run per track. Keep all payload
+// ranges inside the paired mdat, in track order, with no shared bytes.
+fn run(s: *b.Source, traf: b.Box, header: b.Box, base: i64, data: *b.Box, t: *Track,
+       rows: []Sample, defaults: Defaults) -> Status {
+    var head = header
+    var clock: b.Box
+    var list: b.Box
+    if !b.child_of(s,traf,"tfdt",&clock) || !b.child_of(s,traf,"trun",&list) { return Status.Bad }
+    let mode = b.take(s,&head,4)
+    if (mode & ~0x3a) != 0x20000 { return Status.Unsupported }
+    if b.take(s,&head,4) != t.id { return Status.Bad }
+    if (mode & 2) != 0 && b.take(s,&head,4) != 1 { return Status.Unsupported }
+    var d = defaults
+    if (mode & 8) != 0 { d.duration = b.take(s,&head,4) }
+    if (mode & 16) != 0 { d.size = b.take(s,&head,4) }
+    if (mode & 32) != 0 { d.flags = b.take(s,&head,4) }
+    if head.at != head.end || d.duration < 0 || d.size < 0 || d.flags < 0 { return Status.Bad }
+
+    let version = b.take(s,&clock,4)
+    if version != 0 && version != 0x1000000 { return Status.Bad }
+    let time = b.take(s,&clock,4 + (version >> 24)*4)
+    if time < t.end || clock.at != clock.end { return Status.Bad }
+    t.end = time
+    let flags = b.take(s,&list,4)
+    if (flags & ~0x1000f04) != 1 { return Status.Unsupported }
+    if (flags & 0x404) == 0x404 { return Status.Bad }
+    let count = b.take(s,&list,4)
+    let offset = b.take(s,&list,4)
+    if count <= 0 || offset < data.at-base || offset > data.end-base || offset > 0x7fffffff { return Status.Bad }
+    data.at = base+offset
+    var first = d.flags
+    if (flags & 4) != 0 { first = b.take(s,&list,4) }
+    if count > rows.len-t.count { return Status.NoRoom }
+    for i in 0..count {
+        var duration = d.duration
+        var size = d.size
+        var bits = d.flags
+        if i == 0 { bits = first }
+        if (flags & 0x100) != 0 { duration = b.take(s,&list,4) }
+        if (flags & 0x200) != 0 { size = b.take(s,&list,4) }
+        if (flags & 0x400) != 0 { bits = b.take(s,&list,4) }
+        if (flags & 0x800) != 0 && b.take(s,&list,4) != 0 { return Status.Unsupported }
+        if bits < 0 || duration <= 0 || duration > b.MAX-t.end || size <= 0 || size > data.end-data.at {
+            return Status.Bad
+        }
+        var sync = t.count
+        if (bits & 0x10000) != 0 {
+            if sync == 0 { return Status.Bad }
+            sync = rows[t.count-1].sync
+        }
+        rows[t.count] = Sample { offset:data.at,size:size,time:t.end,duration:duration,sync:sync }
+        data.at += size
+        t.end += duration
+        t.count += 1
+    }
+    if list.at != list.end { return Status.Bad }
+    return Status.Ready
+}
+fn fragment(s: *b.Source, moof: b.Box, mdat: b.Box, m: *Movie, init: *const Init,
+            video: []Sample, audio: []Sample) -> Status {
+    var rest = moof
+    var data = mdat
+    var seen_video = false
+    var seen_audio = false
+    while rest.at < rest.end {
+        var traf: b.Box
+        if b.next(s,&rest,&traf) != b.Step.Next { return Status.Bad }
+        if traf.kind != b.code("traf") { continue }
+        var head: b.Box
+        if !b.child_of(s,traf,"tfhd",&head) { return Status.Bad }
+        let id = b.field(s,&head,4,4)
+        var status = Status.Bad
+        if id == m.video.id && !seen_video {
+            seen_video = true
+            status = run(s,traf,head,moof.start,&data,&m.video,video,init.video)
+        } else if id > 0 && id == m.audio.id && !seen_audio {
+            seen_audio = true
+            status = run(s,traf,head,moof.start,&data,&m.audio,audio,init.audio)
+        }
+        if status != Status.Ready { return status }
+    }
+    if !seen_video && !seen_audio { return Status.Bad }
+    m.fragments += 1
+    return Status.Ready
+}
+fn cut(m: *const Movie) -> Status {
+    if m.video.count == 0 { return Status.Truncated }
+    return Status.Partial
+}
+fn parse(s: *b.Source, video: []Sample, audio: []Sample, m: *Movie) -> Status {
+    var rest = b.Box { end:s.size }
+    var init: Init
+    var wrapped = false
+    var short = false
+    while rest.at < rest.end {
+        // Finalized Recorder files retain the initial movie and fragments
+        // under an extended mdat. Its trailing progressive moov is redundant.
+        let pos = rest.at
+        if !wrapped && m.video.id == 0 && rest.end-pos >= 24 &&
+            b.number(s,pos,4) == 1 && b.number(s,pos+4,4) == b.code("mdat") &&
+            b.number(s,pos+20,4) == b.code("moov") {
+            let size = b.number(s,pos+8,8)
+            if size < 24 { return Status.Bad }
+            if size > rest.end-pos { short = true }
+            else { rest.end = pos+size }
+            rest.at += 16
+            wrapped = true
+            continue
+        }
+        var box: b.Box
+        let step = b.next(s,&rest,&box)
+        if step == b.Step.Cut { return cut(m) }
+        if step != b.Step.Next { return Status.Bad }
+        if box.kind == b.code("moov") {
+            if m.video.id != 0 { return Status.Bad }
+            let status = initialize(s,box,m,&init)
+            if status != Status.Ready { return status }
+        } else if box.kind == b.code("moof") {
+            if m.video.id == 0 { return Status.Bad }
+            var mdat: b.Box
+            let next = b.next(s,&rest,&mdat)
+            if next == b.Step.Cut { return cut(m) }
+            if next != b.Step.Next || mdat.kind != b.code("mdat") { return Status.Bad }
+            let status = fragment(s,box,mdat,m,&init,video,audio)
+            if status != Status.Ready { return status }
+        }
+    }
+    if short || s.size == 0 || (m.video.id > 0 && m.video.count == 0) { return cut(m) }
+    if m.video.count == 0 { return Status.Unsupported }
+    return Status.Ready
+}
+fn inspect(s: *b.Source, video: []Sample, audio: []Sample, out: *Movie) -> Status {
+    var m: Movie
+    *out = Movie {}
+    let status = parse(s,video,audio,&m)
+    if s.failed { return Status.ReadFailed }
+    if s.visits > b.VISIT_LIMIT { return Status.Limit }
+    if status == Status.Ready || status == Status.Partial { *out = m }
+    return status
+}
+fn scan(bytes: []const u8, video: []Sample, audio: []Sample, out: *Movie) -> Status {
+    var s = b.Source { bytes:bytes,file:-1,size:bytes.len }
+    return inspect(&s,video,audio,out)
+}
+fn scan_file(file: i64, video: []Sample, audio: []Sample, out: *Movie) -> Status {
+    var st: FsStat
+    if fs_fstat(file,&st) != 0 || st.kind != FS_KIND_FILE || st.size < 0 {
+        *out = Movie {}
+        return Status.ReadFailed
+    }
+    var s = b.Source { file:file,size:st.size }
+    return inspect(&s,video,audio,out)
+}
+// Returns a target row, clamped to the first/last sample. Begin decoding
+// video at rows[target].sync. Timestamps use the track's own clock.
+fn seek(t: *const Track, rows: []const Sample, ticks: i64) -> i64 {
+    if t.count < 1 || t.count > rows.len { return -1 }
+    var lo = 0
+    var hi = t.count
+    while lo+1 < hi {
+        let mid = lo+(hi-lo)/2
+        if rows[mid].time <= ticks { lo = mid }
+        else { hi = mid }
+    }
+    return lo
+}
+fn read_sample(file: i64, row: *const Sample, dst: []u8) -> bool {
+    if row.size <= 0 || row.size > dst.len { return false }
+    return b.read_at(file,row.offset,dst[..row.size])
+}
+// Check the length-prefixed access unit at the decoder boundary. Sync
+// samples from Recorder must include an IDR slice. No bitstream decoding.
+fn avc_sample(t: *const Track, bytes: []const u8, sync: bool) -> bool {
+    let n = t.length_bytes
+    if n != 1 && n != 2 && n != 4 { return false }
+    var at = 0
+    var picture = false
+    while at < bytes.len {
+        if n > bytes.len-at { return false }
+        var len = 0
+        for i in 0..n { len = len << 8 | bytes[at+i] as i64 }
+        at += n
+        if len <= 0 || len > bytes.len-at || (bytes[at] & 0x80) != 0 { return false }
+        let kind = bytes[at] & 31
+        if kind == 1 || kind == 5 {
+            if (kind == 5) != sync { return false }
+            picture = true
+        }
+        at += len
+    }
+    return picture
+}

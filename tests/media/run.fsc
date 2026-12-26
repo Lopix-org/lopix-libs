@@ -1,0 +1,175 @@
+import std.io
+import std.os
+import std.env
+import lopix.media.mp4 as mp4
+import media.fixture as f
+
+var failures: i64
+fn check(ok: bool, what: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(what)
+    failures += 1
+}
+
+// Extra compatibility check when a private software Recorder file is staged.
+// The deterministic fixtures below always run.
+fn recorder() {
+    let fd = os_open("/suite/recording.mp4",0,0)
+    if fd < 0 { return }
+    defer os_close(fd)
+    var video: [1024]mp4.Sample
+    var audio: [2048]mp4.Sample
+    var m: mp4.Movie
+    let status = mp4.scan_file(fd,video[..],audio[..],&m)
+    io_print("Recorder fragments "); io_print_i64(m.fragments)
+    io_print(", video "); io_print_i64(m.video.count)
+    io_print(", audio "); io_print_i64(m.audio.count); io_println("")
+    check(status == mp4.Status.Ready && m.fragments >= 2 && m.video.count > 0,"private recording")
+    if m.video.count == 0 { return }
+    check(m.video.scale == 90000 && m.video.profile == 66 && m.video.length_bytes == 4,"Recorder AVC")
+    if m.audio.id > 0 {
+        check(m.audio.scale == 48000 && m.audio.count > 0 && m.audio.pre_skip == 312,"Recorder Opus")
+    }
+    var payload: [65536]u8
+    var keys = 0
+    for i in 0..m.video.count {
+        let sync = video[i].sync == i
+        if sync { keys += 1 }
+        check(mp4.seek(&m.video,video[..],video[i].time) == i &&
+            mp4.read_sample(fd,&video[i],payload[..]) &&
+            mp4.avc_sample(&m.video,payload[..video[i].size],sync),"Recorder seek and NAL framing")
+    }
+    io_print("Recorder sync samples "); io_print_i64(keys); io_println("")
+    let cut = video[m.video.count-1].offset
+    if cut > 0 && cut <= payload[..].len {
+        check(os_read(fd,&payload,cut) == cut,"read truncated Recorder prefix")
+        let fragments = m.fragments
+        check(mp4.scan(payload[..cut],video[..],audio[..],&m) == mp4.Status.Partial &&
+            m.fragments > 0 && m.fragments < fragments,"real recording cut in last fragment")
+        io_print("Recorder complete fragments after cut "); io_print_i64(m.fragments); io_println("")
+    }
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") { return 1 }
+    generated(false,false)
+    generated(true,false)
+    generated(false,true)
+    generated(true,true)
+    invalid()
+    descriptors()
+    recorder()
+    if failures > 0 { return 1 }
+    return 0
+}
+
+fn generated(sound: bool, wrapped: bool) {
+    var c: f.Clip
+    f.make(&c,sound,wrapped)
+    var video: [4]mp4.Sample
+    var audio: [2]mp4.Sample
+    var m: mp4.Movie
+    let status = mp4.scan(c.bytes[..c.n],video[..],audio[..],&m)
+    check(status == mp4.Status.Ready && m.fragments == 2,"both complete fragments")
+    let t = m.video
+    check(t.count == 4 && t.scale == 90000 && t.end == 12200 && t.width == 480 && t.height == 270 &&
+        t.profile == 66 && t.level == 30 && t.length_bytes == 4 && t.config == c.avc_profile-1 &&
+        t.config_size == 15,"AVC sample entry and configuration")
+    check(video[0].offset == c.first_data && video[1].offset == c.first_data+6 &&
+        video[1].time == 3100 && video[1].size == 5 && video[1].duration == 3100 &&
+        video[0].sync == 0 && video[1].sync == 0 && video[2].sync == 2 && video[3].sync == 2,
+        "sample locations, decode times and sync inheritance")
+    let sample = c.bytes[c.first_data..c.first_data+6]
+    check(mp4.avc_sample(&t,sample,true) && !mp4.avc_sample(&t,sample,false) &&
+        !mp4.avc_sample(&t,sample[..5],true) && !mp4.avc_sample(&t,sample[..3],true),
+        "AVC unit type, length and truncated length field")
+    check(mp4.seek(&t,video[..],-1) == 0 && mp4.seek(&t,video[..],3099) == 0 &&
+        mp4.seek(&t,video[..],3100) == 1 && mp4.seek(&t,video[..],6200) == 2 &&
+        mp4.seek(&t,video[..],999999) == 3 && mp4.seek(&t,video[..3],1) == -1,
+        "binary seek at both sides of boundaries")
+    if sound {
+        check(m.audio.count == 2 && m.audio.input_rate == 48000 && m.audio.channels == 2 &&
+            m.audio.gain_q8 == -256 && m.audio.pre_skip == 312 && m.audio.end == 1920 &&
+            m.audio.config_size == 11 && audio[1].time == 960 && audio[1].size == 3 &&
+            audio[0].offset == c.first_data+11,"Opus and trex defaults")
+    } else {
+        check(m.audio.id == 0 && mp4.seek(&m.audio,audio[..],0) == -1,"silent capture")
+    }
+
+    // Every physical prefix, including an unfinished moof header, a full
+    // header with missing data and a cut through the second sample.
+    for n in 0..c.n {
+        let result = mp4.scan(c.bytes[..n],video[..],audio[..],&m)
+        if n < c.first_end {
+            check(m.fragments == 0 && m.video.count == 0 && result != mp4.Status.Ready &&
+                result != mp4.Status.Partial,"no partial first fragment")
+        } else if wrapped && n >= c.n-8 {
+            check(result == mp4.Status.Ready && m.video.count == 4,"redundant final index")
+        } else {
+            var want = mp4.Status.Partial
+            if !wrapped && n == c.first_end { want = mp4.Status.Ready }
+            check(result == want && m.fragments == 1 && m.video.count == 2 && m.video.end == 6200 &&
+                video[1].offset+video[1].size <= n,"complete prefix only")
+        }
+    }
+}
+fn reject(c: *f.Clip, pos: i64, value: i64, n: i64, expected: mp4.Status, label: *const u8) {
+    let copy = *c
+    f.patch(c,pos,value,n)
+    var m = mp4.Movie { fragments:99 }
+    var video: [4]mp4.Sample
+    var audio: [2]mp4.Sample
+    let result = mp4.scan(c.bytes[..c.n],video[..],audio[..],&m)
+    check(result == expected && m.fragments == 0 && m.video.count == 0 && m.audio.count == 0,label)
+    *c = copy
+}
+fn invalid() {
+    var c: f.Clip
+    f.make(&c,true,true)
+    reject(&c,c.wrapper+8,-1,8,mp4.Status.Bad,"extended box size overflow")
+    reject(&c,c.video_scale,0,4,mp4.Status.Bad,"zero timescale")
+    reject(&c,c.avc_profile,100,1,mp4.Status.Unsupported,"unsupported AVC profile")
+    reject(&c,c.sps_length,65535,2,mp4.Status.Bad,"SPS outside configuration")
+    reject(&c,c.mapping,1,1,mp4.Status.Unsupported,"unsupported Opus channel mapping")
+    reject(&c,c.first_run,4096,4,mp4.Status.Bad,"box exceeds parent")
+    reject(&c,c.first_run+12,0,4,mp4.Status.Bad,"empty run")
+    reject(&c,c.first_run+16,0,4,mp4.Status.Bad,"offset inside moof")
+    reject(&c,c.first_run+20,0x1010000,4,mp4.Status.Bad,"starts without a sync sample")
+    reject(&c,c.first_run+24,0,4,mp4.Status.Bad,"zero duration")
+    reject(&c,c.first_run+28,0,4,mp4.Status.Bad,"zero sample size")
+    reject(&c,c.second_time,6100,8,mp4.Status.Bad,"overlapping time ranges")
+    reject(&c,c.second_time,9223372036854775807,8,mp4.Status.Bad,"end timestamp overflow")
+    reject(&c,c.second_size,0xffffffff,4,mp4.Status.Bad,"sample outside mdat")
+    reject(&c,c.audio_offset,0,4,mp4.Status.Bad,"invalid audio offset")
+    var video: [4]mp4.Sample
+    var audio: [2]mp4.Sample
+    var m: mp4.Movie
+    video[3].offset = 42
+    check(mp4.scan(c.bytes[..c.n],video[..3],audio[..],&m) == mp4.Status.NoRoom &&
+        m.video.count == 0 && video[3].offset == 42,"bounded video index")
+    check(mp4.scan(c.bytes[..c.n],video[..],audio[..1],&m) == mp4.Status.NoRoom &&
+        m.video.count == 0,"bounded audio index")
+}
+fn descriptors() {
+    var c: f.Clip
+    f.make(&c,true,true)
+    let path = "/tmp/media-index.mp4"
+    let writer = os_open(path,OS_O_WRONLY_CREAT_TRUNC,384)
+    if writer < 0 { check(false,"create synthetic recording"); return }
+    let n = os_write(writer,&c.bytes,c.n)
+    os_close(writer)
+    check(n == c.n,"write synthetic recording")
+    let fd = os_open(path,0,0)
+    if fd < 0 { check(false,"read synthetic recording"); return }
+    defer os_close(fd)
+    var video: [4]mp4.Sample
+    var audio: [2]mp4.Sample
+    var m: mp4.Movie
+    check(mp4.scan_file(fd,video[..],audio[..],&m) == mp4.Status.Ready && m.fragments == 2,"file scan")
+    var data: [6]u8
+    check(!mp4.read_sample(fd,&video[0],data[..5]),"sample too large for output buffer")
+    check(mp4.read_sample(fd,&video[0],data[..]) && data[4] == 0x65 && data[5] == 0x88,"file payload")
+    check(mp4.read_sample(fd,&audio[1],data[..]) && data[0] == 0xfc && data[2] == 0xfe,"file audio payload")
+    check(os_read(fd,&data,4) == 4 && data[3] == 20,"no shared cursor changes")
+    video[0].offset = c.n-1
+    check(!mp4.read_sample(fd,&video[0],data[..]),"short payload")
+}
