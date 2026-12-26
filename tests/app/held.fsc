@@ -6,6 +6,7 @@
 import std.io
 import std.os
 import lopix.app.kit as kit
+import lopix.app.rounds as rounds
 import lopix.app.surface as surface
 import lopix.ui.push_button
 import lopix.ui.state
@@ -22,6 +23,8 @@ extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: 
 extern "libc.so.6" fn alarm(seconds: u32) -> u32
 
 extern "libX11.so.6" fn XMoveWindow(d: *void, w: u64, x: i32, y: i32) -> i32
+extern "libX11.so.6" fn XUnmapWindow(d: *void, w: u64) -> i32
+extern "libX11.so.6" fn XMapWindow(d: *void, w: u64) -> i32
 extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
 extern "libX11.so.6" fn XTranslateCoordinates(d: *void, w: u64, to: u64, x: i32, y: i32, rx: *i32, ry: *i32, child: *u64) -> i32
 extern "libX11.so.6" fn XGetImage(d: *void, w: u64, x: i32, y: i32, wide: u32, high: u32, planes: u64, format: i32) -> *void
@@ -75,6 +78,33 @@ fn pixels(other: *void, w: *kit.Window) -> u64 {
     XDestroyImage(i)
     return n
 }
+// Off the screen: what changes is painted when the window comes back.
+fn away(other: *void, w: *kit.Window) -> *const u8 {
+    let d = &app.native.display
+    XUnmapWindow(other,w.native.id as u64)
+    XSync(other,0)
+    for i in 0..500 { turns(1); if !w.native.mapped { break } }
+    turns(50)
+    if w.native.mapped { return "the window goes off the screen" }
+    let first = xcb_no_operation(d.conn)
+    model.bold = !model.bold
+    kit.refresh(w)
+    rounds.settle(&app)
+    if w.repaint || w.touched.w > 0 || xcb_no_operation(d.conn)-first != 1 { return "nothing is sent for a window that nobody sees" }
+    if surface.due(&app) { return "and nothing waits" }
+    if w.voice.bridge.showing { return "the screen reader knows that it is away" }
+    XMapWindow(other,w.native.id as u64)
+    XSync(other,0)
+    for i in 0..500 { turns(1); if w.native.mapped && !w.repaint { break } }
+    turns(50)
+    if !w.native.mapped || w.repaint || !w.voice.bridge.showing { return "it is back" }
+    // What the server shows is all of the newest picture.
+    let shown = pixels(other,w)
+    w.repaint = true
+    turns(50)
+    if shown == 0 || pixels(other,w) != shown { return "all of it is painted" }
+    return null
+}
 fn elsewhere(other: *void, w: *kit.Window) -> *const u8 {
     let c = w.native.client
     if !moved_to(other,w,c.x+60,c.y+40) { return "the window goes elsewhere" }
@@ -100,7 +130,10 @@ fn elsewhere(other: *void, w: *kit.Window) -> *const u8 {
     let real = ev.Event { kind:22,window:w.native.id,width:n.w as u16,height:n.h as u16 }
     surface.window_event(w,&real,ControlKey {})
     if w.repaint || !same_place(other,w) { return "the place from the server" }
-    return null
+    let second = xcb_no_operation(d.conn)
+    surface.window_event(w,&real,ControlKey {})
+    if xcb_no_operation(d.conn)-second != 3 { return "two questions for a place from the server" }
+    return away(other,w)
 }
 fn main(argc: i64, argv: **u8) -> i64 {
     // Waiting for the server that is held would never end.
