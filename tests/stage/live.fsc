@@ -36,7 +36,7 @@ extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i3
 extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
 extern "libc.so.6" fn alarm(seconds: u32) -> u32
 
-enum Id { Page = 1, Other, Sure, Row }
+enum Id { Page = 1, Other, Sure, Row, Bare }
 const GROUND = 0x103050u32
 const TOP = 40
 const WIDE = 640
@@ -44,7 +44,8 @@ const HIGH = 480
 const STRIDE = 2688
 struct Model { stage: stages.Stage, second: stages.Stage, both: bool, released: [64]i64, count: i64, failed: i64,
     x: i64, y: i64, clicks: i64, key: u32, letter: u8, keys: i64, leaves: i64, width: i64, height: i64,
-    shown: i64, number: i64, ust: u64, msc: u64, without: i64, hidden: bool, across: f64, down: f64, whole: i64 }
+    shown: i64, number: i64, ust: u64, msc: u64, without: i64, hidden: bool, across: f64, down: f64, whole: i64,
+    menu: bool, ups: i64, presses: i64, asked: i64 }
 var m: Model
 var app: kit.App
 var other: *void
@@ -53,7 +54,11 @@ fn hear(data: *void, w: *kit.Window, e: *const stages.StageEvent) -> bool {
         stages.StageKind.Released => { if m.count < 64 { m.released[m.count] = e.number; m.count += 1 } }
         stages.StageKind.Failed => { m.failed += 1 }
         stages.StageKind.Move => { m.x = e.x; m.y = e.y }
-        stages.StageKind.Down => { m.clicks += 1 }
+        stages.StageKind.Down => {
+            m.clicks += 1
+            if m.menu && e.button == 3 { let rows = [MenuItem { target:kit.key(Id.Row,1),name:"One row" }]; kit.menu(w,0,rows[..]) }
+        }
+        stages.StageKind.Up => { if e.button == 3 { m.ups += 1 } }
         stages.StageKind.KeyDown => { m.key = e.sym; m.keys += 1; if e.text.len > 0 { m.letter = e.text[0] } }
         stages.StageKind.Wheel => { m.across += e.scroll_x; m.down += e.scroll_y; m.whole += e.wheel_x+e.wheel_y }
         stages.StageKind.Leave => { m.leaves += 1 }
@@ -66,11 +71,17 @@ fn hear(data: *void, w: *kit.Window, e: *const stages.StageEvent) -> bool {
 }
 fn view(data: *void, w: *kit.Window) {
     var room = w.area
-    kit.button(w,Id.Other,kit.cut_top(w,&room,TOP),PushButton { name:"Other" },null)
+    var top = kit.cut_top(w,&room,TOP)
+    let bare = kit.Area { name:"Bare" }
+    kit.area(w,Id.Bare,kit.cut_end(w,&top,60),&bare)
+    kit.button(w,Id.Other,top,PushButton { name:"Other" },null)
     if m.both { kit.stage(w,Id.Other+10,kit.cut_end(w,&room,100),&m.second) }
     if !m.hidden { kit.stage(w,Id.Page,room,&m.stage) }
 }
-fn act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    if a.kind == kit.ActionKind.Press && a.id == Id.Other { m.presses += 1 }
+    if a.kind == kit.ActionKind.Context && a.id == Id.Bare { m.asked += 1 }
+}
 fn turns(n: i64) { for i in 0..n { kit.turn(&app,false); os_sleep_ms(1) } }
 fn fail(name: *const u8) -> bool { io_eprint("FAIL surface: "); io_eprintln(name); return false }
 // A pixel of the window on the screen, whatever lies above it.
@@ -274,6 +285,34 @@ fn above(w: *kit.Window) -> bool {
     @syscall(3,spare.file)
     return true
 }
+fn mouse(w: *kit.Window, px: i64, py: i64, button: u32, down: bool) {
+    let c = w.native.client
+    XTestFakeMotionEvent(other,-1,(c.x+px) as i32,(c.y+py) as i32,0)
+    XTestFakeButtonEvent(other,button,down as i32,0)
+    XSync(other,0)
+    turns(30)
+}
+// The menu of a page opens while the button is still down, and gets the release.
+fn lost_release(w: *kit.Window) -> bool {
+    m.menu = true
+    m.ups = 0
+    mouse(w,200,TOP+100,3,true)
+    for i in 0..300 { if app.menu.popup.stack.count > 0 { break }; turns(1) }
+    if app.menu.popup.stack.count == 0 { return fail("a menu with the button down") }
+    mouse(w,200,TOP+100,3,false)
+    m.menu = false
+    let escape = XKeysymToKeycode(other,0xff1b) as u32
+    XTestFakeKeyEvent(other,escape,1,0)
+    XTestFakeKeyEvent(other,escape,0,0)
+    XSync(other,0)
+    turns(100)
+    mouse(w,60,TOP/2,1,true)
+    mouse(w,60,TOP/2,1,false)
+    if m.presses != 1 || m.ups != 1 { return fail("after the menu the window hears clicks again") }
+    mouse(w,w.native.client.w-20,TOP/2,3,true)
+    mouse(w,w.native.client.w-20,TOP/2,3,false)
+    return m.asked == 1 || fail("the right button on an area that hears nothing itself")
+}
 fn two(w: *kit.Window) -> bool {
     let page = memory()
     draw(&page,77)
@@ -446,7 +485,7 @@ fn kit_window() -> bool {
     app.stages.opcode = 0
     if !pages(w,20,"sent in strips") { return false }
     app.stages.opcode = shared
-    if !sizes(w) || !hands(w) || !above(w) || !two(w) || !refreshed(w) { return false }
+    if !sizes(w) || !hands(w) || !above(w) || !lost_release(w) || !two(w) || !refreshed(w) { return false }
     measure(w)
     return m.failed == 0 && !app.failed || fail("no complaint")
 }
