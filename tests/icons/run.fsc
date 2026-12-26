@@ -2,6 +2,7 @@
 // Shared MIME-info (0.22), Desktop Entry (.directory), SVG/PNG decoding,
 // surface cache & combo preview strip conformance suite.
 import lopix.draw.canvas
+import lopix.files.app_icons as app_icons
 import lopix.files.pictures as pictures
 import lopix.icons.cache as icache
 import lopix.icons.decode as idec
@@ -516,6 +517,30 @@ fn test_lookup_and_cache() {
             check(count_opaque_rgb(sr, 0xff2000u32, 16) > 500, "symbolic flags==0 red ink does not collide with blue")
         }
 
+        // Single-pass ICON_FLAG_ALLOW_SYMBOLIC_FALLBACK: prefers full-color when present,
+        // falls back to symbolic when only *-symbolic exists, and isolates ink_hash across colors.
+        let sym_fb_names: [1]*const u8 = ["sym-only"]
+        var fb_sym_b = false
+        var fb_sym_r = false
+        let fbb = icache.store_acquire_sync_ex(store, sym_fb_names[..], null, 48, 100,
+            ilook.ICON_FLAG_ALLOW_SYMBOLIC_FALLBACK, c_blue, &fb_sym_b)
+        let fbr = icache.store_acquire_sync_ex(store, sym_fb_names[..], null, 48, 100,
+            ilook.ICON_FLAG_ALLOW_SYMBOLIC_FALLBACK, c_red, &fb_sym_r)
+        check(fbb != null && fbr != null && fb_sym_b && fb_sym_r,
+            "ALLOW_SYMBOLIC_FALLBACK resolves sym-only -> sym-only-symbolic with symbolic=true")
+        if fbb != null && fbr != null {
+            defer cairo_surface_destroy(fbb)
+            defer cairo_surface_destroy(fbr)
+            check(count_opaque_rgb(fbb, 0x0040ffu32, 16) > 500, "ALLOW_SYMBOLIC_FALLBACK blue ink")
+            check(count_opaque_rgb(fbr, 0xff2000u32, 16) > 500, "ALLOW_SYMBOLIC_FALLBACK red ink does not collide")
+        }
+        let color_fb_names: [2]*const u8 = ["sys-only", "sys-only-symbolic"]
+        var fb_color_sym = true
+        let fbc = icache.store_acquire_sync_ex(store, color_fb_names[..], null, 48, 100,
+            ilook.ICON_FLAG_ALLOW_SYMBOLIC_FALLBACK, c_blue, &fb_color_sym)
+        check(fbc != null && !fb_color_sym, "ALLOW_SYMBOLIC_FALLBACK prefers full-color when present")
+        if fbc != null { cairo_surface_destroy(fbc) }
+
         // Oversized extra_dir >= 1024 B must be rejected (never silently dropped into global cache).
         var huge_extra: [1100]u8
         huge_extra[0] = '/'
@@ -809,6 +834,16 @@ fn test_combo_preview_strip() {
     }
 }
 
+fn test_app_icons_shutdown() {
+    // Request a nonexistent WM_CLASS to spawn app_icons.work and verify shutdown() drains cleanly.
+    let raw = "no-such-instance\0NoSuchClass\0"
+    app_icons.ask(raw[..29])
+    app_icons.shutdown()
+    var info: app_icons.AppIcon
+    check(app_icons.look(raw[..29], &info) == app_icons.State.None, "app_icons.shutdown drains worker and clears table")
+    icache.default_shutdown()
+}
+
 fn main() -> i64 {
     test_dirs_and_validators()
     test_host_hicolor_and_adwaita()
@@ -817,6 +852,7 @@ fn main() -> i64 {
     test_directory_files()
     test_naming_and_mime()
     test_combo_preview_strip()
+    test_app_icons_shutdown()
     if failures > 0 {
         io_eprint("icons conformance failed: ")
         io_eprintln("see errors above")

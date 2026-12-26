@@ -51,10 +51,12 @@ struct AppIcon { picture: *void, symbolic: bool, kind: i64 }
 struct Kept { class: [NAME_BYTES]u8, instance: [NAME_BYTES]u8, icon: AppIcon, state: i64 }
 
 var g_mtx: Mutex
+var g_done: CondVar
 var kept: [KEEP]Kept
 var kept_count: i64
 var kept_gen: u64 = 1u64
 var working: bool
+var shutting_down: bool
 var worker_tag: i32
 
 fn default_mask_colors() -> idec.SymbolicColors {
@@ -108,6 +110,25 @@ fn invalidate() {
     mutex_unlock(&g_mtx)
 }
 
+// Drains any running background icon worker and frees all cached WM_CLASS icons.
+// Must be called before icache.default_shutdown() at process exit.
+fn shutdown() {
+    mutex_lock(&g_mtx)
+    shutting_down = true
+    kept_gen += 1u64
+    while working { cond_wait(&g_done, &g_mtx) }
+    for i in 0..kept_count {
+        if kept[i].icon.picture != null {
+            cairo_surface_destroy(kept[i].icon.picture)
+            kept[i].icon.picture = null
+        }
+        kept[i] = Kept {}
+    }
+    kept_count = 0
+    shutting_down = false
+    mutex_unlock(&g_mtx)
+}
+
 fn ask(raw: []const u8) {
     var instance: []const u8
     var class: []const u8
@@ -115,7 +136,7 @@ fn ask(raw: []const u8) {
     if instance.len + class.len == 0 { return }
 
     mutex_lock(&g_mtx)
-    if find_kept_locked(class, instance) >= 0 || kept_count >= KEEP {
+    if shutting_down || find_kept_locked(class, instance) >= 0 || kept_count >= KEEP {
         mutex_unlock(&g_mtx)
         return
     }
@@ -138,6 +159,7 @@ fn ask(raw: []const u8) {
     if thread_valid(t) { thread_detach(&t); return }
     mutex_lock(&g_mtx)
     working = false
+    cond_notify_all(&g_done)
     if at < kept_count && kept[at].state == State.Asked { kept[at].state = State.None }
     mutex_unlock(&g_mtx)
 }
@@ -185,16 +207,19 @@ fn work(unused: *i32) {
         var inst: [NAME_BYTES]u8
         mutex_lock(&g_mtx)
         gen = kept_gen
-        for i in 0..kept_count {
-            if kept[i].state == State.Asked {
-                slot = i
-                cls = kept[i].class
-                inst = kept[i].instance
-                break
+        if !shutting_down {
+            for i in 0..kept_count {
+                if kept[i].state == State.Asked {
+                    slot = i
+                    cls = kept[i].class
+                    inst = kept[i].instance
+                    break
+                }
             }
         }
         if slot < 0 {
             working = false
+            cond_notify_all(&g_done)
             mutex_unlock(&g_mtx)
             break
         }
@@ -257,12 +282,6 @@ fn kind_of(app: *void) -> i64 {
     return Icon.Applications
 }
 
-fn ends_with_symbolic(s: *const u8) -> bool {
-    if s == null { return false }
-    let n = str_len(s)
-    return n >= 9 && mem_cmp_bytes(s + n - 9, "-symbolic", 9) == 0
-}
-
 // Resolves a GAppInfo's icon via the active freedesktop icon theme store.
 // Returns an owned refcounted cairo_surface_t* (caller calls cairo_surface_destroy)
 // or null.
@@ -289,8 +308,6 @@ fn picture_of(app: *void, symbolic: *bool) -> *void {
     let raw_names = g_themed_icon_get_names(icon)
     if raw_names == null { return null }
 
-    var full_names: [MAX_GICON_NAMES]*const u8
-    var full_count: i64 = 0
     var all_names: [MAX_GICON_NAMES]*const u8
     var all_count: i64 = 0
     var idx: i64 = 0
@@ -300,30 +317,14 @@ fn picture_of(app: *void, symbolic: *bool) -> *void {
         if nm[0] == 0 { continue }
         all_names[all_count] = nm
         all_count += 1
-        if !ends_with_symbolic(nm) && full_count < MAX_GICON_NAMES {
-            full_names[full_count] = nm
-            full_count += 1
-        }
     }
     if all_count == 0 { return null }
 
-    // 1. Try full-color lookup across non-symbolic icon names first.
-    if full_count > 0 {
-        var is_sym = false
-        let surf = icache.store_acquire_sync_ex(store, full_names[..full_count], null, SIZE, 100, ilook.ICON_FLAG_DESKTOP_NAME, colors, &is_sym)
-        if surf != null {
-            if symbolic != null { *symbolic = is_sym }
-            return surf
-        }
-    }
-    // 2. Fallback to symbolic lookup (returns white-tinted alpha mask for paint_app_picture).
-    let sym_surf = icache.store_acquire_sync(store, all_names[..all_count], null, SIZE, 100,
-        ilook.ICON_FLAG_SYMBOLIC | ilook.ICON_FLAG_DESKTOP_NAME, colors)
-    if sym_surf != null {
-        if symbolic != null { *symbolic = true }
-        return sym_surf
-    }
-    return null
+    var is_sym = false
+    let surf = icache.store_acquire_sync_ex(store, all_names[..all_count], null, SIZE, 100,
+        ilook.ICON_FLAG_DESKTOP_NAME | ilook.ICON_FLAG_ALLOW_SYMBOLIC_FALLBACK, colors, &is_sym)
+    if symbolic != null { *symbolic = is_sym }
+    return surf
 }
 
 // Returns an owned refcounted cairo_surface_t* for a themed icon name.

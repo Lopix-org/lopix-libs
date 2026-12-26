@@ -19,6 +19,7 @@ const ICON_FLAG_SYMBOLIC: u32 = 1u32
 const ICON_FLAG_RTL: u32 = 2u32
 const ICON_FLAG_DESKTOP_NAME: u32 = 4u32
 const ICON_FLAG_ALLOW_COLOR_FALLBACK: u32 = 8u32
+const ICON_FLAG_ALLOW_SYMBOLIC_FALLBACK: u32 = 16u32
 
 const MAX_CANDIDATES = 48
 
@@ -540,9 +541,9 @@ fn check_direct_path(path: *const u8, flags: u32, out: *LookupResult) -> bool {
     return true
 }
 
-// Full 7-tier freedesktop FindBestIcon.
-fn find_best_icon(chain: *iidx.ThemeChain, names: []const *const u8, extra_dir: *const u8,
-                  size: i64, percent: i64, flags: u32, out: *LookupResult) -> bool {
+// Single-pass 7-tier freedesktop FindBestIcon.
+fn find_best_icon_pass(chain: *iidx.ThemeChain, names: []const *const u8, extra_dir: *const u8,
+                       size: i64, percent: i64, flags: u32, out: *LookupResult) -> bool {
     *out = LookupResult {}
     if chain == null || names.len == 0 || size < 1 { return false }
 
@@ -612,6 +613,32 @@ fn find_best_icon(chain: *iidx.ThemeChain, names: []const *const u8, extra_dir: 
         if lookup_fallback(chain, &cands[i], out) { return true }
     }
     return false
+}
+
+// Full 7-tier freedesktop FindBestIcon. When ICON_FLAG_ALLOW_SYMBOLIC_FALLBACK is set
+// without ICON_FLAG_SYMBOLIC, prefers full-color matches across all non-symbolic names
+// and falls back to symbolic lookup in a single pass/cache-key without double-enqueueing.
+fn find_best_icon(chain: *iidx.ThemeChain, names: []const *const u8, extra_dir: *const u8,
+                  size: i64, percent: i64, flags: u32, out: *LookupResult) -> bool {
+    let want_sym_fb = (flags & ICON_FLAG_ALLOW_SYMBOLIC_FALLBACK) != 0u32 && (flags & ICON_FLAG_SYMBOLIC) == 0u32
+    let base_flags = flags & ~ICON_FLAG_ALLOW_SYMBOLIC_FALLBACK
+    if !want_sym_fb {
+        return find_best_icon_pass(chain, names, extra_dir, size, percent, base_flags, out)
+    }
+    var full: [MAX_CANDIDATES]*const u8
+    var full_count: i64 = 0
+    for p in names {
+        if p == null || p[0] == 0 { continue }
+        let n = str_len(p)
+        if !ends_with(p[..n], "-symbolic") && full_count < MAX_CANDIDATES {
+            full[full_count] = p
+            full_count += 1
+        }
+    }
+    if full_count > 0 && find_best_icon_pass(chain, full[..full_count], extra_dir, size, percent, base_flags, out) {
+        return true
+    }
+    return find_best_icon_pass(chain, names, extra_dir, size, percent, base_flags | ICON_FLAG_SYMBOLIC, out)
 }
 
 fn find_icon(chain: *iidx.ThemeChain, name: *const u8, size: i64, percent: i64,
