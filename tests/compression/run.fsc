@@ -1,0 +1,131 @@
+// No files or helpers. Feed streams a few bytes at a time and vary the
+// declared sizes, cancellation points and exact ends of compressed members.
+import std.io
+import std.math
+import std.mem
+import lopix.compression.stream as codec
+
+var failures: i64
+fn check(ok: bool, what: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(what)
+    failures += 1
+}
+struct Pipe {
+    src: []const u8, dst: []u8, piece: i64, at: i64, have: i64,
+    reads: i64, writes: i64, stop_at: i64, too_many: bool,
+}
+fn source(data: *void, p: *u8, n: i64) -> i64 {
+    let q = data as *Pipe
+    q.reads += 1
+    if q.too_many { return n+1 }
+    let some = min_i64(min_i64(q.piece,n),q.src.len-q.at)
+    if some <= 0 { return 0 }
+    mem_copy_bytes(p,q.src.ptr+q.at,some)
+    q.at += some
+    return some
+}
+fn sink(data: *void, p: *const u8, n: i64) -> bool {
+    let q = data as *Pipe
+    q.writes += 1
+    if q.writes == q.stop_at || n <= 0 || n > q.dst.len-q.have { return false }
+    mem_copy_bytes(q.dst.ptr+q.have,p,n)
+    q.have += n
+    return true
+}
+fn stream(q: *Pipe) -> codec.Stream {
+    return codec.Stream { data:q as *void,read:source,write:sink,input:q.src.len,limit:q.dst.len }
+}
+// Fixed and stored blocks for "hello", with no surrounding zlib/gzip/ZIP.
+const HELLO: [7]u8 = [0xcb,0x48,0xcd,0xc9,0xc9,0x07,0]
+const STORED: [10]u8 = [1,5,0,250,255,'h','e','l','l','o']
+fn hello(bytes: []const u8, piece: i64) {
+    var dst: [6]u8
+    var q = Pipe { src:bytes,dst:dst[..],piece:piece }
+    var s = stream(&q)
+    s.limit = 5
+    check(codec.inflate(&s) && s.consumed == bytes.len && s.written == 5 &&
+        s.crc == 0x3610a686u32 && mem_cmp_bytes(&dst,"hello",5) == 0,"known stream and checksum")
+}
+fn bad(bytes: []const u8) {
+    var dst: [128]u8
+    var q = Pipe { src:bytes,dst:dst[..],piece:17 }
+    var s = stream(&q)
+    check(!codec.inflate(&s),"malformed or incomplete stream")
+}
+fn vectors() {
+    let a = codec.crc32(0,"1234",4)
+    check(codec.crc32(a,"56789",5) == 0xcbf43926u32 && codec.crc32(a,null,0) == a,"incremental CRC-32")
+    for i in 1..12 { hello(HELLO[..],i); hello(STORED[..],i) }
+    for i in 0..HELLO[..].len { bad(HELLO[..i]) }
+    for i in 0..STORED[..].len { bad(STORED[..i]) }
+    let invalid = [7u8,0,0,0]
+    let wrong = [1u8,2,0,254,255,'x','y']
+    let distance = [3u8,2,0]
+    let missing = [5u8,0,0,0,0,0]
+    bad(invalid[..]); bad(wrong[..]); bad(distance[..]); bad(missing[..])
+    var dst: [6]u8
+    var extra: [9]u8
+    mem_copy_bytes(&extra,&HELLO,HELLO[..].len)
+    var q = Pipe { src:extra[..],dst:dst[..],piece:9 }
+    var s = stream(&q)
+    check(!codec.inflate(&s) && s.consumed == 7,"the bit reader cannot hide trailing input")
+    q.at = 0
+    s.input = 7
+    check(codec.inflate(&s) && q.at == 7 && s.written == 5,"do not read beyond a member")
+    q.at = 0; q.have = 0; q.writes = 0
+    s.limit = 4
+    check(!codec.inflate(&s) && q.writes == 0 && s.written == 0,"output bound before write")
+    q.at = 0
+    s.limit = 0
+    check(!codec.deflate(&s) && q.writes == 0 && s.written == 0,"packed output bound")
+    q.at = 0; q.too_many = true
+    check(!codec.inflate(&s) && !codec.deflate(&s),"refuse an overreported read")
+    q.too_many = false; q.piece = 0
+    check(!codec.inflate(&s) && !codec.deflate(&s),"stop on short source")
+    s.input = -1
+    check(!codec.inflate(&s) && !codec.deflate(&s),"negative size")
+}
+
+// More than one input window, token block, encoder flush and decoder handoff.
+const BIG = 2359296
+var original: [BIG]u8
+var packed: [3000000]u8
+var result: [BIG]u8
+fn round_trip(n: i64, piece: i64, small: bool) {
+    var in_pipe = Pipe { src:original[..n],dst:packed[..],piece:piece }
+    var a = stream(&in_pipe)
+    check(codec.deflate(&a) && a.consumed == n && a.written > 0 && a.written == in_pipe.have,"deflate and counts")
+    if small { check(a.written < n/10,"repeated data shrinks") }
+    var out_pipe = Pipe { src:packed[..a.written],dst:result[..n],piece:piece }
+    var b = stream(&out_pipe)
+    check(codec.inflate(&b) && b.consumed == a.written && b.written == n && b.crc == a.crc &&
+        mem_cmp_bytes(&original,&result,n) == 0,"dynamic block round trip")
+    if n == BIG {
+        out_pipe.at = 0; out_pipe.have = 0; out_pipe.writes = 0; out_pipe.stop_at = 1
+        check(!codec.inflate(&b) && out_pipe.writes == 1 && b.written == 0,"cancel plain sink")
+        out_pipe.at = 0; out_pipe.have = 0; out_pipe.writes = 0; out_pipe.stop_at = 0
+        b.input -= 1
+        check(!codec.inflate(&b),"truncated dynamic block")
+        in_pipe.at = 0; in_pipe.have = 0; in_pipe.writes = 0; in_pipe.stop_at = 1
+        check(!codec.deflate(&a) && in_pipe.writes == 1 && a.written == 0,"cancel packed sink")
+    }
+}
+fn main() -> i64 {
+    vectors()
+    round_trip(0,1,false)
+    round_trip(1,1,false)
+    for i in 0..BIG { original[i] = (i%17) as u8 }
+    round_trip(BIG,997,true)
+    var seed = 73u32
+    for i in 0..BIG {
+        seed = (seed ^ (seed << 13)) as u32
+        seed = (seed ^ (seed >> 17)) as u32
+        seed = (seed ^ (seed << 5)) as u32
+        original[i] = seed as u8
+    }
+    round_trip(1024,1,false)
+    round_trip(BIG,65536,false)
+    if failures > 0 { return 1 }
+    return 0
+}

@@ -1,0 +1,86 @@
+// One raw DEFLATE stream (RFC 1951). Neither a PNG nor an archive header is
+// consumed. Synchronous callbacks borrow their byte spans for one call only.
+import std.math
+import std.mem
+import lopix.compression.encode as pack
+import lopix.compression.decode as unpack
+
+struct Stream {
+    data: *void,
+    read: fn(*void, *u8, i64) -> i64,
+    write: fn(*void, *const u8, i64) -> bool,
+    input: i64, limit: i64,
+    // Results. CRC is always over uncompressed bytes.
+    consumed: i64, written: i64, crc: u32,
+}
+
+// Start at zero. Each call returns the checksum of all pieces so far.
+fn crc32(previous: u32, p: *const u8, n: i64) -> u32 { return pack.crc32(previous,p,n) }
+
+fn ready(s: *Stream) -> bool {
+    s.consumed = 0
+    s.written = 0
+    s.crc = 0
+    return s.read != null && s.write != null && s.input >= 0 && s.limit >= 0
+}
+fn send(s: *Stream, p: *const u8, n: i64) -> bool {
+    if n > s.limit-s.written || !s.write(s.data,p,n) { return false }
+    s.written += n
+    return true
+}
+fn compressed(data: *void, p: *const u8, n: i64) -> bool {
+    return send(data as *Stream,p,n)
+}
+fn deflate(s: *Stream) -> bool {
+    if !ready(s) { return false }
+    let room = heap_alloc(pack.PACK_ROOM)
+    if room == null { return false }
+    defer heap_free(room)
+    var k = pack.Pack { take:compressed,to:s as *void }
+    pack.start(&k,room)
+    while s.consumed < s.input {
+        let want = min_i64(pack.BUFFER,s.input-s.consumed)
+        let to = pack.pack_room(&k,want)
+        if k.full { return false }
+        let n = s.read(s.data,to,want)
+        if n <= 0 || n > want { return false }
+        s.crc = crc32(s.crc,to,n)
+        k.filled += n
+        s.consumed += n
+    }
+    return pack.finish(&k)
+}
+
+// The lookahead can contain bytes after the end marker. Count only the
+// bytes that actually belong to this member, including final padding bits.
+struct Source { stream: *Stream, buffer: *u8, read: i64 }
+fn more(f: *unpack.Flow) -> bool {
+    let source = f.reader as *Source
+    let s = source.stream
+    let want = min_i64(pack.BUFFER,s.input-source.read)
+    if want == 0 { return false }
+    let n = s.read(s.data,source.buffer,want)
+    if n <= 0 || n > want { f.stopped = true; return false }
+    source.read += n
+    f.data = source.buffer[..n]
+    f.at = 0
+    f.end = n
+    return true
+}
+fn plain(data: *void, p: *const u8, n: i64) -> bool {
+    let s = data as *Stream
+    if !send(s,p,n) { return false }
+    s.crc = crc32(s.crc,p,n)
+    return true
+}
+fn inflate(s: *Stream) -> bool {
+    if !ready(s) || s.input == 0 { return false }
+    let room = heap_alloc(unpack.FLOW_ROOM+pack.BUFFER)
+    if room == null { return false }
+    defer heap_free(room)
+    var source = Source { stream:s,buffer:room+unpack.FLOW_ROOM }
+    var f = unpack.Flow { strict:true,out:room,more:more,reader:&source as *void,take:plain,to:s as *void }
+    let done = unpack.blocks(&f)
+    s.consumed = source.read-(f.end-f.at)-f.count/8
+    return done && s.consumed == s.input && unpack.hand_on(&f)
+}

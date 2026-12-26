@@ -1,48 +1,15 @@
-// Packs bytes (RFC 1950, 1951) into parts of a PNG. One look back for each place, and
-// codes made for each block: quick first, small second. Pictures of 100 megapixels
-// have to come onto the clipboard without a long wait.
+// PNG chunk framing and the zlib header and Adler-32 around the shared
+// DEFLATE encoder. Keep the scratch allocation inside the picture's budget.
 import std.math
 import std.mem
-import lopix.pictures.inflate as inflate
+import lopix.compression.encode as raw
 import lopix.pictures.room
 
-const WINDOW = 32768
-const PIECE = 1048576
-const TOKENS = 65536
-const PLACES = 65536
-// A part of the file ends with the block that makes it larger than this.
 const PART = 1048576
+const PACK_ROOM = raw.PACK_ROOM
 struct Pack {
-    // Where the file goes. Full says that it did not fit.
     out: *u8, have: i64, most: i64, full: bool, part: i64,
-    bits: u64, count: i64,
-    raw: *u8, filled: i64, from: i64, base: i64, tokens: *u32, many: i64, places: *u32,
-    letters: [286]i64, ways: [30]i64, one: u64, two: u64,
-}
-var sums: [256]u32
-var long_of: [259]u8
-var far_of: [512]u8
-// Before the first part is written.
-fn pack_tables() {
-    if sums[1] != 0 { return }
-    for i in 0..256 {
-        var c = i as u32
-        for _ in 0..8 { if (c & 1) != 0 { c = c >> 1 ^ 0xedb88320u32 } else { c = c >> 1 } }
-        sums[i] = c
-    }
-    for i in 0..29 { for n in inflate.LONG_BASE[i] as i64..259 { long_of[n] = i as u8 } }
-    for i in 0..30 {
-        let from = inflate.FAR_BASE[i] as i64-1
-        // Far ones in steps of 128.
-        if from < 256 { for n in from..256 { far_of[n] = i as u8 } }
-        else { for n in from >> 7..256 { far_of[256+n] = i as u8 } }
-    }
-}
-@no_bounds_check
-fn check_sum(p: *const u8, n: i64) -> u32 {
-    var c = 0xffffffffu32
-    for i in 0..n { c = sums[((c ^ p[i] as u32) & 255) as i64] ^ c >> 8 }
-    return c ^ 0xffffffffu32
+    one: u64, two: u64, encoder: raw.Pack,
 }
 fn put(k: *Pack, b: u8) { if k.have < k.most { k.out[k.have] = b; k.have += 1 } else { k.full = true } }
 fn put4(k: *Pack, v: i64) { put(k,(v >> 24) as u8); put(k,(v >> 16) as u8); put(k,(v >> 8) as u8); put(k,v as u8) }
@@ -55,14 +22,21 @@ fn part_end(k: *Pack) {
     k.have = k.part
     put4(k,n)
     k.have = at
-    put4(k,check_sum(k.out+k.part+4,n+4) as i64)
+    put4(k,raw.crc32(0,k.out+k.part+4,n+4) as i64)
 }
-const PACK_ROOM = WINDOW+PIECE+16+TOKENS*4+PLACES*4+64
+fn idat(data: *void, p: *const u8, n: i64) -> bool {
+    let k = data as *Pack
+    if k.have-k.part >= PART { part_end(k); part_begin(k,"IDAT") }
+    if k.full || n > k.most-k.have { k.full = true; return false }
+    mem_copy_bytes(k.out+k.have,p,n)
+    k.have += n
+    return true
+}
 fn pack_open(k: *Pack) -> bool {
-    k.raw = room_take(PACK_ROOM)
-    if k.raw == null { return false }
-    k.tokens = (k.raw+WINDOW+PIECE+16) as *u32
-    k.places = (k.raw+WINDOW+PIECE+16+TOKENS*4) as *u32
+    let room = room_take(PACK_ROOM)
+    if room == null { return false }
+    k.encoder = raw.Pack { take:idat,to:k as *void }
+    raw.start(&k.encoder,room)
     k.one = 1
     part_begin(k,"IDAT")
     put(k,0x78)
@@ -70,24 +44,16 @@ fn pack_open(k: *Pack) -> bool {
     return true
 }
 fn pack_close(k: *Pack) {
-    if k.raw != null {
-        squeeze(k)
-        block(k,true)
-        if k.count > 0 { put(k,k.bits as u8); k.count = 0; k.bits = 0 }
-        put4(k,(k.two << 16 | k.one) as i64)
-        part_end(k)
-    }
-    room_give(k.raw,PACK_ROOM)
-    k.raw = null
+    if !raw.finish(&k.encoder) { k.full = true }
+    put4(k,(k.two << 16 | k.one) as i64)
+    part_end(k)
+    room_give(k.encoder.raw,PACK_ROOM)
+    k.encoder.raw = null
 }
-// Room for so many bytes in a row, which pack_filled then takes.
-fn pack_room(k: *Pack, n: i64) -> *u8 {
-    if k.filled+n > WINDOW+PIECE { squeeze(k) }
-    return k.raw+k.filled
-}
+fn pack_room(k: *Pack, n: i64) -> *u8 { return raw.pack_room(&k.encoder,n) }
 @no_bounds_check
 fn pack_filled(k: *Pack, n: i64) {
-    let p = k.raw+k.filled
+    let p = k.encoder.raw+k.encoder.filled
     var a = k.one
     var b = k.two
     var i = 0
@@ -99,7 +65,7 @@ fn pack_filled(k: *Pack, n: i64) {
     }
     k.one = a
     k.two = b
-    k.filled += n
+    k.encoder.filled += n
 }
 fn pack(k: *Pack, p: *const u8, n: i64) {
     var at = 0
@@ -109,190 +75,4 @@ fn pack(k: *Pack, p: *const u8, n: i64) {
         pack_filled(k,some)
         at += some
     }
-}
-@no_bounds_check
-fn squeeze(k: *Pack) {
-    let raw = k.raw
-    let end = k.filled
-    var i = k.from
-    while i < end {
-        if k.many >= TOKENS-1 { block(k,false) }
-        if i+8 <= end {
-            let v = *((raw+i) as *const u32)
-            let h = ((v as u64*2654435761u64 >> 16) & 65535) as i64
-            let here = (k.base+i) as u32
-            let far = ((here-k.places[h]) as u32) as i64
-            k.places[h] = here
-            if far >= 1 && far <= WINDOW && far <= i && *((raw+i-far) as *const u32) == v {
-                let a = raw+i
-                let b = a-far
-                let most = min_i64(258,end-i)
-                var n = 4
-                while n+8 <= most && *((a+n) as *const u64) == *((b+n) as *const u64) { n += 8 }
-                while n < most && a[n] == b[n] { n += 1 }
-                k.tokens[k.many] = (far << 16 | n) as u32
-                k.many += 1
-                k.letters[257+long_of[n] as i64] += 1
-                k.ways[way_of(far)] += 1
-                i += n
-                continue
-            }
-        }
-        k.tokens[k.many] = raw[i] as u32
-        k.many += 1
-        k.letters[raw[i] as i64] += 1
-        i += 1
-    }
-    let gone = max_i64(0,end-WINDOW)
-    if gone > 0 { mem_move_bytes(raw,raw+gone,end-gone) }
-    k.base += gone
-    k.filled = end-gone
-    k.from = k.filled
-}
-fn way_of(far: i64) -> i64 { if far <= 256 { return far_of[far-1] as i64 }; return far_of[256+(far-1 >> 7)] as i64 }
-@no_bounds_check
-fn bits(k: *Pack, v: i64, n: i64) {
-    k.bits = k.bits | (v as u64) << k.count
-    k.count += n
-    while k.count >= 8 {
-        put(k,k.bits as u8)
-        k.bits = k.bits >> 8
-        k.count -= 8
-    }
-}
-// How many bits each letter gets, not more than most.
-fn sizes_of(many: []const i64, most: i64, out: []u8) {
-    var weight: [572]i64
-    var up: [572]i64
-    var order: [286]i64
-    var cut = 0
-    loop {
-        var n = 0
-        for i, m in many {
-            out[i] = 0
-            if m > 0 { weight[i] = (m >> cut)+1; order[n] = i; n += 1 }
-        }
-        if n == 0 { out[0] = 1; return }
-        if n == 1 { out[order[0]] = 1; return }
-        for i in 1..n {
-            let one = order[i]
-            var at = i
-            while at > 0 && weight[order[at-1]] > weight[one] { order[at] = order[at-1]; at -= 1 }
-            order[at] = one
-        }
-        // Two rows, both sorted: the letters, and the pairs made of them.
-        let first = many.len
-        var made = 0
-        var a = 0
-        var b = 0
-        while made < n-1 {
-            var sum = 0
-            for _ in 0..2 {
-                var one = 0
-                if a < n && (b >= made || weight[order[a]] <= weight[first+b]) { one = order[a]; a += 1 }
-                else { one = first+b; b += 1 }
-                up[one] = first+made
-                sum += weight[one]
-            }
-            weight[first+made] = sum
-            made += 1
-        }
-        var deep: [286]i64
-        var longest = 0
-        for i in 0..made-1 by 1 rev { deep[i] = deep[up[first+i]-first]+1 }
-        for i in 0..n {
-            let d = deep[up[order[i]]-first]+1
-            longest = max_i64(longest,d)
-            out[order[i]] = d as u8
-        }
-        if longest <= most { return }
-        cut += 2
-    }
-}
-// The codes, turned around as they are written.
-fn codes_of(sizes: []const u8, out: []u16) {
-    var many: [17]i64
-    for s in sizes { many[s as i64] += 1 }
-    many[0] = 0
-    var next: [17]i64
-    var code = 0
-    for n in 1..16 { code = (code+many[n-1]) << 1; next[n] = code }
-    for i, s in sizes {
-        let n = s as i64
-        if n == 0 { continue }
-        var turned = 0
-        for b in 0..n { if (next[n] >> b & 1) != 0 { turned = turned | 1 << (n-1-b) } }
-        out[i] = turned as u16
-        next[n] += 1
-    }
-}
-fn block(k: *Pack, last: bool) {
-    k.letters[256] = 1
-    var sizes: [316]u8
-    var letters: [286]u16
-    var ways: [30]u16
-    sizes_of(k.letters[..],15,sizes[..286])
-    sizes_of(k.ways[..],15,sizes[286..316])
-    codes_of(sizes[..286],letters[..])
-    codes_of(sizes[286..316],ways[..])
-    if last { bits(k,1,1) } else { bits(k,0,1) }
-    bits(k,2,2)
-    bits(k,29,5)
-    bits(k,29,5)
-    bits(k,15,4)
-    // The sizes themselves, with rows of zeros and of the same made short.
-    var small: [316]u16
-    var n = 0
-    var counts: [19]i64
-    var i = 0
-    while i < 316 {
-        var same = 1
-        while i+same < 316 && sizes[i+same] == sizes[i] { same += 1 }
-        var one = sizes[i] as i64
-        if one == 0 && same >= 3 {
-            same = min_i64(same,138)
-            if same < 11 { one = 17 | (same-3) << 8 } else { one = 18 | (same-11) << 8 }
-        } else if same >= 4 {
-            // Once itself, then again and again.
-            small[n] = one as u16
-            n += 1
-            counts[one] += 1
-            i += 1
-            same = min_i64(same-1,6)
-            one = 16 | (same-3) << 8
-        } else { same = 1 }
-        small[n] = one as u16
-        n += 1
-        counts[one & 255] += 1
-        i += same
-    }
-    var small_sizes: [19]u8
-    var small_codes: [19]u16
-    sizes_of(counts[..],7,small_sizes[..])
-    codes_of(small_sizes[..],small_codes[..])
-    let order = [16u8,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15]
-    for o in order { bits(k,small_sizes[o as i64] as i64,3) }
-    for q in 0..n {
-        let one = small[q] as i64 & 255
-        bits(k,small_codes[one] as i64,small_sizes[one] as i64)
-        let more = small[q] as i64 >> 8
-        if one == 16 { bits(k,more,2) }
-        if one == 17 { bits(k,more,3) }
-        if one == 18 { bits(k,more,7) }
-    }
-    for q in 0..k.many {
-        let t = k.tokens[q] as i64
-        if t < 65536 { bits(k,letters[t] as i64,sizes[t] as i64); continue }
-        let long = t & 65535
-        let far = t >> 16
-        let l = long_of[long] as i64
-        bits(k,letters[257+l] as i64 | (long-inflate.LONG_BASE[l] as i64) << sizes[257+l],sizes[257+l] as i64+inflate.LONG_MORE[l] as i64)
-        let w = way_of(far)
-        bits(k,ways[w] as i64 | (far-inflate.FAR_BASE[w] as i64) << sizes[286+w],sizes[286+w] as i64+inflate.FAR_MORE[w] as i64)
-    }
-    bits(k,letters[256] as i64,sizes[256] as i64)
-    k.many = 0
-    mem_set_bytes(&k.letters as *u8,0,sizeof([286]i64))
-    mem_set_bytes(&k.ways as *u8,0,sizeof([30]i64))
-    if !last && k.have-k.part > PART { part_end(k); part_begin(k,"IDAT") }
 }
