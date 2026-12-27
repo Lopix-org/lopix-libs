@@ -157,13 +157,13 @@ fn is_new(m: *const TabMoves, i: i64) -> bool { let a = actor(m,i); return a != 
 // The end of the last old row above, and the start of the next one below, within the list.
 fn above(v: *const TabView, m: *const TabMoves, gap: i64, part: f64) -> i64 {
     var i = gap-1
-    while i >= 0 && is_new(m,i) { i -= 1 }
+    while i >= 0 && (tab_split_right(v.rows,i) || is_new(m,i)) { i -= 1 }
     if i < 0 { return 0 }
-    return v.tops[i+1]+round(shift(m,i,part))
+    return v.tops[i]+tab_row_high(v,i)+round(shift(m,i,part))
 }
 fn below(v: *const TabView, m: *const TabMoves, gap: i64, part: f64) -> i64 {
     var i = gap
-    while i < v.rows.len && is_new(m,i) { i += 1 }
+    while i < v.rows.len && (tab_split_right(v.rows,i) || is_new(m,i)) { i += 1 }
     if i >= v.rows.len { return max_i64(v.high,v.offset+v.box.h) }
     return v.tops[i]+round(shift(m,i,part))
 }
@@ -177,7 +177,7 @@ fn same_places(a: *const TabView, b: *const TabView) -> bool {
     if a.rows.len != b.rows.len || a.high != b.high { return false }
     for v in [a,b] {
         let seen = tabs_seen(v)
-        for i in seen.first..seen.end { if a.rows[i].row != b.rows[i].row || a.tops[i] != b.tops[i] { return false } }
+        for i in seen.first..seen.end { if a.rows[i].row != b.rows[i].row || a.tops[i] != b.tops[i] || a.rows[i].split != b.rows[i].split { return false } }
     }
     return true
 }
@@ -238,7 +238,9 @@ fn follow(w: *kit.Window, h: *tab_list.TabList, offset: i64) {
     var n: i64
     var near: i64
     for i in seen.first..seen.end {
-        let j = same_row(from.rows,v.rows[i].row,near)
+        if tab_split_right(v.rows,i) { continue }
+        var j = same_row(from.rows,v.rows[i].row,near)
+        if j < 0 && tab_split_left(v.rows,i) { j = same_row(from.rows,v.rows[i+1].row,near) }
         if j < 0 { actors[n] = TabActor { index:i }; n += 1; continue }
         near = j+1
         let a = actor(was,j)
@@ -254,10 +256,14 @@ fn follow(w: *kit.Window, h: *tab_list.TabList, offset: i64) {
     near = 0
     var gap = -1
     for j in gone.first..gone.end {
-        let i = same_row(v.rows,from.rows[j].row,near)
+        if tab_split_right(from.rows,j) { continue }
+        var i = same_row(v.rows,from.rows[j].row,near)
+        if i < 0 && tab_split_left(from.rows,j) { i = same_row(v.rows,from.rows[j+1].row,near) }
         if i >= 0 {
+            if tab_split_right(v.rows,i) { i -= 1 }
             near = i+1
             gap = i+1
+            if tab_split_left(v.rows,i) { gap = i+2 }
             if i >= seen.first && i < seen.end { continue }
             // It leaves the sight.
             actors[n] = TabActor { index:i,from:(from.tops[j]-v.tops[i]) as f64+shift(was,j,done_part)+drift,alpha:1.0 }
@@ -266,7 +272,7 @@ fn follow(w: *kit.Window, h: *tab_list.TabList, offset: i64) {
         }
         if gap < 0 { gap = gap_after(v,&from,j) }
         let y = from.tops[j]+round(shift(was,j,done_part))
-        if shot { ghosts[g] = TabGhost { gap:gap,y:y-offset+v.offset,high:from.tops[j+1]-from.tops[j],source:y-offset }; g += 1 }
+        if shot { ghosts[g] = TabGhost { gap:gap,y:y-offset+v.offset,high:tab_row_high(&from,j),source:y-offset }; g += 1 }
     }
     // Those that are half covered already.
     if shot && runs(was,w.clock.painted) {
@@ -313,11 +319,13 @@ fn paint_shot(c: *const Canvas, shot: *void, to: Box, sx: i64, sy: i64, alpha: f
     restore(c)
 }
 fn one(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const TabLook, i: i64, y: i64, area: Box) {
+    if tab_split_right(v.rows,i) { return }
     var m = *v
     m.box.y += y
-    let b = snapped(tab_place(&m,i),v.view.percent)
+    let b = snapped(tab_full_place(&m,i),v.view.percent)
     if b.y >= area.y+area.h || b.y+b.h <= area.y { return }
-    paint_tab(c,t,&m,l,i,tab_away(v.rows,l,i))
+    if tab_split_left(v.rows,i) { paint_split_tab(c,t,&m,l,i,tab_away(v.rows,l,i),tab_away(v.rows,l,i+1)) }
+    else { paint_tab(c,t,&m,l,i,tab_away(v.rows,l,i)) }
 }
 // True when something moves, and all of it is painted.
 fn paint(w: *kit.Window, c: *const Canvas, t: *const Theme, h: *const tab_list.TabList, l: *const TabLook, dirty: Box) -> bool {
@@ -359,9 +367,9 @@ fn paint(w: *kit.Window, c: *const Canvas, t: *const Theme, h: *const tab_list.T
     }
     // New ones between their neighbors, then what rests, then what moves, the farthest on top.
     for i in seen.first..seen.end {
-        if !is_new(m,i) { continue }
+        if tab_split_right(v.rows,i) || !is_new(m,i) { continue }
         let y = max_i64(v.tops[i],above(&v,m,i,part))
-        let end = min_i64(v.tops[i+1],below(&v,m,i,part))
+        let end = min_i64(v.tops[i]+tab_row_high(&v,i),below(&v,m,i,part))
         let b = intersect_device(area,snapped(Box { x:v.box.x,y:top+y,w:v.box.w,h:end-y },p))
         if end <= y || b.w <= 0 || b.h <= 0 { continue }
         let a = actor(m,i)
@@ -371,7 +379,7 @@ fn paint(w: *kit.Window, c: *const Canvas, t: *const Theme, h: *const tab_list.T
         blend(c,a.alpha+(1.0-a.alpha)*part)
         restore(c)
     }
-    for i in seen.first..seen.end { if actor(m,i) == null { one(c,t,&v,l,i,0,area) } }
+    for i in seen.first..seen.end { if !tab_split_right(v.rows,i) && actor(m,i) == null { one(c,t,&v,l,i,0,area) } }
     let near = (v.row*3/2) as f64
     // First all that go a little way, then the others by their way: where several rows moved
     // together, those that make room for them go far, too.
@@ -387,7 +395,7 @@ fn paint(w: *kit.Window, c: *const Canvas, t: *const Theme, h: *const tab_list.T
             let d = abs_f64(q.from)
             if (q.alpha < 1.0 && q.from == 0.0) || (far == 0.0 && d > near) || (far > 0.0 && d != far) { continue }
             let y = round(q.from*(1.0-part))
-            let b = intersect_device(area,snapped(Box { x:v.box.x,y:top+v.tops[q.index]+y,w:v.box.w,h:v.tops[q.index+1]-v.tops[q.index] },p))
+            let b = intersect_device(area,snapped(Box { x:v.box.x,y:top+v.tops[q.index]+y,w:v.box.w,h:tab_row_high(&v,q.index) },p))
             if b.w <= 0 || b.h <= 0 { continue }
             device_fill(c,b,p,v.face)
             one(c,t,&v,l,q.index,y,area)

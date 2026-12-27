@@ -34,6 +34,8 @@ struct SideRow {
     picked: bool,
     // The page of this tab is visible, too, beside that of the chosen one.
     shown: bool,
+    // Joined side by side with the tab right after it in one split row.
+    split: bool,
 }
 // What a key asks for in a list with TabSpec.picks: this tab more or less, all from where the
 // choice began up to this one and no others, or all in sight of its section.
@@ -62,6 +64,25 @@ const TAB_GAP = 10
 const TAB_CARRIED = 230
 const TAB_BADGE = 14
 const TAB_ARROW = 10
+const TAB_SPLIT_START = 7
+const TAB_SPLIT_INSIDE = 15
+const TAB_SPLIT_GAP = 6
+const TAB_SPLIT_END = 3
+const TAB_SPLIT_BUTTON = 20
+
+// True when row i is the left half of a combined split row with row i+1.
+fn tab_split_left(rows: []const SideRow, i: i64) -> bool {
+    return i >= 0 && i+1 < rows.len && rows[i].split && rows[i].kind == TabKind.Tab && rows[i+1].kind == TabKind.Tab &&
+        rows[i].inside == rows[i+1].inside && (i == 0 || !rows[i-1].split || rows[i-1].kind != TabKind.Tab)
+}
+fn tab_split_right(rows: []const SideRow, i: i64) -> bool {
+    return i > 0 && tab_split_left(rows,i-1)
+}
+fn tab_row_high(v: *const TabView, i: i64) -> i64 {
+    if i < 0 || i >= v.rows.len { return 0 }
+    if tab_split_left(v.rows,i) { return v.tops[i+2]-v.tops[i] }
+    return v.tops[i+1]-v.tops[i]
+}
 
 // ---- Places ----
 
@@ -100,6 +121,7 @@ fn arrange_tabs(v: *TabView, t: *const Theme, view: Viewport, box: Box, rows: []
     var y: i64
     for i, &r in rows {
         tops[i] = y
+        if tab_split_left(rows,i) { continue }
         if r.kind == TabKind.Line { y += line_high(look.height)+v.extra } else { y += v.row }
     }
     tops[rows.len] = y
@@ -114,23 +136,44 @@ fn scroll_tabs(v: *TabView, offset: *i64) {
     v.bar = arrange_scroll(v.view,track,v.high,*offset,24,false)
     v.offset = *offset
 }
-fn tab_place(v: *const TabView, i: i64) -> Box {
+// The whole row across the list, including both halves of a split row.
+fn tab_full_place(v: *const TabView, i: i64) -> Box {
     if i < 0 || i >= v.rows.len { return Box {} }
-    return Box { x:v.box.x+TAB_SIDE,y:v.box.y+v.tops[i]-v.offset,w:v.box.w-2*TAB_SIDE,h:v.tops[i+1]-v.tops[i] }
+    return Box { x:v.box.x+TAB_SIDE,y:v.box.y+v.tops[i]-v.offset,w:v.box.w-2*TAB_SIDE,h:tab_row_high(v,i) }
+}
+fn tab_place(v: *const TabView, i: i64) -> Box {
+    let b = tab_full_place(v,i)
+    if b.w <= 0 { return b }
+    if tab_split_left(v.rows,i) {
+        let lw = (b.w-1)/2
+        return Box { x:b.x,y:b.y,w:lw,h:b.h }
+    }
+    if tab_split_right(v.rows,i) {
+        let lw = (b.w-1)/2
+        return Box { x:b.x+lw+1,y:b.y,w:b.w-lw-1,h:b.h }
+    }
+    return b
 }
 // The row at this height of the whole list, also above and below all.
 fn tab_at(v: *const TabView, y: i64) -> i64 {
     var lo: i64
     var hi = v.rows.len
     while lo < hi { let m = (lo+hi)/2; if v.tops[m+1] <= y { lo = m+1 } else { hi = m } }
+    if lo < v.rows.len && tab_split_right(v.rows,lo) { lo -= 1 }
     return lo
 }
 struct TabRange { first: i64, end: i64 }
 fn tabs_seen(v: *const TabView) -> TabRange {
-    return TabRange { first:tab_at(v,v.offset),end:min_i64(v.rows.len,tab_at(v,v.offset+v.box.h-1)+1) }
+    let first = tab_at(v,v.offset)
+    var last = tab_at(v,v.offset+v.box.h-1)
+    if tab_split_left(v.rows,last) { last += 1 }
+    return TabRange { first:first,end:min_i64(v.rows.len,last+1) }
 }
 fn tab_end(v: *const TabView, i: i64, from_end: i64) -> Box {
     let b = tab_place(v,i)
+    if tab_split_left(v.rows,i) || tab_split_right(v.rows,i) {
+        return leading_part(v.view,b,b.w-TAB_SPLIT_END-TAB_SPLIT_BUTTON-from_end*TAB_SPLIT_BUTTON,b.y+(b.h-TAB_SPLIT_BUTTON)/2,TAB_SPLIT_BUTTON,TAB_SPLIT_BUTTON).logical
+    }
     return leading_part(v.view,b,b.w-TAB_END-TAB_BUTTON-from_end*TAB_BUTTON,b.y+(b.h-TAB_BUTTON)/2,TAB_BUTTON,TAB_BUTTON).logical
 }
 fn tab_tail(v: *const TabView, c: *const Canvas, t: *const Theme, i: i64) -> Box {
@@ -146,8 +189,12 @@ fn in_box(b: Box, x: i64, y: i64) -> bool { return x >= b.x && y >= b.y && x < b
 // chosen one, which alone show their cross.
 fn tab_hit(v: *const TabView, c: *const Canvas, t: *const Theme, x: i64, y: i64) -> TabHit {
     if !in_box(v.box,x,y) { return TabHit { index:-1 } }
-    let i = tab_at(v,y-v.box.y+v.offset)
-    if i >= v.rows.len || !in_box(tab_place(v,i),x,y) { return TabHit { index:-1 } }
+    var i = tab_at(v,y-v.box.y+v.offset)
+    if i >= v.rows.len { return TabHit { index:-1 } }
+    if tab_split_left(v.rows,i) {
+        if !in_box(tab_full_place(v,i),x,y) { return TabHit { index:-1 } }
+        if x >= tab_place(v,i+1).x { i += 1 }
+    } else if !in_box(tab_place(v,i),x,y) { return TabHit { index:-1 } }
     let r = &v.rows[i]
     if r.kind == TabKind.Line {
         if in_box(tab_tail(v,c,t,i),x,y) { return TabHit { index:i,piece:TabPiece.Tail } }
@@ -167,7 +214,7 @@ fn tab_index(rows: []const SideRow, row: i64) -> i64 {
 fn tab_reveal(v: *const TabView, i: i64) -> i64 {
     if i < 0 || i >= v.rows.len { return v.offset }
     if v.tops[i] < v.offset { return v.tops[i] }
-    return max_i64(v.offset,v.tops[i+1]-v.box.h)
+    return max_i64(v.offset,v.tops[i]+tab_row_high(v,i)-v.box.h)
 }
 
 // ---- Where a tab falls ----
@@ -216,6 +263,7 @@ fn folder_of(rows: []const SideRow, gap: i64) -> i64 {
 }
 // Whether something can stand in this gap, within or outside of a folder.
 fn gap_fits(rows: []const SideRow, gap: i64, inside: bool) -> bool {
+    if gap < rows.len && tab_split_right(rows,gap) { return false }
     let next_in = gap < rows.len && rows[gap].inside
     if inside { return next_in || (gap > 0 && (rows[gap-1].inside || (rows[gap-1].kind == TabKind.Folder && rows[gap-1].open))) }
     if next_in { return false }
@@ -231,16 +279,20 @@ fn tab_move(rows: []const SideRow, from: i64, gap: i64, inside: bool) -> TabMove
     let folder = rows[from].kind == TabKind.Folder
     if folder && inside { return TabMove {} }
     let n = tab_block(rows,from)
-    if gap >= from && gap <= from+n && inside == rows[from].inside { return TabMove {} }
+    var first = from
+    var last = from+n
+    if tab_split_left(rows,from) { last = from+2 }
+    else if tab_split_right(rows,from) { first = from-1; last = from+1 }
+    if gap >= first && gap <= last && inside == rows[from].inside { return TabMove {} }
     var m = TabMove { ok:true,row:rows[from].row }
     if inside {
         m.folder = folder_of(rows,gap)
         if gap < rows.len && rows[gap].inside { m.before = rows[gap].row }
     } else if gap < rows.len && (rows[gap].kind == TabKind.Tab || rows[gap].kind == TabKind.Folder) { m.before = rows[gap].row }
     // It cannot stand before itself, but before what follows it.
-    if m.before == m.row {
+    if m.before == m.row || (tab_split_right(rows,from) && m.before == rows[from-1].row) {
         m.before = 0
-        let k = from+n
+        let k = last
         if k < rows.len && rows[k].inside == inside && (rows[k].kind == TabKind.Tab || rows[k].kind == TabKind.Folder) { m.before = rows[k].row }
     }
     for i in 0..gap { if rows[i].kind == TabKind.Line { m.line = rows[i].row } }
@@ -283,7 +335,9 @@ fn tab_target(rows: []const SideRow, from: i64, at: i64, part: i64) -> TabSpot {
     }
     var gap = min_i64(at,rows.len)
     var inside = at < rows.len && rows[at].inside && !folder
-    if at < rows.len && part >= 500 { gap += 1 }
+    if at < rows.len && part >= 500 {
+        if tab_split_left(rows,at) { gap += 2 } else { gap += 1 }
+    }
     // Right below the name of an open folder is its first place.
     if !folder && gap < rows.len && gap > 0 && rows[gap].inside && at == gap-1 { inside = true }
     // A folder goes around another one, and all around the row for a new tab.
@@ -300,16 +354,20 @@ fn tab_step(rows: []const SideRow, from: i64, down: bool) -> TabMove {
     if from < 0 || from >= rows.len { return TabMove {} }
     // At the same gap, within the folder comes before outside of it.
     if down {
-        let n = tab_block(rows,from)
-        for gap in from+n..rows.len+1 { for k in 0..2 {
-            if gap == from+n && k == 0 { continue }
+        var end = from+tab_block(rows,from)
+        if tab_split_left(rows,from) { end = from+2 }
+        else if tab_split_right(rows,from) { end = from+1 }
+        for gap in end..rows.len+1 { for k in 0..2 {
+            if gap == end && k == 0 { continue }
             let m = tab_move(rows,from,gap,k == 0)
             if m.ok { return m }
         } }
         return TabMove {}
     }
-    for gap in 0..from+1 rev { for k in 0..2 {
-        if gap == from && k == 0 { continue }
+    var start = from
+    if tab_split_right(rows,from) { start = from-1 }
+    for gap in 0..start+1 rev { for k in 0..2 {
+        if gap == start && k == 0 { continue }
         let m = tab_move(rows,from,gap,k == 1)
         if m.ok { return m }
     } }
@@ -336,9 +394,11 @@ fn paint_tabs(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const Ta
     defer restore(c)
     let seen = tabs_seen(v)
     for i in seen.first..seen.end {
-        let b = snapped(tab_place(v,i),v.view.percent)
+        if tab_split_right(v.rows,i) { continue }
+        let b = snapped(tab_full_place(v,i),v.view.percent)
         if b.y >= area.y+area.h || b.y+b.h <= area.y { continue }
-        paint_tab(c,t,v,l,i,tab_away(v.rows,l,i))
+        if tab_split_left(v.rows,i) { paint_split_tab(c,t,v,l,i,tab_away(v.rows,l,i),tab_away(v.rows,l,i+1)) }
+        else { paint_tab(c,t,v,l,i,tab_away(v.rows,l,i)) }
     }
     if l.spot.gap >= 0 && l.carried != 0 { drop_line(c,t,v,&l.spot) }
     if v.bar.enabled { popup_thumb(c,t,v.bar.thumb,4,false,v.face) }
@@ -359,6 +419,113 @@ fn pick_edge(t: *const Theme, face: u32) -> u32 {
     return tint(face,indicator_ink(face,t.key),0x88)
 }
 fn faint(ink: u32, bg: u32, off: bool) -> u32 { if off { return tint(bg,ink,90) }; return ink }
+fn device_round_clip(c: *const Canvas, b: Box, percent: i64, radius: i64) {
+    cairo_save(c.cr)
+    if percent >= 75 && percent <= 400 && b.w > 0 && b.h > 0 {
+        let unit = 100.0/percent as f64
+        let r = snap_edge(radius,percent) as f64*unit
+        round_path(c,b.x as f64*unit,b.y as f64*unit,b.w as f64*unit,b.h as f64*unit,r)
+    } else { cairo_new_path(c.cr) }
+    cairo_clip(c.cr)
+}
+fn split_half_bg(t: *const Theme, face: u32, r: *const SideRow, chosen: bool, hot: bool) -> u32 {
+    if chosen { return wash(t,face,Wash.Tint) }
+    if r.shown {
+        let bg = wash(t,face,Wash.Pick)
+        if hot { return wash(t,bg,Wash.Hover) }
+        return bg
+    }
+    if r.picked {
+        let bg = wash(t,face,Wash.Pick)
+        if hot { return wash(t,bg,Wash.Hover) }
+        return bg
+    }
+    if hot { return wash(t,face,Wash.Press) }
+    return face
+}
+fn paint_split_tab(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const TabLook, i: i64, off_l: bool, off_r: bool) {
+    let rl = &v.rows[i]
+    let rr = &v.rows[i+1]
+    let full = tab_full_place(v,i)
+    let left = tab_place(v,i)
+    let right = tab_place(v,i+1)
+    let p = v.view.percent
+    let full_d = snapped(full,p)
+    let left_d = snapped(left,p)
+    let right_d = snapped(right,p)
+    let edge_px = max_i64(1,snap_edge(1,p))
+    let inner_d = inset(full_d,edge_px)
+    let div_x = left_d.x+left_d.w
+    let div_w = max_i64(edge_px,right_d.x-div_x)
+    let hot_l = l.hover == rl.row && !off_l && l.carried == 0
+    let hot_r = l.hover == rr.row && !off_r && l.carried == 0
+    let chosen_l = l.chosen == rl.row
+    let chosen_r = l.chosen == rr.row
+    let bg_l = split_half_bg(t,v.face,rl,chosen_l,hot_l)
+    let bg_r = split_half_bg(t,v.face,rr,chosen_r,hot_r)
+    let active = chosen_l || chosen_r || rl.shown || rr.shown || rl.picked || rr.picked
+    var frame_col = wash(t,v.face,Wash.Frame)
+    if active { frame_col = pick_edge(t,v.face) }
+    frame_col = faint(frame_col,v.face,off_l && off_r)
+    // Outer unified pill and center divider come from one rounded shell, clipped inside for each half.
+    device_round(c,full_d,p,t.radius,frame_col)
+    if inner_d.w > 0 && inner_d.h > 0 {
+        device_round_clip(c,inner_d,p,max_i64(0,t.radius-1))
+        let lw_in = max_i64(0,div_x-inner_d.x)
+        if lw_in > 0 { device_fill(c,Box { x:inner_d.x,y:inner_d.y,w:lw_in,h:inner_d.h },p,bg_l) }
+        let rx_in = div_x+div_w
+        let rw_in = max_i64(0,inner_d.x+inner_d.w-rx_in)
+        if rw_in > 0 { device_fill(c,Box { x:rx_in,y:inner_d.y,w:rw_in,h:inner_d.h },p,bg_r) }
+        restore(c)
+    }
+    paint_split_half(c,t,v,l,i,left,bg_l,chosen_l,hot_l,off_l,true)
+    paint_split_half(c,t,v,l,i+1,right,bg_r,chosen_r,hot_r,off_r,false)
+}
+fn paint_split_half(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const TabLook, i: i64, b: Box, bg: u32, chosen: bool, hot: bool, off: bool, is_left: bool) {
+    let r = &v.rows[i]
+    let p = v.view.percent
+    if v.look.icons {
+        if chosen {
+            device_round(c,snapped(Box { x:b.x+2,y:b.y+b.h-3,w:max_i64(2,b.w-4),h:2 },p),p,1,faint(indicator_ink(bg,t.key),bg,off))
+        }
+        if l.focus == r.row { focus_outline(c,t,inset(b,1),max_i64(1,t.radius-2),bg) }
+        let side = min_i64(14,max_i64(10,b.w-3))
+        let start = (b.w-side)/2
+        let _ = paint_mark(c,t,v.view,r,b,start,side,bg,l.turn,off)
+        if (r.crashed || r.sound != TabSound.None) && !off {
+            var dot_col = indicator_ink(bg,sound_ink(t,r.sound))
+            if r.crashed { dot_col = indicator_ink(bg,t.error) }
+            let dot = Box { x:b.x+b.w-6,y:b.y+3,w:4,h:4 }
+            device_round(c,snapped(dot,p),p,2,dot_col)
+        }
+        return
+    }
+    if chosen {
+        let bar_y = b.y+(b.h-v.extra)/4
+        let bar_h = b.h-2*((b.h-v.extra)/4)
+        device_round(c,snapped(leading_part(v.view,b,2,bar_y,2,bar_h).logical,p),p,1,faint(indicator_ink(bg,t.key),bg,off))
+    }
+    if l.focus == r.row { focus_outline(c,t,inset(b,2),max_i64(1,t.radius-2),bg) }
+    var start = TAB_SPLIT_START
+    if r.inside && is_left { start = TAB_SPLIT_INSIDE }
+    let side = min_i64(v.icon,16)
+    let from = start
+    start += paint_mark(c,t,v.view,r,b,start,side,bg,l.turn,off)+TAB_SPLIT_GAP
+    if r.crashed && !off { paint_badge(c,v.view,b,from,side,bg,icons.Icon.Warning as i64,indicator_ink(bg,t.error)) }
+    let crossed = hot || chosen
+    var stop = b.w-TAB_SPLIT_END
+    if r.sound != TabSound.None {
+        let icon = sound_icon(r.sound)
+        paint_piece(c,t,v,tab_end(v,i,1),icon as i64,13,sound_ink(t,r.sound),hot && l.piece == TabPiece.Sound,bg,off)
+        stop -= 2*TAB_SPLIT_BUTTON
+    } else if crossed { stop -= TAB_SPLIT_BUTTON }
+    if !off && crossed { paint_piece(c,t,v,tab_end(v,i,0),icons.Icon.Close as i64,10,t.sub,hot && l.piece == TabPiece.Close,bg,off) }
+    var style = tab_text(t,TypeRole.Body,v.look.height)
+    if chosen { style = tab_text(t,TypeRole.Emphasis,v.look.height) }
+    var ink = readable_ink(bg,t.ink)
+    if r.asleep { ink = readable_ink(bg,t.sub) }
+    if stop > start { paint_row_text(c,v.view,style,b,start,stop-start,r.name,TextAlign.Leading,faint(ink,bg,off)) }
+}
 fn paint_tab(c: *const Canvas, t: *const Theme, v: *const TabView, l: *const TabLook, i: i64, off: bool) {
     let r = &v.rows[i]
     let b = tab_place(v,i)
@@ -460,7 +627,8 @@ fn paint_mark(c: *const Canvas, t: *const Theme, view: Viewport, r: *const SideR
         if icon == 0 && r.kind == TabKind.Folder { icon = icons.Icon.Files as i64 }
         if icon == 0 && r.kind == TabKind.New { icon = icons.Icon.Plus as i64 }
         if icon == 0 { icon = icons.Icon.File as i64 }
-        icons.paint_icon(c,icon,icons.measure_icon(m.x,m.y,side,view.percent),faint(indicator_ink(bg,t.sub),bg,off),view.rtl)
+        if side < 16 { paint_arrow(c,view,m,icon,faint(indicator_ink(bg,t.sub),bg,off)) }
+        else { icons.paint_icon(c,icon,icons.measure_icon(m.x,m.y,side,view.percent),faint(indicator_ink(bg,t.sub),bg,off),view.rtl) }
     }
     if r.calls && !off {
         // A dot at the corner, with the ground around it.

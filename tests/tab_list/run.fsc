@@ -566,6 +566,106 @@ fn covered(w: *kit.Window) -> bool {
     return stages.veiled(w,p,p.box.device)
 }
 
+// ---- Split rows ----
+
+struct SplitBench { rows: [8]SideRow, count: i64, chosen: i64, icons: bool, state: tabs.TabState, last: kit.Action }
+var split_bench: SplitBench
+fn split_view(data: *void, w: *kit.Window) {
+    let m = data as *SplitBench
+    let s = tabs.TabSpec { name:"Split",rows:m.rows[..m.count],chosen:m.chosen,icons:m.icons }
+    kit.tab_list(w,1,w.area,&s,&m.state)
+}
+fn split_act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *SplitBench
+    if a.kind == kit.ActionKind.Start || a.kind == kit.ActionKind.Stop { return }
+    m.last = *a
+    if a.kind == kit.ActionKind.Press { m.chosen = a.row }
+}
+fn split_rows_test() {
+    // Pure rules first.
+    let rs = [
+        SideRow { row:1,name:"Top" },
+        SideRow { row:2,name:"Left",split:true,shown:true },
+        SideRow { row:3,name:"Right",shown:true },
+        SideRow { row:4,name:"Bottom" },
+    ]
+    let r = rs[..]
+    check(tab_split_left(r,1) && tab_split_right(r,2) && !tab_split_left(r,2) && !tab_split_right(r,1),"split pair predicates")
+    check(!gap_fits(r,2,false),"cannot drop between split halves")
+    check(gap_fits(r,1,false) && gap_fits(r,3,false),"can drop above and below split row")
+    check(!tab_move(r,1,1,false).ok && !tab_move(r,1,3,false).ok && !tab_move(r,2,1,false).ok && !tab_move(r,2,3,false).ok,"no-op drop around own split row")
+    check(is_move(tab_move(r,1,0,false),2,0,1,0) && is_move(tab_move(r,2,4,false),3,0,0,0),"split pair moves above and below")
+    let top_half = tab_target(r,0,1,200)
+    let bot_half = tab_target(r,0,1,800)
+    check(!top_half.move.ok && bot_half.gap == 3 && is_move(bot_half.move,1,0,4,0),"target below split skips both halves")
+    check(is_move(tab_step(r,0,true),1,0,4,0),"step down jumps over split pair")
+    check(is_move(tab_step(r,3,false),4,0,2,0),"step up jumps over split pair")
+    check(is_move(tab_step(r,1,true),2,0,0,0) && is_move(tab_step(r,2,false),3,0,1,0),"step from either split half moves past partner")
+
+    // Live headless widget geometry, hit testing, keyboard, icons-only, and motion.
+    split_bench = SplitBench { count:4,chosen:2 }
+    for i in 0..4 { split_bench.rows[i] = rs[i] }
+    let p = kit.Program { id:"org.example.Split",name:"Split",width:268,height:320,view:split_view,act:split_act }
+    let w = trial.open(&app,&p,&split_bench,268,320)
+    if w == null { check(false,"split window opens"); return }
+    let b0 = tabs.row_box(w,1,1)
+    let bl = tabs.row_box(w,1,2)
+    let br = tabs.row_box(w,1,3)
+    let b3 = tabs.row_box(w,1,4)
+    check(bl.y == b0.y+b0.h && bl.y == br.y && bl.h == br.h && bl.h == b0.h,"split halves share one row height and y")
+    check(bl.x == b0.x && bl.w > 0 && br.x == bl.x+bl.w+1 && br.x+br.w == b0.x+b0.w,"split halves sit side by side with 1px divider")
+    check(b3.y == bl.y+bl.h,"row below split is one row down")
+    // Click right half, then left half, then close button on right half.
+    press(w,br.x+20,br.y+br.h/2,1)
+    check(split_bench.chosen == 3,"click right half chooses right tab")
+    press(w,bl.x+20,bl.y+bl.h/2,1)
+    check(split_bench.chosen == 2,"click left half chooses left tab")
+    // Divider pixel maps to left half (no dead zone).
+    press(w,bl.x+bl.w,bl.y+bl.h/2,1)
+    check(split_bench.last.kind == kit.ActionKind.Press && split_bench.last.row == 2,"divider pixel has no dead zone")
+    // Close button on right half.
+    press(w,br.x+br.w-10,br.y+br.h/2,1)
+    check(split_bench.last.kind == kit.ActionKind.Close && split_bench.last.row == 3,"close button on right half closes right tab")
+    // Keyboard navigation: Up/Down treats split row as one row; Left/Right switches halves.
+    kit.focus(w,1)
+    trial.settle(w)
+    check(split_bench.state.now == 3,"focus stays on last clicked right half")
+    trial.key(w,LEFT,0)
+    check(split_bench.state.now == 2,"Left moves to left half")
+    trial.key(w,RIGHT,0)
+    check(split_bench.state.now == 3,"Right moves back to right half")
+    trial.key(w,LEFT,0)
+    check(split_bench.state.now == 2,"Left returns to left half")
+    trial.key(w,DOWN,0)
+    check(split_bench.state.now == 4,"Down from left half goes to row below")
+    trial.key(w,UP,0)
+    check(split_bench.state.now == 2,"Up returns to split row")
+    trial.key(w,RIGHT,0)
+    trial.key(w,DOWN,0)
+    check(split_bench.state.now == 4,"Down from right half goes to row below")
+    trial.key(w,UP,0)
+    trial.key(w,UP,0)
+    check(split_bench.state.now == 1,"Up from split row goes to row above")
+    // Icons-only mode.
+    split_bench.icons = true
+    trial.resize(w,tab_narrow(&w.theme,TabHeight.Normal),320)
+    let il = tabs.row_box(w,1,2)
+    let ir = tabs.row_box(w,1,3)
+    check(il.y == ir.y && il.w > 0 && ir.w > 0 && ir.x == il.x+il.w+1,"icons-only split halves sit side by side")
+    press(w,ir.x+ir.w/2,ir.y+ir.h/2,1)
+    check(split_bench.chosen == 3,"icons-only click on right half chooses right tab")
+    // Motion when unsplitting settles cleanly.
+    split_bench.icons = false
+    trial.resize(w,268,320)
+    trial.motion(w,100)
+    split_bench.rows[1].split = false
+    kit.refresh(w)
+    trial.settle(w)
+    for k in 0..30 { if !trial.moving(w) { break }; let _ = trial.pass(w,16) }
+    check(!trial.moving(w) && tabs.row_box(w,1,3).y == tabs.row_box(w,1,2).y+tabs.row_box(w,1,2).h,"unsplitting glides and settles")
+    trial.close(w)
+}
+
 // ---- Many ----
 
 struct Crowd { rows: [2001]SideRow, count: i64, state: tabs.TabState, moves: i64, closed: i64, views: i64 }
@@ -699,6 +799,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     peeking()
     private()
     above_a_surface()
+    split_rows_test()
     many()
     return (failures > 0) as i64
 }
