@@ -141,14 +141,16 @@ fn show(w: *kit.Window, whole: bool, ink: Box) -> Submission {
             else if !again && s != panels.Sheet.Carry && !q.mark { let _ = surface.come(w,q.id,r.x,r.y) }
         }
         let same = same_box(q.bounds,b)
-        if !same && !place(w,q,b) { drop(w,q); return Submission.Failed }
+        // The others change in the same step as their picture, see paint_part.
+        if !same && s == panels.Sheet.Side && !place(w,q,b) { drop(w,q); return Submission.Failed }
+        q.bounds = b
         if !new && same && !whole && intersect_device(p.box.device,ink).w == 0 {
             if s == panels.Sheet.Side && w.clock.slid { let _ = put(w,q,Box {}); out = Submission.Copied }
             continue
         }
         var part: Box
         if !new && same && !whole { part = ink }
-        if !paint_part(w,s,q,part) || (new && !x.map_window(&a.native.display,q.id)) { drop(w,q); return Submission.Failed }
+        if !paint_part(w,s,q,part,!same) || (new && !x.map_window(&a.native.display,q.id)) { drop(w,q); return Submission.Failed }
         if new && !paint(w,s,q) { return Submission.Failed }
         out = Submission.Copied
     }
@@ -170,6 +172,8 @@ fn look(a: *kit.App) {
     }
     if !g.watched { g.on = g.shapes && popup_composited(d,&g.visual) }
 }
+const BIT_GRAVITY = 16u32
+const NORTH_WEST = 1u32
 fn open(w: *kit.Window, q: *Shown, b: Box) -> bool {
     let g = &w.app.glass
     let d = &w.app.native.display
@@ -180,7 +184,9 @@ fn open(w: *kit.Window, q: *Shown, b: Box) -> bool {
     q.id = create_popup(d,&g.visual,q.composited,r.x,r.y,r.w,r.h,w.theme.base,ev.EXPOSURE|ev.POINTER)
     let c = &w.app.native
     if q.id != 0 { let _ = pinch_select_with(&c.pinch,d,q.id,wheel_events(&c.wheels)) }
-    return q.id != 0 && region(w,q) && prop.put32(d,q.id,68,33,(&w.native.id)[..1])
+    // A list that grows keeps its rows until the new ones are there. Without this the server empties it first.
+    let keep = NORTH_WEST
+    return q.id != 0 && x.check(d,x.xcb_change_window_attributes_checked(d.conn,q.id,BIT_GRAVITY,&keep)) == 0 && region(w,q) && prop.put32(d,q.id,68,33,(&w.native.id)[..1])
 }
 // The shadow takes no clicks, and a mark nothing at all.
 fn region(w: *kit.Window, q: *const Shown) -> bool {
@@ -207,9 +213,9 @@ fn place(w: *kit.Window, q: *Shown, b: Box) -> bool {
         win.Changes { x:r.x as i16,y:r.y as i16,width:r.w as u16,height:r.h as u16 }) == 0 && region(w,q)
 }
 // In one step, so that nothing flickers.
-fn paint(w: *kit.Window, s: panels.Sheet, q: *Shown) -> bool { return paint_part(w,s,q,Box {}) }
-// Part is in pixels of the window, empty for all.
-fn paint_part(w: *kit.Window, s: panels.Sheet, q: *Shown, part: Box) -> bool {
+fn paint(w: *kit.Window, s: panels.Sheet, q: *Shown) -> bool { return paint_part(w,s,q,Box {},false) }
+// Part is in pixels of the window, empty for all. Fit: the window has not got its new place and size yet.
+fn paint_part(w: *kit.Window, s: panels.Sheet, q: *Shown, part: Box, fit: bool) -> bool {
     if s == panels.Sheet.Side && q.composited { return paint_kept(w,q,part) }
     let d = &w.app.native.display
     let r = popup_window(q.bounds,w.view.percent,q.composited)
@@ -224,10 +230,19 @@ fn paint_part(w: *kit.Window, s: panels.Sheet, q: *Shown, part: Box) -> bool {
     if part.w > 0 { let on = moved(w,q,part); device_clip(&under,on,w.view.percent); device_clip(&c,on,100) }
     draw_part(w,&under,s,q.composited,part)
     let _ = flush(&under)
+    // The picture is ready, so the size and the copy go out together. Waiting for an answer between them would show the
+    // new size without its rows.
+    var sent: u32
+    if fit {
+        fade_moved(&w.app.pulse.fades,q.id,r.x,r.y)
+        let to = [r.x as i32 as u32,r.y as i32 as u32,r.w as u32,r.h as u32]
+        sent = x.xcb_configure_window_checked(d.conn,q.id,win.POSITION|win.SIZE,&to[0])
+    }
     images.cairo_set_source_surface(c.cr,under.surface,0.0,0.0)
     style.cairo_set_operator(c.cr,1)
     cairo_paint(c.cr)
-    return render.present(d,&c)
+    let shown = render.present(d,&c)
+    return (!fit || (x.check(d,sent) == 0 && region(w,q))) && shown
 }
 // These pixels of the window, on the sheet.
 fn moved(w: *kit.Window, q: *const Shown, b: Box) -> Box {
