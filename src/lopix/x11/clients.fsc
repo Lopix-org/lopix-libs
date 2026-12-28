@@ -1,0 +1,202 @@
+// The windows of all programs, as the window manager lists them, and the process
+// behind each. Only questions to the X server, all at once.
+import std.mem
+import lopix.x11.core
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+
+struct Extension { name: *const u8, id: i32 }
+extern "libxcb.so.1" fn xcb_get_extension_data(conn: *void, e: *Extension) -> *const u8
+extern "libxcb-res.so.0" fn xcb_res_query_client_ids(conn: *void, count: u32, specs: *const u32) -> u32
+extern "libxcb-res.so.0" fn xcb_res_query_client_ids_reply(conn: *void, seq: u32, err: **void) -> *u32
+
+const MOST = 256
+struct Client {
+    window: u32,
+    // Zero when the server knows none, as for a program on another computer.
+    pid: i64,
+    // Untrusted words of the program. The class is what desktop entries name.
+    instance: [96]u8, class: [96]u8, title: [160]u8,
+    // The dialog of another window, or a part of the desktop such as its taskbar.
+    minor: bool,
+    // It does not answer. Only feel knows that.
+    quiet: bool,
+}
+struct Clients { list: [MOST]Client, count: i64, active: u32 }
+struct Names { listed: u32, active: u32, name: u32, utf8: u32, kind: u32, dock: u32, desktop: u32, protocols: u32, close: u32, ping: u32 }
+
+var resources: Extension
+fn names(d: *const Display, out: *Names) -> bool {
+    let q = [prop.ask_atom(d,"_NET_CLIENT_LIST"[..],&out.listed),prop.ask_atom(d,"_NET_ACTIVE_WINDOW"[..],&out.active),
+        prop.ask_atom(d,"_NET_WM_NAME"[..],&out.name),prop.ask_atom(d,"UTF8_STRING"[..],&out.utf8),
+        prop.ask_atom(d,"_NET_WM_WINDOW_TYPE"[..],&out.kind),prop.ask_atom(d,"_NET_WM_WINDOW_TYPE_DOCK"[..],&out.dock),
+        prop.ask_atom(d,"_NET_WM_WINDOW_TYPE_DESKTOP"[..],&out.desktop),
+        prop.ask_atom(d,"WM_PROTOCOLS"[..],&out.protocols),
+        prop.ask_atom(d,"WM_DELETE_WINDOW"[..],&out.close),
+        prop.ask_atom(d,"_NET_WM_PING"[..],&out.ping)]
+    return prop.take_atoms(d,q[..])
+}
+// What the cross does, so the program can ask to save. False when the window has gone or does not
+// know this. True does not say that it closes.
+fn close(d: *const Display, n: *const Names, window: u32) -> bool {
+    if !knows(d,window,n.protocols,n.close) { return false }
+    let m = ev.Message { window:window,atom:n.protocols,data:[n.close,0,0,0,0] }
+    return ev.send_message(d,window,0,&m) == 0
+}
+// Brings it to the front, also from another workspace. The window manager does it, as for a taskbar.
+fn show(d: *const Display, n: *const Names, window: u32) -> bool {
+    if window == 0 || d.screen == null { return false }
+    let m = ev.Message { window:window,atom:n.active,data:[2,0,0,0,0] }
+    return ev.send_message(d,d.screen.root,ev.REDIRECT|ev.SUBSTRUCTURE,&m) == 0
+}
+struct Asked { pid: u32, class: u32, name: u32, old_name: u32, parent: u32, kind: u32 }
+// False without a window manager that lists them, or without the server's X-Resource.
+fn read(d: *const Display, n: *const Names, out: *Clients) -> bool {
+    out.count = 0
+    out.active = 0
+    if resources.name == null { resources.name = "X-Resource" }
+    let data = xcb_get_extension_data(d.conn,&resources)
+    if data == null || data[8] != 1 || d.screen == null { return false }
+    let root = d.screen.root
+    var ids: [MOST]u32
+    let count = first_of(d,prop.xcb_get_property(d.conn,0,root,n.listed,33,0,MOST),ids[..])
+    if count < 0 { return false }
+    var one: [1]u32
+    if prop.take32(d,prop.ask32(d,root,n.active,33,1),33,one[..]) == 1 { out.active = one[0] }
+    var asked: [MOST]Asked
+    for i in 0..count {
+        let id = ids[i]
+        let spec: [2]u32 = [id,2]
+        let a = &asked[i]
+        a.pid = xcb_res_query_client_ids(d.conn,1,&spec[0])
+        a.class = prop.xcb_get_property(d.conn,0,id,67,31,0,48)
+        a.name = prop.xcb_get_property(d.conn,0,id,n.name,n.utf8,0,39)
+        a.old_name = prop.xcb_get_property(d.conn,0,id,39,31,0,39)
+        a.parent = prop.ask32(d,id,68,33,1)
+        a.kind = prop.ask32(d,id,n.kind,4,4)
+    }
+    // Every question needs its answer taken, also of a window that has gone.
+    for i in 0..count {
+        let c = &out.list[out.count]
+        let a = &asked[i]
+        *c = Client { window:ids[i] }
+        let there = process(d,a.pid,&c.pid)
+        var words: [192]u8
+        let size = text_of(d,a.class,words[..])
+        var at = 0
+        while at < size && words[at] != 0 { at += 1 }
+        copy(words[..at],c.instance[..])
+        if at+1 < size { copy(words[at+1..size],c.class[..]) }
+        let titled = text_of(d,a.name,words[..])
+        if titled > 0 { copy(words[..titled],c.title[..]) }
+        let old = text_of(d,a.old_name,words[..])
+        if titled <= 0 && old > 0 { copy(words[..old],c.title[..]) }
+        var kinds: [4]u32
+        c.minor = prop.take32(d,a.parent,33,one[..]) == 1 && one[0] != 0 && one[0] != root
+        let k = prop.take32(d,a.kind,4,kinds[..])
+        for j in 0..k { if kinds[j] == n.dock || kinds[j] == n.desktop { c.minor = true } }
+        if there { out.count += 1 }
+    }
+    return true
+}
+
+// ---- Whether they answer ----
+
+// A program that knows _NET_WM_PING sends the question back to the root window as soon as it looks
+// at its events. Anybody may ask, not only the window manager, which has a time of its own in it.
+const FEEL_NS = 5000000000
+struct Beat { window: u32, knows: bool, asked: i64, last: i64, quiet: bool }
+struct Pulse { on: bool, stamp: u32, list: [MOST]Beat, count: i64 }
+
+// Call it at each reading, with the windows of now. Marks those that have not answered for five
+// seconds. While it is on, the connection hears of every window that moves, so rest when nobody looks.
+fn feel(d: *const Display, n: *const Names, p: *Pulse, c: *Clients, now: i64) {
+    let root = d.screen.root
+    if !p.on { if select_events(d,root,ev.SUBSTRUCTURE) != 0 { return }; p.on = true }
+    hear(d,n,p)
+    let old = p.list
+    let had = p.count
+    p.count = 0
+    for &q in c.list[..c.count] {
+        q.quiet = false
+        if q.minor { continue }
+        let b = &p.list[p.count]
+        p.count += 1
+        *b = Beat { window:q.window }
+        var there = false
+        for i in 0..had { if old[i].window == q.window { *b = old[i]; there = true; break } }
+        if !there { b.knows = knows(d,q.window,n.protocols,n.ping) }
+        if !b.knows { continue }
+        if b.asked != 0 && now-b.asked >= FEEL_NS { b.quiet = true }
+        q.quiet = b.quiet
+        if b.asked != 0 || b.last != 0 && now-b.last < FEEL_NS { continue }
+        p.stamp += 1
+        let m = ev.Message { window:q.window,atom:n.protocols,data:[n.ping,p.stamp,q.window,0,0] }
+        if ev.send_message(d,q.window,0,&m) == 0 { b.asked = now; b.last = now }
+    }
+}
+fn hear(d: *const Display, n: *const Names, p: *Pulse) {
+    var e: Event
+    while ev.next(d,false,&e) > 0 {
+        var m: ev.Message
+        if e.kind != 33 || !ev.message32(&e,&m) || m.window != d.screen.root || m.atom != n.protocols || m.data[0] != n.ping { continue }
+        for &b in p.list[..p.count] { if b.window == m.data[2] { b.asked = 0; b.quiet = false } }
+    }
+}
+fn rest(d: *const Display, n: *const Names, p: *Pulse) {
+    if p.on { let _ = select_events(d,d.screen.root,0); hear(d,n,p) }
+    *p = Pulse { stamp:p.stamp }
+}
+fn knows(d: *const Display, window: u32, list: u32, what: u32) -> bool {
+    var all: [32]u32
+    let count = prop.take32(d,prop.ask32(d,window,list,4,32),4,all[..])
+    for i in 0..count { if all[i] == what { return true } }
+    return false
+}
+
+// A list longer than there is room for gives its beginning.
+fn first_of(d: *const Display, seq: u32, out: []u32) -> i64 {
+    let r = prop.xcb_get_property_reply(d.conn,seq,null)
+    if r == null { return -1 }
+    defer d.release(r as *void)
+    if r.kind != 33 || r.format != 32 { return -1 }
+    var n = r.count as i64
+    if n > out.len { n = out.len }
+    if n > r.length as i64 { n = r.length as i64 }
+    if n > 0 { mem_copy_bytes(out.ptr as *u8,(r as *u8)+32,n*4) }
+    return n
+}
+fn text_of(d: *const Display, seq: u32, out: []u8) -> i64 {
+    let r = prop.xcb_get_property_reply(d.conn,seq,null)
+    if r == null { return -1 }
+    defer d.release(r as *void)
+    if r.format != 8 { return -1 }
+    var n = r.count as i64
+    if n > out.len-1 { n = out.len-1 }
+    if n > r.length as i64*4 { n = r.length as i64*4 }
+    if n > 0 { mem_copy_bytes(out.ptr,(r as *u8)+32,n) }
+    out[n] = 0
+    return n
+}
+fn copy(s: []const u8, out: []u8) {
+    var n = 0
+    while n < s.len && n < out.len-1 && s[n] != 0 {
+        out[n] = s[n]
+        if s[n] < 32 || s[n] == 127 { out[n] = ' ' }
+        n += 1
+    }
+    // No half letter at the end.
+    if n < s.len && n == out.len-1 { while n > 0 && (out[n-1] & 192) == 128 { n -= 1 }; if n > 0 && out[n-1] >= 192 { n -= 1 } }
+    out[n] = 0
+}
+fn process(d: *const Display, seq: u32, out: *i64) -> bool {
+    *out = 0
+    let r = xcb_res_query_client_ids_reply(d.conn,seq,null)
+    if r == null { return false }
+    defer d.release(r as *void)
+    // One answer: window, mask, length, process.
+    if r[2] == 0 { return true }
+    if r[1] < 4 || r[9] != 2 || r[10] != 4 { return true }
+    *out = r[11] as i64
+    return true
+}

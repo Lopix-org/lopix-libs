@@ -1,0 +1,179 @@
+// Small files of the kernel, read whole, and the numbers in them. No thread, no
+// file stays open. A file that is missing or odd is "not known", never 0.
+import std.mem
+import std.os
+
+const PAGE = 65536
+const UNKNOWN = -1
+// Above this a number is taken for damage, so that sums cannot run over.
+const HUGE = 900000000000000000
+
+// The text of the last file, with a zero behind it. About 64 KB: keep it in a
+// model or a module, not on the stack of a small thread.
+struct Page { text: [PAGE]u8, length: i64 }
+
+// A path is put together from a root, which a test replaces, and up to three parts.
+struct Path { text: [512]u8, length: i64, cut: bool }
+fn path_of(p: *Path, root: *const u8, a: *const u8, b: *const u8, c: *const u8) -> *const u8 {
+    p.length = 0
+    p.cut = false
+    p.text[0] = 0
+    put(p,root)
+    put(p,a)
+    put(p,b)
+    put(p,c)
+    return &p.text
+}
+fn put(p: *Path, s: *const u8) {
+    if s == null { return }
+    let n = str_len(s)
+    if p.length+n >= 512 { p.cut = true; return }
+    mem_copy_bytes(&p.text[p.length],s,n)
+    p.length += n
+    p.text[p.length] = 0
+}
+fn put_number(p: *Path, n: i64) {
+    var b: [24]u8
+    var i = 23
+    var left = n
+    loop { i -= 1; b[i] = ('0'+left%10) as u8; left /= 10; if left <= 0 || i == 0 { break } }
+    put(p,&b[i])
+}
+
+// The kernel hands these files out in pieces. `enough` ends the reading early.
+fn load_part(t: *Page, path: *const u8, enough: i64) -> bool {
+    t.length = 0
+    t.text[0] = 0
+    let fd = os_open(path,0x80800,0) // O_RDONLY|O_CLOEXEC|O_NONBLOCK
+    if fd < 0 { return false }
+    while t.length < enough && t.length < PAGE-1 {
+        let got = os_read(fd,&t.text[t.length],PAGE-1-t.length)
+        if got <= 0 { break }
+        t.length += got
+    }
+    let _ = os_close(fd)
+    t.text[t.length] = 0
+    return t.length > 0
+}
+fn load(t: *Page, path: *const u8) -> bool { return load_part(t,path,PAGE-1) }
+// Takes a last line away that was cut off: it would give a wrong number.
+fn whole_lines(t: *Page) {
+    while t.length > 0 && t.text[t.length-1] != '\n' { t.length -= 1 }
+    t.text[t.length] = 0
+}
+
+// ---- One number or one word in a file of its own ----
+
+// A number below zero is possible, as for a temperature.
+fn signed_in(path: *const u8, out: *i64) -> bool {
+    var b: [64]u8
+    let n = small(path,b[..])
+    if n <= 0 { return false }
+    var i = 0
+    while i < n && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+    let less = i < n && b[i] == '-'
+    if less { i += 1 }
+    let start = i
+    var v = 0
+    while i < n && b[i] >= '0' && b[i] <= '9' {
+        if v > HUGE { return false }
+        v = v*10+(b[i]-'0') as i64
+        i += 1
+    }
+    if i == start { return false }
+    if less { v = -v }
+    *out = v
+    return true
+}
+// UNKNOWN when there is no such number.
+fn number_in(path: *const u8) -> i64 {
+    var v: i64
+    if !signed_in(path,&v) || v < 0 { return UNKNOWN }
+    return v
+}
+// The first line, without what stands around it and without control letters.
+fn line_in(path: *const u8, out: []u8) -> bool {
+    var b: [512]u8
+    let n = small(path,b[..])
+    out[0] = 0
+    if n <= 0 { return false }
+    return tidy(b[..n],out)
+}
+fn tidy(s: []const u8, out: []u8) -> bool {
+    var from = 0
+    while from < s.len && (s[from] == ' ' || s[from] == '\t') { from += 1 }
+    var n = 0
+    for i in from..s.len {
+        if s[i] == '\n' || s[i] == 0 || n+1 >= out.len { break }
+        var c = s[i]
+        if c < 32 || c == 127 { c = '?' }
+        out[n] = c
+        n += 1
+    }
+    while n > 0 && out[n-1] == ' ' { n -= 1 }
+    out[n] = 0
+    return n > 0
+}
+fn small(path: *const u8, out: []u8) -> i64 {
+    let fd = os_open(path,0x80800,0)
+    if fd < 0 { return fd }
+    let n = os_read(fd,out.ptr,out.len-1)
+    let _ = os_close(fd)
+    if n >= 0 { out[n] = 0 }
+    return n
+}
+
+// ---- Numbers in a line ----
+
+fn blank(b: u8) -> bool { return b == ' ' || b == '\t' }
+// The next number of this line, or UNKNOWN. Leaves `at` behind it.
+fn number(t: *const Page, at: *i64) -> i64 {
+    var i = *at
+    while i < t.length && blank(t.text[i]) { i += 1 }
+    let start = i
+    var v: i64
+    while i < t.length && t.text[i] >= '0' && t.text[i] <= '9' {
+        if v > HUGE/10 { return UNKNOWN }
+        v = v*10+(t.text[i]-'0') as i64
+        i += 1
+    }
+    *at = i
+    if i == start { return UNKNOWN }
+    return v
+}
+fn skip(t: *const Page, at: *i64, count: i64) -> bool {
+    for i in 0..count { if number(t,at) < 0 { return false } }
+    return true
+}
+fn next_line(t: *const Page, at: i64) -> i64 {
+    var i = at
+    while i < t.length && t.text[i] != '\n' { i += 1 }
+    return i+1
+}
+fn starts(text: *const u8, with: *const u8) -> bool {
+    var i = 0
+    while with[i] != 0 { if text[i] != with[i] { return false }; i += 1 }
+    return true
+}
+// The number behind "Name:" at the start of a line, or UNKNOWN.
+fn named(t: *const Page, name: *const u8) -> i64 {
+    let n = str_len(name)
+    var line = 0
+    while line < t.length {
+        if starts(&t.text[line],name) { var at = line+n; return number(t,&at) }
+        line = next_line(t,line)
+    }
+    return UNKNOWN
+}
+
+// ---- Two readings make a rate ----
+
+// Growth in a second. A counter that went back began anew: nothing is known then.
+fn rate(old: i64, new: i64, ns: i64) -> i64 {
+    if old < 0 || new < 0 || ns < 1000000 { return UNKNOWN }
+    if new < old { return UNKNOWN }
+    let us = ns/1000
+    let grown = new-old
+    if grown > 9000000000000 { return grown/us*1000000 }
+    return grown*1000000/us
+}

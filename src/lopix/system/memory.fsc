@@ -1,0 +1,88 @@
+// Memory and swap in bytes.
+import std.mem
+import lopix.system.reading as r
+
+struct Memory {
+    total: i64,
+    // What programs could get now without pushing anything out.
+    available: i64,
+    free: i64,
+    // Files that stay in memory because nobody needs the room yet.
+    cache: i64,
+    // Used by programs together, the kernel for itself.
+    shared: i64, kernel: i64,
+    swap: i64, swap_free: i64,
+    // Compressed swap lives in memory: so many bytes of programs in so many real ones.
+    // Zero without it.
+    packed: i64, packed_room: i64,
+    // Cache of ZFS. The kernel counts it as used, though programs can have it.
+    zfs: i64,
+}
+fn read(t: *r.Page, proc: *const u8, sys: *const u8, out: *Memory) -> bool {
+    var p: r.Path
+    *out = Memory {}
+    if !r.load(t,r.path_of(&p,proc,"/meminfo",null,null)) { return false }
+    r.whole_lines(t)
+    out.total = kib(t,"MemTotal:")
+    out.available = kib(t,"MemAvailable:")
+    if out.total <= 0 || out.available < 0 { return false }
+    if out.available > out.total { out.available = out.total }
+    out.free = or_none(kib(t,"MemFree:"))
+    out.shared = or_none(kib(t,"Shmem:"))
+    let old = or_none(kib(t,"Cached:"))+or_none(kib(t,"Buffers:"))+or_none(kib(t,"SReclaimable:"))-out.shared
+    if old > 0 { out.cache = old }
+    out.kernel = or_none(kib(t,"SUnreclaim:"))+or_none(kib(t,"KernelStack:"))+or_none(kib(t,"PageTables:"))+or_none(kib(t,"Percpu:"))
+    out.swap = or_none(kib(t,"SwapTotal:"))
+    out.swap_free = or_none(kib(t,"SwapFree:"))
+    // zswap says both in the same file.
+    out.packed_room = or_none(kib(t,"Zswap:"))
+    out.packed = or_none(kib(t,"Zswapped:"))
+    for i in 0..16 {
+        r.path_of(&p,sys,"/block/zram",null,null)
+        r.put_number(&p,i)
+        r.put(&p,"/mm_stat")
+        // Original, compressed, and what it really takes.
+        if !r.load(t,&p.text) { break }
+        var at = 0
+        let original = r.number(t,&at)
+        let small = r.number(t,&at)
+        let room = r.number(t,&at)
+        if original >= 0 && small >= 0 && room >= 0 { out.packed += original; out.packed_room += room }
+    }
+    if r.load(t,r.path_of(&p,proc,"/spl/kstat/zfs/arcstats",null,null)) { out.zfs = arc(t) }
+    return true
+}
+fn kib(t: *const r.Page, name: *const u8) -> i64 {
+    let v = r.named(t,name)
+    if v < 0 || v > 1000000000000000 { return r.UNKNOWN }
+    return v*1024
+}
+fn or_none(v: i64) -> i64 { if v < 0 { return 0 }; return v }
+// "size    4    123456"
+fn arc(t: *const r.Page) -> i64 {
+    var line = 0
+    while line < t.length {
+        if r.starts(&t.text[line],"size ") {
+            var at = line+5
+            if r.number(t,&at) >= 0 { return or_none(r.number(t,&at)) }
+        }
+        line = r.next_line(t,line)
+    }
+    return 0
+}
+
+// The parts that a picture shows. Together they are the total.
+struct Parts { programs: i64, packed: i64, kernel: i64, cache: i64, free: i64 }
+fn parts(m: *const Memory) -> Parts {
+    var q = Parts {}
+    // Free first, then what can be given back.
+    q.free = least(m.free,m.total)
+    q.cache = least(m.cache+m.zfs,m.total-q.free)
+    var left = m.total-q.free-q.cache
+    q.packed = least(m.packed_room,left)
+    left -= q.packed
+    q.kernel = least(m.kernel,left)
+    q.programs = left-q.kernel
+    return q
+}
+fn least(a: i64, b: i64) -> i64 { if a < b { return a }; return b }

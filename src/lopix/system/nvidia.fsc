@@ -1,0 +1,105 @@
+// NVIDIA cards through NVIDIA's own library, which is only there with its driver.
+// Nothing is linked: without the library nothing happens. Nobody has run this on
+// such a card yet.
+import std.dynlib
+import std.mem
+import lopix.system.graphics as graphics
+import lopix.system.reading as r
+
+// Zero is success in all of these.
+struct Shares { card: u32, memory: u32 }
+struct Room { total: u64, free: u64, used: u64 }
+struct Sample { pid: u32, pad: u32, time: u64, card: u32, memory: u32, encoder: u32, decoder: u32 }
+struct Holder { pid: u32, pad: u32, used: u64, part: u32, computer: u32 }
+
+const SAMPLES = 256
+struct Library {
+    ready: bool,
+    by_slot: extern fn(*const u8, **void) -> i32,
+    shares: extern fn(*void, *Shares) -> i32,
+    room: extern fn(*void, *Room) -> i32,
+    heat: extern fn(*void, i32, *u32) -> i32,
+    power: extern fn(*void, *u32) -> i32,
+    clock: extern fn(*void, i32, *u32) -> i32,
+    video: extern fn(*void, *u32, *u32) -> i32,
+    samples: extern fn(*void, *Sample, *u32, u64) -> i32,
+    holders: extern fn(*void, *u32, *Holder) -> i32,
+    workers: extern fn(*void, *u32, *Holder) -> i32,
+}
+fn symbol(lib: *void, name: *const u8) -> *void { return dynlib_sym(lib,name) }
+// Call it only when there is such a card and it is awake.
+fn open(n: *Library) -> bool {
+    *n = Library {}
+    let lib = dynlib_open_pinned("libnvidia-ml.so.1",DYNLIB_NOW)
+    if lib == null { return false }
+    let start = symbol(lib,"nvmlInit_v2")
+    let a = symbol(lib,"nvmlDeviceGetHandleByPciBusId_v2")
+    let b = symbol(lib,"nvmlDeviceGetUtilizationRates")
+    let c = symbol(lib,"nvmlDeviceGetMemoryInfo")
+    let d = symbol(lib,"nvmlDeviceGetTemperature")
+    let e = symbol(lib,"nvmlDeviceGetPowerUsage")
+    let f = symbol(lib,"nvmlDeviceGetClockInfo")
+    let g = symbol(lib,"nvmlDeviceGetDecoderUtilization")
+    let h = symbol(lib,"nvmlDeviceGetProcessUtilization")
+    let i = symbol(lib,"nvmlDeviceGetGraphicsRunningProcesses_v3")
+    let j = symbol(lib,"nvmlDeviceGetComputeRunningProcesses_v3")
+    if start == null || a == null || b == null || c == null || d == null || e == null || f == null || g == null || h == null || i == null || j == null { return false }
+    let begin = start as extern fn() -> i32
+    if begin() != 0 { return false }
+    n.by_slot = a as extern fn(*const u8, **void) -> i32
+    n.shares = b as extern fn(*void, *Shares) -> i32
+    n.room = c as extern fn(*void, *Room) -> i32
+    n.heat = d as extern fn(*void, i32, *u32) -> i32
+    n.power = e as extern fn(*void, *u32) -> i32
+    n.clock = f as extern fn(*void, i32, *u32) -> i32
+    n.video = g as extern fn(*void, *u32, *u32) -> i32
+    n.samples = h as extern fn(*void, *Sample, *u32, u64) -> i32
+    n.holders = i as extern fn(*void, *u32, *Holder) -> i32
+    n.workers = j as extern fn(*void, *u32, *Holder) -> i32
+    n.ready = true
+    return true
+}
+fn handle(n: *const Library, c: *const graphics.Card) -> *void {
+    var h: *void
+    if !n.ready || n.by_slot(&c.slot,&h) != 0 { return null }
+    return h
+}
+fn read(n: *const Library, sys: *const u8, c: *const graphics.Card, out: *graphics.Load) {
+    *out = graphics.nothing()
+    if graphics.sleeps(sys,c) { out.sleeping = true; return }
+    let h = handle(n,c)
+    if h == null { return }
+    var s: Shares
+    if n.shares(h,&s) == 0 && s.card <= 100 { out.busy = s.card as i64*10 }
+    var m: Room
+    if n.room(h,&m) == 0 && m.total < 1000000000000000u64 { out.memory = m.used as i64; out.memory_total = m.total as i64 }
+    var v: u32
+    if n.heat(h,0,&v) == 0 && v < 200 { out.heat = v as i64*1000 }
+    if n.power(h,&v) == 0 && v < 5000000 { out.power = v as i64*1000 }
+    if n.clock(h,0,&v) == 0 { out.speed = v as i64*1000000 }
+    if n.clock(h,2,&v) == 0 { out.memory_speed = v as i64*1000000 }
+    var period: u32
+    if n.video(h,&v,&period) == 0 && v <= 100 { out.video = v as i64*10 }
+}
+// How busy each program kept the card since that time, in percent. Since is the time
+// of the newest sample that was seen, and moves on.
+fn use_by_program(n: *const Library, c: *const graphics.Card, since: *u64, out: []Sample) -> i64 {
+    let h = handle(n,c)
+    var count = min_u32(out.len,SAMPLES)
+    if h == null || n.samples(h,out.ptr,&count,*since) != 0 { return 0 }
+    for i in 0..count as i64 { if out[i].time > *since { *since = out[i].time } }
+    return count as i64
+}
+// Those that draw, or those that only compute. A program can be in both, with the same
+// number. Used is NOT_SAID when the driver keeps it for itself.
+const NOT_SAID = 0xffffffffffffffffu64
+fn memory_by_program(n: *const Library, c: *const graphics.Card, compute: bool, out: []Holder) -> i64 {
+    let h = handle(n,c)
+    if h == null { return 0 }
+    var count = min_u32(out.len,SAMPLES)
+    var bad = 0i32
+    if compute { bad = n.workers(h,&count,out.ptr) } else { bad = n.holders(h,&count,out.ptr) }
+    if bad != 0 { return 0 }
+    return count as i64
+}
+fn min_u32(a: i64, b: i64) -> u32 { if a < b { return a as u32 }; return b as u32 }

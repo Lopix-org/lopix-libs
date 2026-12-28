@@ -1,0 +1,112 @@
+// Which folders are on which drive, and how much room is left. Only what stands on a
+// drive of this computer: a share on the network could keep us waiting.
+import std.fs
+import std.mem
+import lopix.system.drives as drives
+import lopix.system.reading as r
+
+const MOST = 32
+struct Mount {
+    // The whole drive below it, as "nvme0n1".
+    drive: [32]u8, path: [256]u8, kind: [24]u8, total: i64, free: i64,
+}
+struct Mounts { list: [MOST]Mount, count: i64 }
+struct Room { kind: i64, block: i64, blocks: u64, free: u64, available: u64, rest: [10]i64 }
+
+// Each file system once, at its first place. "/" is always the first place of its own.
+fn read(t: *r.Page, proc: *const u8, sys: *const u8, out: *Mounts) -> bool {
+    var p: r.Path
+    out.count = 0
+    if !r.load(t,r.path_of(&p,proc,"/self/mounts",null,null)) { return false }
+    r.whole_lines(t)
+    var devices: [MOST][64]u8
+    var line = 0
+    while line < t.length && out.count < MOST {
+        var at = line
+        line = r.next_line(t,line)
+        if !r.starts(&t.text[at],"/dev/") { continue }
+        at += 5
+        var device: [64]u8
+        let m = &out.list[out.count]
+        *m = Mount {}
+        if !word(t,&at,device[..]) || !word(t,&at,m.path[..]) || !word(t,&at,m.kind[..]) { continue }
+        var known = -1
+        for i in 0..out.count { if str_equal(&devices[i],&device) { known = i } }
+        if known >= 0 {
+            if m.path[0] == '/' && m.path[1] == 0 { mem_copy_bytes(&out.list[known].path,&m.path,2) }
+            continue
+        }
+        if !drive_of(sys,&device,m.drive[..]) { continue }
+        var s: Room
+        if @syscall(137,&m.path,&s) != 0 || s.block <= 0 || s.blocks == 0 { continue }
+        m.total = s.blocks as i64*s.block
+        m.free = s.available as i64*s.block
+        mem_copy_bytes(&devices[out.count],&device,64)
+        out.count += 1
+    }
+    return true
+}
+// A blank in a path stands there as "\040".
+fn word(t: *const r.Page, at: *i64, out: []u8) -> bool {
+    var i = *at
+    var n = 0
+    while i < t.length && t.text[i] != ' ' && t.text[i] != '\n' {
+        if n >= out.len-1 { return false }
+        var c = t.text[i]
+        if c == '\\' && i+3 < t.length && t.text[i+1] >= '0' && t.text[i+1] <= '1' {
+            c = ((t.text[i+1]-'0')*64+(t.text[i+2]-'0')*8+(t.text[i+3]-'0')) as u8
+            i += 3
+        }
+        out[n] = c
+        n += 1
+        i += 1
+    }
+    out[n] = 0
+    *at = i+1
+    return n > 0
+}
+// "sda2" is on "sda", "mapper/root" on whatever is below it.
+fn drive_of(sys: *const u8, device: *const u8, out: []u8) -> bool {
+    var name: [64]u8
+    var p: r.Path
+    let n = str_len(device)
+    if n > 63 { return false }
+    mem_copy_bytes(&name,device,n+1)
+    if r.starts(device,"mapper/") {
+        // The link leads to "../dm-0".
+        r.path_of(&p,"/dev/",device,null,null)
+        var link: [64]u8
+        let got = @syscall(89,&p.text,&link,63)
+        if got <= 3 || !r.starts(&link,"../") { return false }
+        link[got] = 0
+        mem_copy_bytes(&name,&link[3],got-2)
+    }
+    // Through every layer, for example a locked drive in a group of drives.
+    for depth in 0..8 {
+        if !drives.plain(&name) { return false }
+        let dir = fs_dir_open(r.path_of(&p,sys,"/block/",&name,"/slaves"))
+        if dir == null { break }
+        var e: FsDirEntry
+        let below = fs_dir_next(dir,&e)
+        fs_dir_close(dir)
+        if !below || e.name_len > 31 { break }
+        mem_copy_bytes(&name,&e.name,e.name_len)
+        name[e.name_len] = 0
+    }
+    // A drive has a folder of its own, a part does not.
+    let size = str_len(&name)
+    if fs_exists(r.path_of(&p,sys,"/block/",&name,null)) {
+        if size > out.len-1 { return false }
+        mem_copy_bytes(out.ptr,&name,size+1)
+        return true
+    }
+    for cut in 1..size rev {
+        if !drives.part_of(&name,0,cut,0,size) { continue }
+        var whole: [64]u8
+        mem_copy_bytes(&whole,&name,cut)
+        if cut > out.len-1 || !fs_exists(r.path_of(&p,sys,"/block/",&whole,null)) { continue }
+        mem_copy_bytes(out.ptr,&whole,cut+1)
+        return true
+    }
+    return false
+}

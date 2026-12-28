@@ -1,0 +1,97 @@
+// Whole drives: what they are, how much goes in and out, and how long they were busy.
+// Nothing here wakes a sleeping drive: the counters are the kernel's own.
+import std.mem
+import lopix.system.reading as r
+
+const MOST = 32
+const SECTOR = 512
+struct Drive {
+    name: [32]u8,
+    // Growing counters: bytes, requests, and milliseconds with at least one request.
+    taken: i64, written: i64, requests: i64, waited: i64, busy: i64,
+}
+struct Drives { list: [MOST]Drive, count: i64 }
+
+fn read(t: *r.Page, proc: *const u8, out: *Drives) -> bool {
+    var p: r.Path
+    out.count = 0
+    if !r.load(t,r.path_of(&p,proc,"/diskstats",null,null)) { return false }
+    r.whole_lines(t)
+    var disk = 0
+    var disk_length = 0
+    var line = 0
+    while line < t.length && out.count < MOST {
+        let from = line
+        line = r.next_line(t,line)
+        var at = from
+        if !r.skip(t,&at,2) { continue }
+        while at < t.length && t.text[at] == ' ' { at += 1 }
+        let name = at
+        while at < t.length && t.text[at] != ' ' && t.text[at] != '\n' { at += 1 }
+        let length = at-name
+        if length == 0 || length > 31 || !real(&t.text[name]) || part_of(&t.text,disk,disk_length,name,length) { continue }
+        disk = name
+        disk_length = length
+        let reads = r.number(t,&at)
+        if reads < 0 || !r.skip(t,&at,1) { continue }
+        let taken = r.number(t,&at)
+        let took = r.number(t,&at)
+        let writes = r.number(t,&at)
+        if !r.skip(t,&at,1) { continue }
+        let written = r.number(t,&at)
+        let took_too = r.number(t,&at)
+        // Always sectors of 512 bytes, whatever the drive has.
+        if taken < 0 || written < 0 || taken > 1000000000000000 || written > 1000000000000000 { continue }
+        let d = &out.list[out.count]
+        *d = Drive { taken:taken*SECTOR,written:written*SECTOR,requests:reads+writes,waited:took+took_too }
+        if r.skip(t,&at,1) { d.busy = r.number(t,&at) }
+        if d.busy < 0 { d.busy = 0 }
+        mem_copy_bytes(&d.name,&t.text[name],length)
+        out.count += 1
+    }
+    return true
+}
+// Mapped, joined and memory disks pass their work on or have none.
+fn real(name: *const u8) -> bool {
+    let not = ["loop","ram","zram","dm-","md","sr","fd"]
+    for n in not { if r.starts(name,n) { return false } }
+    return true
+}
+// "sda1" is a part of "sda", and "nvme0n1p2" of "nvme0n1".
+fn part_of(text: *const u8, disk: i64, disk_length: i64, name: i64, length: i64) -> bool {
+    if disk_length == 0 || length <= disk_length { return false }
+    for i in 0..disk_length { if text[disk+i] != text[name+i] { return false } }
+    var i = disk_length
+    let end = text[disk+disk_length-1]
+    if end >= '0' && end <= '9' {
+        if text[name+i] != 'p' || length == i+1 { return false }
+        i += 1
+    }
+    while i < length {
+        if text[name+i] < '0' || text[name+i] > '9' { return false }
+        i += 1
+    }
+    return true
+}
+
+enum Kind { Unknown, Nvme, Solid, Turning, Removable }
+struct Facts { model: [80]u8, size: i64, kind: Kind }
+fn facts(sys: *const u8, name: *const u8, out: *Facts) {
+    var p: r.Path
+    *out = Facts { size:r.UNKNOWN }
+    // A name with a slash would lead out of the folder.
+    if !plain(name) { return }
+    r.line_in(r.path_of(&p,sys,"/block/",name,"/device/model"),out.model[..])
+    let size = r.number_in(r.path_of(&p,sys,"/block/",name,"/size"))
+    if size >= 0 && size < 10000000000000000 { out.size = size*SECTOR }
+    let turning = r.number_in(r.path_of(&p,sys,"/block/",name,"/queue/rotational"))
+    if r.number_in(r.path_of(&p,sys,"/block/",name,"/removable")) == 1 { out.kind = Kind.Removable }
+    else if r.starts(name,"nvme") { out.kind = Kind.Nvme }
+    else if turning == 1 { out.kind = Kind.Turning }
+    else if turning == 0 { out.kind = Kind.Solid }
+}
+fn plain(name: *const u8) -> bool {
+    var i = 0
+    while name[i] != 0 { if name[i] == '/' { return false }; i += 1 }
+    return i > 0 && name[0] != '.'
+}

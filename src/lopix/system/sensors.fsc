@@ -1,0 +1,113 @@
+// Temperatures, fans and power, from hwmon. Looking for sensors is separate from
+// reading them: some, as those of NVMe drives, take milliseconds.
+import std.fs
+import std.mem
+import lopix.system.reading as r
+
+const MOST = 96
+// Thousandths of a degree, turns in a minute, millionths of a watt.
+enum Kind { Heat, Fan, Power }
+struct Sensor {
+    kind: Kind, path: [128]u8,
+    // The driver, as "k10temp", and what the chip calls it, as "Tctl". Untrusted words.
+    chip: [32]u8, label: [40]u8,
+    // Two chips of the same driver are different ones.
+    group: i64, number: i64,
+    // Too hot from here on, or UNKNOWN.
+    limit: i64,
+    known: bool, value: i64,
+}
+struct Sensors { list: [MOST]Sensor, count: i64 }
+
+fn find(sys: *const u8, out: *Sensors) -> bool {
+    var p: r.Path
+    out.count = 0
+    let dir = fs_dir_open(r.path_of(&p,sys,"/class/hwmon",null,null))
+    if dir == null { return false }
+    var groups: [64]i64
+    var n = 0
+    var e: FsDirEntry
+    while n < 64 && fs_dir_next(dir,&e) {
+        if !r.starts(&e.name,"hwmon") { continue }
+        let i = digits(&e.name[5])
+        if i >= 0 { groups[n] = i; n += 1 }
+    }
+    fs_dir_close(dir)
+    // A folder has no order.
+    for a in 1..n {
+        let one = groups[a]
+        var b = a
+        while b > 0 && groups[b-1] > one { groups[b] = groups[b-1]; b -= 1 }
+        groups[b] = one
+    }
+    for g in groups[..n] { chip(sys,g,out) }
+    return true
+}
+fn digits(s: *const u8) -> i64 {
+    var i = 0
+    var v = 0
+    while s[i] >= '0' && s[i] <= '9' && i < 9 { v = v*10+(s[i]-'0') as i64; i += 1 }
+    if i == 0 || s[i] != 0 { return r.UNKNOWN }
+    return v
+}
+fn chip(sys: *const u8, group: i64, out: *Sensors) {
+    var name: [32]u8
+    var p: r.Path
+    place(&p,sys,group,"/name",0,null)
+    if !r.line_in(&p.text,name[..]) { return }
+    let kinds = [Kind.Heat,Kind.Fan,Kind.Power]
+    let words = ["/temp","/fan","/power"]
+    for k in 0..3 {
+        // The numbers begin at 1 and can have gaps.
+        for i in 1..25 {
+            if out.count == MOST { return }
+            let s = &out.list[out.count]
+            *s = Sensor { kind:kinds[k],group:group,number:i,limit:r.UNKNOWN }
+            var end = "_input"
+            place(&p,sys,group,words[k],i,end)
+            if kinds[k] == Kind.Power && !fs_exists(&p.text) { end = "_average"; place(&p,sys,group,words[k],i,end) }
+            if !fs_exists(&p.text) || p.length > 127 { continue }
+            mem_copy_bytes(&s.path,&p.text,p.length+1)
+            mem_copy_bytes(&s.chip,&name,32)
+            place(&p,sys,group,words[k],i,"_label")
+            r.line_in(&p.text,s.label[..])
+            if kinds[k] == Kind.Heat {
+                place(&p,sys,group,words[k],i,"_crit")
+                s.limit = r.number_in(&p.text)
+                // Some chips say 0 or something silly.
+                if s.limit < 40000 || s.limit > 150000 { s.limit = r.UNKNOWN }
+            }
+            out.count += 1
+        }
+    }
+}
+fn place(p: *r.Path, sys: *const u8, group: i64, word: *const u8, number: i64, end: *const u8) {
+    r.path_of(p,sys,"/class/hwmon/hwmon",null,null)
+    r.put_number(p,group)
+    r.put(p,word)
+    if number > 0 { r.put_number(p,number) }
+    r.put(p,end)
+}
+// One value. A sensor that says nothing sensible is not known.
+fn read(s: *Sensor) {
+    var v: i64
+    s.known = r.signed_in(&s.path,&v)
+    if s.kind == Kind.Heat && (v <= -60000 || v >= 200000) { s.known = false }
+    if s.kind != Kind.Heat && (v < 0 || v > 10000000000) { s.known = false }
+    s.value = 0
+    if s.known { s.value = v }
+}
+// The one that stands for the whole processor, or -1.
+fn of_processor(all: *const Sensors) -> i64 {
+    let chips = ["k10temp","coretemp","zenpower","cpu_thermal"]
+    for c in chips {
+        var best = -1
+        for i in 0..all.count {
+            let s = &all.list[i]
+            if s.kind != Kind.Heat || !str_equal(&s.chip,c) { continue }
+            if best < 0 || str_equal(&s.label,"Tctl") || r.starts(&s.label,"Package") { best = i }
+        }
+        if best >= 0 { return best }
+    }
+    return -1
+}

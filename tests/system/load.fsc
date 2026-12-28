@@ -1,0 +1,193 @@
+// lopix.system.load against written /proc files, with a clock of its own, and
+// once against the real /proc of the sandbox for the cost of a reading.
+import lopix.system.load as load
+import std.fs
+import std.io
+import std.mem
+import std.os
+
+extern "libc.so.6" fn clock_gettime(clock: i32, out: *Time) -> i32
+struct Time { seconds: i64, ns: i64 }
+
+const ROOT = "/tmp/proc"
+const S = 1000000000
+var meter: load.Meter
+var failed: bool
+
+fn check(ok: bool, what: *const u8) {
+    if ok { return }
+    io_print("system-load: FAIL ")
+    io_println(what)
+    failed = true
+}
+fn write(path: *const u8, text: *const u8) {
+    let fd = os_open(path,OS_O_WRONLY | OS_O_CREAT | OS_O_TRUNC,420)
+    check(fd >= 0,path)
+    if fd < 0 { return }
+    check(os_write(fd,text,str_len(text)) == str_len(text),"fixture written")
+    let _ = os_close(fd)
+}
+fn processor(text: *const u8) { write("/tmp/proc/stat",text) }
+fn memory(text: *const u8) { write("/tmp/proc/meminfo",text) }
+fn network(text: *const u8) { write("/tmp/proc/net/dev",text) }
+fn disk(text: *const u8) { write("/tmp/proc/diskstats",text) }
+
+const STAT_A = "cpu  1000 0 500 8000 500 0 0 0 0 0\ncpu0 1 1 1 1 1 1 1 1 1 1\nintr 5\n"
+const STAT_B = "cpu  1100 20 550 8800 520 5 5 0 40 0\ncpu0 9 9 9 9 9 9 9 9 9 9\nintr 6\n"
+const MEMORY = "MemTotal:       16000000 kB\nMemFree:          100000 kB\nMemAvailable:   12000000 kB\n"
+const HEAD = "Inter-|   Receive  |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets\n"
+const NET_A = "Inter-|   Receive  |  Transmit\n face |bytes    packets\n    lo: 900 1 0 0 0 0 0 0 900 1 0 0 0 0 0 0\n  eth0: 1000 1 0 0 0 0 0 0 5000 1 0 0 0 0 0 0\nwlan0:2000 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\ndocker0: 10 1 0 0 0 0 0 0 10 1 0 0 0 0 0 0\neth0.7: 10 1 0 0 0 0 0 0 10 1 0 0 0 0 0 0\n"
+const NET_B = "Inter-|   Receive  |  Transmit\n face |bytes    packets\n    lo: 9900 1 0 0 0 0 0 0 9900 1 0 0 0 0 0 0\n  eth0: 5000 1 0 0 0 0 0 0 5000 1 0 0 0 0 0 0\nwlan0:4000 1 0 0 0 0 0 0 1100 1 0 0 0 0 0 0\ndocker0: 9910 1 0 0 0 0 0 0 9910 1 0 0 0 0 0 0\neth0.7: 9910 1 0 0 0 0 0 0 9910 1 0 0 0 0 0 0\n"
+const DISK_A = "   7       0 loop0 1 0 10 0 1 0 10 0 0 0 0\n   8       0 sda 9 0 100 0 9 0 200 0 0 0 0\n   8       1 sda1 9 0 100 0 9 0 200 0 0 0 0\n 259       0 nvme0n1 9 0 1000 0 9 0 0 0 0 0 0\n 259       1 nvme0n1p1 9 0 1000 0 9 0 0 0 0 0 0\n 259       2 nvme0n10 9 0 0 0 9 0 0 0 0 0 0\n 254       0 dm-0 9 0 100 0 9 0 200 0 0 0 0\n"
+const DISK_B = "   7       0 loop0 1 0 910 0 1 0 910 0 0 0 0\n   8       0 sda 9 0 104 0 9 0 208 0 0 0 0\n   8       1 sda1 9 0 104 0 9 0 208 0 0 0 0\n 259       0 nvme0n1 9 0 1008 0 9 0 0 0 0 0 0\n 259       1 nvme0n1p1 9 0 1008 0 9 0 0 0 0 0 0\n 259       2 nvme0n10 9 0 2 0 9 0 2 0 0 0 0\n 254       0 dm-0 9 0 104 0 9 0 208 0 0 0 0\n"
+
+fn all() -> load.Parts { return load.Parts { processor: true, memory: true, network: true, disk: true } }
+fn first_files() { processor(STAT_A); memory(MEMORY); network(NET_A); disk(DISK_A) }
+fn second_files() { processor(STAT_B); network(NET_B); disk(DISK_B) }
+
+fn values() {
+    first_files()
+    check(!load.open(&meter,"",0,all()),"an empty folder is refused")
+    check(load.open(&meter,ROOT,0,all()),"open")
+    check(load.deadline_ns(&meter) == 0,"the first reading is due at once")
+    check(load.step(&meter,10*S),"first reading")
+    let one = &meter.now
+    check(!one.has_processor && !one.has_network && !one.has_disk,"one reading is not a rate")
+    check(one.has_memory && one.memory_total == 16384000000 && one.memory_used == 4096000000,"memory")
+    check(load.deadline_ns(&meter) == 10*S+250000000,"the second reading comes early")
+    check(!load.step(&meter,10*S+249999999),"not before its time")
+    second_files()
+    check(load.step(&meter,12*S),"second reading")
+    // 1000 ticks, of which 820 did nothing.
+    check(one.has_processor && one.processor == 180,"processor")
+    check(one.recent_count == 1 && one.recent[0] == 180,"recent")
+    check(one.has_network && one.received == 3000 && one.sent == 500,"network without lo, bridge and VLAN")
+    check(one.has_disk && one.disk_read == 14*256 && one.disk_written == 10*256,"disks without partitions")
+    check(load.deadline_ns(&meter) == 14*S,"then every two seconds")
+    // No tick passed: the old value stays. No bytes passed: zero.
+    check(load.step(&meter,14*S),"third reading")
+    check(one.has_processor && one.processor == 180 && one.recent_count == 1,"no tick")
+    check(one.has_network && one.received == 0 && one.has_disk && one.disk_read == 0,"nothing moved")
+    // Lower counters, as after a device was pulled out.
+    network(NET_A); disk(DISK_A)
+    check(load.step(&meter,16*S) && one.received == 0 && one.sent == 0 && one.disk_read == 0,"never negative")
+}
+
+fn history() {
+    let texts = ["cpu  0 0 0 100 0 0 0 0\n","cpu  10 0 0 190 0 0 0 0\n","cpu  30 0 0 270 0 0 0 0\n",
+        "cpu  60 0 0 340 0 0 0 0\n","cpu  100 0 0 400 0 0 0 0\n","cpu  150 0 0 450 0 0 0 0\n",
+        "cpu  210 0 0 490 0 0 0 0\n","cpu  280 0 0 520 0 0 0 0\n","cpu  380 0 0 510 10 0 0 0\n"]
+    check(load.open(&meter,ROOT,1000,load.Parts { processor: true }),"open for history")
+    for i in 0..9 { processor(texts[i]); check(load.step(&meter,(i+1)*S),"history step") }
+    check(meter.now.recent_count == 6 && meter.now.recent[0] == 300 && meter.now.recent[4] == 700 &&
+        meter.now.recent[5] == 1000,"the last six, oldest first")
+}
+
+fn choices() {
+    first_files()
+    check(load.open(&meter,ROOT,5000,load.Parts { processor: true }),"open one part")
+    check(load.step(&meter,S) && !meter.now.has_memory,"only the wanted part")
+    second_files()
+    check(load.step(&meter,2*S) && meter.now.processor == 180,"one part has its value")
+    check(load.deadline_ns(&meter) == 7*S,"interval of the caller")
+    load.set_interval(&meter,1000)
+    check(load.deadline_ns(&meter) == 3*S,"a new interval counts from the last reading")
+    load.set_interval(&meter,1)
+    check(load.deadline_ns(&meter) == 2*S+250000000,"not faster than the least")
+    load.set_interval(&meter,2000)
+    load.set_parts(&meter,all())
+    check(load.deadline_ns(&meter) == 0 && load.step(&meter,3*S),"a new part is read at once")
+    check(meter.now.has_memory && !meter.now.has_network && meter.now.processor == 180,"new part")
+    load.set_parts(&meter,load.Parts {})
+    check(load.deadline_ns(&meter) == load.NEVER_NS && !load.step(&meter,90*S),"nothing wanted, nothing read")
+    check(!meter.now.has_processor && !meter.now.has_memory,"values of unwanted parts are gone")
+}
+
+fn pause() {
+    first_files()
+    check(load.open(&meter,ROOT,2000,all()) && load.step(&meter,S),"open for pause")
+    second_files()
+    check(load.step(&meter,3*S) && meter.now.processor == 180,"before the pause")
+    load.set_paused(&meter,true)
+    check(load.deadline_ns(&meter) == load.NEVER_NS,"no deadline while paused")
+    // A reading would now take the values away.
+    fs_unlink("/tmp/proc/stat"); fs_unlink("/tmp/proc/meminfo")
+    check(!load.step(&meter,9*S),"no reading while paused")
+    check(meter.now.has_processor && meter.now.processor == 180 && meter.now.has_memory,"values stay readable")
+    first_files()
+    load.set_paused(&meter,false)
+    check(load.deadline_ns(&meter) == 0 && load.step(&meter,100*S) && meter.now.processor == 180,"starts anew")
+    network(NET_B)
+    check(load.step(&meter,101*S) && meter.now.received == 6000,"the pause is not part of the rate")
+}
+
+fn faults() {
+    first_files()
+    check(load.open(&meter,ROOT,2000,all()) && load.step(&meter,S),"open for faults")
+    second_files()
+    check(load.step(&meter,3*S) && meter.now.has_disk,"all there")
+    fs_unlink("/tmp/proc/diskstats")
+    processor("cpu  broken\n"); memory("MemTotal: 5 kB\n"); network(HEAD)
+    check(load.step(&meter,5*S),"reading with faults")
+    check(!meter.now.has_disk && !meter.now.has_processor && !meter.now.has_memory,"no invented values")
+    check(meter.now.has_network && meter.now.received == 0,"no device is no traffic")
+    // Cut off in the middle of a number.
+    memory("MemTotal: 16000000 kB\nMemAvailable:   120000")
+    check(load.step(&meter,7*S) && !meter.now.has_memory,"half a line is no value")
+    first_files()
+    check(load.step(&meter,9*S) && meter.now.has_memory,"memory is back at once")
+    second_files()
+    check(load.step(&meter,11*S) && meter.now.processor == 180 && meter.now.has_disk,"all back")
+}
+
+fn says(bytes: i64, unit: i64, end: *const u8, want: *const u8) {
+    var text: [32]u8
+    load.amount(text[..],bytes,unit,end)
+    check(str_equal(&text,want),want)
+}
+fn words() {
+    says(0,1000,"/s","0 KB/s")
+    says(999400,1000,"/s","999 KB/s")
+    says(999600,1000,"/s","1.0 MB/s")
+    says(1240000,1000,"/s","1.2 MB/s")
+    says(250000000,1000,"/s","250 MB/s")
+    says(16384000000,1024,"","15.3 GB")
+    says(9000000000000000,1000,"","9000 TB")
+    var text: [8]u8
+    let some = load.Reading { memory_used:4096000000,memory_total:16384000000 }
+    load.share(text[..],load.memory_share(&some))
+    check(str_equal(&text,"25%"),"share of the memory")
+}
+
+fn cost() {
+    check(load.open(&meter,"/proc",2000,all()),"open the real folder")
+    var now: i64 = S
+    check(load.step(&meter,now) && meter.now.has_memory,"real memory")
+    var before: Time
+    var after: Time
+    // CLOCK_PROCESS_CPUTIME_ID: other programs do not count.
+    check(clock_gettime(2,&before) == 0,"processor clock")
+    for i in 0..500 { now += 2*S; check(load.step(&meter,now),"real reading") }
+    check(clock_gettime(2,&after) == 0,"processor clock")
+    let each = ((after.seconds-before.seconds)*S+after.ns-before.ns)/500
+    io_print("one reading takes ns: ")
+    io_print_i64(each)
+    io_println("")
+    // 0.2 percent of two seconds.
+    check(each < 4000000,"under 0.2 percent of one processor")
+    check(meter.now.has_network && meter.now.has_disk,"real network and disk files")
+}
+
+fn main() -> i64 {
+    check(fs_mkdir_p("/tmp/proc/net",493) >= 0,"folder")
+    values()
+    history()
+    choices()
+    pause()
+    faults()
+    words()
+    cost()
+    if failed { return 1 }
+    io_println("system-load passed")
+    return 0
+}

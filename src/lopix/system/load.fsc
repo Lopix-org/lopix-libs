@@ -1,0 +1,214 @@
+import std.mem
+import std.sync
+import lopix.system.reading as r
+import lopix.system.processor as processor
+import lopix.system.memory as memory
+import lopix.system.drives as drives
+import lopix.system.network as network
+
+// How busy the computer is, from /proc: processor, memory, network and disk.
+// The four sums that a small widget shows. No thread, no timer and no open file.
+// The caller waits until deadline_ns() and calls step(). A paused meter has no deadline and opens nothing, and a
+// part that is not wanted is not read.
+const NEVER_NS = 0x7fffffffffffffff
+const DEFAULT_MS = 2000
+const LEAST_MS = 250
+const MOST_MS = 60000
+// Processor, network and disk need two readings. The second one comes early,
+// so that a meter which was just opened shows something soon.
+const SECOND_MS = 250
+const RECENT = 6
+
+struct Parts { processor: bool, memory: bool, network: bool, disk: bool }
+
+struct Reading {
+    // Of all processors together, 0 to 1000.
+    has_processor: bool, processor: i64,
+    // The newest processor values, oldest first.
+    recent: [RECENT]i64, recent_count: i64,
+    // Bytes. Used is what programs could not get now.
+    has_memory: bool, memory_used: i64, memory_total: i64,
+    // Bytes in a second.
+    has_network: bool, received: i64, sent: i64,
+    has_disk: bool, disk_read: i64, disk_written: i64,
+}
+
+// Two growing counters and when they were read.
+struct Before { known: bool, at: i64, a: i64, b: i64, c: i64 }
+
+struct Meter {
+    root: [256]u8, interval_ns: i64, want: Parts, paused: bool,
+    // Readings since the start, the last pause or a new part, and the last one.
+    turns: i64, last: i64,
+    processor: Before, network: Before, disk: Before,
+    now: Reading, page: r.Page, all: processor.Processors, drives: drives.Drives, devices: network.Devices,
+}
+
+// `root` is "/proc", or a folder of a test.
+fn open(m: *Meter, root: *const u8, interval_ms: i64, want: Parts) -> bool {
+    if root == null || root[0] == 0 || str_len(root) > 200 { return false }
+    *m = Meter { want: want }
+    mem_copy_bytes(&m.root,root,str_len(root)+1)
+    set_interval(m,interval_ms)
+    return true
+}
+
+fn set_interval(m: *Meter, ms: i64) {
+    var value = ms
+    if value <= 0 { value = DEFAULT_MS }
+    if value < LEAST_MS { value = LEAST_MS }
+    if value > MOST_MS { value = MOST_MS }
+    m.interval_ns = value*1000000
+}
+
+// A part that comes back starts anew: its old counters would give the
+// average of all the time nobody looked.
+fn set_parts(m: *Meter, want: Parts) {
+    let old = m.want
+    m.want = want
+    if !want.processor { m.processor = Before {}; m.now.has_processor = false; m.now.recent_count = 0 }
+    if !want.memory { m.now.has_memory = false }
+    if !want.network { m.network = Before {}; m.now.has_network = false }
+    if !want.disk { m.disk = Before {}; m.now.has_disk = false }
+    if (want.processor && !old.processor) || (want.memory && !old.memory) ||
+        (want.network && !old.network) || (want.disk && !old.disk) { m.turns = 0 }
+}
+
+// For a hidden taskbar and a locked screen. The last values stay readable.
+fn set_paused(m: *Meter, paused: bool) {
+    if m.paused == paused { return }
+    m.paused = paused
+    m.processor = Before {}
+    m.network = Before {}
+    m.disk = Before {}
+    m.turns = 0
+}
+
+// On the clock of os_clock_ns.
+fn deadline_ns(m: *const Meter) -> i64 {
+    let w = m.want
+    if m.paused || m.interval_ns == 0 || !(w.processor || w.memory || w.network || w.disk) { return NEVER_NS }
+    if m.turns == 0 { return 0 }
+    if m.turns == 1 { return m.last+SECOND_MS*1000000 }
+    return m.last+m.interval_ns
+}
+
+// True when it read. A file that is missing or odd takes only its own part away.
+fn step(m: *Meter, now: i64) -> bool {
+    let due = deadline_ns(m)
+    if due == NEVER_NS || now < due { return false }
+    if m.want.processor { read_processor(m,now) }
+    if m.want.memory { read_memory(m) }
+    if m.want.network { read_network(m,now) }
+    if m.want.disk { read_disk(m,now) }
+    m.last = now
+    m.turns += 1
+    return true
+}
+
+fn read_processor(m: *Meter, now: i64) {
+    // The first line has the sum. The rest is long on a big machine.
+    if !processor.read(&m.page,&m.root,false,&m.all) { m.processor = Before {}; m.now.has_processor = false; return }
+    let new = &m.all.whole
+    let old = m.processor
+    // No tick since the last time: keep the old value.
+    if old.known && new.all == old.a { return }
+    m.processor = Before { known: true, at: now, a: new.all, b: new.idle, c: new.run }
+    if !old.known { return }
+    let was = processor.Times { all:old.a,idle:old.b,run:old.c }
+    let share = processor.busy(&was,new,cpu_count(),now-old.at)
+    if share < 0 { return }
+    m.now.processor = share
+    m.now.has_processor = true
+    if m.now.recent_count == RECENT {
+        for i in 1..RECENT { m.now.recent[i-1] = m.now.recent[i] }
+        m.now.recent_count -= 1
+    }
+    m.now.recent[m.now.recent_count] = m.now.processor
+    m.now.recent_count += 1
+}
+
+fn read_memory(m: *Meter) {
+    var p: r.Path
+    m.now.has_memory = false
+    if !r.load(&m.page,r.path_of(&p,&m.root,"/meminfo",null,null)) { return }
+    r.whole_lines(&m.page)
+    let total = memory.kib(&m.page,"MemTotal:")
+    var free = memory.kib(&m.page,"MemAvailable:")
+    if total <= 0 || free < 0 { return }
+    if free > total { free = total }
+    m.now.memory_total = total
+    m.now.memory_used = total-free
+    m.now.has_memory = true
+}
+
+// Growth in a second. A device that went away takes its count with it: that is 0 here.
+fn rate(old: i64, new: i64, ns: i64) -> i64 {
+    let v = r.rate(old,new,ns)
+    if v < 0 { return 0 }
+    return v
+}
+// False on the first reading, and when no time passed.
+fn rates(b: *Before, now: i64, a: i64, c: i64, first: *i64, second: *i64) -> bool {
+    let old = *b
+    *b = Before { known: true, at: now, a: a, b: c }
+    if !old.known || now <= old.at { return false }
+    *first = rate(old.a,a,now-old.at)
+    *second = rate(old.b,c,now-old.at)
+    return true
+}
+
+fn read_network(m: *Meter, now: i64) {
+    if !network.read(&m.page,&m.root,&m.devices) { m.network = Before {}; m.now.has_network = false; return }
+    var received: i64
+    var sent: i64
+    for i in 0..m.devices.count {
+        let d = &m.devices.list[i]
+        if d.counts { received += d.received; sent += d.sent }
+    }
+    m.now.has_network = rates(&m.network,now,received,sent,&m.now.received,&m.now.sent)
+}
+
+fn read_disk(m: *Meter, now: i64) {
+    if !drives.read(&m.page,&m.root,&m.drives) { m.disk = Before {}; m.now.has_disk = false; return }
+    var taken: i64
+    var written: i64
+    for i in 0..m.drives.count { taken += m.drives.list[i].taken; written += m.drives.list[i].written }
+    m.now.has_disk = rates(&m.disk,now,taken,written,&m.now.disk_read,&m.now.disk_written)
+}
+
+// ---- Words ------------------------------------------------------------------
+
+// "0 KB", "640 MB", "15.6 GB". One unit is 1000 of the one before, as for drives
+// and networks, or 1024, as for memory.
+fn amount(out: []u8, bytes: i64, unit: i64, end: *const u8) {
+    let names = ["KB","MB","GB","TB"]
+    var tenths = bytes/unit*10+bytes%unit*10/unit
+    var at = 0
+    while at < 3 && tenths >= 9995 { tenths = (tenths+unit/2)/unit; at += 1 }
+    var n: i64
+    if at == 0 || tenths >= 1000 { digits(out,&n,(tenths+5)/10) }
+    else { digits(out,&n,tenths/10); put(out,&n,"."); digits(out,&n,tenths%10) }
+    put(out,&n," "); put(out,&n,names[at]); put(out,&n,end)
+}
+// Of 0 to 1000: "18%".
+fn share(out: []u8, value: i64) {
+    var n: i64
+    digits(out,&n,(value+5)/10); put(out,&n,"%")
+}
+fn memory_share(r: *const Reading) -> i64 {
+    if r.memory_total <= 0 { return 0 }
+    return r.memory_used/1024*1000/(r.memory_total/1024)
+}
+fn put(out: []u8, n: *i64, words: *const u8) {
+    for b in words[..str_len(words)] { if *n+1 < out.len { out[*n] = b; *n += 1 } }
+    out[*n] = 0
+}
+fn digits(out: []u8, n: *i64, value: i64) {
+    var text: [24]u8
+    var at = 23
+    var left = value
+    if left < 0 { left = 0 }
+    while at == 23 || left > 0 { at -= 1; text[at] = (48+left%10) as u8; left /= 10 }
+    put(out,n,&text[at])
+}

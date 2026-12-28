@@ -1,0 +1,194 @@
+// The processor: how busy, how fast, what it is.
+import std.mem
+import lopix.system.reading as r
+
+const MOST = 512
+
+// Growing counters in ticks. Waiting for a drive is idle. Run is the scheduler's own
+// clock in nanoseconds, or UNKNOWN: the ticks only look now and then who works, and
+// miss much of what is short. On one computer they said 6.4% when it was 8.0%.
+struct Times { all: i64, idle: i64, kernel: i64, run: i64 }
+struct Processors {
+    // Whole is all of them together.
+    whole: Times, count: i64,
+    // The number the kernel gives it. A processor that is switched off is missing.
+    index: [MOST]i32, core: [MOST]Times,
+}
+// Of all processors, or with every one of them, which is much longer on a big machine.
+fn read(t: *r.Page, proc: *const u8, every: bool, out: *Processors) -> bool {
+    var p: r.Path
+    r.path_of(&p,proc,"/stat",null,null)
+    var ok: bool
+    if every { ok = r.load(t,&p.text) } else { ok = r.load_part(t,&p.text,1) }
+    out.count = 0
+    r.whole_lines(t)
+    if !ok || !r.starts(&t.text,"cpu ") || !times(t,4,&out.whole) { return false }
+    if !every { out.whole.run = runs(t,proc,null); return true }
+    var line = r.next_line(t,0)
+    while line < t.length && r.starts(&t.text[line],"cpu") && out.count < MOST {
+        var at = line+3
+        let n = r.number(t,&at)
+        if n >= 0 && n < 65536 && times(t,at,&out.core[out.count]) {
+            out.index[out.count] = n as i32
+            out.count += 1
+        }
+        line = r.next_line(t,line)
+    }
+    out.whole.run = runs(t,proc,out)
+    return true
+}
+// "cpu0 0 0 0 0 0 0 RUN WAIT COUNT", and lines about other things between them.
+fn runs(t: *r.Page, proc: *const u8, each: *Processors) -> i64 {
+    var p: r.Path
+    if !r.load(t,r.path_of(&p,proc,"/schedstat",null,null)) { return r.UNKNOWN }
+    // Too long for the page: a sum of only some would be wrong.
+    if t.length >= r.PAGE-1 { return r.UNKNOWN }
+    var sum = 0
+    var line = 0
+    var place = 0
+    while line < t.length {
+        if r.starts(&t.text[line],"cpu") {
+            var at = line+3
+            let n = r.number(t,&at)
+            if n < 0 || !r.skip(t,&at,6) { return r.UNKNOWN }
+            let run = r.number(t,&at)
+            if run < 0 { return r.UNKNOWN }
+            sum += run
+            if each != null {
+                while place < each.count && each.index[place] as i64 < n { place += 1 }
+                if place < each.count && each.index[place] as i64 == n { each.core[place].run = run }
+            }
+        }
+        line = r.next_line(t,line)
+    }
+    if sum == 0 { return r.UNKNOWN }
+    return sum
+}
+fn times(t: *const r.Page, from: i64, out: *Times) -> bool {
+    // user nice system idle iowait irq softirq steal. Guests are in user already.
+    var at = from
+    *out = Times { run:r.UNKNOWN }
+    for i in 0..8 {
+        let v = r.number(t,&at)
+        // Old kernels have fewer.
+        if v < 0 { return i >= 4 }
+        out.all += v
+        if i == 3 || i == 4 { out.idle += v }
+        if i == 2 || i == 5 || i == 6 { out.kernel += v }
+    }
+    return true
+}
+// How busy between two readings, 0 to 1000, or UNKNOWN when no tick passed. Of so many
+// processors, and so many nanoseconds apart.
+fn busy(old: *const Times, new: *const Times, count: i64, ns: i64) -> i64 {
+    let total = new.all-old.all
+    if old.all <= 0 || total <= 0 { return r.UNKNOWN }
+    // The kernel's waiting time can go back a little.
+    var idle = new.idle-old.idle
+    if idle < 0 { idle = 0 }
+    if idle > total { idle = total }
+    let ticks = ((total-idle)*1000+total/2)/total
+    let whole = ns/1000*count
+    if old.run < 0 || new.run < old.run || whole < 1000 { return ticks }
+    // The clock only moves when another program gets its turn. One that works alone for
+    // seconds is late, and comes all at once. The ticks see it, and the idle time says
+    // what is too much.
+    let run = (new.run-old.run)/1000*1000/whole
+    let most = clamp(1000-idle*10000*1000/whole)
+    var least = clamp((total-idle)*10000*1000/whole)
+    if least > most { least = most }
+    if run < least { return least }
+    if run > most { return most }
+    return run
+}
+fn clamp(v: i64) -> i64 { if v < 0 { return 0 }; if v > 1000 { return 1000 }; return v }
+fn in_kernel(old: *const Times, new: *const Times) -> i64 {
+    let total = new.all-old.all
+    if old.all <= 0 || total <= 0 { return r.UNKNOWN }
+    var v = new.kernel-old.kernel
+    if v < 0 { v = 0 }
+    return (v*1000+total/2)/total
+}
+
+// Hertz, or UNKNOWN, as in most virtual machines.
+fn speed(sys: *const u8, index: i64) -> i64 { return of_core(sys,index,"/cpufreq/scaling_cur_freq") }
+fn most_speed(sys: *const u8, index: i64) -> i64 { return of_core(sys,index,"/cpufreq/cpuinfo_max_freq") }
+fn of_core(sys: *const u8, index: i64, name: *const u8) -> i64 {
+    var p: r.Path
+    r.path_of(&p,sys,"/devices/system/cpu/cpu",null,null)
+    r.put_number(&p,index)
+    r.put(&p,name)
+    let v = r.number_in(&p.text)
+    if v < 0 { return v }
+    return v*1000
+}
+
+// What does not change while the computer runs.
+struct Facts { name: [96]u8, cores: i64, threads: i64 }
+fn facts(t: *r.Page, proc: *const u8, out: *Facts) -> bool {
+    var p: r.Path
+    *out = Facts {}
+    if !r.load(t,r.path_of(&p,proc,"/cpuinfo",null,null)) { return false }
+    var seen: [MOST]i64
+    var package = 0
+    var line = 0
+    while line < t.length {
+        let q = &t.text[line]
+        let v = behind(t,line)
+        if r.starts(q,"processor") { out.threads += 1; package = 0 }
+        else if r.starts(q,"model name") && out.name[0] == 0 && v < t.length { r.tidy(t.text[v..r.next_line(t,v)-1],out.name[..]) }
+        else if r.starts(q,"physical id") { var at = v; package = r.number(t,&at) }
+        else if r.starts(q,"core id") {
+            var at = v
+            let core = package*65536+r.number(t,&at)
+            var known = false
+            for i in 0..out.cores { if seen[i] == core { known = true } }
+            if !known && out.cores < MOST { seen[out.cores] = core; out.cores += 1 }
+        }
+        line = r.next_line(t,line)
+    }
+    // A very long file does not fit. The kernel's own list has the right number.
+    if out.cores == 0 { out.cores = out.threads }
+    return out.threads > 0
+}
+fn behind(t: *const r.Page, line: i64) -> i64 {
+    var at = line
+    while at < t.length && t.text[at] != ':' && t.text[at] != '\n' { at += 1 }
+    if at < t.length && t.text[at] == ':' { at += 1 }
+    while at < t.length && t.text[at] == ' ' { at += 1 }
+    return at
+}
+
+// Waiting for something, in 1/100 percent of the last ten seconds. "cpu", "memory" or "io".
+fn pressure(proc: *const u8, what: *const u8) -> i64 {
+    var p: r.Path
+    var b: [160]u8
+    let n = r.small(r.path_of(&p,proc,"/pressure/",what,null),b[..])
+    if n < 20 || !r.starts(&b,"some avg10=") { return r.UNKNOWN }
+    var v = 0
+    var at = 11
+    while at < n && b[at] >= '0' && b[at] <= '9' { v = v*10+(b[at]-'0') as i64; at += 1 }
+    v *= 100
+    if at+2 < n && b[at] == '.' { v += ((b[at+1]-'0') as i64)*10+(b[at+2]-'0') as i64 }
+    return v
+}
+// Average load times 100 and the seconds since the start.
+struct Since { load: [3]i64, up: i64 }
+fn since(proc: *const u8, out: *Since) -> bool {
+    var p: r.Path
+    var b: [160]u8
+    *out = Since { up:r.UNKNOWN }
+    for i in 0..3 { out.load[i] = r.UNKNOWN }
+    var n = r.small(r.path_of(&p,proc,"/loadavg",null,null),b[..])
+    var at = 0
+    for i in 0..3 {
+        if n <= 0 { break }
+        var v = 0
+        while at < n && b[at] >= '0' && b[at] <= '9' { v = v*10+(b[at]-'0') as i64; at += 1 }
+        if at+3 >= n || b[at] != '.' { break }
+        out.load[i] = v*100+((b[at+1]-'0') as i64)*10+(b[at+2]-'0') as i64
+        at += 4
+    }
+    out.up = r.number_in(r.path_of(&p,proc,"/uptime",null,null))
+    return out.up >= 0
+}

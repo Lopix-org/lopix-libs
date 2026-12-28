@@ -1,0 +1,209 @@
+// The readers of lopix.system against written folders: odd names, numbers that are
+// missing, a card that sleeps.
+import std.fs
+import std.io
+import std.mem
+import std.os
+import lopix.system.reading as r
+import lopix.system.processor as processor
+import lopix.system.memory as memory
+import lopix.system.drives as drives
+import lopix.system.network as network
+import lopix.system.sensors as sensors
+import lopix.system.processes as programs
+import lopix.system.graphics as graphics
+
+const PROC = "/tmp/proc"
+const SYS = "/tmp/sys"
+const SECOND = 1000000000
+var failed: bool
+var page: r.Page
+var cpus: processor.Processors
+var disks: drives.Drives
+var devices: network.Devices
+var heat: sensors.Sensors
+var cards: graphics.Cards
+fn check(ok: bool, what: *const u8) {
+    if ok { return }
+    io_print("system: FAIL ")
+    io_println(what)
+    failed = true
+}
+// Makes the folders on the way.
+fn write(path: *const u8, text: *const u8) {
+    var p: r.Path
+    r.put(&p,path)
+    var i = p.length
+    while i > 0 && p.text[i] != '/' { i -= 1 }
+    p.text[i] = 0
+    check(fs_mkdir_p(&p.text,493) >= 0,path)
+    let fd = os_open(path,OS_O_WRONLY | OS_O_CREAT | OS_O_TRUNC,420)
+    check(fd >= 0,path)
+    if fd < 0 { return }
+    check(os_write(fd,text,str_len(text)) == str_len(text),"written")
+    let _ = os_close(fd)
+}
+fn link(to: *const u8, at: *const u8) { check(@syscall(88,to,at) == 0,at) }
+
+fn numbers() {
+    var v: i64
+    write("/tmp/n/a"," -4500\n")
+    check(r.signed_in("/tmp/n/a",&v) && v == -4500 && r.number_in("/tmp/n/a") == r.UNKNOWN,"below zero")
+    write("/tmp/n/a","N/A\n")
+    check(!r.signed_in("/tmp/n/a",&v),"a word is no number")
+    write("/tmp/n/a","99999999999999999999999\n")
+    check(!r.signed_in("/tmp/n/a",&v),"too large")
+    check(r.number_in("/tmp/n/none") == r.UNKNOWN,"missing")
+    check(r.rate(100,50,1000000000) == r.UNKNOWN && r.rate(0,50,0) == r.UNKNOWN,"a counter that went back is not known")
+    check(r.rate(1000,4000,2000000000) == 1500,"rate over the time that passed")
+}
+fn processors() {
+    write("/tmp/proc/stat","cpu  300 0 100 500 100 0 0 0 0 0\ncpu0 100 0 50 200 50 0 0 0 0 0\ncpu3 200 0 50 300 50 0 0 0 0 0\nintr 9\n")
+    check(processor.read(&page,PROC,true,&cpus),"processors")
+    check(cpus.count == 2 && cpus.index[1] == 3 && cpus.whole.all == 1000 && cpus.whole.idle == 600,"one that is off is missing")
+    let old = cpus.whole
+    var new = old
+    new.all += 200; new.idle += 50; new.kernel += 20
+    check(processor.busy(&old,&new,2,SECOND) == 750 && processor.in_kernel(&old,&new) == 100,"busy")
+    check(processor.busy(&old,&old,2,SECOND) == r.UNKNOWN,"no tick")
+    // Two processors for a second: ticks saw 0.2 s of work, 1.6 s were idle.
+    write("/tmp/proc/schedstat","version 17\ncpu0 0 0 0 0 0 0 5000000000 1 1\ndomain0 SMT 3 0 0\ncpu3 0 0 0 0 0 0 7000000000 1 1\n")
+    check(processor.read(&page,PROC,true,&cpus) && cpus.whole.run == 12000000000 && cpus.core[1].run == 7000000000,"the scheduler's clock")
+    let a = processor.Times { all:1000,idle:500,run:0 }
+    var b = processor.Times { all:1180,idle:660,run:300000000 }
+    check(processor.busy(&a,&b,2,SECOND) == 150,"the clock sees short work that ticks miss")
+    b.run = 0
+    check(processor.busy(&a,&b,2,SECOND) == 100,"one that works alone for long")
+    b.run = 9000000000
+    check(processor.busy(&a,&b,2,SECOND) == 200,"and comes all at once")
+    write("/tmp/proc/cpuinfo","processor\t: 0\nmodel name\t: Some  Processor \nphysical id\t: 0\ncore id\t\t: 0\n\nprocessor\t: 1\nphysical id\t: 0\ncore id\t\t: 0\n\nprocessor\t: 2\nphysical id\t: 1\ncore id\t\t: 0\n")
+    var f: processor.Facts
+    check(processor.facts(&page,PROC,&f) && f.threads == 3 && f.cores == 2 && str_equal(&f.name,"Some  Processor"),"facts")
+    write("/tmp/proc/pressure/memory","some avg10=12.34 avg60=0.00 avg300=0.57 total=3\nfull avg10=0.00\n")
+    check(processor.pressure(PROC,"memory") == 1234 && processor.pressure(PROC,"io") == r.UNKNOWN,"pressure")
+    write("/tmp/proc/loadavg","1.25 0.50 10.02 3/500 99\n"); write("/tmp/proc/uptime","4242.17 99.0\n")
+    var s: processor.Since
+    check(processor.since(PROC,&s) && s.load[0] == 125 && s.load[2] == 1002 && s.up == 4242,"load and start")
+}
+fn memories() {
+    write("/tmp/proc/meminfo","MemTotal: 1000000 kB\nMemFree: 100000 kB\nMemAvailable: 300000 kB\nBuffers: 0 kB\nCached: 250000 kB\nSwapTotal: 500000 kB\nSwapFree: 400000 kB\nShmem: 50000 kB\nSReclaimable: 20000 kB\nSUnreclaim: 30000 kB\n")
+    write("/tmp/sys/block/zram0/mm_stat","400000000 90000000 102400000 0 0 0 0 0\n")
+    var m: memory.Memory
+    check(memory.read(&page,PROC,SYS,&m),"memory")
+    check(m.packed == 400000000 && m.packed_room == 102400000,"compressed swap takes what it takes")
+    let q = memory.parts(&m)
+    check(q.programs+q.packed+q.kernel+q.cache+q.free == m.total,"the parts are the whole")
+    check(q.cache == 220000*1024 && q.packed == 102400000,"parts")
+    write("/tmp/proc/meminfo","MemTotal: 1000000 kB\nMemAvail")
+    check(!memory.read(&page,PROC,SYS,&m),"half a file is nothing")
+}
+fn devices_and_drives() {
+    write("/tmp/proc/diskstats","7 0 loop0 1 0 910 0 1 0 910 0 0 0 0\n259 0 nvme0n1 10 0 100 5 20 0 200 7 0 999 0\n259 1 nvme0n1p1 9 0 1008 0 9 0 0 0 0 0 0\n8 0 sda 1 0 2 0 1 0 2 0 0 0 0\n8 1 sda1 1 0 2 0 1 0 2 0 0 0 0\n")
+    check(drives.read(&page,PROC,&disks) && disks.count == 2,"whole drives only")
+    let d = &disks.list[0]
+    check(d.taken == 51200 && d.written == 102400 && d.requests == 30 && d.waited == 12 && d.busy == 999,"drive counters")
+    write("/tmp/sys/block/nvme0n1/size","2000\n"); write("/tmp/sys/block/nvme0n1/device/model","WD_BLACK \x1b[31m  \n"); write("/tmp/sys/block/nvme0n1/queue/rotational","0\n")
+    var f: drives.Facts
+    drives.facts(SYS,&d.name,&f)
+    check(f.size == 1024000 && f.kind == drives.Kind.Nvme && str_equal(&f.model,"WD_BLACK ?[31m"),"drive facts without control letters")
+    drives.facts(SYS,"../../etc",&f)
+    check(f.size == r.UNKNOWN,"a name with a slash leads nowhere")
+    write("/tmp/proc/net/dev","a\nb\n lo: 9 0 0 0 0 0 0 0 9 0 0 0 0 0 0 0\neth0: 5 0 0 0 0 0 0 0 7 0 0 0 0 0 0 0\nwg0: 5 0 0 0 0 0 0 0 7 0 0 0 0 0 0 0\n")
+    check(network.read(&page,PROC,&devices) && devices.count == 3,"every device is there")
+    check(!devices.list[0].counts && devices.list[1].counts && !devices.list[2].counts && devices.list[1].sent == 7,"only real ones count")
+    write("/tmp/sys/class/net/eth0/operstate","up\n"); write("/tmp/sys/class/net/eth0/speed","1000\n")
+    var n: network.Facts
+    network.facts(SYS,"eth0",&n)
+    check(n.up && n.speed == 1000000000 && n.kind == network.Kind.Wired,"network facts")
+}
+fn heats() {
+    write("/tmp/sys/class/hwmon/hwmon10/name","nvme\n"); write("/tmp/sys/class/hwmon/hwmon10/temp1_input","41000\n")
+    write("/tmp/sys/class/hwmon/hwmon2/name","k10temp\n"); write("/tmp/sys/class/hwmon/hwmon2/temp3_input","50000\n"); write("/tmp/sys/class/hwmon/hwmon2/temp3_label","Tccd1\n")
+    write("/tmp/sys/class/hwmon/hwmon2/temp1_input","-127000\n"); write("/tmp/sys/class/hwmon/hwmon2/temp1_label","Tctl\n"); write("/tmp/sys/class/hwmon/hwmon2/temp1_crit","95000\n")
+    write("/tmp/sys/class/hwmon/hwmon2/fan2_input","0\n")
+    check(sensors.find(SYS,&heat) && heat.count == 4,"sensors with gaps in their numbers")
+    check(heat.list[0].group == 2 && heat.list[3].group == 10,"in the order of their numbers")
+    let main_one = sensors.of_processor(&heat)
+    check(main_one == 0 && heat.list[0].limit == 95000,"the one of the processor")
+    for i in 0..4 { sensors.read(&heat.list[i]) }
+    check(!heat.list[0].known && heat.list[1].known && heat.list[1].value == 50000 && heat.list[2].known,"nonsense is not known, a fan can stand still")
+}
+fn processes() {
+    // Its own name wants to look like the end of the list.
+    write("/tmp/proc/77/stat","77 (a) R 1 (b)\n) S 12 77 77 34816 77 4194304 1 0 0 0 30 12 100 8 25 5 4 0 5000 999 7 18446744073709551615 1 1\n")
+    write("/tmp/proc/77/statm","5000 300 100 9 0 9 0\n")
+    write("/tmp/proc/5/stat","5 (kworker/u32:5-events) I 2 0 0 0 -1 69238880 0 0 0 0 0 9 0 0 20 0 1 0 12 0 0 1\n")
+    write("/tmp/proc/123/stat","123 (broken\n")
+    var pids: [8]i64
+    check(programs.list(PROC,pids[..]) == 3 && pids[0] == 5 && pids[1] == 77 && pids[2] == 123,"numbers in order, other folders not")
+    var p: programs.Process
+    check(programs.read(PROC,77,true,&p),"a name with brackets")
+    check(str_equal(&p.name,"a) R 1 (b)?") && p.state == 'S' && p.parent == 12,"name, state and parent")
+    check(p.ticks == 42 && p.ended == 108 && p.nice == 5 && p.threads == 4 && p.start == 5000 && !p.kernel,"counters")
+    check(p.own == 200*os_page_size() && p.resident == 300*os_page_size(),"memory")
+    check(programs.read(PROC,5,true,&p) && p.kernel && str_equal(&p.name,"kworker/u32:5-events"),"a part of the kernel")
+    check(!programs.read(PROC,123,true,&p) && !programs.read(PROC,999,true,&p),"broken and ended")
+    write("/tmp/proc/77/status","Name:\ta\nUid:\t1000\t0\t0\t0\n")
+    check(programs.user(&page,PROC,77) == 1000 && programs.user(&page,PROC,5) == r.UNKNOWN,"user")
+    write("/tmp/proc/77/environ","XSteamAppId=1\x01SteamAppId=440\x01EMPTY=\x01")
+    check(programs.settings(&page,PROC,77),"settings")
+    // A string here cannot have a zero in it.
+    for i in 0..page.length { if page.text[i] == 1 { page.text[i] = 0 } }
+    let steam = programs.setting(&page,"SteamAppId=")
+    check(steam != null && str_equal(steam,"440") && programs.setting(&page,"Other=") == null,"a setting by its whole name")
+    write("/tmp/proc/77/cgroup","3:cpu:/x\n0::/user.slice/app-a.scope\n")
+    var text: [256]u8
+    check(programs.group(PROC,77,text[..]) && str_equal(&text,"/user.slice/app-a.scope"),"group")
+    write("/tmp/proc/77/io","rchar: 1\nread_bytes: 4096\nwrite_bytes: 8192\ncancelled_write_bytes: 5\n")
+    var io: programs.Traffic
+    check(programs.traffic(PROC,77,&io) && io.taken == 4096 && io.written == 8192 && !programs.traffic(PROC,5,&io),"traffic")
+    link("/usr/bin/old name (deleted)","/tmp/proc/77/exe")
+    check(programs.program(PROC,77,text[..]) && str_equal(&text,"/usr/bin/old name"),"program of an update")
+    write("/tmp/proc/77/smaps_rollup","00-ff ---p 0 00:00 0 [rollup]\nRss: 900 kB\nPss: 500 kB\nPrivate_Clean: 100 kB\nPrivate_Dirty: 200 kB\nSwapPss: 50 kB\n")
+    var e: programs.Exact
+    check(programs.exact(&page,PROC,77,&e) && e.fair == 512000 && e.own == 307200 && e.swapped == 51200,"exact memory")
+}
+fn drawing() {
+    write("/tmp/sys/class/drm/card1/device/uevent","DRIVER=amdgpu\nPCI_CLASS=30000\nPCI_SLOT_NAME=0000:03:00.0\n")
+    write("/tmp/sys/class/drm/card1/device/vendor","0x1002\n"); write("/tmp/sys/class/drm/card1/device/device","0x747e\n"); write("/tmp/sys/class/drm/card1/device/revision","0xc8\n")
+    write("/tmp/sys/class/drm/card1/device/gpu_busy_percent","37\n"); write("/tmp/sys/class/drm/card1/device/mem_info_vram_used","1000\n")
+    write("/tmp/sys/class/drm/card1/device/hwmon/hwmon3/temp1_input","50000\n")
+    write("/tmp/sys/class/drm/card1/device/power/runtime_status","active\n")
+    graphics.find(&page,SYS,&cards)
+    check(cards.count == 1 && cards.list[0].maker == graphics.Maker.Amd && cards.list[0].sensors == 3,"card")
+    let c = &cards.list[0]
+    write("/tmp/amd.ids","# list\n747E,\tC7,\tWrong\n747E,\tC8,\tAMD Radeon RX 7800 XT\n")
+    write("/tmp/pci.ids","1001  Other\n\t747e  Not [Mine]\n1002  AMD\n\t747e  Navi 32 [Radeon RX 7700 XT / 7800 XT]\n1003  Next\n")
+    graphics.call(c,"/tmp/amd.ids","/tmp/pci.ids")
+    check(str_equal(&c.name,"AMD Radeon RX 7800 XT"),"exact name")
+    graphics.call(c,"/tmp/none","/tmp/pci.ids")
+    check(str_equal(&c.name,"Radeon RX 7700 XT / 7800 XT"),"name of the PCI list")
+    graphics.call(c,"/tmp/none","/tmp/none")
+    check(str_equal(&c.name,"Graphics card (amdgpu)"),"no list")
+    var l: graphics.Load
+    graphics.read(SYS,c,&l)
+    check(!l.sleeping && l.busy == 370 && l.video == r.UNKNOWN && l.memory == 1000 && l.heat == 50000,"what the card says")
+    write("/tmp/sys/class/drm/card1/device/power/runtime_status","suspended\n")
+    graphics.read(SYS,c,&l)
+    check(l.sleeping && l.busy == r.UNKNOWN,"a sleeping card is not asked")
+    // Of a program.
+    check(fs_mkdir_p("/tmp/proc/77/fd",493) >= 0,"fd")
+    link("/dev/dri/renderD128","/tmp/proc/77/fd/9"); link("/tmp/dev/dri/x","/tmp/proc/77/fd/3"); link("socket:[5]","/tmp/proc/77/fd/4")
+    var fds: [4]i64
+    check(graphics.doors(PROC,77,fds[..]) == 1 && fds[0] == 9,"only what leads to a card")
+    write("/tmp/proc/77/fdinfo/9","pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t42\ndrm-pdev:\t0000:03:00.0\ndrm-memory-vram:\t900 KiB\ndrm-resident-vram:\t800 KiB\ndrm-shared-vram:\t5 KiB\ndrm-engine-gfx:\t1000 ns\ndrm-engine-compute:\t50 ns\ndrm-engine-enc:\t600 ns\ndrm-engine-capacity-enc:\t2\n")
+    var one: graphics.Client
+    check(graphics.client(&page,PROC,77,9,&one),"client")
+    check(one.id == 42 && str_equal(&one.slot,"0000:03:00.0") && one.memory == 819200,"card and memory")
+    check(one.busy[graphics.Engine.Draw] == 1000 && one.busy[graphics.Engine.Compute] == 50 && one.busy[graphics.Engine.Video] == 300,"every engine")
+    write("/tmp/proc/77/fdinfo/9","drm-client-id: 7\ndrm-pdev: 0000:00:02.0\ndrm-resident-vram0: 2 MiB\ndrm-cycles-rcs: 500\ndrm-total-cycles-rcs: 9000\n")
+    check(graphics.client(&page,PROC,77,9,&one) && one.total[0] == 9000 && one.busy[0] == 500 && one.memory == 2097152,"cycles of so many")
+    write("/tmp/proc/77/fdinfo/9","pos: 0\nflags: 2\n")
+    check(!graphics.client(&page,PROC,77,9,&one),"an old driver says nothing")
+}
+fn main() -> i64 {
+    numbers(); processors(); memories(); devices_and_drives(); heats(); processes(); drawing()
+    if failed { return 1 }
+    io_println("system readers passed")
+    return 0
+}

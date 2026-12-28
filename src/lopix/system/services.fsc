@@ -1,0 +1,349 @@
+// The services and timers of systemd, over D-Bus, and what each one needs, from its control group.
+// Calls wait for the answer, so this belongs in a thread, with a bus of its own.
+//
+// A template can have hundreds of copies that failed. Those are one unit here, with a count.
+import std.fs
+import std.math
+import std.mem
+import lopix.service.bus
+import lopix.system.reading as r
+
+extern "libsystemd.so.0" fn sd_bus_call(bus: *void, msg: *void, us: u64, error: *BusFault, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_error_free(error: *BusFault)
+extern "libsystemd.so.0" fn sd_bus_message_set_allow_interactive_authorization(msg: *void, yes: i32) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_skip(msg: *void, types: *const u8) -> i32
+// sd_bus_error with its own padding.
+struct BusFault { name: *const u8, message: *const u8, need_free: i32, pad: i32 }
+
+const MOST = 1024
+const NAME = 128
+const WAIT_US = 5000000u64
+// Beyond so many copies of a template they are one unit.
+const FEW = 4
+const SERVICE = "org.freedesktop.systemd1"
+const ROOT = "/org/freedesktop/systemd1"
+const MANAGER = "org.freedesktop.systemd1.Manager"
+const PROPERTIES = "org.freedesktop.DBus.Properties"
+enum State { Off, Running, Done, Starting, Stopping, Failed, Waiting }
+// Whether it starts with the computer. Always: something else decides that.
+enum Boot { Always, On, Off, Masked }
+struct Unit {
+    // With its ending, such as "cups.service". A template with many copies ends in "@.service".
+    name: [NAME]u8, title: [128]u8, path: [256]u8,
+    state: State, boot: Boot, timer: bool, copies: i64,
+    // Microseconds since 1970, 0 if not known: when a timer runs next, when one failed.
+    next: i64, ended: i64,
+    // Why it failed: "exit-code", "signal", "timeout" and so on.
+    result: [24]u8,
+    // Below the folder of control groups, empty when nothing runs in it.
+    group: [200]u8,
+    // Nanoseconds of processor time since it started, and bytes that only its programs have.
+    time: i64, memory: i64,
+}
+struct List { units: *Unit, count: i64 }
+struct Known { name: [NAME]u8, boot: Boot, file: [200]u8 }
+// The files of units change seldom, and systemd reads its folders for them.
+struct Files { list: *Known, count: i64 }
+
+fn open(bus: **void, system: bool) -> bool {
+    var rc: i32
+    if system { rc = sd_bus_open_system(bus) } else { rc = sd_bus_open_user(bus) }
+    return rc >= 0
+}
+fn shut(bus: **void) { let _ = sd_bus_close_unref(*bus); *bus = null }
+
+// ---- Calls ----
+
+fn message(bus: *void, path: *const u8, interface: *const u8, member: *const u8) -> *void {
+    var m: *void
+    if sd_bus_message_new_method_call(bus,&m,SERVICE,path,interface,member) < 0 { return null }
+    return m
+}
+fn word(m: *void, s: *const u8) -> bool { return sd_bus_message_append_basic(m,'s',s) >= 0 }
+fn words(m: *void, all: []const *const u8) -> bool {
+    if sd_bus_message_open_container(m,'a',"s") < 0 { return false }
+    for s in all { if !word(m,s) { return false } }
+    return sd_bus_message_close_container(m) >= 0
+}
+// Gives the message back. Null when there is no answer.
+fn call(bus: *void, m: *void) -> *void {
+    if m == null { return null }
+    var e: BusFault
+    var reply: *void
+    let rc = sd_bus_call(bus,m,WAIT_US,&e,&reply)
+    sd_bus_error_free(&e)
+    let _ = sd_bus_message_unref(m)
+    if rc < 0 { return null }
+    return reply
+}
+fn number_of(bus: *void, path: *const u8, interface: *const u8, name: *const u8) -> i64 {
+    let m = property(bus,path,interface,name,"t")
+    if m == null { return 0 }
+    var v: u64
+    let ok = sd_bus_message_read_basic(m,'t',&v) > 0
+    let _ = sd_bus_message_unref(m)
+    if !ok || v > r.HUGE as u64 { return 0 }
+    return v as i64
+}
+fn property(bus: *void, path: *const u8, interface: *const u8, name: *const u8, kind: *const u8) -> *void {
+    let m = message(bus,path,PROPERTIES,"Get")
+    if m == null { return null }
+    if !word(m,interface) || !word(m,name) { let _ = sd_bus_message_unref(m); return null }
+    let a = call(bus,m)
+    if a == null { return null }
+    if sd_bus_message_enter_container(a,'v',kind) > 0 { return a }
+    let _ = sd_bus_message_unref(a)
+    return null
+}
+
+// ---- Reading ----
+
+fn ends(s: *const u8, with: *const u8) -> bool { let n = str_len(s); let k = str_len(with); return n >= k && mem_cmp_bytes(s+n-k,with,k) == 0 }
+fn wanted(name: *const u8) -> bool { return str_len(name) < NAME && (ends(name,".service") || ends(name,".timer")) }
+fn state_of(active: *const u8, sub: *const u8, timer: bool) -> State {
+    if str_equal(active,"failed") { return State.Failed }
+    if str_equal(active,"activating") || str_equal(active,"reloading") || str_equal(active,"refreshing") { return State.Starting }
+    if str_equal(active,"deactivating") { return State.Stopping }
+    if !str_equal(active,"active") { return State.Off }
+    if timer { return State.Waiting }
+    if str_equal(sub,"exited") { return State.Done }
+    return State.Running
+}
+fn boot_of(s: *const u8) -> Boot {
+    if r.starts(s,"enabled") { return Boot.On }
+    if str_equal(s,"disabled") { return Boot.Off }
+    if r.starts(s,"masked") { return Boot.Masked }
+    return Boot.Always
+}
+// "getty@tty1.service" belongs to "getty@.service".
+fn template(name: *const u8, out: *u8) -> bool {
+    var i = 0
+    while name[i] != 0 && name[i] != '@' { i += 1 }
+    if name[i] == 0 || name[i+1] == '.' { return false }
+    var end = str_len(name)
+    while end > i && name[end] != '.' { end -= 1 }
+    if end <= i { return false }
+    mem_copy_bytes(out,name,i+1)
+    mem_copy_bytes(&out[i+1],&name[end],str_len(name)-end+1)
+    return true
+}
+fn at(l: *const List, name: *const u8) -> i64 {
+    for i in 0..l.count { if str_equal(&l.units[i].name,name) { return i } }
+    return r.UNKNOWN
+}
+fn known(f: *const Files, name: *const u8) -> *const Known {
+    for &k in f.list[..f.count] { if str_equal(&k.name,name) { return k } }
+    return null
+}
+// Adds one that systemd told of. A failed copy of a template joins the others.
+fn add(l: *List, name: *const u8, title: *const u8, path: *const u8, state: State, boot: Boot) {
+    if l.count >= MOST { return }
+    var u = Unit { state:state,boot:boot,timer:ends(name,".timer"),copies:1,time:r.UNKNOWN,memory:r.UNKNOWN }
+    mem_copy_bytes(&u.name,name,str_len(name)+1)
+    let _ = r.tidy(title[..str_len(title)],u.title[..])
+    if str_len(path) < 256 { mem_copy_bytes(&u.path,path,str_len(path)+1) }
+    l.units[l.count] = u
+    l.count += 1
+}
+// More than a few copies of one template in the same state become one unit. The first one stays, so
+// that its reason and its log can be asked for.
+fn fold(l: *List) {
+    var kept = 0
+    for i in 0..l.count {
+        var base: [NAME]u8
+        let u = &l.units[i]
+        if u.state != State.Failed || u.copies == 0 || !template(&u.name,&base) { continue }
+        var same = 0
+        for j in i..l.count { if copy_of(&l.units[j],&base) { same += l.units[j].copies } }
+        if same <= FEW { continue }
+        for j in i+1..l.count { if copy_of(&l.units[j],&base) { l.units[j].copies = 0 } }
+        u.copies = same
+    }
+    for i in 0..l.count { if l.units[i].copies > 0 { if kept != i { l.units[kept] = l.units[i] }; kept += 1 } }
+    l.count = kept
+}
+fn copy_of(u: *const Unit, base: *const u8) -> bool {
+    var own: [NAME]u8
+    return u.state == State.Failed && u.copies > 0 && template(&u.name,&own) && str_equal(&own,base)
+}
+// One entry of the answer: name, title, loaded, active, sub, following, path and three about its job.
+struct Told { name: *const u8, title: *const u8, loaded: *const u8, active: *const u8, sub: *const u8, path: *const u8 }
+fn tell(m: *void, t: *Told) -> i32 {
+    let rc = sd_bus_message_enter_container(m,'r',"ssssssouso")
+    if rc <= 0 { return rc }
+    var other: *const u8
+    let all = [&t.name,&t.title,&t.loaded,&t.active,&t.sub,&other]
+    for p in all { if sd_bus_message_read_basic(m,'s',p) <= 0 { return -1 } }
+    if sd_bus_message_read_basic(m,'o',&t.path) <= 0 || sd_bus_message_skip(m,"uso") < 0 { return -1 }
+    return sd_bus_message_exit_container(m)
+}
+// All services and timers that are loaded, and those of the files that are off. False without systemd.
+fn read(bus: *void, f: *const Files, l: *List) -> bool {
+    l.count = 0
+    let m = message(bus,ROOT,MANAGER,"ListUnitsByPatterns")
+    if m == null { return false }
+    let kinds = ["*.service","*.timer"]
+    let none = ["",""]
+    if !words(m,none[..0]) || !words(m,kinds[..]) { let _ = sd_bus_message_unref(m); return false }
+    let a = call(bus,m)
+    if a == null { return false }
+    var ok = sd_bus_message_enter_container(a,'a',"(ssssssouso)") > 0
+    var t: Told
+    while ok {
+        let rc = tell(a,&t)
+        if rc < 0 { ok = false }
+        if rc <= 0 { break }
+        if !wanted(t.name) || str_equal(t.loaded,"not-found") { continue }
+        let k = known(f,t.name)
+        let state = state_of(t.active,t.sub,ends(t.name,".timer"))
+        // One that is off and that nobody turns on or off is a step of something else.
+        if state == State.Off && (k == null || k.boot == Boot.Always) { continue }
+        var boot = Boot.Always
+        if k != null { boot = k.boot }
+        add(l,t.name,t.title,t.path,state,boot)
+        if l.count == MOST { fold(l) }
+    }
+    let _ = sd_bus_message_unref(a)
+    if !ok { return false }
+    fold(l)
+    for &k in f.list[..f.count] {
+        if k.boot != Boot.On && k.boot != Boot.Off || at(l,&k.name) >= 0 { continue }
+        var title: [128]u8
+        title_in(&k.file,title[..])
+        add(l,&k.name,&title,"",State.Off,k.boot)
+    }
+    for &u in l.units[..l.count] { more(bus,u) }
+    return true
+}
+// When it runs next, or how it failed.
+fn more(bus: *void, u: *Unit) {
+    if u.path[0] == 0 { return }
+    if u.state == State.Waiting {
+        u.next = number_of(bus,&u.path,"org.freedesktop.systemd1.Timer","NextElapseUSecRealtime")
+        // Some count from the start of the computer. Both clocks are asked at the same moment.
+        let since = number_of(bus,&u.path,"org.freedesktop.systemd1.Timer","NextElapseUSecMonotonic")
+        if since > 0 { let n = since+clock_us(0)-clock_us(1); if u.next == 0 || n < u.next { u.next = n } }
+    }
+    if u.state != State.Failed { return }
+    u.ended = number_of(bus,&u.path,"org.freedesktop.systemd1.Unit","InactiveEnterTimestamp")
+    var kind = "org.freedesktop.systemd1.Service"
+    if u.timer { kind = "org.freedesktop.systemd1.Timer" }
+    let m = property(bus,&u.path,kind,"Result","s")
+    if m == null { return }
+    var s: *const u8
+    if sd_bus_message_read_basic(m,'s',&s) > 0 { let _ = r.tidy(s[..str_len(s)],u.result[..]) }
+    let _ = sd_bus_message_unref(m)
+}
+fn clock_us(which: i64) -> i64 { var t: [2]i64; @syscall(228,which,&t); return t[0]*1000000+t[1]/1000 }
+// "Description=" of a file, for one that systemd has not loaded.
+fn title_in(path: *const u8, out: []u8) {
+    out[0] = 0
+    var b: [4096]u8
+    let n = r.small(path,b[..])
+    var from = 0
+    for i in 0..n {
+        if b[i] != '\n' { continue }
+        if i-from > 12 && mem_cmp_bytes(&b[from],"Description=",12) == 0 { let _ = r.tidy(b[from+12..i],out); return }
+        from = i+1
+    }
+}
+fn files(bus: *void, f: *Files) -> bool {
+    let m = message(bus,ROOT,MANAGER,"ListUnitFilesByPatterns")
+    if m == null { return false }
+    let kinds = ["*.service","*.timer"]
+    let none = ["",""]
+    if !words(m,none[..0]) || !words(m,kinds[..]) { let _ = sd_bus_message_unref(m); return false }
+    let a = call(bus,m)
+    if a == null { return false }
+    f.count = 0
+    var ok = sd_bus_message_enter_container(a,'a',"(ss)") > 0
+    while ok && f.count < MOST {
+        let rc = sd_bus_message_enter_container(a,'r',"ss")
+        if rc < 0 { ok = false }
+        if rc <= 0 { break }
+        var path: *const u8
+        var state: *const u8
+        if sd_bus_message_read_basic(a,'s',&path) <= 0 || sd_bus_message_read_basic(a,'s',&state) <= 0 || sd_bus_message_exit_container(a) < 0 { ok = false; break }
+        var i = str_len(path)
+        if i >= 200 { continue }
+        while i > 0 && path[i-1] != '/' { i -= 1 }
+        // A template itself cannot run.
+        if !wanted(path+i) || ends(path+i,"@.service") || ends(path+i,"@.timer") { continue }
+        let k = &f.list[f.count]
+        *k = Known { boot:boot_of(state) }
+        mem_copy_bytes(&k.name,path+i,str_len(path+i)+1)
+        mem_copy_bytes(&k.file,path,str_len(path)+1)
+        f.count += 1
+    }
+    let _ = sd_bus_message_unref(a)
+    return ok
+}
+
+// ---- What they need ----
+
+// Root is the folder of the control groups that this systemd has, such as "/sys/fs/cgroup/system.slice".
+fn groups(l: *List, root: *const u8) {
+    for &u in l.units[..l.count] { u.group[0] = 0 }
+    var p: r.Path
+    walk(l,r.path_of(&p,root,"","",""),"",0)
+}
+fn walk(l: *List, root: *const u8, below: *const u8, depth: i64) {
+    var p: r.Path
+    let dir = fs_dir_open(r.path_of(&p,root,below,null,null))
+    if dir == null { return }
+    var e: FsDirEntry
+    while fs_dir_next(dir,&e) {
+        let slice = ends(&e.name,".slice")
+        if !slice && !ends(&e.name,".service") { continue }
+        var q: r.Path
+        let own = r.path_of(&q,below,"/",&e.name,null)
+        if q.cut || q.length >= 200 { continue }
+        if slice { if depth < 6 { walk(l,root,own,depth+1) }; continue }
+        let i = at(l,&e.name)
+        if i >= 0 { mem_copy_bytes(&l.units[i].group,own,q.length+1) }
+    }
+    fs_dir_close(dir)
+}
+// Its processor time and memory now. False when nothing runs in it.
+fn measure(t: *r.Page, root: *const u8, u: *Unit) -> bool {
+    u.time = r.UNKNOWN
+    u.memory = r.UNKNOWN
+    if u.group[0] == 0 { return false }
+    var p: r.Path
+    if !r.load_part(t,r.path_of(&p,root,&u.group,"/cpu.stat",null),1) { return false }
+    let n = r.named(t,"usage_usec")
+    if n >= 0 && n < r.HUGE/1000 { u.time = n*1000 }
+    // Without the files that it read: those can go at any moment.
+    if r.load_part(t,r.path_of(&p,root,&u.group,"/memory.stat",null),1) { u.memory = r.named(t,"anon") }
+    return true
+}
+
+// ---- Changing ----
+
+enum Do { Start, Stop, Again, Forget, On, Off, ForgetAll }
+// The question to systemd, ready to send. It asks for the password if it has to, so the answer can
+// take minutes. Give it back with sd_bus_message_unref.
+fn change(bus: *void, what: Do, name: *const u8) -> *void {
+    let members = ["StartUnit","StopUnit","RestartUnit","ResetFailedUnit","EnableUnitFiles","DisableUnitFiles","ResetFailed"]
+    let m = message(bus,ROOT,MANAGER,members[what as i64])
+    if m == null { return null }
+    var ok = sd_bus_message_set_allow_interactive_authorization(m,1) >= 0
+    let no = 0i32
+    if what == Do.On || what == Do.Off {
+        let one = [name]
+        ok = ok && words(m,one[..]) && sd_bus_message_append_basic(m,'b',&no) >= 0
+        if what == Do.On { ok = ok && sd_bus_message_append_basic(m,'b',&no) >= 0 }
+    } else if what != Do.ForgetAll {
+        ok = ok && word(m,name)
+        if what != Do.Forget { ok = ok && word(m,"replace") }
+    }
+    if ok { return m }
+    let _ = sd_bus_message_unref(m)
+    return null
+}
+// After On or Off systemd has to look at its files again.
+fn reload(bus: *void) -> *void {
+    let m = message(bus,ROOT,MANAGER,"Reload")
+    if m != null { let _ = sd_bus_message_set_allow_interactive_authorization(m,1) }
+    return m
+}

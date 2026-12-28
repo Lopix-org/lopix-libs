@@ -1,0 +1,341 @@
+// Graphics cards and what each program does with them. A sleeping card stays asleep:
+// then nothing of it is read.
+import std.fs
+import std.mem
+import lopix.system.processes as programs
+import lopix.system.reading as r
+
+const MOST = 8
+const ENGINES = 4
+enum Engine { Draw, Compute, Copy, Video }
+enum Maker { Other, Amd, Intel, Nvidia }
+
+struct Card {
+    // The place in the computer, as "0000:03:00.0". Programs name their card with it.
+    slot: [16]u8, driver: [24]u8, name: [96]u8,
+    maker: Maker, number: i64, vendor: i64, device: i64, revision: i64,
+    // The folder with temperature and power, or -1.
+    sensors: i64,
+}
+struct Cards { list: [MOST]Card, count: i64 }
+
+// UNKNOWN for whatever the driver does not say.
+struct Load {
+    sleeping: bool,
+    // 0 to 1000 of the card and of its part for video.
+    busy: i64, video: i64,
+    memory: i64, memory_total: i64,
+    // What it has of the computer's memory.
+    borrowed: i64, borrowed_total: i64,
+    // Thousandths of a degree, millionths of a watt, hertz, turns in a minute.
+    heat: i64, power: i64, speed: i64, memory_speed: i64, fan: i64,
+}
+fn nothing() -> Load {
+    let u = r.UNKNOWN
+    return Load { busy:u,video:u,memory:u,memory_total:u,borrowed:u,borrowed_total:u,heat:u,power:u,speed:u,memory_speed:u,fan:u }
+}
+
+fn base(p: *r.Path, sys: *const u8, number: i64, name: *const u8) -> *const u8 {
+    r.path_of(p,sys,"/class/drm/card",null,null)
+    r.put_number(p,number)
+    r.put(p,name)
+    return &p.text
+}
+fn find(t: *r.Page, sys: *const u8, out: *Cards) {
+    var p: r.Path
+    out.count = 0
+    for i in 0..32 {
+        if out.count == MOST { return }
+        let c = &out.list[out.count]
+        *c = Card { number:i,sensors:-1 }
+        if !r.load(t,base(&p,sys,i,"/device/uevent")) { continue }
+        word(t,"DRIVER=",c.driver[..])
+        word(t,"PCI_SLOT_NAME=",c.slot[..])
+        if c.driver[0] == 0 { continue }
+        c.vendor = hex_in(base(&p,sys,i,"/device/vendor"))
+        c.device = hex_in(base(&p,sys,i,"/device/device"))
+        c.revision = hex_in(base(&p,sys,i,"/device/revision"))
+        if c.vendor == 0x1002 { c.maker = Maker.Amd }
+        if c.vendor == 0x8086 { c.maker = Maker.Intel }
+        if c.vendor == 0x10de { c.maker = Maker.Nvidia }
+        let dir = fs_dir_open(base(&p,sys,i,"/device/hwmon"))
+        if dir != null {
+            var e: FsDirEntry
+            while fs_dir_next(dir,&e) { if r.starts(&e.name,"hwmon") { c.sensors = programs.digits(&e.name[5]) } }
+            fs_dir_close(dir)
+        }
+        out.count += 1
+    }
+}
+fn word(t: *const r.Page, name: *const u8, out: []u8) {
+    let n = str_len(name)
+    var line = 0
+    out[0] = 0
+    while line < t.length {
+        if r.starts(&t.text[line],name) { r.tidy(t.text[line+n..t.length],out); return }
+        line = r.next_line(t,line)
+    }
+}
+fn hex(s: []const u8) -> i64 {
+    var v = 0
+    var i = 0
+    if s.len > 2 && s[0] == '0' && s[1] == 'x' { i = 2 }
+    let from = i
+    while i < s.len && i < from+8 {
+        let c = s[i]
+        if c >= '0' && c <= '9' { v = v*16+(c-'0') as i64 }
+        else if c >= 'a' && c <= 'f' { v = v*16+(c-'a') as i64+10 }
+        else if c >= 'A' && c <= 'F' { v = v*16+(c-'A') as i64+10 }
+        else { break }
+        i += 1
+    }
+    if i == from { return r.UNKNOWN }
+    return v
+}
+fn hex_in(path: *const u8) -> i64 {
+    var b: [32]u8
+    let n = r.small(path,b[..])
+    if n <= 0 { return r.UNKNOWN }
+    return hex(b[..n])
+}
+
+fn sleeps(sys: *const u8, c: *const Card) -> bool {
+    var p: r.Path
+    var b: [32]u8
+    return r.line_in(base(&p,sys,c.number,"/device/power/runtime_status"),b[..]) && r.starts(&b,"suspend")
+}
+// What the driver says in /sys. NVIDIA's own library is in lopix.system.nvidia.
+fn read(sys: *const u8, c: *const Card, out: *Load) {
+    var p: r.Path
+    *out = nothing()
+    if sleeps(sys,c) { out.sleeping = true; return }
+    let n = c.number
+    if c.maker == Maker.Amd {
+        out.busy = percent(r.number_in(base(&p,sys,n,"/device/gpu_busy_percent")))
+        out.video = percent(r.number_in(base(&p,sys,n,"/device/vcn_busy_percent")))
+        out.memory = r.number_in(base(&p,sys,n,"/device/mem_info_vram_used"))
+        out.memory_total = r.number_in(base(&p,sys,n,"/device/mem_info_vram_total"))
+        out.borrowed = r.number_in(base(&p,sys,n,"/device/mem_info_gtt_used"))
+        out.borrowed_total = r.number_in(base(&p,sys,n,"/device/mem_info_gtt_total"))
+    }
+    if c.maker == Maker.Intel {
+        var mhz = r.number_in(base(&p,sys,n,"/gt_act_freq_mhz"))
+        if mhz < 0 { mhz = r.number_in(base(&p,sys,n,"/device/tile0/gt0/freq0/act_freq")) }
+        if mhz >= 0 { out.speed = mhz*1000000 }
+    }
+    if c.sensors < 0 { return }
+    // The hottest place on the card is what slows it down.
+    out.heat = sensor(sys,c,"/temp2_input")
+    if out.heat < 0 { out.heat = sensor(sys,c,"/temp1_input") }
+    out.power = sensor(sys,c,"/power1_average")
+    if out.power < 0 { out.power = sensor(sys,c,"/power1_input") }
+    out.fan = sensor(sys,c,"/fan1_input")
+    if c.maker == Maker.Amd {
+        out.speed = sensor(sys,c,"/freq1_input")
+        out.memory_speed = sensor(sys,c,"/freq2_input")
+    }
+}
+fn percent(v: i64) -> i64 { if v < 0 || v > 100 { return r.UNKNOWN }; return v*10 }
+fn sensor(sys: *const u8, c: *const Card, name: *const u8) -> i64 {
+    var p: r.Path
+    base(&p,sys,c.number,"/device/hwmon/hwmon")
+    r.put_number(&p,c.sensors)
+    r.put(&p,name)
+    return r.number_in(&p.text)
+}
+
+// ---- Names people know ----
+
+// libdrm has exact names for AMD cards, the PCI list has one for nearly everything.
+fn call(c: *Card, amd: *const u8, pci: *const u8) {
+    var b: [160]u8
+    if c.maker == Maker.Amd && amd_name(amd,c,b[..]) { copy_name(&b,c); return }
+    if pci_name(pci,c,b[..]) { copy_name(&b,c); return }
+    var driver = r.Path {}
+    r.put(&driver,"Graphics card (")
+    r.put(&driver,&c.driver)
+    r.put(&driver,")")
+    copy_name(&driver.text,c)
+}
+fn copy_name(s: *const u8, c: *Card) { r.tidy(s[..str_len(s)],c.name[..]) }
+struct File { text: *u8, length: i64 }
+fn whole(path: *const u8) -> File {
+    var s: FsStat
+    if fs_stat(path,&s) != 0 { return File {} }
+    let size = s.size
+    if size <= 0 || size > 16000000 { return File {} }
+    let text = heap_alloc(size+1)
+    if text == null { return File {} }
+    let n = r.small(path,text[..size+1])
+    if n <= 0 { heap_free(text); return File {} }
+    return File { text:text,length:n }
+}
+// "747E,	C8,	AMD Radeon RX 7800 XT"
+fn amd_name(path: *const u8, c: *const Card, out: []u8) -> bool {
+    let f = whole(path)
+    if f.text == null { return false }
+    var found = false
+    var line = 0
+    while line < f.length && !found {
+        var end = line
+        while end < f.length && f.text[end] != '\n' { end += 1 }
+        let s = f.text[line..end]
+        var a = 0
+        while a < s.len && s[a] != ',' { a += 1 }
+        var b = a+1
+        while b < s.len && s[b] != ',' { b += 1 }
+        if b < s.len && hex(s) == c.device && hex(trim(s[a+1..b])) == c.revision { found = r.tidy(s[b+1..],out) }
+        line = end+1
+    }
+    heap_free(f.text)
+    return found
+}
+fn trim(s: []const u8) -> []const u8 {
+    var i = 0
+    while i < s.len && r.blank(s[i]) { i += 1 }
+    return s[i..]
+}
+// Vendors stand at the start of a line, their devices behind one tab. The name for
+// people stands in brackets.
+fn pci_name(path: *const u8, c: *const Card, out: []u8) -> bool {
+    let f = whole(path)
+    if f.text == null { return false }
+    var mine = false
+    var found = false
+    var line = 0
+    while line < f.length && !found {
+        var end = line
+        while end < f.length && f.text[end] != '\n' { end += 1 }
+        let s = f.text[line..end]
+        line = end+1
+        if s.len < 7 || s[0] == '#' { continue }
+        if s[0] != '\t' {
+            if mine { break }
+            mine = hex(s[..4]) == c.vendor
+            continue
+        }
+        if !mine || s[1] == '\t' || hex(s[1..5]) != c.device { continue }
+        var from = 5
+        var to = s.len
+        for i in 5..s.len {
+            if s[i] == '[' { from = i+1 }
+            if s[i] == ']' && from > 5 { to = i }
+        }
+        if from < to { found = r.tidy(s[from..to],out) }
+    }
+    heap_free(f.text)
+    return found
+}
+
+// ---- What a program does ----
+
+// One connection of a program to a card. The same one can stand behind several file
+// numbers, also of several programs: count each pair of slot and id once.
+struct Client {
+    pid: i64, fd: i64, slot: [16]u8, id: i64,
+    // Growing. Nanoseconds, or with a total cycles of so many.
+    busy: [ENGINES]i64, total: [ENGINES]i64,
+    // Bytes on the card.
+    memory: i64,
+}
+// File numbers of this program that lead to a card. How many there are, or UNKNOWN
+// for the programs of others.
+fn doors(proc: *const u8, pid: i64, out: []i64) -> i64 {
+    var p: r.Path
+    let dir = fs_dir_open(programs.path(&p,proc,pid,"/fd"))
+    if dir == null { return r.UNKNOWN }
+    var n = 0
+    var e: FsDirEntry
+    var link: [32]u8
+    while n < out.len && fs_dir_next(dir,&e) {
+        let fd = programs.digits(&e.name)
+        if fd < 0 { continue }
+        programs.path(&p,proc,pid,"/fd/")
+        r.put(&p,&e.name)
+        let got = @syscall(89,&p.text,&link,31)
+        if got < 10 { continue }
+        link[got] = 0
+        if r.starts(&link,"/dev/dri/") { out[n] = fd; n += 1 }
+    }
+    fs_dir_close(dir)
+    return n
+}
+fn client(t: *r.Page, proc: *const u8, pid: i64, fd: i64, out: *Client) -> bool {
+    var p: r.Path
+    programs.path(&p,proc,pid,"/fdinfo/")
+    r.put_number(&p,fd)
+    *out = Client { pid:pid,fd:fd,id:r.UNKNOWN }
+    if !r.load(t,&p.text) { return false }
+    var resident = r.UNKNOWN
+    var older = r.UNKNOWN
+    var parts: [ENGINES]i64
+    var line = 0
+    while line < t.length {
+        let from = line
+        line = r.next_line(t,line)
+        if !r.starts(&t.text[from],"drm-") { continue }
+        var at = from+4
+        while at < t.length && t.text[at] != ':' && t.text[at] != '\n' { at += 1 }
+        if at >= t.length || t.text[at] != ':' { continue }
+        let key = t.text[from+4..at]
+        at += 1
+        if same(key,"client-id") { out.id = r.number(t,&at) }
+        else if same(key,"pdev") { r.tidy(t.text[at..t.length],out.slot[..]) }
+        else if begins(key,"engine-capacity-") { continue }
+        else if begins(key,"engine-") {
+            let e = engine(key[7..])
+            let v = r.number(t,&at)
+            if e >= 0 && v >= 0 { out.busy[e] += v/capacity(t,key[7..]) }
+        }
+        else if begins(key,"cycles-") {
+            let e = engine(key[7..])
+            let v = r.number(t,&at)
+            if e >= 0 && v >= 0 { out.busy[e] += v/capacity(t,key[7..]) }
+        }
+        else if begins(key,"total-cycles-") {
+            let e = engine(key[13..])
+            let v = r.number(t,&at)
+            if e >= 0 && v > out.total[e] { out.total[e] = v }
+        }
+        else if begins(key,"resident-") && on_card(key[9..]) { resident = sum(resident,size(t,at)) }
+        else if begins(key,"memory-") && on_card(key[7..]) { older = sum(older,size(t,at)) }
+    }
+    out.memory = resident
+    if resident < 0 { out.memory = older }
+    if out.memory < 0 { out.memory = 0 }
+    return out.id >= 0 && out.slot[0] != 0
+}
+fn sum(a: i64, b: i64) -> i64 { if b < 0 { return a }; if a < 0 { return b }; return a+b }
+fn same(k: []const u8, with: *const u8) -> bool { return k.len == str_len(with) && mem_cmp_bytes(k.ptr,with,k.len) == 0 }
+fn begins(k: []const u8, with: *const u8) -> bool { let n = str_len(with); return k.len > n && mem_cmp_bytes(k.ptr,with,n) == 0 }
+fn on_card(k: []const u8) -> bool { return begins(k,"vram") || same(k,"vram") || begins(k,"local") }
+fn engine(k: []const u8) -> i64 {
+    let names = ["gfx","render","rcs","compute","ccs","dma","copy","bcs","enc","dec","video","vcs","vecs","jpeg","vpe","uvd","vce","vcn"]
+    let kinds = [0,0,0,1,1,2,2,2,3,3,3,3,3,3,3,3,3,3]
+    for i in 0..18 { if same(k,names[i]) || begins(k,names[i]) { return kinds[i] } }
+    return -1
+}
+// So many engines of one kind can be busy at the same time.
+fn capacity(t: *const r.Page, name: []const u8) -> i64 {
+    let head = "drm-engine-capacity-"
+    var line = 0
+    while line < t.length {
+        if r.starts(&t.text[line],head) && line+20+name.len < t.length && t.text[line+20+name.len] == ':' &&
+            mem_cmp_bytes(&t.text[line+20],name.ptr,name.len) == 0 {
+            var at = line+21+name.len
+            let n = r.number(t,&at)
+            if n > 0 && n < 64 { return n }
+            return 1
+        }
+        line = r.next_line(t,line)
+    }
+    return 1
+}
+fn size(t: *const r.Page, from: i64) -> i64 {
+    var at = from
+    let v = r.number(t,&at)
+    if v < 0 || v > 1000000000000000 { return r.UNKNOWN }
+    if r.starts(&t.text[at]," KiB") { return v*1024 }
+    if r.starts(&t.text[at]," MiB") { return v*1048576 }
+    return v
+}

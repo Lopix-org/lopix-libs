@@ -1,0 +1,259 @@
+// Lines and bars of numbers that go on, such as the use of the processor in the last
+// minute. The newest one stands at the end. Import it as charts.
+import std.math
+import std.mem
+import lopix.access.bridge as at
+import lopix.app.kit as kit
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.theme.roles
+import lopix.ui.layout
+
+extern "libcairo.so.2" fn cairo_set_source_rgba(c: *void, r: f64, g: f64, b: f64, a: f64)
+extern "libcairo.so.2" fn cairo_move_to(c: *void, x: f64, y: f64)
+extern "libcairo.so.2" fn cairo_line_to(c: *void, x: f64, y: f64)
+extern "libcairo.so.2" fn cairo_close_path(c: *void)
+extern "libcairo.so.2" fn cairo_stroke(c: *void)
+extern "libcairo.so.2" fn cairo_fill(c: *void)
+extern "libcairo.so.2" fn cairo_save(c: *void)
+extern "libcairo.so.2" fn cairo_restore(c: *void)
+extern "libcairo.so.2" fn cairo_set_line_width(c: *void, w: f64)
+extern "libcairo.so.2" fn cairo_set_line_join(c: *void, j: i32)
+extern "libcairo.so.2" fn cairo_set_line_cap(c: *void, j: i32)
+extern "libcairo.so.2" fn cairo_set_dash(c: *void, d: *const f64, n: i32, offset: f64)
+
+// What is not known leaves a gap. Never give 0 for it.
+const CHART_GAP = -1
+const CHART_MOST = 2000
+struct Chart {
+    // For the screen reader: the name, and what stands there now in words.
+    name: *const u8, value: *const u8,
+    // The oldest first. Both have so many places. The second one is a dashed line without a
+    // ground below it, or empty.
+    first: []const i64, second: []const i64,
+    // The number at the upper edge. Zero is the greatest of them.
+    most: i64,
+    bars: bool,
+    // Without the lines behind it, for a small one.
+    bare: bool,
+}
+struct Kept { chart: Chart }
+// A part of a whole. Hatched and Soft are the key color too, for what belongs to the first
+// one but is something else. Quiet and Empty are gray.
+enum ShareLook { Full, Hatched, Soft, Quiet, Empty,
+    // The color of the second line of a chart.
+    Second }
+struct Share { value: i64, look: ShareLook }
+struct Shares { list: []const Share }
+
+fn greatest(a: []const i64) -> i64 {
+    var most = 0
+    for n in a { most = max_i64(most,n) }
+    return most
+}
+// A rounded number above it for the upper edge: 1, 2 or 5 and zeros. So the scale stays the
+// same for a while and can be said in words.
+fn round_up(n: i64) -> i64 {
+    var step = 1
+    while step < 1000000000000000000 {
+        for by in [1,2,5] { if n <= step*by { return step*by } }
+        step *= 10
+    }
+    return n
+}
+// Reads the numbers during the call. Repaint it alone with kit.redraw only after changing
+// them where chart_numbers says.
+fn chart(w: *kit.Window, id: i64, box: Box, s: *const Chart) {
+    let k = kit.take[Kept](w)
+    let n = min_i64(CHART_MOST,s.first.len)
+    let m = min_i64(CHART_MOST,s.second.len)
+    let one = kit.many[i64](w,n)
+    let two = kit.many[i64](w,m)
+    if k == null || one.len < n || two.len < m { return }
+    for i in 0..n { one[i] = s.first[s.first.len-n+i] }
+    for i in 0..m { two[i] = s.second[s.second.len-m+i] }
+    k.chart = *s
+    k.chart.first = one
+    k.chart.second = two
+    if k.chart.most <= 0 { k.chart.most = max_i64(1,max_i64(greatest(one),greatest(two))) }
+    let a = kit.Area { name:s.name,value:s.value,draw:paint,keys:kit.Keys.None,data:k as *void,role:at.NativeRole.Image }
+    kit.area(w,id,box,&a)
+}
+// Where a number stands, from the start and from the top.
+fn chart_y(b: Box, n: i64, most: i64) -> f64 {
+    let part = max_i64(0,min_i64(n,most)) as f64/max_i64(1,most) as f64
+    return b.y as f64+(b.h as f64-1.0)*(1.0-part)+0.5
+}
+fn chart_x(b: Box, i: i64, n: i64, rtl: bool) -> f64 {
+    if n < 2 { return b.x as f64 }
+    let along = b.w as f64*i as f64/(n-1) as f64
+    if rtl { return (b.x+b.w) as f64-along }
+    return b.x as f64+along
+}
+fn paint(d: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    let s = &(v.data as *const Kept).chart
+    let t = v.theme
+    let b = v.box
+    if b.w <= 0 || b.h <= 0 { return }
+    if !s.bare {
+        let line = wash(t,t.deep,Wash.Line)
+        let thin = max_i64(1,snap_edge(1,v.percent))
+        for i in 0..5 {
+            var one = snapped(Box { x:b.x,y:b.y+(b.h-1)*i/4,w:b.w,h:1 },v.percent)
+            one.h = thin
+            device_fill(c,one,v.percent,line)
+        }
+    }
+    clip(c,b)
+    if s.bars { paint_bars(c,t,b,s,w.view.rtl) }
+    else {
+        paint_ground(c,t,b,s.first,s.most,w.view.rtl)
+        if s.second.len > 0 { paint_line(c,b,s.second,s.most,w.view.rtl,indicator_ink(t.deep,t.sub),true) }
+        paint_line(c,b,s.first,s.most,w.view.rtl,indicator_ink(t.deep,t.key),false)
+    }
+    restore(c)
+}
+fn paint_line(c: *const Canvas, b: Box, a: []const i64, most: i64, rtl: bool, ink: u32, dashed: bool) {
+    let cr = c.cr
+    cairo_save(cr)
+    color(c,ink)
+    cairo_set_line_width(cr,2.0)
+    cairo_set_line_join(cr,1)
+    if dashed { let dash = [5.0,4.0]; cairo_set_dash(cr,&dash[0],2,0.0) } else { cairo_set_line_cap(cr,1) }
+    // Half of the line would be cut off at the upper and lower edge.
+    let room = Box { x:b.x,y:b.y+1,w:b.w,h:max_i64(1,b.h-2) }
+    var on = false
+    for i in 0..a.len {
+        if a[i] < 0 { on = false; continue }
+        let x = chart_x(room,i,a.len,rtl)
+        let y = chart_y(room,a[i],most)
+        if on { cairo_line_to(cr,x,y); continue }
+        cairo_move_to(cr,x,y)
+        // One number between two gaps is a dot.
+        if i+1 == a.len || a[i+1] < 0 { cairo_line_to(cr,x+0.1,y) }
+        on = true
+    }
+    cairo_stroke(cr)
+    cairo_restore(cr)
+}
+fn paint_ground(c: *const Canvas, t: *const Theme, b: Box, a: []const i64, most: i64, rtl: bool) {
+    // High contrast has the line alone.
+    if t.key == t.ink { return }
+    let cr = c.cr
+    // Over any ground: a card or the panel at the side.
+    cairo_set_source_rgba(cr,((t.key >> 16) & 255) as f64/255.0,((t.key >> 8) & 255) as f64/255.0,(t.key & 255) as f64/255.0,0.13)
+    let low = (b.y+b.h) as f64
+    var from = -1
+    for i in 0..a.len+1 {
+        if i < a.len && a[i] >= 0 {
+            let x = chart_x(b,i,a.len,rtl)
+            if from < 0 { from = i; cairo_move_to(cr,x,low) }
+            cairo_line_to(cr,x,chart_y(b,a[i],most))
+            continue
+        }
+        if from < 0 { continue }
+        cairo_line_to(cr,chart_x(b,i-1,a.len,rtl),low)
+        cairo_close_path(cr)
+        from = -1
+    }
+    cairo_fill(cr)
+}
+fn paint_bars(c: *const Canvas, t: *const Theme, b: Box, s: *const Chart, rtl: bool) {
+    let n = s.first.len
+    if n == 0 { return }
+    color(c,indicator_ink(t.deep,t.key))
+    let pitch = b.w as f64/n as f64
+    let wide = bar_width(pitch)
+    for i in 0..n {
+        if s.first[i] <= 0 { continue }
+        var x = b.x as f64+pitch*i as f64
+        if rtl { x = (b.x+b.w) as f64-pitch*(i+1) as f64 }
+        let y = chart_y(b,s.first[i],s.most)
+        let low = (b.y+b.h) as f64
+        cairo_move_to(c.cr,x,low)
+        cairo_line_to(c.cr,x,y)
+        cairo_line_to(c.cr,x+wide,y)
+        cairo_line_to(c.cr,x+wide,low)
+        cairo_close_path(c.cr)
+    }
+    cairo_fill(c.cr)
+}
+fn bar_width(pitch: f64) -> f64 {
+    var gap = pitch*0.25
+    if gap < 1.0 { gap = 1.0 }
+    if gap > 3.0 { gap = 3.0 }
+    if pitch-gap < 1.0 { return 1.0 }
+    return pitch-gap
+}
+
+// ---- Parts of a whole ----
+
+// Beside each other over the whole width. What is there at all can be seen. Speak the numbers
+// beside it: this is only a picture.
+fn shares(w: *kit.Window, box: Box, all: []const Share) {
+    let k = kit.take[Shares](w)
+    let own = kit.many[Share](w,all.len)
+    if k == null || own.len < all.len { return }
+    for i, a in all { own[i] = a }
+    k.list = own
+    kit.drawing(w,box,paint_shares,k as *void)
+}
+// Its color again, before the word that explains it.
+fn share_dot(w: *kit.Window, box: Box, look: ShareLook) {
+    let one = [Share { value:1,look:look }]
+    shares(w,box,one[..])
+}
+fn paint_shares(d: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    let all = (v.data as *const Shares).list
+    var sum = 0
+    var some = 0
+    for a in all { if a.value > 0 { sum += a.value; some += 1 } }
+    if sum == 0 { return }
+    let gap = 2
+    let least = 3
+    let room = v.box.w-gap*(some-1)-least*some
+    if room < 0 { return }
+    var x = 0
+    var left = some
+    for a in all {
+        if a.value <= 0 { continue }
+        left -= 1
+        var wide = least+(room as f64*a.value as f64/sum as f64+0.5) as i64
+        if left == 0 { wide = v.box.w-x }
+        paint_share(c,v,leading_part(w.view,v.box,x,v.box.y,wide,v.box.h).logical,a.look)
+        x += wide+gap
+    }
+}
+fn paint_share(c: *const Canvas, v: *const kit.AreaView, b: Box, look: ShareLook) {
+    let t = v.theme
+    let key = indicator_ink(t.deep,t.key)
+    var bg = key
+    if look == ShareLook.Hatched { bg = tint(t.deep,key,115) }
+    if look == ShareLook.Soft { bg = tint(t.deep,key,102) }
+    if look == ShareLook.Quiet { bg = wash(t,t.deep,Wash.Frame) }
+    if look == ShareLook.Second { bg = indicator_ink(t.deep,t.sub) }
+    if look == ShareLook.Empty { bg = wash(t,t.deep,Wash.Line) }
+    device_round(c,snapped(b,v.percent),v.percent,2,bg)
+    if look != ShareLook.Hatched { return }
+    clip(c,b)
+    color(c,key)
+    cairo_set_line_width(c.cr,2.5)
+    var x = b.x-b.h
+    while x < b.x+b.w { cairo_move_to(c.cr,x as f64,(b.y+b.h) as f64); cairo_line_to(c.cr,(x+b.h) as f64,b.y as f64); x += 7 }
+    cairo_stroke(c.cr)
+    restore(c)
+}
+// How full something is, in thousandths, as a thin line of 4 units. Below 0 it is not known.
+fn level(w: *kit.Window, box: Box, full: i64) {
+    let n = kit.take[i64](w)
+    if n == null { return }
+    *n = full
+    kit.drawing(w,box,paint_level,n as *void)
+}
+fn paint_level(d: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    let t = v.theme
+    let n = max_i64(0,min_i64(1000,*(v.data as *const i64)))
+    device_round(c,snapped(v.box,v.percent),v.percent,2,wash(t,t.deep,Wash.Frame))
+    if n == 0 { return }
+    device_round(c,snapped(leading_part(w.view,v.box,0,v.box.y,max_i64(3,v.box.w*n/1000),v.box.h).logical,v.percent),v.percent,2,indicator_ink(t.deep,t.key))
+}

@@ -1,0 +1,244 @@
+// The reader of systemd against a stand-in of it on a private bus, which is this same program in
+// another process. Never the real one. The control groups are a folder that this test makes.
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.process
+import lopix.service.bus
+import lopix.system.reading as r
+import lopix.system.services as sv
+
+extern "libsystemd.so.0" fn sd_bus_request_name(bus: *void, name: *const u8, flags: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_wait(bus: *void, us: u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_is_method_call(m: *void, interface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_method_return(m: *void, reply: **void) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_method_errorf(m: *void, reply: **void, name: *const u8, text: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_get_allow_interactive_authorization(m: *void) -> i32
+extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
+
+const TIMER = "/org/freedesktop/systemd1/unit/trim_2etimer"
+const BACKUP = "/org/freedesktop/systemd1/unit/backup_2eservice"
+var failed: bool
+var g_page: r.Page
+fn check(ok: bool, what: *const u8) {
+    if ok { return }
+    io_print("services: FAIL "); io_println(what)
+    failed = true
+}
+
+// ---- The stand-in ----
+
+fn put(m: *void, s: *const u8) { let _ = sd_bus_message_append_basic(m,'s',s) }
+fn unit(m: *void, name: *const u8, title: *const u8, loaded: *const u8, active: *const u8, sub: *const u8, path: *const u8) {
+    let _ = sd_bus_message_open_container(m,'r',"ssssssouso")
+    put(m,name); put(m,title); put(m,loaded); put(m,active); put(m,sub); put(m,"")
+    let none = 0u32
+    let _ = sd_bus_message_append_basic(m,'o',path)
+    let _ = sd_bus_message_append_basic(m,'u',&none)
+    put(m,"")
+    let _ = sd_bus_message_append_basic(m,'o',"/")
+    let _ = sd_bus_message_close_container(m)
+}
+fn units(m: *void) {
+    let _ = sd_bus_message_open_container(m,'a',"(ssssssouso)")
+    unit(m,"bluetooth.service","Bluetooth service","loaded","active","running","/a")
+    unit(m,"boot-step.service","A step at the start","loaded","active","exited","/b")
+    unit(m,"trim.timer","Discard unused blocks","loaded","active","waiting",TIMER)
+    unit(m,"backup.service","Nightly\nbackup","loaded","failed","failed",BACKUP)
+    unit(m,"gone.service","gone.service","not-found","inactive","dead","/d")
+    unit(m,"inner.service","Only others start it","loaded","inactive","dead","/e")
+    unit(m,"login.service","Remote login","loaded","inactive","dead","/f")
+    unit(m,"starting.service","Starts","loaded","activating","start","/g")
+    unit(m,"home.mount","Not a service","loaded","active","mounted","/h")
+    var name: [64]u8
+    for i in 0..1300 {
+        mem_copy_bytes(&name,"crash@0000.service",19)
+        name[6] = '0'+(i/1000) as u8; name[7] = '0'+(i/100%10) as u8; name[8] = '0'+(i/10%10) as u8; name[9] = '0'+(i%10) as u8
+        unit(m,&name,"Passes a crash on","loaded","failed","failed","/i")
+    }
+    unit(m,"getty@tty1.service","Terminal 1","loaded","active","running","/j")
+    let _ = sd_bus_message_close_container(m)
+}
+fn file(m: *void, path: *const u8, state: *const u8) {
+    let _ = sd_bus_message_open_container(m,'r',"ss")
+    put(m,path); put(m,state)
+    let _ = sd_bus_message_close_container(m)
+}
+fn answer(m: *void, out: **void) {
+    if sd_bus_message_is_method_call(m,sv.PROPERTIES,"Get") > 0 {
+        var interface: *const u8
+        var name: *const u8
+        let _ = sd_bus_message_read_basic(m,'s',&interface)
+        let _ = sd_bus_message_read_basic(m,'s',&name)
+        var v = 0u64
+        if str_equal(name,"NextElapseUSecRealtime") { v = 1800000000000000u64 }
+        if str_equal(name,"InactiveEnterTimestamp") { v = 1700000000000000u64 }
+        let _ = sd_bus_message_new_method_return(m,out)
+        if str_equal(name,"Result") {
+            let _ = sd_bus_message_open_container(*out,'v',"s"); put(*out,"exit-code"); let _ = sd_bus_message_close_container(*out)
+        } else {
+            let _ = sd_bus_message_open_container(*out,'v',"t"); let _ = sd_bus_message_append_basic(*out,'t',&v); let _ = sd_bus_message_close_container(*out)
+        }
+        return
+    }
+    if sd_bus_message_is_method_call(m,sv.MANAGER,"StopUnit") > 0 {
+        // What a person who may not do it hears, and the two words and the wish to be asked.
+        var name: *const u8
+        var mode: *const u8
+        let good = sd_bus_message_has_signature(m,"ss") > 0 && sd_bus_message_read_basic(m,'s',&name) > 0 && sd_bus_message_read_basic(m,'s',&mode) > 0 &&
+            str_equal(name,"bluetooth.service") && str_equal(mode,"replace") && sd_bus_message_get_allow_interactive_authorization(m) > 0
+        if good { let _ = sd_bus_message_new_method_errorf(m,out,"org.freedesktop.DBus.Error.AccessDenied","Permission denied") }
+        else { let _ = sd_bus_message_new_method_errorf(m,out,"org.lopix.Wrong","Wrong") }
+        return
+    }
+    if sd_bus_message_is_method_call(m,sv.MANAGER,"EnableUnitFiles") > 0 && sd_bus_message_has_signature(m,"asbb") > 0 ||
+        sd_bus_message_is_method_call(m,sv.MANAGER,"DisableUnitFiles") > 0 && sd_bus_message_has_signature(m,"asb") > 0 ||
+        sd_bus_message_is_method_call(m,sv.MANAGER,"ResetFailedUnit") > 0 && sd_bus_message_has_signature(m,"s") > 0 ||
+        sd_bus_message_is_method_call(m,sv.MANAGER,"ResetFailed") > 0 && sd_bus_message_has_signature(m,"") > 0 ||
+        sd_bus_message_is_method_call(m,sv.MANAGER,"Reload") > 0 && sd_bus_message_has_signature(m,"") > 0 {
+        let _ = sd_bus_message_new_method_return(m,out)
+        return
+    }
+    let list = sd_bus_message_is_method_call(m,sv.MANAGER,"ListUnitsByPatterns") > 0
+    if list || sd_bus_message_is_method_call(m,sv.MANAGER,"ListUnitFilesByPatterns") > 0 {
+        if sd_bus_message_has_signature(m,"asas") <= 0 { return }
+        let _ = sd_bus_message_new_method_return(m,out)
+        if list { units(*out); return }
+        let _ = sd_bus_message_open_container(*out,'a',"(ss)")
+        file(*out,"/usr/lib/systemd/system/bluetooth.service","enabled")
+        file(*out,"/usr/lib/systemd/system/login.service","disabled")
+        file(*out,"/usr/lib/systemd/system/inner.service","static")
+        file(*out,"/tmp/home/print.service","disabled")
+        file(*out,"/usr/lib/systemd/system/getty@.service","enabled")
+        file(*out,"/usr/lib/systemd/system/never.service","masked")
+        let _ = sd_bus_message_close_container(*out)
+    }
+}
+fn peer() -> i64 {
+    var bus: *void
+    if sd_bus_open_user(&bus) < 0 || sd_bus_request_name(bus,sv.SERVICE,2) <= 0 { return 1 }
+    loop {
+        var m: *void
+        let rc = sd_bus_process(bus,&m)
+        if rc < 0 { return 3 }
+        if rc == 0 { if sd_bus_wait(bus,1000000) < 0 { return 4 }; continue }
+        if m == null { continue }
+        var out: *void
+        answer(m,&out)
+        if out != null { let _ = sd_bus_send(null,out,null); let _ = sd_bus_message_unref(out) }
+        let _ = sd_bus_message_unref(m)
+    }
+    return 0
+}
+
+// ---- The checks ----
+
+fn write(path: *const u8, s: *const u8) {
+    let fd = os_open(path,OS_O_WRONLY|OS_O_CREAT|OS_O_TRUNC,0x1a4)
+    if fd < 0 { check(false,path); return }
+    let _ = os_write(fd,s,str_len(s))
+    let _ = os_close(fd)
+}
+fn find(l: *const sv.List, name: *const u8) -> *const sv.Unit {
+    let i = sv.at(l,name)
+    if i < 0 { return null }
+    return &l.units[i]
+}
+fn is(l: *const sv.List, name: *const u8, state: sv.State, boot: sv.Boot) {
+    let u = find(l,name)
+    check(u != null && u.state == state && u.boot == boot,name)
+}
+// 0 fine, 1 refused, 2 anything else.
+fn said(bus: *void, m: *void) -> i64 {
+    if m == null { return 2 }
+    var e: sv.BusFault
+    var reply: *void
+    let rc = sv.sd_bus_call(bus,m,2000000u64,&e,&reply)
+    var result = 0
+    if rc < 0 { result = 2; if e.name != null && str_equal(e.name,"org.freedesktop.DBus.Error.AccessDenied") { result = 1 } }
+    sv.sd_bus_error_free(&e)
+    let _ = sd_bus_message_unref(m)
+    let _ = sd_bus_message_unref(reply)
+    return result
+}
+fn read(bus: *void, l: *sv.List, f: *sv.Files) {
+    write("/tmp/home/print.service","[Unit]\nDescription=Printing\n")
+    var ready = false
+    for _ in 0..200 { if sv.files(bus,f) { ready = true; break }; os_sleep_ms(10) }
+    check(ready && f.count == 5,"files, without a template")
+    check(sv.read(bus,f,l),"read")
+    check(l.count == 9,"nothing else")
+    is(l,"bluetooth.service",sv.State.Running,sv.Boot.On)
+    is(l,"boot-step.service",sv.State.Done,sv.Boot.Always)
+    is(l,"trim.timer",sv.State.Waiting,sv.Boot.Always)
+    is(l,"backup.service",sv.State.Failed,sv.Boot.Always)
+    is(l,"login.service",sv.State.Off,sv.Boot.Off)
+    is(l,"print.service",sv.State.Off,sv.Boot.Off)
+    is(l,"starting.service",sv.State.Starting,sv.Boot.Always)
+    is(l,"getty@tty1.service",sv.State.Running,sv.Boot.Always)
+    check(find(l,"inner.service") == null && find(l,"gone.service") == null && find(l,"never.service") == null,"what nobody can use is not there")
+    let u = find(l,"backup.service")
+    check(u != null && u.ended == 1700000000000000 && str_equal(&u.result,"exit-code") && u.title[7] != '\n',"why it failed")
+    let t = find(l,"trim.timer")
+    check(t != null && t.timer && t.next == 1800000000000000,"when it runs next")
+    let p = find(l,"print.service")
+    check(p != null && str_equal(&p.title,"Printing"),"the title from its file")
+}
+fn many(l: *const sv.List) {
+    // More copies than there is room for in a list: they are one.
+    let c = find(l,"crash@0000.service")
+    check(c != null && c.copies == 1300,"copies of a template are one unit")
+    if c != null && c.copies != 1300 { io_print_i64(c.copies); io_println(" copies") }
+}
+fn needs(l: *sv.List) {
+    let _ = fs_mkdir_p("/tmp/home/groups/bluetooth.service",0x1c0)
+    let _ = fs_mkdir_p("/tmp/home/groups/system-getty.slice/getty@tty1.service",0x1c0)
+    write("/tmp/home/groups/bluetooth.service/cpu.stat","usage_usec 2500\nuser_usec 1\n")
+    write("/tmp/home/groups/bluetooth.service/memory.stat","anon 8192\nfile 99999\n")
+    write("/tmp/home/groups/system-getty.slice/getty@tty1.service/cpu.stat","usage_usec 7\n")
+    sv.groups(l,"/tmp/home/groups")
+    for &u in l.units[..l.count] { let _ = sv.measure(&g_page,"/tmp/home/groups",u) }
+    let b = find(l,"bluetooth.service")
+    check(b != null && b.time == 2500000 && b.memory == 8192,"time and memory")
+    let g = find(l,"getty@tty1.service")
+    check(g != null && g.time == 7000 && g.memory == r.UNKNOWN,"below a slice, and what cannot be read is unknown")
+    let o = find(l,"login.service")
+    check(o != null && o.time == r.UNKNOWN && o.memory == r.UNKNOWN,"one that is off needs nothing, and we do not say 0")
+}
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") { return 1 }
+    if env_has("SYSTEMD_PEER") { return peer() }
+    if !env_has("DBUS_SESSION_BUS_ADDRESS") {
+        let own = ["/usr/bin/dbus-run-session","--","/suite/tests/system/services"]
+        let q = proc_spawn(own[..],null)
+        if q == null { return 2 }
+        var status: ProcStatus
+        let _ = proc_wait(q,&status)
+        if !status.exited { return 3 }
+        return status.exit_code
+    }
+    let command = ["/suite/tests/system/services"]
+    let vars = [ProcEnvPair { key:"SYSTEMD_PEER",val:"1" }]
+    let options = ProcOpts { env_overrides:vars[..] }
+    let p = proc_spawn(command[..],&options)
+    if p == null { return 2 }
+    var bus: *void
+    var l = sv.List { units:heap_alloc_zeroed(sv.MOST*sizeof(sv.Unit)) as *sv.Unit }
+    var f = sv.Files { list:heap_alloc_zeroed(sv.MOST*sizeof(sv.Known)) as *sv.Known }
+    if l.units != null && f.list != null && sv.open(&bus,false) {
+        read(bus,&l,&f); many(&l); needs(&l)
+        check(said(bus,sv.change(bus,sv.Do.Stop,"bluetooth.service")) == 1,"a refusal arrives")
+        check(said(bus,sv.change(bus,sv.Do.On,"login.service")) == 0 && said(bus,sv.change(bus,sv.Do.Off,"login.service")) == 0 &&
+            said(bus,sv.change(bus,sv.Do.Forget,"backup.service")) == 0 && said(bus,sv.change(bus,sv.Do.ForgetAll,"")) == 0 && said(bus,sv.reload(bus)) == 0,"the other questions have the right shape")
+        sv.shut(&bus)
+    } else { check(false,"open") }
+    heap_free(l.units as *u8)
+    heap_free(f.list as *u8)
+    let _ = proc_kill(p)
+    let _ = proc_wait(p,null)
+    if failed { return 1 }
+    io_println("services passed")
+    return 0
+}

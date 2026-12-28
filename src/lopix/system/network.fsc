@@ -1,0 +1,70 @@
+// Network devices and what went through them.
+import std.mem
+import lopix.system.reading as r
+import lopix.system.drives as drives
+
+const MOST = 64
+struct Device {
+    name: [32]u8, received: i64, sent: i64,
+    // Traffic of a bridge, a tunnel or a container passes a real device too, so
+    // only real ones count in a sum.
+    counts: bool,
+}
+struct Devices { list: [MOST]Device, count: i64 }
+
+fn read(t: *r.Page, proc: *const u8, out: *Devices) -> bool {
+    var p: r.Path
+    out.count = 0
+    if !r.load(t,r.path_of(&p,proc,"/net/dev",null,null)) { return false }
+    r.whole_lines(t)
+    // Two lines of headings.
+    var line = r.next_line(t,r.next_line(t,0))
+    while line < t.length && out.count < MOST {
+        var at = line
+        line = r.next_line(t,line)
+        while at < t.length && t.text[at] == ' ' { at += 1 }
+        let name = at
+        while at < t.length && t.text[at] != ':' && t.text[at] != '\n' { at += 1 }
+        let length = at-name
+        if at >= t.length || t.text[at] != ':' || length == 0 || length > 31 { continue }
+        at += 1
+        let down = r.number(t,&at)
+        if down < 0 || !r.skip(t,&at,7) { continue }
+        let up = r.number(t,&at)
+        if up < 0 { continue }
+        let d = &out.list[out.count]
+        *d = Device { received:down,sent:up }
+        mem_copy_bytes(&d.name,&t.text[name],length)
+        d.counts = real(&d.name)
+        out.count += 1
+    }
+    return true
+}
+fn real(name: *const u8) -> bool {
+    if str_equal(name,"lo") { return false }
+    let copies = ["veth","docker","br","virbr","vnet","tun","tap","wg","bond","team","dummy","ifb"]
+    for c in copies { if r.starts(name,c) { return false } }
+    var i = 0
+    // A VLAN, as in eth0.7.
+    while name[i] != 0 { if name[i] == '.' { return false }; i += 1 }
+    return true
+}
+
+enum Kind { Other, Wired, Wireless, Tunnel }
+// Bits in a second, or UNKNOWN. Wireless devices do not say it here.
+struct Facts { kind: Kind, up: bool, speed: i64 }
+fn facts(sys: *const u8, name: *const u8, out: *Facts) {
+    var p: r.Path
+    *out = Facts { speed:r.UNKNOWN }
+    if !drives.plain(name) { return }
+    var word: [32]u8
+    r.line_in(r.path_of(&p,sys,"/class/net/",name,"/operstate"),word[..])
+    // A tunnel has no such state.
+    out.up = str_equal(&word,"up") || str_equal(&word,"unknown")
+    let speed = r.number_in(r.path_of(&p,sys,"/class/net/",name,"/speed"))
+    if out.up && speed > 0 && speed < 100000000 { out.speed = speed*1000000 }
+    if r.number_in(r.path_of(&p,sys,"/class/net/",name,"/phy80211/index")) >= 0 { out.kind = Kind.Wireless }
+    else if r.starts(name,"wl") { out.kind = Kind.Wireless }
+    else if r.starts(name,"wg") || r.starts(name,"tun") || r.starts(name,"tap") { out.kind = Kind.Tunnel }
+    else if real(name) { out.kind = Kind.Wired }
+}

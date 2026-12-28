@@ -53,6 +53,9 @@ struct LongColumn {
     sort: LongSort,
     // Its header does nothing.
     plain: bool,
+    // A bold line above the name, such as the sum of the column. One column with it makes
+    // the header two lines high.
+    total: *const u8,
 }
 // What the application says about one row. Its words are read at once, so they may
 // lie in one buffer for all rows.
@@ -64,6 +67,15 @@ struct LongRow {
     cells: [LONG_COLUMNS]*const u8,
     // Paler, such as a file that was cut.
     faint: bool,
+    // Small words behind the name, and whether they tell of something wrong.
+    note: *const u8, bad: bool,
+    // Of a tree: how deep it stands, whether rows below it can be shown, and whether they are.
+    level: i64, opens: bool, open: bool,
+    // How much color of the accent lies behind each cell, 0 to 100. A cell without it is paler.
+    // One with 1 has the usual ink and no color to speak of.
+    heat: [LONG_COLUMNS]u8,
+    // One more than the cell whose words tell of something wrong, or zero.
+    wrong: i64,
 }
 struct LongSpec {
     // What the screen reader says.
@@ -86,8 +98,16 @@ struct LongSpec {
     // Only the picture and the name of a row take the pointer, and all of a selected
     // one. The rest is empty room: a click there selects nothing, a frame can begin.
     snug: bool,
+    // Rows can open: there is room for an arrow before each name. Not together with snug.
+    tree: bool,
+    // Whether a row is a heading above others. It has a name and a note and cannot be selected.
+    heading: fn(*void, i64) -> bool,
+    // The person can move the columns after the first one.
+    movable: bool,
+    // The right button on the header sends Context with row 0 and the column as value.
+    head_menu: bool,
 }
-enum LongDrag { None, Row, Bar, Band, Edge }
+enum LongDrag { None, Row, Bar, Band, Edge, Column }
 // The model of the application owns it. A cleared one is ready. Free it with
 // long_close, never copy or move it, and show it in one place only.
 struct LongState {
@@ -101,7 +121,7 @@ struct LongView {
     view: Viewport, metrics: NativeMetrics, outer: Box, head: Box, body: Box, bar: scrolls.ScrollView,
     // Pitch is from one line to the next, and tile the width of one. Tiles have a gap
     // between them and room around all of them, rows have neither.
-    shape: LongShape, pitch: i64, across: i64, tile: i64, gap: i64, room: i64, picture: i64, line: i64,
+    shape: LongShape, tree: bool, pitch: i64, across: i64, tile: i64, gap: i64, room: i64, picture: i64, line: i64,
     // From the start of the body.
     shown: i64, at: [LONG_COLUMNS]i64, wide: [LONG_COLUMNS]i64, trailing: [LONG_COLUMNS]bool,
     follow: bool, hover: i64, head_hover: i64, head_now: i64,
@@ -183,6 +203,34 @@ fn long_reordered(s: *LongState, to: []const i64, count: i64) -> bool {
     return pick_reorder(&s.pick,to,count)
 }
 
+// Whether the pointer is over the rows or the header. An application that orders its
+// rows anew again and again waits with it for so long.
+fn long_pointed(s: *const LongState) -> bool { return s.view.hover > 0 || s.view.head_hover > 0 || s.view.drag != LongDrag.None }
+
+// ---- Headings ----
+
+fn long_is_heading(spec: *const LongSpec, row: i64) -> bool { return spec.heading != null && row >= 0 && row < spec.count && spec.heading(spec.data,row) }
+// The next row from here that is none, first in this direction, then in the other. -1 without any.
+fn long_solid(spec: *const LongSpec, row: i64, back: bool) -> i64 {
+    if spec.heading == null { return row }
+    var by = 1
+    if back { by = -1 }
+    for _ in 0..2 {
+        var i = row
+        while i >= 0 && i < spec.count {
+            if !spec.heading(spec.data,i) { return i }
+            i += by
+        }
+        by = -by
+    }
+    return -1
+}
+// A range over several groups takes no heading with it.
+fn long_unhead(s: *LongState, spec: *const LongSpec) {
+    if spec.heading == null || s.pick.count == 0 { return }
+    for i in 0..min_i64(spec.count,s.pick.rows) { if pick_has(&s.pick,i) && spec.heading(spec.data,i) { pick_set(&s.pick,i,false) } }
+}
+
 // ---- Places ----
 
 fn long_header(spec: *const LongSpec) -> bool { return spec.columns.len > 0 && spec.shape == LongShape.Rows }
@@ -231,7 +279,10 @@ fn long_arrange(s: *LongState, c: *const Canvas, t: *const Theme, view: Viewport
     let old_pitch = v.pitch
     let old_across = v.across
     var head = 0
-    if long_header(spec) { head = m.field_height }
+    if long_header(spec) {
+        head = m.field_height
+        for &a in spec.columns { if a.total != null { head = m.field_height+line-4; break } }
+    }
     if box.h < head+m.min_target || box.w < 2*m.min_target { return false }
     v.view = view
     v.metrics = m
@@ -240,6 +291,7 @@ fn long_arrange(s: *LongState, c: *const Canvas, t: *const Theme, view: Viewport
     v.head = Box { x:box.x,y:box.y,w:box.w,h:head }
     v.body = Box { x:box.x,y:box.y+head,w:box.w,h:box.h-head }
     v.shape = spec.shape
+    v.tree = spec.tree && spec.shape == LongShape.Rows
     v.picture = spec.picture
     // The bar has its place also when there is nothing to scroll, so tiles and
     // columns do not jump when a folder grows.
@@ -347,7 +399,20 @@ fn long_cut(a: Box, b: Box) -> Box {
     let y = max_i64(a.y,b.y)
     return Box { x:x,y:y,w:max_i64(0,min_i64(a.x+a.w,b.x+b.w)-x),h:max_i64(0,min_i64(a.y+a.h,b.y+b.h)-y) }
 }
-fn long_name_from(v: *const LongView) -> i64 { return long_lead(&v.metrics)+v.picture+long_beside(&v.metrics) }
+// The arrow of a tree, and the room up to what follows it. A level is as far as both.
+const LONG_ARROW = 16
+const LONG_LEVEL = 26
+fn long_tree(v: *const LongView) -> i64 {
+    if v.tree { return LONG_LEVEL }
+    return 0
+}
+// Where a press opens the row, over its whole height.
+fn long_arrow(s: *const LongState, row: i64, level: i64) -> Box {
+    let v = &s.view
+    let b = long_box(s,row)
+    return leading_part(v.view,b,max_i64(0,long_lead(&v.metrics)+level*LONG_LEVEL-LONG_NEAR),b.y,LONG_ARROW+2*LONG_NEAR,b.h).logical
+}
+fn long_name_from(v: *const LongView) -> i64 { return long_lead(&v.metrics)+long_tree(v)+v.picture+long_beside(&v.metrics) }
 fn long_name_options(v: *const LongView) -> TextOptions {
     if v.shape == LongShape.Tiles { return TextOptions { width:v.tile-2*TILE_BESIDE,wrap:true,most:2,rtl:v.view.rtl,align:TextAlign.Center } }
     return TextOptions { rtl:v.view.rtl }
@@ -418,7 +483,7 @@ fn long_name_box(s: *const LongState, row: i64) -> Box {
         return Box { x:b.x,y:y-(m.field_height-v.line)/2,w:b.w,h:m.field_height }
     }
     // Close behind the picture, so that the letters hardly move.
-    let from = long_lead(m)+v.picture+2
+    let from = long_lead(m)+long_tree(v)+v.picture+2
     return leading_part(v.view,b,from,b.y+(b.h-m.field_height)/2,min_i64(v.wide[0]-from,420),m.field_height).logical
 }
 
@@ -514,6 +579,7 @@ fn long_find(s: *const LongState, spec: *const LongSpec, what: *const u8, from: 
     let rows = s.pick.rows
     for j in 0..rows {
         let i = (from+j)%rows
+        if long_is_heading(spec,i) { continue }
         let name = long_name(spec,i)
         if name != null && long_begins(name,what) { return i }
     }
@@ -589,6 +655,26 @@ fn long_picture(c: *const Canvas, v: *const LongView, r: *const LongRow, b: Box,
     if r.picture != null { style.paint_picture(c,r.picture,b,!r.faint) }
     else if r.icon != 0 { icons.paint_icon(c,r.icon,icons.measure_icon(b.x,b.y,b.w,v.view.percent),ink,v.view.rtl) }
 }
+// The color of a cell with so much heat over this ground.
+fn long_heat(t: *const Theme, bg: u32, heat: u8) -> u32 {
+    if heat < 2 || t.key == t.ink { return bg }
+    return tint(bg,t.key,min_i64(100,heat as i64) as u32*255/100)
+}
+fn paint_long_heading(c: *const Canvas, t: *const Theme, s: *const LongState, r: *const LongRow, row: i64) {
+    let v = &s.view
+    var b = long_box(s,row)
+    device_clip(c,snapped(long_wide(s,row),v.view.percent),v.view.percent)
+    defer restore(c)
+    // It belongs to the rows below it.
+    b.y += 6
+    b.h -= 6
+    let style_of = text_style(t,TypeRole.Heading)
+    let from = long_lead(&v.metrics)+4
+    let ink = readable_ink(t.deep,t.sub)
+    style.paint_row_text(c,v.view,style_of,b,from,b.w-from,r.name,TextAlign.Leading,ink)
+    let wide = measure_text(c,r.name,style_of,TextOptions { rtl:v.view.rtl }).logical.w
+    style.paint_row_text(c,v.view,text_style(t,TypeRole.Auxiliary),b,from+wide+8,b.w-from-wide-8,r.note,TextAlign.Leading,ink)
+}
 fn long_ink(t: *const Theme, bg: u32, r: *const LongRow, state: InputSemantics, second: bool) -> u32 {
     var ink = t.ink
     if state.selected { ink = t.on_tint }
@@ -624,13 +710,49 @@ fn paint_long_row(c: *const Canvas, t: *const Theme, s: *const LongState, r: *co
     let bg = list_chrome(c,t,v.view,*m,wide,state,t.deep)
     let body = text_style(t,TypeRole.Body)
     var from = long_lead(m)
+    if v.tree {
+        from += r.level*LONG_LEVEL
+        if r.opens {
+            var arrow = icons.Icon.Disclosure as i64
+            if r.open { arrow = icons.Icon.Dropdown as i64 }
+            style.paint_arrow(c,v.view,leading_part(v.view,b,from,b.y+(b.h-LONG_ARROW)/2,LONG_ARROW,LONG_ARROW).logical,arrow,indicator_ink(bg,t.sub))
+        }
+        from += LONG_LEVEL
+    }
     if r.picture != null || r.icon != 0 {
         long_picture(c,v,r,leading_part(v.view,b,from,b.y+(b.h-v.picture)/2,v.picture,v.picture).logical,indicator_ink(bg,t.sub))
         from += v.picture+long_beside(m)
     }
-    style.paint_row_text(c,v.view,body,b,from,v.wide[0]-from-m.inline_gap,r.name,TextAlign.Leading,long_ink(t,bg,r,state,false))
+    var room = v.wide[0]-from-m.inline_gap
+    style.paint_row_text(c,v.view,body,b,from,room,r.name,TextAlign.Leading,long_ink(t,bg,r,state,false))
+    if r.note != null && r.note[0] != 0 && r.name != null {
+        let wide = measure_text(c,r.name,body,TextOptions { rtl:v.view.rtl }).logical.w+10
+        from += wide
+        room -= wide
+        var ink = t.sub
+        if r.bad { ink = t.error }
+        // A few letters of it would say nothing.
+        if room > 24 { style.paint_row_text(c,v.view,text_style(t,TypeRole.Auxiliary),b,from,room,r.note,TextAlign.Leading,readable_ink(bg,ink)) }
+    }
     for i in 1..v.shown {
-        style.paint_row_text(c,v.view,body,b,v.at[i]+m.inline_gap,v.wide[i]-m.inline_gap-long_end(v,i),r.cells[i-1],long_align(v,i),long_ink(t,bg,r,state,true))
+        let heat = r.heat[i-1]
+        let under = long_heat(t,bg,heat)
+        if under != bg {
+            // A line of the ground stays between two rows.
+            var cell = snapped(leading_part(v.view,b,v.at[i],b.y,v.wide[i],b.h).logical,p)
+            let line = max_i64(1,snap_edge(1,p))
+            cell.h -= line
+            // The outline of a chosen row goes on around it.
+            if state.ring || state.selected {
+                let edge = max_i64(1,snap_edge(m.focus,p))
+                cell.y += edge
+                cell.h -= 2*edge-line
+            }
+            device_fill(c,cell,p,under)
+        }
+        var ink = long_ink(t,under,r,state,heat == 0)
+        if r.wrong == i { ink = readable_ink(under,t.error) }
+        style.paint_row_text(c,v.view,body,b,v.at[i]+m.inline_gap,v.wide[i]-m.inline_gap-long_end(v,i),r.cells[i-1],long_align(v,i),ink)
     }
 }
 fn long_end(v: *const LongView, i: i64) -> i64 {
@@ -672,6 +794,7 @@ fn paint_long(s: *const LongState, c: *const Canvas, t: *const Theme, spec: *con
         if q.w <= 0 || q.h <= 0 { continue }
         var r: LongRow
         spec.ask(spec.data,i,&r)
+        if long_is_heading(spec,i) { paint_long_heading(c,t,s,&r,i); continue }
         paint_long_row(c,t,s,&r,i,focused,spec.snug)
     }
     if s.pick.rows == 0 && spec.empty != null {
@@ -707,15 +830,21 @@ fn paint_long_head(s: *const LongState, c: *const Canvas, t: *const Theme, spec:
     device_fill(c,Box { x:all.x,y:all.y+all.h-thin,w:all.w,h:thin },p,rule)
     for i in 0..v.shown {
         let col = &spec.columns[i]
-        let b = long_head_box(s,i)
+        var b = long_head_box(s,i)
         device_clip(c,snapped(b,p),p)
         let bg = collection_chrome(c,t,v.view,*m,Box { x:b.x,y:b.y,w:b.w,h:b.h-1 },InputSemantics { visible:true,enabled:true,
             ring:focused && focus_shown() && v.head_now == i,hovered:v.head_hover == i+1 && edge == 0 && !col.plain && v.drag == LongDrag.None },t.deep)
         var from = m.inline_gap
-        if i == 0 { from = long_lead(m) }
+        if i == 0 { from = long_lead(m)+long_tree(v) }
         let end = long_end(v,i)
         var room = b.w-from-end
         var ink = t.sub
+        if col.total != null {
+            // Two lines close to each other, in the middle together.
+            let half = (b.h-1)/2
+            style.paint_row_text(c,v.view,text_style(t,TypeRole.Emphasis),Box { x:b.x,y:b.y+3,w:b.w,h:half },from,room,col.total,long_align(v,i),readable_ink(bg,t.ink))
+            b = Box { x:b.x,y:b.y+half-1,w:b.w,h:half }
+        }
         if col.sort != LongSort.None {
             // The arrow stands beside the name. A number keeps its name at the end.
             ink = t.ink
@@ -732,6 +861,14 @@ fn paint_long_head(s: *const LongState, c: *const Canvas, t: *const Theme, spec:
         if v.trailing[i] { start = b.w-end-room }
         style.paint_row_text(c,v.view,style_of,b,start,room,col.name,long_align(v,i),readable_ink(bg,ink))
         restore(c)
+    }
+    if v.drag == LongDrag.Column {
+        // Where the column goes: a line before its new place.
+        var x = v.at[v.was]
+        if v.was > v.column { x += v.wide[v.was] }
+        let line = snapped(leading_part(v.view,Box { x:v.body.x,y:v.head.y,w:v.body.w,h:v.head.h },min_i64(x,v.body.w-1),v.head.y,1,v.head.h).logical,p)
+        device_fill(c,Box { x:line.x-thin/2,y:line.y,w:2*thin,h:line.h },p,indicator_ink(t.deep,t.key))
+        return
     }
     if v.head_hover == 0 && edge == 0 && t.frame != t.ink { return }
     for i in 1..v.shown {

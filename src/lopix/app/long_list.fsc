@@ -41,7 +41,11 @@ fn place(w: *kit.Window, id: i64, box: Box, spec: *const LongSpec, s: *LongState
     // The application's array may be gone after view.
     let n = min_i64(LONG_COLUMNS,spec.columns.len)
     let own = kit.many[LongColumn](w,n)
-    for i in 0..n { own[i] = spec.columns[i]; own[i].name = kit.text(w,own[i].name[..str_len(own[i].name)]) }
+    for i in 0..n {
+        own[i] = spec.columns[i]
+        own[i].name = kit.text(w,own[i].name[..str_len(own[i].name)])
+        if own[i].total != null { own[i].total = kit.text(w,own[i].total[..str_len(own[i].total)]) }
+    }
     h.spec.columns = own
     if spec.count > PICK_LIMIT { io_eprintln("lopix.app: too many rows in a long list") }
     if !long_arrange(s,w.canvas,&w.theme,w.view,box,w.compact,&h.spec) { return }
@@ -96,7 +100,10 @@ fn draw_head(d: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView)
 fn act(w: *kit.Window, h: *const LongList, kind: kit.ActionKind, row: i64, value: i64) {
     parts.act(w,kit.Action { kind:kind,id:h.id,row:row,key:kit.key(h.id,row),value:value })
 }
-fn changed(w: *kit.Window, h: *const LongList) { act(w,h,kit.ActionKind.Change,h.state.pick.now+1,h.state.pick.count) }
+fn changed(w: *kit.Window, h: *const LongList) {
+    long_unhead(h.state,&h.spec)
+    act(w,h,kit.ActionKind.Change,h.state.pick.now+1,h.state.pick.count)
+}
 // Only another part of the list is in sight. View is not called.
 fn scrolled(w: *kit.Window, h: *const LongList) {
     parts.touch(w,h.id,Box {})
@@ -110,7 +117,33 @@ fn touch_row(w: *kit.Window, h: *const LongList, row: i64) {
     parts.touch(w,h.id,Box { x:b.x-v.outer.x,y:b.y-v.outer.y,w:b.w,h:b.h })
 }
 // The row that takes the pointer here, from the corner of the window, or -1.
-fn touched(w: *kit.Window, h: *const LongList, x: i64, y: i64) -> i64 { return long_touch(h.state,w.canvas,&w.theme,&h.spec,x,y) }
+fn touched(w: *kit.Window, h: *const LongList, x: i64, y: i64) -> i64 {
+    let row = long_touch(h.state,w.canvas,&w.theme,&h.spec,x,y)
+    if long_is_heading(&h.spec,row) { return -1 }
+    return row
+}
+// Opens or closes a row of a tree. False when it does neither.
+fn unfold(w: *kit.Window, h: *const LongList, row: i64, open: bool) -> bool {
+    if !h.spec.tree || row < 0 || row >= h.state.pick.rows { return false }
+    var r: LongRow
+    h.spec.ask(h.spec.data,row,&r)
+    if !r.opens || r.open == open { return false }
+    act(w,h,kit.ActionKind.Toggle,row+1,open as i64)
+    return true
+}
+// Left on a row that is closed leads to the one it belongs to.
+fn above(h: *const LongList, row: i64) -> i64 {
+    var r: LongRow
+    h.spec.ask(h.spec.data,row,&r)
+    let level = r.level
+    for i in 0..row rev {
+        if long_is_heading(&h.spec,i) { return -1 }
+        r = LongRow {}
+        h.spec.ask(h.spec.data,i,&r)
+        if r.level < level { return i }
+    }
+    return -1
+}
 fn hover(w: *kit.Window, h: *const LongList, row: i64) {
     let v = &h.state.view
     if v.hover != row+1 {
@@ -132,6 +165,11 @@ fn use(d: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
         kit.AreaKind.Down,kit.AreaKind.Move,kit.AreaKind.Up => { v.mx = e.x+v.outer.x; v.my = e.y+v.outer.y }
         kit.AreaKind.Leave => { v.mx = -1; v.my = -1 }
         _ => {}
+    }
+    if (e.kind == kit.AreaKind.Text || e.kind == kit.AreaKind.Key) && long_is_heading(&h.spec,s.pick.now) {
+        let row = long_solid(&h.spec,s.pick.now,false)
+        if row < 0 { return false }
+        s.pick.now = row
     }
     match e.kind {
         kit.AreaKind.Text => {
@@ -182,7 +220,21 @@ fn key(w: *kit.Window, h: *const LongList, e: *const kit.AreaEvent) -> bool {
     // The number block without Num Lock.
     let pad = [0xff50u32,0xff51,0xff52,0xff53,0xff54,0xff55,0xff56,0xff57]
     if sym >= 0xff95 && sym <= 0xff9c { sym = pad[sym as i64-0xff95] }
-    let to = long_step(s,sym)
+    if h.spec.tree && (sym == 0xff51 || sym == 0xff53) && e.mods == 0 && s.pick.rows > 0 {
+        let open = (sym == 0xff53) != w.view.rtl
+        if unfold(w,h,s.pick.now,open) { return true }
+        var next = s.pick.now
+        if !open { next = above(h,next) }
+        else {
+            var r: LongRow
+            h.spec.ask(h.spec.data,next,&r)
+            if r.opens && next+1 < s.pick.rows { next += 1 }
+        }
+        if next >= 0 && next != s.pick.now { go(w,h,next,false,false) }
+        return true
+    }
+    var to = long_step(s,sym)
+    if to >= 0 { to = long_solid(&h.spec,to,to < s.pick.now || sym == 0xff57) }
     if to >= 0 {
         v.typed_size = 0
         if ctrl && !shift && !h.spec.single {
@@ -250,6 +302,11 @@ fn down(w: *kit.Window, h: *const LongList, e: *const kit.AreaEvent) {
     }
     if e.button != 1 && e.button != 3 { return }
     let row = touched(w,h,x,y)
+    if e.button == 1 && h.spec.tree && row >= 0 {
+        var r: LongRow
+        h.spec.ask(h.spec.data,row,&r)
+        if r.opens && long_inside(long_arrow(s,row,r.level),x,y) { let _ = unfold(w,h,row,!r.open); return }
+    }
     let many = !h.spec.single
     let ctrl = many && (e.mods & strip.COMMAND_CTRL) != 0
     let shift = many && (e.mods & strip.COMMAND_SHIFT) != 0
@@ -382,7 +439,9 @@ fn use_head(d: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
     var edge: i64
     match e.kind {
         kit.AreaKind.Down => {
+            if e.button == 3 && h.spec.head_menu { act(w,&h,kit.ActionKind.Context,0,long_head_hit(s,x,y,&edge)+1); return true }
             if e.button != 1 { return false }
+            v.px = x
             let i = long_head_hit(s,x,y,&edge)
             if edge > 0 && e.count == 2 { s.widths[edge] = 0; w.rebuild = true; return true }
             v.pressed = i
@@ -397,12 +456,22 @@ fn use_head(d: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
                 return true
             }
             let i = long_head_hit(s,x,y,&edge)
+            let held = same_key(w.state.capture,piece(h.id,1,Piece.Head))
+            if v.drag == LongDrag.Column && !held { v.drag = LongDrag.None }
+            if held && h.spec.movable && v.pressed > 0 && v.pressed < v.shown && (v.drag == LongDrag.Column || abs_i64(x-v.px) > 2*APART) {
+                v.drag = LongDrag.Column
+                v.column = v.pressed
+                if i > 0 { v.was = i } else if v.was == 0 || i == 0 { v.was = v.column }
+                w.repaint = true
+                return true
+            }
             if v.head_hover == i+1 && v.head_edge == max_i64(0,edge) { kit.still(w) }
             v.head_hover = i+1
             v.head_edge = max_i64(0,edge)
         }
         kit.AreaKind.Up => {
-            let sized = v.drag == LongDrag.Edge
+            let sized = v.drag == LongDrag.Edge || v.drag == LongDrag.Column
+            if v.drag == LongDrag.Column { move_column(w,&h,v.column,v.was) }
             v.drag = LongDrag.None
             // The rows keep the keyboard. Not before: a new focus ends the drag.
             w.refocus = kit.key(h.id,1)
@@ -435,11 +504,27 @@ fn head_key(w: *kit.Window, h: *const LongList, e: *const kit.AreaEvent) -> bool
         _ => { return false }
     }
     if w.view.rtl { by = -by }
+    if h.spec.movable && e.mods == (strip.COMMAND_CTRL | strip.COMMAND_SHIFT) {
+        let next = v.head_now+by
+        if v.head_now > 0 && next > 0 && next < v.shown { move_column(w,h,v.head_now,next); v.head_now = next }
+        return true
+    }
     if e.mods == strip.COMMAND_SHIFT { if v.head_now > 0 { widen(w,h,v.head_now,v.wide[v.head_now]+by*16) }; return true }
     if e.mods != 0 { return false }
     v.head_now = max_i64(0,min_i64(v.shown-1,v.head_now+by))
     w.repaint = true
     return true
+}
+// The widths go along. The application changes the order in its spec.
+fn move_column(w: *kit.Window, h: *const LongList, from: i64, to: i64) {
+    if from == to || from < 1 || to < 1 || from >= LONG_COLUMNS || to >= LONG_COLUMNS { return }
+    let wide = &h.state.widths
+    let own = wide[from]
+    var i = from
+    while i < to { wide[i] = wide[i+1]; i += 1 }
+    while i > to { wide[i] = wide[i-1]; i -= 1 }
+    wide[to] = own
+    act(w,h,kit.ActionKind.Move,from+1,to+1)
 }
 // Never so wide that a column would go.
 fn widen(w: *kit.Window, h: *const LongList, i: i64, to: i64) {
@@ -572,6 +657,7 @@ fn say_row(w: *kit.Window, h: *const LongList, up: i64, row: i64, focused: bool)
     // "12 KB, Text, Today" behind the name.
     var more: [512]u8
     var n: i64
+    if r.note != null { n = min_i64(200,str_len(r.note)); mem_copy_bytes(&more,r.note,n) }
     if long_header(&h.spec) {
         for i in 1..h.spec.columns.len {
             let cell = r.cells[i-1]
@@ -590,6 +676,8 @@ fn say_row(w: *kit.Window, h: *const LongList, up: i64, row: i64, focused: bool)
         state:InputSemantics { visible:true,enabled:true,actionable:true,selected:pick_has(&s.pick,row),
             focused:focused && row == s.pick.now } }
     if n > 0 { p.value = &more }
+    if r.opens { p.expandable = true; p.expanded = r.open }
+    if long_is_heading(&h.spec,row) { p.role = at.NativeRole.Heading; p.state = InputSemantics { visible:true,enabled:true } }
     voice.push(w,up,p)
 }
 fn headers(w: *kit.Window, h: *const LongList) {
@@ -600,6 +688,7 @@ fn headers(w: *kit.Window, h: *const LongList) {
         var p = at.Publication { key:piece(h.id,i+1,Piece.Head),role:at.NativeRole.ColumnHeader,name:col.name,
             device:snapped(long_head_box(h.state,i),v.view.percent),
             state:InputSemantics { visible:true,enabled:true,actionable:!col.plain,focused:focused && i == v.head_now } }
+        if col.total != null { p.value = col.total }
         if col.sort == LongSort.Up { p.value = "Sorted, smallest first" }
         if col.sort == LongSort.Down { p.value = "Sorted, greatest first" }
         voice.push(w,-1,p)
@@ -633,7 +722,7 @@ fn request(w: *kit.Window, k: ControlKey, r: at.Request) -> bool {
         return focus_input(&w.state,kit.nodes(w),piece(h.id,1,Piece.Head))
     }
     let row = k.object-1
-    if row >= s.pick.rows { return false }
+    if row >= s.pick.rows || long_is_heading(&h.spec,row) { return false }
     match r {
         // Its name is "select". Enter opens the row.
         at.Request.Activate,at.Request.Focus => {
