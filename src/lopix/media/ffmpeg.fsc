@@ -5,6 +5,7 @@ import std.mem
 import lopix.media.ff_abi
 import lopix.media.ff_input as input
 
+// Music has no picture: its width and height are 0, and only sound() and seek() work.
 struct Decoder {
     width: i64, height: i64, duration_us: i64, has_audio: bool, audio: bool,
     video_us: i64, next_us: i64, audio_us: i64,
@@ -32,7 +33,13 @@ fn close(d: *Decoder) {
 
 const CAPACITY = 32768
 fn initialize(d: *Decoder, bytes: []const u8) -> bool {
-    if !available || !input.open(&d.v,bytes,0) { return false }
+    if !available { return false }
+    if !input.open(&d.v,bytes,0) {
+        // A video that cannot be decoded is an error, not music.
+        if !d.v.opened || input.has_video(&d.v) { return false }
+        input.close(&d.v)
+        return music(d,bytes)
+    }
     d.width = d.v.track.params.width as i64
     d.height = d.v.track.params.height as i64
     d.duration_us = input.duration(&d.v)
@@ -60,6 +67,21 @@ fn initialize(d: *Decoder, bytes: []const u8) -> bool {
     if !d.audio { close_audio(d) }
     return true
 }
+fn music(d: *Decoder, bytes: []const u8) -> bool {
+    if !audio_available || !input.open(&d.a,bytes,1) { return false }
+    d.duration_us = input.duration(&d.a)
+    if d.duration_us <= 0 || d.duration_us > input.MAX_US { return false }
+    d.a.patient = true
+    d.has_audio = true
+    d.pcm = allocate(CAPACITY*4)
+    if d.pcm == null || fill(d) <= 0 { return false }
+    // Time begins with the first sound.
+    d.a.origin = d.a.timestamp
+    d.a.timestamp = 0
+    d.block_us = 0
+    d.audio = true
+    return true
+}
 fn open(d: *Decoder, bytes: []const u8) -> bool {
     close(d)
     if initialize(d,bytes) { return true }
@@ -67,13 +89,15 @@ fn open(d: *Decoder, bytes: []const u8) -> bool {
     return false
 }
 fn seek(d: *Decoder, target_us: i64) -> bool {
-    if d.v.codec == null || target_us < 0 || target_us > d.duration_us { return false }
-    if !input.jump(&d.v,target_us) { return false }
-    d.displayed = false
-    d.ahead = false
-    d.next_us = 0
+    if (d.v.codec == null && !d.audio) || target_us < 0 || target_us > d.duration_us { return false }
+    if d.v.codec != null {
+        if !input.jump(&d.v,target_us) { return false }
+        d.displayed = false
+        d.ahead = false
+        d.next_us = 0
+    }
     if d.audio {
-        if !input.jump(&d.a,max_i64(0,target_us-100000)) { close_audio(d); return true }
+        if !input.jump(&d.a,max_i64(0,target_us-100000)) { close_audio(d); return d.v.codec != null }
         if d.swr != null { swr_free(&d.swr) }
         d.skip_to = target_us
         d.have = 0

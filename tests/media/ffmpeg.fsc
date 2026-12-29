@@ -2,6 +2,7 @@
 // Load optional private fixtures and system libraries first. Run all
 // demux, seek and decode calls with the same restriction as playback.
 import std.io
+import std.mem
 import std.os
 import media.ff_fixture as mkv
 import lopix.media.ffmpeg as ff
@@ -104,6 +105,83 @@ fn containers(vp8: []const u8) {
         near(pixels[48*96+72],0xffffff),"WebM VP8 color quadrants")
 }
 
+// Frames of an MP3 without a header about its length. All zero behind the four bytes is
+// silence. 44100 Hz, 128 kbit/s: 417 bytes and 1152 samples each.
+var song: [65536]u8
+fn frames(at: i64, count: i64) -> i64 {
+    for i in 0..count {
+        let p = at+417*i
+        for k in 0..417 { song[p+k] = 0 }
+        song[p] = 0xff; song[p+1] = 0xfb; song[p+2] = 0x90; song[p+3] = 0x64
+    }
+    return at+417*count
+}
+fn played(d: *ff.Decoder) -> i64 {
+    var all = 0
+    loop {
+        let n = ff.sound(d,samples[..])
+        if n < 0 { return n }
+        if n == 0 { return all }
+        all += n
+    }
+    return all
+}
+fn music() {
+    if !abi.audio_available { return }
+    var d: ff.Decoder
+    defer ff.close(&d)
+    // 100 frames are 2.612 s.
+    let n = frames(0,100)
+    if !ff.open(&d,song[..n]) { check(false,"open a bare MP3"); return }
+    check(d.width == 0 && d.height == 0 && d.has_audio && d.audio && !ff.video(&d,0,pixels[..]),"music has no picture")
+    check(d.duration_us > 2500000 && d.duration_us < 2700000,"length of an MP3 that does not tell it")
+    let all = played(&d)
+    check(all > 120000 && all < 127000,"the whole song")
+    let there = ff.seek(&d,1500000) && ff.sound(&d,samples[..]) > 0
+    io_print("MP3 seek to 1500000 gave "); io_print_i64(d.audio_us); io_println("")
+    // To the nearest sample.
+    check(there && d.audio_us > 1499979 && d.audio_us < 1500021,"seek in an MP3")
+    check(ff.seek(&d,0) && ff.sound(&d,samples[..]) > 0 && d.audio_us == 0,"back to the start")
+    // A tag in front, and noise in the middle of the song.
+    for i in 0..64 { song[i] = 0 }
+    song[0] = 'I'; song[1] = 'D'; song[2] = '3'; song[3] = 4; song[9] = 54
+    var end = frames(64,50)
+    for i in 0..500 { song[end+i] = (i*7+3) as u8 & 0x7f }
+    end = frames(end+500,50)
+    check(ff.open(&d,song[..end]) && played(&d) > 110000,"a tag and damaged bytes do not end a song")
+    check(!ff.open(&d,song[..64]) && !ff.open(&d,"ID3 and nothing else that is music"[..]),"a tag without a song")
+    // What the person has: staged like the Recorder files.
+    for name in ["mp3","flac","ogg","opus","wav","m4a","aac","mka"] {
+        let k = find(name)
+        if k < 0 { continue }
+        let f = &staged[k]
+        let ok = ff.open(&d,f.data[..f.n]) && d.width == 0 && d.duration_us > 500000
+        let at = d.duration_us/2
+        let whole = played(&d)
+        let near_end = whole*1000/48 > d.duration_us*9/10 && whole*1000/48 < d.duration_us*11/10
+        let sought = ff.seek(&d,at) && ff.sound(&d,samples[..]) > 0 && d.audio_us >= at && d.audio_us < at+100000
+        io_print(name); io_print(" us "); io_print_i64(d.duration_us); io_print(" frames "); io_print_i64(whole); io_println("")
+        check(ok && near_end && sought,name)
+    }
+}
+struct Staged { name: *const u8, data: [1048576]u8, n: i64 }
+var staged: [8]Staged
+fn find(name: *const u8) -> i64 {
+    for i in 0..8 { if staged[i].n > 0 && str_equal(staged[i].name,name) { return i } }
+    return -1
+}
+fn stage() {
+    var i = 0
+    for name in ["mp3","flac","ogg","opus","wav","m4a","aac","mka"] {
+        var path: [64]u8
+        mem_copy_bytes(&path,"/suite/song.",12)
+        mem_copy_bytes(&path[12],name,str_len(name)+1)
+        staged[i].name = name
+        staged[i].n = read(&path,staged[i].data[..])
+        i += 1
+    }
+}
+
 fn recording(bytes: []const u8, sound: bool) {
     var d: ff.Decoder
     defer ff.close(&d)
@@ -181,12 +259,14 @@ fn main() -> i64 {
     if read("/pictures/plain.webp",picture[..]) != 154 { return 1 }
     let a = read("/suite/colors.mp4",colors[..])
     let b = read("/suite/silent.mp4",silent[..])
+    stage()
     if !ff.prepare() {
         io_println("SKIP optional FFmpeg libraries unavailable")
         return 0
     }
     if !ff.prepare() || !sandbox.fence(false) { return 1 }
     generated()
+    music()
     containers(picture[20..])
     if abi.scale_adapts {
         // These libraries still have what FFmpeg 7 needs, so its way runs here too.

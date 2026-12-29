@@ -10,6 +10,10 @@ struct Cursor {
     bytes: []const u8, at: i64, io: *IO, format: *Format, opened: bool,
     track: *Stream, codec: *void, packet: *Packet, frame: *Frame,
     draining: bool, eof: bool, origin: i64, timestamp: i64,
+    // Skip a damaged packet instead of ending there. The count of those in a row.
+    patient: bool, bad: i64,
+    // FFmpeg only estimated the length.
+    guessed: bool,
 }
 
 fn read(data: *void, dst: *u8, capacity: i32) -> i32 {
@@ -55,6 +59,29 @@ fn container(bytes: []const u8) -> *void {
     if bytes[0] == 0x1a && bytes[1] == 0x45 && bytes[2] == 0xdf && bytes[3] == 0xa3 {
         return find_input("matroska")
     }
+    if mem_cmp_bytes(bytes.ptr,"fLaC",4) == 0 { return find_input("flac") }
+    if mem_cmp_bytes(bytes.ptr,"OggS",4) == 0 { return find_input("ogg") }
+    if mem_cmp_bytes(bytes.ptr,"RIFF",4) == 0 && mem_cmp_bytes(bytes.ptr+8,"WAVE",4) == 0 { return find_input("wav") }
+    return bare(bytes)
+}
+// Music without a container: MP3 or AAC frames, mostly behind an ID3 tag with the title
+// and a cover. FFmpeg skips the tag itself.
+fn bare(bytes: []const u8) -> *void {
+    var at = 0
+    while at+12 <= bytes.len && mem_cmp_bytes(bytes.ptr+at,"ID3",3) == 0 {
+        var size = 10
+        if (bytes[at+5] & 16) != 0 { size = 20 }
+        for i in 0..4 { size += (bytes[at+6+i] as i64 & 127) << (21-7*i) }
+        at += size
+    }
+    if at > 0 && at+4 <= bytes.len && mem_cmp_bytes(bytes.ptr+at,"fLaC",4) == 0 { return find_input("flac") }
+    if at+2 <= bytes.len && bytes[at] == 0xff && (bytes[at+1] & 0xe0) == 0xe0 {
+        if (bytes[at+1] & 0xf6) == 0xf0 { return find_input("aac") }
+        if (bytes[at+1] & 6) != 0 { return find_input("mp3") }
+        return null
+    }
+    // Some writers leave a gap behind the tag.
+    if at > 0 { return find_input("mp3") }
     return null
 }
 fn supported(params: *const Parameters) -> bool {
@@ -65,13 +92,22 @@ fn supported(params: *const Parameters) -> bool {
             str_equal(name,"vp8") || str_equal(name,"vp9") || str_equal(name,"av1")
     }
     return str_equal(name,"opus") || str_equal(name,"aac") || str_equal(name,"vorbis") ||
-        str_equal(name,"mp3") || str_equal(name,"flac") || str_equal(name,"pcm_s16le")
+        str_equal(name,"mp3") || str_equal(name,"flac") || str_equal(name,"pcm_s16le") ||
+        str_equal(name,"pcm_u8") || str_equal(name,"pcm_s24le") || str_equal(name,"pcm_s32le") || str_equal(name,"pcm_f32le")
 }
 // Report the presence of audio separately from decoder and resampler support.
 fn has_audio(r: *const Cursor) -> bool {
     for i in 0..r.format.count as i64 {
         let track = r.format.streams[i]
         if track != null && track.params != null && track.params.kind == 1 { return true }
+    }
+    return false
+}
+// A cover is a picture in a music file, not a video.
+fn has_video(r: *const Cursor) -> bool {
+    for i in 0..r.format.count as i64 {
+        let track = r.format.streams[i]
+        if track != null && track.params != null && track.params.kind == 0 && (track.disposition & 1024) == 0 { return true }
     }
     return false
 }
@@ -103,6 +139,10 @@ fn open(r: *Cursor, bytes: []const u8, kind: i64) -> bool {
     if option(r.format,"protocol_whitelist","none",0) < 0 ||
         input_open(&r.format,"",input,null) < 0 { return false }
     r.opened = true
+    // AAC frames get times only after some of them were decoded. The length that comes
+    // with that is a guess, see duration().
+    r.guessed = input == find_input("aac")
+    if r.guessed && input_describe(r.format,null) < 0 { return false }
     if r.format.count > 64 || r.format.streams == null { return false }
     r.track = select(r,kind)
     if r.track == null { return false }
@@ -148,8 +188,8 @@ fn jump(r: *Cursor, target: i64) -> bool {
 // Bound the fallback scan and keep only the two greatest distinct video
 // timestamps, since packet order may differ from presentation order.
 fn duration(r: *Cursor) -> i64 {
-    if r.format.duration > 0 { return r.format.duration }
-    if r.track.duration > 0 { return microseconds(r,r.track.duration) }
+    if !r.guessed && r.format.duration > 0 { return r.format.duration }
+    if !r.guessed && r.track.duration > 0 { return microseconds(r,r.track.duration) }
     var first = NOPTS
     var last = NOPTS
     var previous = NOPTS
@@ -177,6 +217,11 @@ fn duration(r: *Cursor) -> i64 {
     }
     return -1
 }
+// Many music files have some damaged bytes or a second tag in them.
+fn forgive(r: *Cursor, error: i64) -> bool {
+    r.bad += 1
+    return r.patient && error == INVALID && r.bad < 256
+}
 // Return 1 for a decoded frame, 0 after draining and -1 on error.
 fn next(r: *Cursor) -> i64 {
     if r.eof { return 0 }
@@ -184,16 +229,21 @@ fn next(r: *Cursor) -> i64 {
         let result = receive(r.codec,r.frame)
         if result == 0 {
             let frame = r.frame
-            if (frame_flags(frame) & 1) != 0 || frame_errors(frame) != 0 || frame.data[0] == null { return -1 }
+            if (frame_flags(frame) & 1) != 0 || frame_errors(frame) != 0 || frame.data[0] == null {
+                if forgive(r,INVALID) { continue }
+                return -1
+            }
             var stamp = frame_timestamp(frame)
             if stamp == NOPTS { stamp = frame.pts }
             if stamp == NOPTS { return -1 }
             let time = microseconds(r,stamp)
             if time < -MAX_US || time > MAX_US*2 { return -1 }
             r.timestamp = time-r.origin
+            r.bad = 0
             return 1
         }
         if result == EOF { r.eof = true; return 0 }
+        if result != -11 && forgive(r,result as i64) { continue }
         if result != -11 || r.draining { return -1 }
         loop {
             let n = read_packet(r.format,r.packet)
@@ -206,7 +256,7 @@ fn next(r: *Cursor) -> i64 {
             if r.packet.stream == r.track.index {
                 let sent = send(r.codec,r.packet)
                 packet_unref(r.packet)
-                if sent < 0 { return -1 }
+                if sent < 0 && !forgive(r,sent as i64) { return -1 }
                 break
             }
             packet_unref(r.packet)
