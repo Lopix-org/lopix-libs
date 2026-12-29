@@ -457,6 +457,66 @@ fn start_again(s: *Second) {
     let files = ["/tmp/one","two"]
     s.taken = single.claim(&s.copy,"org.example.Test",null,files[..])
 }
+// Sends a whole request, as a second start does. The descriptor of its socket.
+fn ask_first() -> i64 {
+    var r: rules.Request
+    rules.request_add(&r,rules.REQUEST_HEAD)
+    rules.request_add(&r,"")
+    rules.request_add(&r,"/tmp/one")
+    let fd = @syscall(41,1,0x80001,0)
+    check(@syscall(42,fd,&first_copy.address,110) == 0 && @syscall(44,fd,&r.bytes,r.count,0x4000,0,0) == r.count,"a request is sent")
+    @syscall(48,fd,1)
+    return fd
+}
+fn answered(fd: i64) -> bool {
+    var b: [1]u8
+    let n = @syscall(45,fd,&b,1,0x40,0,0)
+    @syscall(3,fd)
+    return n == 1 && b[0] == '1'
+}
+fn handovers() {
+    // One that gave up has opened its files itself.
+    var fd = ask_first()
+    @syscall(3,fd)
+    check(!single.serve(&first_copy,kit.now()) && first_copy.client == -1,"who has left opens nothing")
+    // The first copy needs longer than usual to start.
+    second.taken = false
+    var t = thread_spawn(start_again,&second)
+    os_sleep_ms(2600)
+    var got = false
+    for i in 0..500 {
+        if single.serve(&first_copy,kit.now()) { got = true; break }
+        os_sleep_ms(1)
+    }
+    check(got && single.answer(&first_copy),"a second start waits for one that starts")
+    let _ = thread_join(&t)
+    check(second.taken,"and does not run on its own")
+    // Later it is patient for a short time only.
+    single.started(&first_copy)
+    let before = kit.now()
+    t = thread_spawn(start_again,&second)
+    let _ = thread_join(&t)
+    check(!second.taken && kit.now()-before < 4000,"one that hangs is not waited for")
+    check(!single.serve(&first_copy,kit.now()),"and its request is void")
+    // The window that closes gets nothing.
+    let w = window(kit.Program {},Model {})
+    let m = &model
+    app.single = first_copy
+    fd = ask_first()
+    check(single.serve(&app.single,kit.now()),"a request for a window")
+    m.last = kit.Action {}
+    w.done = true
+    rounds.opened(&app)
+    check(m.last.kind != kit.ActionKind.Open && !answered(fd),"a closing window takes no files")
+    w.done = false
+    fd = ask_first()
+    check(single.serve(&app.single,kit.now()),"another request")
+    rounds.opened(&app)
+    check(m.last.kind == kit.ActionKind.Open && answered(fd),"an open one does")
+    first_copy = app.single
+    single.reset(&app.single)
+    trial.close(w)
+}
 fn copies() {
     single.reset(&first_copy)
     let none = ["x"]
@@ -473,9 +533,10 @@ fn copies() {
     rules.request_next(r,&at)
     check(str_equal(rules.request_next(r,&at),"/tmp/one") && str_equal(rules.request_next(r,&at),"/tmp/home/two") &&
         rules.request_next(r,&at) == null,"whole paths")
-    single.answer(&first_copy)
+    check(single.answer(&first_copy),"it still waits")
     let _ = thread_join(&t)
     check(second.taken,"and ends")
+    handovers()
     // One that says nothing. Who comes meanwhile waits and does not wake the loop.
     check(single.listening(&first_copy) == first_copy.socket,"it waits for the next one")
     let slow = @syscall(41,1,0x80001,0)

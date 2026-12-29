@@ -15,6 +15,8 @@ struct Copy {
     lock: i64, socket: i64, client: i64, due: i64, address: Address, request: rules.Request,
 }
 const PATIENCE_MS = 2000
+// For a first copy that is still starting.
+const START_MS = 15000
 
 fn reset(s: *Copy) { s.lock = -1; s.socket = -1; s.client = -1 }
 fn now() -> i64 { return os_clock_ns()/1000000 }
@@ -65,12 +67,17 @@ fn claim(s: *Copy, id: *const u8, word: *const u8, names: []const *const u8) -> 
     if fd < 0 { return false }
     if @syscall(73,fd,6) == 0 {
         s.lock = fd
+        // Empty until this copy has started. A crash leaves the old byte.
+        @syscall(77,fd,0)
         listen(s)
         return false
     }
-    @syscall(3,fd)
-    return send(s,word,names)
+    defer @syscall(3,fd)
+    return send(s,fd,word,names)
 }
+// The window is there, so a second start need not be patient any longer.
+fn started(s: *const Copy) { if s.lock >= 0 { @syscall(1,s.lock,"1",1) } }
+fn starting(lock: i64) -> bool { return @syscall(8,lock,0,2) == 0 }
 fn listen(s: *Copy) {
     // Only the owner of the lock gets here, so an old socket is a dead one.
     @syscall(87,&s.address.path)
@@ -87,7 +94,7 @@ fn same_user(fd: i64) -> bool {
     var size = 12u32
     return @syscall(55,fd,1,17,&peer,&size) == 0 && peer.uid as i64 == @syscall(102)
 }
-fn send(s: *Copy, word: *const u8, names: []const *const u8) -> bool {
+fn send(s: *Copy, lock: i64, word: *const u8, names: []const *const u8) -> bool {
     let r = &s.request
     r.count = 0
     var startup: [256]u8
@@ -124,7 +131,14 @@ fn send(s: *Copy, word: *const u8, names: []const *const u8) -> bool {
     }
     @syscall(48,fd,1)
     var w = Wait { fd:fd as i32,events:1 }
-    if @syscall(7,&w,1,max_i64(0,end-now())) <= 0 { return false }
+    let last = now()+START_MS
+    var until = end
+    loop {
+        let time = now()
+        if starting(lock) { until = min_i64(last,time+PATIENCE_MS) }
+        if time >= until { return false }
+        if @syscall(7,&w,1,min_i64(100,until-time)) > 0 { break }
+    }
     var reply: [1]u8
     return @syscall(0,fd,&reply,1) == 1 && reply[0] == '1'
 }
@@ -153,12 +167,12 @@ fn serve(s: *Copy, time: i64) -> bool {
     loop {
         if r.count == rules.REQUEST_MAX {
             var more: [1]u8
-            if @syscall(0,s.client,&more,1) == 0 { return true }
+            if @syscall(0,s.client,&more,1) == 0 { return waits(s) }
             hang_up(s)
             return false
         }
         let n = @syscall(0,s.client,&r.bytes[r.count],rules.REQUEST_MAX-r.count)
-        if n == 0 { return true }
+        if n == 0 { return waits(s) }
         // Not everything is there yet.
         if n == -11 || n == -4 { return false }
         if n < 0 { hang_up(s); return false }
@@ -166,10 +180,20 @@ fn serve(s: *Copy, time: i64) -> bool {
     }
     return false
 }
-fn answer(s: *Copy) {
-    let one = "1"
-    @syscall(44,s.client,one,1,0x4000,0,0)
+// Not when it lost patience: then it runs on its own and has the files itself. One that
+// only ended its request does not count as gone.
+fn waits(s: *Copy) -> bool {
+    var w = Wait { fd:s.client as i32 }
+    if @syscall(7,&w,1,0) == 0 || (w.returned & 16) == 0 { return true }
     hang_up(s)
+    return false
+}
+// The other copy ends now. False when it has gone already. The request stays for the caller.
+fn answer(s: *Copy) -> bool {
+    let one = "1"
+    let ok = @syscall(44,s.client,one,1,0x4000,0,0) == 1
+    hang_up(s)
+    return ok
 }
 fn release(s: *Copy) {
     hang_up(s)
