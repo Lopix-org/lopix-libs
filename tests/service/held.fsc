@@ -4,6 +4,7 @@
 // is this same program in another process, so it answers in the meantime.
 import lopix.service.client as svc
 import lopix.service.bus
+import std.mem
 import std.process
 import std.env
 import std.os
@@ -15,6 +16,10 @@ extern "libsystemd.so.0" fn sd_bus_is_ready(bus: *void) -> i32
 extern "libsystemd.so.0" fn sd_bus_message_is_method_call(m: *void, interface: *const u8, member: *const u8) -> i32
 extern "libsystemd.so.0" fn sd_bus_message_new_method_return(m: *void, reply: **void) -> i32
 extern "libsystemd.so.0" fn sd_bus_send(bus: *void, m: *void, cookie: *u64) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_new_signal(bus: *void, out: **void, path: *const u8, interface: *const u8, member: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_message_set_destination(m: *void, name: *const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_get_unique_name(bus: *void, name: **const u8) -> i32
+extern "libsystemd.so.0" fn sd_bus_flush(bus: *void) -> i32
 struct PollFd { fd: i32, events: i16, returned: i16 }
 extern "libc.so.6" fn poll(fds: *PollFd, n: u64, ms: i32) -> i32
 
@@ -119,6 +124,35 @@ fn check() -> i64 {
     return result
 }
 
+// Somebody else on the bus says to this client alone that the service has gone, and then
+// that it is itself the service. Only the bus can say so.
+fn forged() -> i64 {
+    var c: svc.Client
+    var other: *void
+    if svc.open(&c, NAME, false) != svc.Error.None || sd_bus_open_user(&other) < 0 { return 30 }
+    defer { svc.close(&c); sd_bus_close_unref(other) }
+    while c.state == svc.State.Discovering { if !step(&c) { return 31 } }
+    let before = c
+    var to: *const u8
+    var own: *const u8
+    if c.state != svc.State.Ready || sd_bus_get_unique_name(c.bus, &to) < 0 || sd_bus_get_unique_name(other, &own) < 0 { return 32 }
+    for new in ["" as *const u8, own] {
+        var m: *void
+        if sd_bus_message_new_signal(other, &m, "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged") < 0 { return 33 }
+        defer sd_bus_message_unref(m)
+        if sd_bus_message_append_basic(m, 's', NAME) < 0 || sd_bus_message_append_basic(m, 's', &before.owner) < 0 ||
+           sd_bus_message_append_basic(m, 's', new) < 0 || sd_bus_message_set_destination(m, to) < 0 ||
+           sd_bus_send(other, m, null) < 0 || sd_bus_flush(other) < 0 { return 34 }
+        if !waits(&c) { return 35 }
+        for _ in 0..8 { svc.dispatch(&c) }
+        if c.state != svc.State.Ready || c.generation != before.generation || !str_equal(&c.owner, &before.owner) { return 36 }
+    }
+    if !ask(&c, "Read") { return 37 }
+    finish(&c)
+    if c.error != svc.Error.None || c.reply == null { return 38 }
+    return 0
+}
+
 fn main() -> i64 {
     if !env_has("LOPIX_ISOLATED") || !env_has("DBUS_SESSION_BUS_ADDRESS") { return 1 }
     if env_has("HELD_PEER") { return peer() }
@@ -133,7 +167,9 @@ fn main() -> i64 {
     if svc.open(&probe, NAME, false) != svc.Error.None { return 3 }
     while probe.state != svc.State.Ready { if !step(&probe) { svc.close(&probe); return 4 } }
     svc.close(&probe)
-    let result = check()
+    var result = forged()
+    io_print("forged signals "); io_print_i64(result); io_println("")
+    if result == 0 { result = check() }
     io_print("held service client result "); io_print_i64(result); io_println("")
     return result
 }
