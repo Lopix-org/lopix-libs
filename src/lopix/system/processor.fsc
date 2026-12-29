@@ -1,5 +1,6 @@
 // The processor: how busy, how fast, what it is.
 import std.mem
+import std.os
 import lopix.system.reading as r
 
 const MOST = 512
@@ -125,31 +126,48 @@ fn of_core(sys: *const u8, index: i64, name: *const u8) -> i64 {
 
 // What does not change while the computer runs.
 struct Facts { name: [96]u8, cores: i64, threads: i64 }
+struct Cores { seen: [MOST]i64, package: i64 }
 fn facts(t: *r.Page, proc: *const u8, out: *Facts) -> bool {
     var p: r.Path
     *out = Facts {}
-    if !r.load(t,r.path_of(&p,proc,"/cpuinfo",null,null)) { return false }
-    var seen: [MOST]i64
-    var package = 0
+    let fd = os_open(r.path_of(&p,proc,"/cpuinfo",null,null),0x80800,0)
+    if fd < 0 { return false }
+    defer os_close(fd)
+    var cores: Cores
+    // About 2 KB for each thread, more than a page on a big machine. A line that was cut
+    // off goes to the front, and the next piece comes behind it.
+    var left = 0
+    loop {
+        let got = os_read(fd,&t.text[left],r.PAGE-1-left)
+        var end = left
+        if got > 0 { end += got }
+        t.length = end
+        if got > 0 { while t.length > 0 && t.text[t.length-1] != '\n' { t.length -= 1 } }
+        lines(t,&cores,out)
+        if got <= 0 { break }
+        left = end-t.length
+        for i in 0..left { t.text[i] = t.text[t.length+i] }
+    }
+    if out.cores == 0 { out.cores = out.threads }
+    return out.threads > 0
+}
+fn lines(t: *const r.Page, c: *Cores, out: *Facts) {
     var line = 0
     while line < t.length {
         let q = &t.text[line]
         let v = behind(t,line)
-        if r.starts(q,"processor") { out.threads += 1; package = 0 }
+        if r.starts(q,"processor") { out.threads += 1; c.package = 0 }
         else if r.starts(q,"model name") && out.name[0] == 0 && v < t.length { r.tidy(t.text[v..r.next_line(t,v)-1],out.name[..]) }
-        else if r.starts(q,"physical id") { var at = v; package = r.number(t,&at) }
+        else if r.starts(q,"physical id") { var at = v; c.package = r.number(t,&at) }
         else if r.starts(q,"core id") {
             var at = v
-            let core = package*65536+r.number(t,&at)
+            let core = c.package*65536+r.number(t,&at)
             var known = false
-            for i in 0..out.cores { if seen[i] == core { known = true } }
-            if !known && out.cores < MOST { seen[out.cores] = core; out.cores += 1 }
+            for i in 0..out.cores { if c.seen[i] == core { known = true } }
+            if !known && out.cores < MOST { c.seen[out.cores] = core; out.cores += 1 }
         }
         line = r.next_line(t,line)
     }
-    // A very long file does not fit. The kernel's own list has the right number.
-    if out.cores == 0 { out.cores = out.threads }
-    return out.threads > 0
 }
 fn behind(t: *const r.Page, line: i64) -> i64 {
     var at = line
