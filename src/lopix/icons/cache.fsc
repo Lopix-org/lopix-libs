@@ -13,6 +13,8 @@
 // - Configurable provisional per-component cache budgets (Shell, Explorer, App).
 // - Negative lookup caching + background worker + generation-based cancellation
 //   + 5s mtime revalidation on both misses and hits (non-blocking on UI thread).
+// - No theme folder tells of a change to a file given by its path or in a tray item's folder.
+//   Those keys (loose) are looked up again after 5s, and read again when the file differs.
 import lopix.draw.canvas
 import lopix.files.pictures as pictures
 import lopix.icons.decode as idec
@@ -20,6 +22,7 @@ import lopix.icons.dirs as idirs
 import lopix.icons.index as iidx
 import lopix.icons.lookup as ilook
 import lopix.icons.theme as itheme
+import std.fs
 import std.math
 import std.mem
 import std.os
@@ -34,6 +37,7 @@ extern "libcairo.so.2" fn cairo_image_surface_get_height(s: *void) -> i32
 const KEY_TEXT_CAP = 4096
 const EXTRA_DIR_CAP = 1024
 const JOB_QUEUE_CAP = 128
+const LONG_AGO: i64 = -iidx.REVALIDATE_NS
 
 struct CacheConfig {
     max_entries: i64,
@@ -59,6 +63,7 @@ struct QueryKey {
     extra_hash: u64,
     full_hash: u64,
     neg_hash: u64,
+    loose: bool,
     key_len: u16,
     extra_len: u16,
     key_text: [KEY_TEXT_CAP]u8,
@@ -77,6 +82,7 @@ struct StoredKey {
     extra_hash: u64,
     full_hash: u64,
     neg_hash: u64,
+    loose: bool,
     key_len: u16,
     extra_len: u16,
     // Holds key_text[0..key_len+1] followed by extra_dir[0..extra_len+1].
@@ -90,12 +96,16 @@ struct CacheEntry {
     surface: *void,
     bytes: i64,
     used_tick: u64,
+    // For loose keys: which file it was, and when that was looked up.
+    stamp: u64,
+    checked_ns: i64,
 }
 
 struct NegEntry {
     occupied: bool,
     key: StoredKey,
     used_tick: u64,
+    checked_ns: i64,
 }
 
 struct DecodeJob {
@@ -222,6 +232,7 @@ fn build_key(gen: u64, names: []const *const u8, extra_dir: *const u8,
             n += 1
         }
         mem_copy_bytes(&out.key_text[n], p, k)
+        if p[0] == '/' { out.loose = true }
         n += k
     }
     if n == 0 { return false }
@@ -237,6 +248,7 @@ fn build_key(gen: u64, names: []const *const u8, extra_dir: *const u8,
         mem_copy_bytes(&out.extra_dir[0], extra_dir, elen)
         out.extra_dir[elen] = 0
         out.extra_len = elen as u16
+        out.loose = true
         out.extra_hash = hash_fnv1a(&out.extra_dir[0], elen)
     }
     compute_hashes(out.generation, out.size, out.scale, out.px, out.flags,
@@ -265,6 +277,7 @@ fn stored_key_alloc(q: *const QueryKey, out: *StoredKey) -> bool {
         extra_hash: q.extra_hash,
         full_hash: q.full_hash,
         neg_hash: q.neg_hash,
+        loose: q.loose,
         key_len: q.key_len,
         extra_len: q.extra_len,
         blob: blob,
@@ -291,6 +304,7 @@ fn stored_key_to_query(s: *const StoredKey, out: *QueryKey) -> bool {
         extra_hash: s.extra_hash,
         full_hash: s.full_hash,
         neg_hash: s.neg_hash,
+        loose: s.loose,
         key_len: s.key_len,
         extra_len: s.extra_len,
     }
@@ -490,6 +504,10 @@ fn store_expire_mtime_check(s: *Store) {
     s.chain.last_check_ns = 0
     mutex_unlock(&s.index_mtx)
     ai64_store(&s.last_check_ns, 0)
+    mutex_lock(&s.cache_mtx)
+    for i in 0..s.entry_cap { s.entries[i].checked_ns = LONG_AGO }
+    for i in 0..s.neg_cap { s.neg[i].checked_ns = LONG_AGO }
+    mutex_unlock(&s.cache_mtx)
 }
 
 // ---- O(1) hash-indexed LRU & negative cache (caller holds cache_mtx) ---------
@@ -584,10 +602,16 @@ fn neg_ht_remove(s: *Store, idx: i64, hash: u64) {
     }
 }
 
-fn lru_find_locked(s: *Store, key: *const QueryKey, out_symbolic: *bool) -> *void {
+fn is_due(key: *const StoredKey, checked_ns: i64) -> bool {
+    return key.loose && os_clock_ns() - checked_ns >= iidx.REVALIDATE_NS
+}
+
+// Due is set when a file outside the themes has to be looked up again. The surface is still good.
+fn lru_find_locked(s: *Store, key: *const QueryKey, out_symbolic: *bool, due: *bool) -> *void {
     let idx = entry_ht_find(s, key)
     if idx < 0 { return null }
     let e = &s.entries[idx]
+    if is_due(&e.key, e.checked_ns) { *due = true }
     s.tick += 1u64
     e.used_tick = s.tick
     s.stat_hits += 1
@@ -597,7 +621,7 @@ fn lru_find_locked(s: *Store, key: *const QueryKey, out_symbolic: *bool) -> *voi
 
 fn neg_has_locked(s: *Store, key: *const QueryKey) -> bool {
     let idx = neg_ht_find(s, key)
-    if idx < 0 { return false }
+    if idx < 0 || is_due(&s.neg[idx].key, s.neg[idx].checked_ns) { return false }
     s.tick += 1u64
     s.neg[idx].used_tick = s.tick
     s.stat_neg_hits += 1
@@ -609,6 +633,7 @@ fn neg_put_locked(s: *Store, key: *const QueryKey) {
     if existing >= 0 {
         s.tick += 1u64
         s.neg[existing].used_tick = s.tick
+        s.neg[existing].checked_ns = os_clock_ns()
         return
     }
     var slot: i64 = -1
@@ -626,7 +651,7 @@ fn neg_put_locked(s: *Store, key: *const QueryKey) {
         stored_key_free(&s.neg[slot].key)
     }
     s.tick += 1u64
-    s.neg[slot] = NegEntry { occupied: true, key: sk, used_tick: s.tick }
+    s.neg[slot] = NegEntry { occupied: true, key: sk, used_tick: s.tick, checked_ns: os_clock_ns() }
     neg_ht_insert(s, slot, sk.neg_hash)
 }
 
@@ -641,6 +666,11 @@ fn lru_evict_one_locked(s: *Store) -> bool {
         }
     }
     if victim < 0 { return false }
+    lru_drop_locked(s, victim)
+    return true
+}
+
+fn lru_drop_locked(s: *Store, victim: i64) {
     let e = &s.entries[victim]
     entry_ht_remove(s, victim, e.key.full_hash)
     if e.surface != null { cairo_surface_destroy(e.surface) }
@@ -648,21 +678,21 @@ fn lru_evict_one_locked(s: *Store) -> bool {
     s.total_bytes -= e.bytes
     s.entry_count -= 1
     *e = CacheEntry {}
-    return true
 }
 
-fn lru_put_locked(s: *Store, key: *const QueryKey, surf: *void, symbolic: bool) {
+fn lru_put_locked(s: *Store, key: *const QueryKey, surf: *void, symbolic: bool, stamp: u64) {
     if surf == null { return }
     if key.generation != au64_load_acquire(&s.generation) {
         s.stat_cancelled += 1
         return
     }
     let existing = entry_ht_find(s, key)
-    if existing >= 0 {
+    if existing >= 0 && s.entries[existing].stamp == stamp {
         s.tick += 1u64
         s.entries[existing].used_tick = s.tick
         return
     }
+    if existing >= 0 { lru_drop_locked(s, existing) }
     let w = cairo_image_surface_get_width(surf) as i64
     let h = cairo_image_surface_get_height(surf) as i64
     let bytes = max_i64(4, w * h * 4)
@@ -684,6 +714,8 @@ fn lru_put_locked(s: *Store, key: *const QueryKey, surf: *void, symbolic: bool) 
         surface: cairo_surface_reference(surf),
         bytes: bytes,
         used_tick: s.tick,
+        stamp: stamp,
+        checked_ns: os_clock_ns(),
     }
     entry_ht_insert(s, slot, sk.full_hash)
     s.entry_count += 1
@@ -744,11 +776,35 @@ fn sync_chain_locked(s: *Store, revalidated: *bool) -> u64 {
     return cur_gen
 }
 
+// Which file, and its state. Zero for a key that only the themes answer.
+fn file_stamp(key: *const QueryKey, path: *const u8) -> u64 {
+    if !key.loose { return 0u64 }
+    var st: FsStat
+    if fs_stat(path, &st) != 0 { return 1u64 }
+    return mix_u64(mix_u64(hash_fnv1a(path, str_len(path)), st.mtime_ns as u64), st.size as u64) | 2u64
+}
+
+// The surface that is there already, after another look at its file. With a stamp only that of
+// the same file. Without (0) any, for a file that is missing or half written just now.
+fn still_good(s: *Store, key: *const QueryKey, stamp: u64, out_symbolic: *bool) -> *void {
+    if !key.loose { return null }
+    mutex_lock(&s.cache_mtx)
+    defer mutex_unlock(&s.cache_mtx)
+    let idx = entry_ht_find(s, key)
+    if idx < 0 || (stamp != 0u64 && s.entries[idx].stamp != stamp) { return null }
+    let e = &s.entries[idx]
+    e.checked_ns = os_clock_ns()
+    if out_symbolic != null { *out_symbolic = e.symbolic }
+    return cairo_surface_reference(e.surface)
+}
+
 // Resolves & decodes a single QueryKey without holding cache_mtx during I/O or decode.
 // Returns owned refcounted surface (caller destroys), or null if not found or cancelled.
+// Fresh is set when the store has a new picture, not when the old one is still good.
 fn resolve_and_decode(s: *Store, key: *const QueryKey, colors: idec.SymbolicColors,
-                      percent: i64, out_symbolic: *bool) -> *void {
+                      percent: i64, out_symbolic: *bool, fresh: *bool) -> *void {
     if out_symbolic != null { *out_symbolic = false }
+    *fresh = false
     if key.generation != au64_load_acquire(&s.generation) {
         mutex_lock(&s.cache_mtx)
         s.stat_cancelled += 1
@@ -789,6 +845,8 @@ fn resolve_and_decode(s: *Store, key: *const QueryKey, colors: idec.SymbolicColo
     }
 
     if !found {
+        let old = still_good(s, &eff, 0u64, out_symbolic)
+        if old != null { return old }
         mutex_lock(&s.cache_mtx)
         if eff.generation == au64_load_acquire(&s.generation) {
             neg_put_locked(s, &eff)
@@ -797,9 +855,17 @@ fn resolve_and_decode(s: *Store, key: *const QueryKey, colors: idec.SymbolicColo
         return null
     }
 
+    // Before reading, so that a change during it is seen next time.
+    let stamp = file_stamp(&eff, &res.path[0])
+    if stamp != 0u64 {
+        let same = still_good(s, &eff, stamp, out_symbolic)
+        if same != null { return same }
+    }
     let untrusted = res.source == ilook.LookupSource.DirectPath || res.source == ilook.LookupSource.ExtraDir
     let surf = idec.decode_icon_file(&res.path[0], res.ext, eff.px as i64, res.symbolic, colors, untrusted)
     if surf == null {
+        let old = still_good(s, &eff, 0u64, out_symbolic)
+        if old != null { return old }
         mutex_lock(&s.cache_mtx)
         if eff.generation == au64_load_acquire(&s.generation) {
             neg_put_locked(s, &eff)
@@ -815,8 +881,9 @@ fn resolve_and_decode(s: *Store, key: *const QueryKey, colors: idec.SymbolicColo
         cairo_surface_destroy(surf)
         return null
     }
-    lru_put_locked(s, &eff, surf, res.symbolic)
+    lru_put_locked(s, &eff, surf, res.symbolic, stamp)
     mutex_unlock(&s.cache_mtx)
+    *fresh = true
     if out_symbolic != null { *out_symbolic = res.symbolic }
     return surf
 }
@@ -872,11 +939,10 @@ fn worker_main(s: *Store) {
         if !ok_q { continue }
 
         var sym = false
-        let surf = resolve_and_decode(s, &q, job.colors, job.percent, &sym)
-        if surf != null {
-            cairo_surface_destroy(surf)
-            notify_ready(s)
-        }
+        var fresh = false
+        let surf = resolve_and_decode(s, &q, job.colors, job.percent, &sym, &fresh)
+        if surf != null { cairo_surface_destroy(surf) }
+        if fresh { notify_ready(s) }
     }
 }
 
@@ -930,13 +996,18 @@ fn store_acquire_sync_ex(s: *Store, names: []const *const u8, extra_dir: *const 
     if !build_key(gen, names, extra_dir, size, percent, flags, colors, &key) { return null }
 
     mutex_lock(&s.cache_mtx)
-    let hit = lru_find_locked(s, &key, out_symbolic)
-    if hit != null { mutex_unlock(&s.cache_mtx); return hit }
-    if neg_has_locked(s, &key) { mutex_unlock(&s.cache_mtx); return null }
-    s.stat_misses += 1
+    var due = false
+    let hit = lru_find_locked(s, &key, out_symbolic, &due)
+    if hit != null && !due { mutex_unlock(&s.cache_mtx); return hit }
+    if hit != null { cairo_surface_destroy(hit) }
+    else {
+        if neg_has_locked(s, &key) { mutex_unlock(&s.cache_mtx); return null }
+        s.stat_misses += 1
+    }
     mutex_unlock(&s.cache_mtx)
 
-    return resolve_and_decode(s, &key, colors, percent, out_symbolic)
+    var fresh = false
+    return resolve_and_decode(s, &key, colors, percent, out_symbolic, &fresh)
 }
 
 fn store_acquire_sync(s: *Store, names: []const *const u8, extra_dir: *const u8,
@@ -958,8 +1029,13 @@ fn store_acquire_cached_ex(s: *Store, names: []const *const u8, extra_dir: *cons
 
     mutex_lock(&s.cache_mtx)
     if enqueue_async { maybe_schedule_revalidate_locked(s) }
-    let hit = lru_find_locked(s, &key, out_symbolic)
-    if hit != null { mutex_unlock(&s.cache_mtx); return hit }
+    var due = false
+    let hit = lru_find_locked(s, &key, out_symbolic, &due)
+    if hit != null {
+        if due && enqueue_async { enqueue_job_locked(s, &key, colors, percent) }
+        mutex_unlock(&s.cache_mtx)
+        return hit
+    }
     if neg_has_locked(s, &key) { mutex_unlock(&s.cache_mtx); return null }
     s.stat_misses += 1
     if enqueue_async { enqueue_job_locked(s, &key, colors, percent) }

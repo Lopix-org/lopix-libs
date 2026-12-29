@@ -12,6 +12,7 @@
 import lopix.files.kinds as kinds
 import lopix.files.pictures as pictures
 import lopix.icons.dirs as idirs
+import lopix.icons.index as iidx
 import lopix.icons.theme as itheme
 import std.env
 import std.mem
@@ -228,36 +229,98 @@ fn parse_subclasses_file(path: *const u8) {
     mutex_unlock(&g_sub_mtx)
 }
 
-fn ensure_subclasses_loaded() {
+// Rules for a whole name or for its beginning, such as pom.xml, cmakelists.txt or makefile.*
+// What they say must not be remembered for the ending. Written once, before g_sub_loaded.
+const NAME_RULE_CAP = 512
+struct NameRule { text: [64]u8, len: i64, open: bool }
+
+var g_name_rules: [NAME_RULE_CAP]NameRule
+var g_name_rule_count: i64
+
+// Lines of globs2: weight:type:pattern, perhaps with :flags.
+fn parse_globs_file(path: *const u8) {
+    var len: i64 = 0
+    let buf = itheme.read_regular_bounded(path, 1048576, &len)
+    if buf == null { return }
+    defer heap_free(buf)
+    let bytes = (buf as *const u8)[..len]
+    var pos: i64 = 0
+    while pos < bytes.len && g_name_rule_count < NAME_RULE_CAP {
+        let start = pos
+        while pos < bytes.len && bytes[pos] != 10u8 { pos += 1 }
+        let line = bytes[start..pos]
+        pos += 1
+        if line.len == 0 || line[0] == '#' { continue }
+        var colons = 0
+        var from = line.len
+        var to = line.len
+        for i in 0..line.len {
+            if line[i] != ':' { continue }
+            colons += 1
+            if colons == 2 { from = i + 1 }
+            if colons == 3 { to = i; break }
+        }
+        var rule: NameRule
+        for i in from..to {
+            if line[i] == '*' || line[i] == '?' || line[i] == '[' { rule.open = true; break }
+            if rule.len == rule.text[..].len { rule.open = true; break }
+            rule.text[rule.len] = iidx.ascii_lower(line[i])
+            rule.len += 1
+        }
+        if rule.len == 0 { continue }
+        g_name_rules[g_name_rule_count] = rule
+        g_name_rule_count += 1
+    }
+}
+
+// Whether the type may come from more than the ending. Too often is harmless: such a name is
+// only remembered by itself. So case is ignored, and what follows a wildcard too.
+fn has_name_rule(name: []const u8) -> bool {
+    if !abool_load_acquire(&g_sub_loaded) { return false }
+    for &r in g_name_rules[..g_name_rule_count] {
+        if name.len < r.len || (!r.open && name.len != r.len) { continue }
+        var same = true
+        for i in 0..r.len { if iidx.ascii_lower(name[i]) != r.text[i] { same = false; break } }
+        if same { return true }
+    }
+    return false
+}
+
+fn read_mime_files(leaf: []const u8, parse: fn(*const u8)) {
+    var dh_buf: [idirs.PATH_CAP]u8
+    var home_buf: [idirs.PATH_CAP]u8
+    var dd_buf: [idirs.PATH_CAP]u8
+    var p: [idirs.PATH_CAP]u8
+    let dh = idirs.read_env_slice("XDG_DATA_HOME", dh_buf[..])
+    if idirs.is_abs_dir(dh) {
+        let parts: [3][]const u8 = [dh, "/mime/"[..], leaf]
+        if idirs.join_parts(parts[..], p[..]) > 0 { parse(&p[0]) }
+    } else {
+        let home = idirs.read_env_slice("HOME", home_buf[..])
+        if idirs.is_abs_dir(home) {
+            let parts: [3][]const u8 = [home, "/.local/share/mime/"[..], leaf]
+            if idirs.join_parts(parts[..], p[..]) > 0 { parse(&p[0]) }
+        }
+    }
+    var dd = idirs.read_env_slice("XDG_DATA_DIRS", dd_buf[..])
+    if dd.len == 0 { dd = "/usr/local/share:/usr/share"[..] }
+    var start: i64 = 0
+    for i in 0..dd.len + 1 {
+        if i < dd.len && dd[i] != ':' { continue }
+        let seg = dd[start..i]
+        start = i + 1
+        if !idirs.is_abs_dir(seg) { continue }
+        let parts: [3][]const u8 = [seg, "/mime/"[..], leaf]
+        if idirs.join_parts(parts[..], p[..]) > 0 { parse(&p[0]) }
+    }
+}
+
+fn ensure_mime_loaded() {
     if abool_load_acquire(&g_sub_loaded) { return }
     mutex_lock(&g_sub_init_mtx)
     if !abool_load_acquire(&g_sub_loaded) {
-        var dh_buf: [idirs.PATH_CAP]u8
-        var home_buf: [idirs.PATH_CAP]u8
-        var dd_buf: [idirs.PATH_CAP]u8
-        var p: [idirs.PATH_CAP]u8
-        let dh = idirs.read_env_slice("XDG_DATA_HOME", dh_buf[..])
-        if idirs.is_abs_dir(dh) {
-            let parts: [2][]const u8 = [dh, "/mime/subclasses"[..]]
-            if idirs.join_parts(parts[..], p[..]) > 0 { parse_subclasses_file(&p[0]) }
-        } else {
-            let home = idirs.read_env_slice("HOME", home_buf[..])
-            if idirs.is_abs_dir(home) {
-                let parts: [2][]const u8 = [home, "/.local/share/mime/subclasses"[..]]
-                if idirs.join_parts(parts[..], p[..]) > 0 { parse_subclasses_file(&p[0]) }
-            }
-        }
-        var dd = idirs.read_env_slice("XDG_DATA_DIRS", dd_buf[..])
-        if dd.len == 0 { dd = "/usr/local/share:/usr/share"[..] }
-        var start: i64 = 0
-        for i in 0..dd.len + 1 {
-            if i < dd.len && dd[i] != ':' { continue }
-            let seg = dd[start..i]
-            start = i + 1
-            if !idirs.is_abs_dir(seg) { continue }
-            let parts: [2][]const u8 = [seg, "/mime/subclasses"[..]]
-            if idirs.join_parts(parts[..], p[..]) > 0 { parse_subclasses_file(&p[0]) }
-        }
+        read_mime_files("subclasses"[..], parse_subclasses_file)
+        read_mime_files("globs2"[..], parse_globs_file)
         abool_store_release(&g_sub_loaded, true)
     }
     mutex_unlock(&g_sub_init_mtx)
@@ -342,7 +405,7 @@ fn mime_icons(mime: *const u8, want_symbolic: bool, out: *IconNameList) {
         return
     }
     out.fallback_thing = pictures.of_type(mime)
-    ensure_subclasses_loaded()
+    ensure_mime_loaded()
 
     var spec_generics: [6][96]u8
     var spec_count: i64 = 0
@@ -452,7 +515,8 @@ fn write_hex_u64(v: u64, dst: []u8) {
 // Extracts cache key from filename + executable mode bit:
 // - prefixes '!' for executable mode so executable vs non-executable files cache cleanly
 // - up to 2 trailing dot segments (handles .tar.gz, .tar.bz2, .pkg.tar.zst, .d.ts, .C vs .c)
-// - exact filename for extensionless files (Makefile, README, Dockerfile, COPYING)
+// - exact filename for extensionless files (Makefile, README, Dockerfile, COPYING) and for
+//   those with a rule of their own (pom.xml, CMakeLists.txt, Makefile.in)
 // - hashes overlong suffixes/extensionless names so NO valid filename spins uncached.
 fn extract_mime_key_mode(name: []const u8, mode: u32, out: []u8) -> i64 {
     if name.len == 0 || out.len < 64 { return 0 }
@@ -471,7 +535,7 @@ fn extract_mime_key_mode(name: []const u8, mode: u32, out: []u8) -> i64 {
             else { third_dot = i; break }
         }
     }
-    if last_dot < 0 {
+    if last_dot < 0 || has_name_rule(name) {
         // Extensionless filename: cache exact name if short, or hash if long.
         if name.len < 60 {
             out[off] = '='
@@ -513,7 +577,8 @@ fn extract_mime_key(name: []const u8, out: []u8) -> i64 {
 
 // Non-blocking lookup in MimeCache. Returns true on hit (populates out), false on miss.
 fn mime_cache_get_mode(mc: *MimeCache, name: []const u8, mode: u32, out: *IconNameList) -> bool {
-    if mc == null { return false }
+    // Nothing is resolved before the rules are there, and the key needs them.
+    if mc == null || !abool_load_acquire(&g_sub_loaded) { return false }
     var key: [64]u8
     let klen = extract_mime_key_mode(name, mode, key[..])
     if klen == 0 { return false }
@@ -570,6 +635,7 @@ fn mime_cache_put_locked(mc: *MimeCache, key: []const u8, h: u64, mime_buf: [96]
 // Resolves filename via GIO glob (exact case first, lowercase fallback) and stores in cache.
 // Call from background worker thread (never UI paint hot loop).
 fn mime_cache_resolve(mc: *MimeCache, name: []const u8, mode: u32, out: *IconNameList) {
+    ensure_mime_loaded()
     if mime_cache_get_mode(mc, name, mode, out) { return }
     var cstr: [260]u8
     var n = name.len
