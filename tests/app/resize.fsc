@@ -1,0 +1,154 @@
+// Drive a live kit window from another connection on the private gallery display.
+// Check the old picture before the event loop runs, and the new one after submission.
+import std.env
+import std.io
+import std.os
+import std.testing
+import gallery_runner.frame
+import lopix.app.kit as kit
+import lopix.app.surface as surface
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.pace
+import lopix.x11.properties as prop
+import lopix.x11.sync as sync
+import lopix.x11.windows as win
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XCloseDisplay(d: *void) -> i32
+
+var app: kit.App
+var driver: x.Display
+var observer: *void
+var layouts: i64
+var paints: i64
+
+fn draw(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    paints += 1
+    fill(c,v.box,0,v.theme.action)
+    fill(c,Box { x:v.box.w-8,y:v.box.h-8,w:8,h:8 },0,v.theme.ink)
+}
+fn view(data: *void, w: *kit.Window) {
+    layouts += 1
+    let area = kit.Area { name:"Page",draw:draw }
+    kit.area(w,1,w.area,&area)
+    for i in 0..12 {
+        kit.label(w,2+i,Box { x:40,y:20+i*35,w:w.area.w-80,h:32 },"Lopix")
+    }
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+
+fn pixel(w: *kit.Window, col: i64, row: i64, expected: u32) -> bool {
+    let im = read_image(observer,w.native.id,col as i32,row as i32,1,1)
+    if im == null { return false }
+    defer XDestroyImage(im)
+    return ((im.data as *u32)[0] & 0xffffff) == expected
+}
+fn size(w: *kit.Window, width: i64, height: i64) -> bool {
+    let b = win.Changes { width:width as u16,height:height as u16 }
+    return win.configure(&driver,w.native.id,win.SIZE,b) == 0
+}
+fn settled(w: *kit.Window, width: i64, height: i64) -> bool {
+    let until = os_clock_ns()+2000000000
+    while os_clock_ns() < until {
+        if !kit.turn(&app,false) { return false }
+        if w.native.mapped && w.native.client.w == width && w.native.client.h == height &&
+           !w.rebuild && !w.repaint && !app.native.sent && pace_idle(&app.native.pace,&app.native.display) { return true }
+    }
+    return false
+}
+fn burst(w: *kit.Window) -> bool {
+    let from = layouts
+    let painted = paints
+    for i in 1..11 {
+        if !size(w,640+4*i,480+2*i) || ev.notify_configure(&driver,w.native.id,
+            win.Geometry { width:(640+4*i) as u16,height:(480+2*i) as u16 },0,false) != 0 { return false }
+    }
+    test_expect(pixel(w,2,2,w.theme.action) && pixel(w,639,479,w.theme.ink),"old contents survive until the kit runs")
+    let begin = os_clock_ns()
+    if !settled(w,680,500) { return false }
+    io_print("10 queued resizes, layouts "); io_print_i64(layouts-from)
+    io_print(", paints "); io_print_i64(paints-painted)
+    io_print(", drain ms "); io_print_f64((os_clock_ns()-begin) as f64/1000000.0,3); io_println("")
+    test_expect(layouts == from+1 && paints == painted+1,"one layout and frame for the burst with exposures and WM reports")
+    return pixel(w,2,2,w.theme.action) && pixel(w,639,479,w.theme.action) && pixel(w,679,499,w.theme.ink)
+}
+fn steps(w: *kit.Window) -> bool {
+    var changed = 0
+    var id = w.native.backing.storage.id
+    let begin = os_clock_ns()
+    for i in 1..97 {
+        let width = 680+i
+        if !size(w,width,500) || !settled(w,width,500) { return false }
+        if id != w.native.backing.storage.id { changed += 1; id = w.native.backing.storage.id }
+    }
+    io_print("96 individual resizes, pixmap changes "); io_print_i64(changed)
+    io_print(", total ms "); io_print_f64((os_clock_ns()-begin) as f64/1000000.0,3); io_println("")
+    test_expect(changed <= 2,"one-pixel steps reuse storage")
+    return pixel(w,775,499,w.theme.ink) && size(w,640,480) && settled(w,640,480) &&
+        pixel(w,639,479,w.theme.ink) && pixel(w,2,2,w.theme.action)
+}
+
+fn request(id: u32, protocols: u32, atom: u32, serial: i64) -> bool {
+    let m = ev.Message { window:id,atom:protocols,data:[atom,0,serial as u32,(serial >> 32) as u32,0] }
+    return ev.send_message(&driver,id,0,&m) == 0
+}
+fn counter_is(counter: u32, expected: i64) -> bool {
+    var actual: i64
+    return sync.query_counter(&driver,counter,&actual) == 0 && actual == expected
+}
+fn synchronized(w: *kit.Window) -> bool {
+    var info: sync.SyncInfo
+    if !sync.initialize(&driver,&info) { return false }
+    let id = w.native.id
+    let protocols = prop.atom(&driver,"WM_PROTOCOLS"[..])
+    let atom = prop.atom(&driver,"_NET_WM_SYNC_REQUEST"[..])
+    let property = prop.atom(&driver,"_NET_WM_SYNC_REQUEST_COUNTER"[..])
+    var atoms: [16]u32
+    var ids: [1]u32
+    let count = prop.get32(&driver,id,protocols,4,atoms[..])
+    var found = false
+    for i in 0..count { if atoms[i] == atom { found = true } }
+    if !found || prop.get32(&driver,id,property,6,ids[..]) != 1 { return false }
+    let counter = ids[0]
+    let first = 0x12345678abcdef01
+    // Split a pair across turns and withhold painting. Neither the request
+    // alone nor handling the new geometry completes the frame.
+    if !request(id,protocols,atom,first) || !settled(w,640,480) || !counter_is(counter,0) { return false }
+    var busy = false
+    if !size(w,660,490) || !surface.pump(&app,&busy) || !w.repaint || !counter_is(counter,0) { return false }
+    // A later, unpaired request must wait for its own configure.
+    if !request(id,protocols,atom,first+1) || !settled(w,660,490) || !counter_is(counter,first) ||
+        !pixel(w,659,489,w.theme.ink) { return false }
+    let before = paints
+    if ev.notify_configure(&driver,id,win.Geometry { width:660,height:490 },0,false) != 0 ||
+        !settled(w,660,490) || paints != before || !counter_is(counter,first+1) { return false }
+    // Last complete pair wins.
+    if !request(id,protocols,atom,first+2) || !size(w,700,510) ||
+        !request(id,protocols,atom,first+3) || !size(w,620,450) || !settled(w,620,450) ||
+        !counter_is(counter,first+3) || !pixel(w,619,449,w.theme.ink) { return false }
+    surface.close(w,true)
+    var value: i64
+    return sync.query_counter(&driver,counter,&value) > 0
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("LOPIX_GALLERY_MODE") || !x.connect(null,&driver) { return 1 }
+    defer x.disconnect(&driver)
+    observer = XOpenDisplay(null)
+    if observer == null { return 1 }
+    defer XCloseDisplay(observer)
+    var style: kit.Style
+    if !resolve(Appearance { scale:100 },&style.theme) { return 1 }
+    let p = kit.Program { id:"org.example.Resize",name:"Resize",width:640,height:480,view:view,act:act,
+        forget:true,many:true,style:&style }
+    if kit.start(&app,&p,null,kit.files(argc,argv)) != 0 { return 1 }
+    defer kit.stop(&app)
+    let w = app.windows[0]
+    if !settled(w,640,480) || !pixel(w,2,2,w.theme.action) || !pixel(w,639,479,w.theme.ink) { return 2 }
+    test_expect(burst(w),"latest size repainted to the very last pixel")
+    test_expect(steps(w),"grow and shrink")
+    test_expect(synchronized(w),"counter follows the last complete resize and retires with its window")
+    return test_finish()
+}

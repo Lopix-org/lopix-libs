@@ -1,4 +1,5 @@
 // Single event-thread owner. Never copy an open Backing or its Canvas.
+import std.math
 import lopix.draw.canvas
 import lopix.draw.damage
 import lopix.draw.paths as paths
@@ -8,8 +9,10 @@ import lopix.x11.pixmap as px
 
 struct Backing {
     display: *const Display, window: u32, width: i64, height: i64, percent: i64,
+    capacity_w: i64, capacity_h: i64,
     storage: px.Pixmap, canvas: Canvas, ink: Damage, repairs: Damage, painting: bool,
 }
+const BACKING_PIXELS = 16777216
 
 fn backing_close(b: *Backing) -> i32 {
     finish(&b.canvas)
@@ -29,17 +32,25 @@ fn backing_expose(b: *Backing, area: Box) {
     damage_add(&b.repairs,b.width,b.height,area)
 }
 
-// Configure before painting. A new generation must be fully painted.
-// Origin is deliberately absent so moving alone does not invalidate pixels.
-fn backing_configure(b: *Backing, d: *const Display, window: u32, w: i64, h: i64, percent: i64) -> i32 {
-    if b.painting { return -2 }
-    if b.window != 0 && b.display == d && b.window == window && b.width == w && b.height == h &&
-        b.percent == percent { return 0 }
+// Allocate exactly on open. On growth leave room for the next few steps
+// of a diagonal drag. Never let the extra space disqualify a valid size.
+fn backing_allocate(b: *Backing, d: *const Display, window: u32, w: i64, h: i64, percent: i64, grow: bool) -> i32 {
     let retired = backing_close(b)
     if retired != 0 { return retired }
-    if d == null || d.conn == null || window == 0 || w <= 0 || h <= 0 || w > 32767 || h > 32767 ||
-        w*h > 16777216 || percent < 75 || percent > 400 { return -2 }
-    let result = px.create_pixmap(d,window,w as u16,h as u16,&b.storage)
+    var wide = w
+    var high = h
+    if grow {
+        wide = min_i64(32767,w+min_i64(256,(w+7)/8))
+        high = min_i64(32767,h+min_i64(256,(h+7)/8))
+        if wide*high > BACKING_PIXELS { wide = w; high = h }
+    }
+    var result = px.create_pixmap(d,window,wide as u16,high as u16,&b.storage)
+    // BadAlloc on the larger pixmap.
+    if result == 11 && (wide != w || high != h) {
+        wide = w
+        high = h
+        result = px.create_pixmap(d,window,w as u16,h as u16,&b.storage)
+    }
     if result != 0 { return result }
     b.display = d
     if !target(d,b.storage.id,w as i32,h as i32,percent as f64/100.0,&b.canvas) {
@@ -47,6 +58,39 @@ fn backing_configure(b: *Backing, d: *const Display, window: u32, w: i64, h: i64
         return -1
     }
     b.window = window
+    b.capacity_w = wide
+    b.capacity_h = high
+    return 0
+}
+
+// Configure before painting. A new generation must be fully painted.
+// Origin is deliberately absent so moving alone does not invalidate pixels.
+fn backing_configure(b: *Backing, d: *const Display, window: u32, w: i64, h: i64, percent: i64) -> i32 {
+    if b.painting { return -2 }
+    if d == null || d.conn == null || window == 0 || w <= 0 || h <= 0 || w > 32767 || h > 32767 ||
+        w*h > BACKING_PIXELS || percent < 75 || percent > 400 {
+        let retired = backing_close(b)
+        if retired != 0 { return retired }
+        return -2
+    }
+    let same = b.display == d && b.window == window
+    if same && b.width == w && b.height == h && b.percent == percent { return 0 }
+    let fits = w <= b.capacity_w && h <= b.capacity_h
+    if same && fits && b.capacity_w*b.capacity_h <= 2*w*h {
+        // Keep the drawable and GC, but expose only the current viewport to Cairo.
+        cairo_xcb_surface_set_size(b.canvas.surface,w as i32,h as i32)
+        if percent != b.percent {
+            paths.cairo_identity_matrix(b.canvas.cr)
+            let scale = percent as f64/100.0
+            cairo_scale(b.canvas.cr,scale,scale)
+        }
+        if !flush(&b.canvas) { backing_close(b); return -1 }
+        b.ink = Damage {}
+        b.repairs = Damage {}
+    } else {
+        let result = backing_allocate(b,d,window,w,h,percent,same && !fits)
+        if result != 0 { return result }
+    }
     b.width = w
     b.height = h
     b.percent = percent

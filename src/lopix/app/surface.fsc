@@ -78,6 +78,7 @@ import lopix.x11.properties as prop
 import lopix.x11.reader as readers
 import lopix.x11.selection as clip
 import lopix.x11.settings as desk
+import lopix.x11.resize as resizing
 import lopix.x11.wheels as wheels
 import lopix.x11.windows as win
 
@@ -87,6 +88,7 @@ struct Connection {
     display: x.Display, keymap: kb.Keyboard, exchange: clip.Exchange, open: bool,
     protocols: u32, delete: u32, ping: u32, utf8: u32, name: u32, state: u32, wide: u32, tall: u32, whole: u32, away: u32, front: u32, activate: u32, clock: u32,
     pinch: fingers.PinchWatch, wheels: wheels.Wheels,
+    resizing: resizing.Support,
     // Of the last key or button, for the clipboard.
     time: u32,
     // Sent is a frame without a mark.
@@ -99,6 +101,7 @@ struct Connection {
 }
 struct Native {
     id: u32, client: Box, work: Box, backing: Backing, active: bool, mapped: bool, full: bool,
+    resizing: resizing.Resize,
     // Taken off the screen after it was there. Before the first time it is painted all the same.
     hidden: bool,
     // Without a frame over the whole monitor, and that it was asked for.
@@ -142,6 +145,7 @@ fn connect(a: *kit.App) -> bool {
         prop.ask_atom(d,"_NET_WM_STATE_HIDDEN"[..],&c.away),prop.ask_atom(d,"_NET_WM_STATE_ABOVE"[..],&c.front),
         prop.ask_atom(d,"_NET_ACTIVE_WINDOW"[..],&c.activate),prop.ask_atom(d,"_LOPIX_APP_CLOCK"[..],&c.clock)]
     if !prop.take_atoms(d,batch[..]) { return false }
+    c.resizing = resizing.support(d)
     let _ = fingers.pinch_open(&c.pinch,d)
     wheels.wheel_open(&c.wheels,&c.pinch)
     let _ = monitors.follow_monitors(d,&c.monitors)
@@ -223,7 +227,8 @@ fn due(a: *kit.App) -> bool {
     var damaged = false
     for w in a.windows[..a.count] {
         let n = &w.native
-        if !w.done && (w.repaint || w.touched.w > 0 || n.backing.repairs.count > 0 || n.overlay.repairs.count > 0) { damaged = true }
+        if !w.done && (w.repaint || w.touched.w > 0 || n.backing.repairs.count > 0 ||
+            n.overlay.repairs.count > 0 || n.resizing.configured != 0) { damaged = true }
     }
     pace.pace_settle(&c.pace,&c.display)
     return pace.pace_due(&c.pace,&c.display,damaged)
@@ -306,13 +311,15 @@ fn create(w: *kit.Window) -> bool {
     }
     n.id = x.window(d,d.screen.root,px as i16,py as i16,width as u16,height as u16,w.app.style.theme.base,
         ev.KEYBOARD|ev.POINTER|ev.STRUCTURE|ev.EXPOSURE|ev.PROPERTY|FOCUS_CHANGE,false)
-    if n.id == 0 { return false }
+    if n.id == 0 || !x.keep_contents(d,n.id) { return false }
     n.client = Box { x:px,y:py }
     let _ = fingers.pinch_select_with(&c.pinch,d,n.id,wheels.wheel_events(&c.wheels))
-    let atoms = [c.delete,c.ping]
+    let atoms = [c.delete,c.ping,resizing.offer(&n.resizing,d,c.resizing,n.id,c.protocols)]
+    var protocols = 2
+    if atoms[2] != 0 { protocols = 3 }
     let wm = [1u32,1,0,0,0,0,0,0,0]
     if !prop.put8(d,n.id,67,31,class_name) || !prop.put32(d,n.id,40,41,hints[..]) ||
-        !prop.put32(d,n.id,35,35,wm[..]) || !prop.put32(d,n.id,c.protocols,4,atoms[..]) { return false }
+        !prop.put32(d,n.id,35,35,wm[..]) || !prop.put32(d,n.id,c.protocols,4,atoms[..protocols]) { return false }
     if known && place.full {
         let full = [c.wide,c.tall]
         prop.put32(d,n.id,c.state,4,full[..])
@@ -365,6 +372,7 @@ fn close(w: *kit.Window, tell: bool) {
     rounds.forget(w)
     backing_close(&n.backing)
     if n.id != 0 { x.destroy(d,n.id) }
+    resizing.close(&n.resizing,d)
     var to = 0
     for i in 0..a.count {
         if a.windows[i] != w { a.windows[to] = a.windows[i]; to += 1 }
@@ -506,9 +514,7 @@ fn restyle(w: *kit.Window) {
     if !fit(w) { w.app.failed = true }
     if w.native.id != 0 {
         // The server fills new room with it before the window is painted.
-        let ground = [w.theme.base]
-        let d = &w.app.native.display
-        x.check(d,x.xcb_change_window_attributes_checked(d.conn,w.native.id,2,&ground))
+        x.window_background(&w.app.native.display,w.native.id,w.theme.base)
     }
     // Other colors leave everything where it is.
     if before.percent != w.view.percent || before.rtl != w.view.rtl || dense != w.compact || text != w.theme.text_size || !str_equal(font,w.theme.font) { unsettle(w) }
@@ -714,10 +720,20 @@ fn paint_popup(w: *kit.Window) -> bool {
     paint_combo_list(c,&w.theme,&w.popup.list,&w.state)
     return true
 }
-// Everything after a change, or only the pixels that kit.redraw named.
+// X11 orders the counter after the copies. Even a move without damage
+// needs a reply, flushed by the same mark as the rest of this frame.
 fn paint(w: *kit.Window) -> bool {
     let n = &w.native
-    if n.hidden && n.child == 0 { return unseen(w) }
+    if n.hidden && n.child == 0 {
+        if !unseen(w) { return false }
+    } else if !visible(w) { return false }
+    if resizing.acknowledge(&n.resizing,&w.app.native.display) { w.app.native.sent = true }
+    return true
+}
+
+// Everything after a change, or only the pixels that kit.redraw named.
+fn visible(w: *kit.Window) -> bool {
+    let n = &w.native
     if w.touched.w > 0 && w.popup.kind == input.PopupKind.Question { w.repaint = true }
     let whole = w.repaint
     let ink = w.touched
@@ -1033,6 +1049,14 @@ fn pump(a: *kit.App, busy: *bool) -> bool {
         if i+1 < count { next = &queue[i+1] }
         // Only the last of several moves, sizes or distances in a row counts.
         if next != null && (more_pinch(a,e,next) || wheels.wheel_join(e,&queue[i+1])) { continue }
+        // A resize often generates Expose before the WM reports root
+        // coordinates. Still deliver the exposures, even on a round trip
+        // back to the original size where no new layout will be needed.
+        if e.kind == 22 {
+            for &after in queue[i+1..count] {
+                if after.kind != 12 || after.window != e.window { next = after; break }
+            }
+        }
         if !methods.holds(a,e,pair,repeated) { one(a,e,next,pair,repeated) }
         repeated = pair
     }
@@ -1056,12 +1080,14 @@ fn monitors_event(a: *kit.App, e: *const ev.Event) -> bool {
     }
     return only
 }
-// Of several moves or places in a row only the last one counts. One from the window manager
-// and one from the server say different things.
+// The next server ConfigureNotify gives the actual size and we translate
+// its origin to the root. A WM confirmation can supply both in one event
+// when its dimensions agree. Never cross an input or protocol message.
 fn joins(e: *const ev.Event, next: *const ev.Event) -> bool {
     if (e.kind != 6 && e.kind != 22) || next.kind != e.kind || next.window != e.window || next.state != e.state { return false }
-    if !e.synthetic && !next.synthetic { return true }
-    return e.kind == 22 && e.synthetic && next.synthetic && e.width == next.width && e.height == next.height && e.border == next.border
+    if e.kind == 6 { return !e.synthetic && !next.synthetic }
+    if !next.synthetic { return true }
+    return e.width == next.width && e.height == next.height && e.border == next.border
 }
 // One event for all that may want it. Next is the one after it, if it is known.
 fn one(a: *kit.App, given: *const ev.Event, next: *const ev.Event, pair: bool, repeated: bool) {
@@ -1092,6 +1118,16 @@ fn one(a: *kit.App, given: *const ev.Event, next: *const ev.Event, pair: bool, r
         return
     }
     var w = window_of(a,e.window)
+    // An exposure only needs the retained pixels. It cannot change focus,
+    // the editor, layout, or grabs.
+    if e.kind == 12 {
+        if w != null && !w.done {
+            let b = Box { x:e.raw.shorts[4] as i64,y:e.raw.shorts[5] as i64,w:e.width as i64,h:e.height as i64 }
+            if e.window == w.native.id { backing_expose(&w.native.backing,b) }
+            else { backing_expose(&w.native.overlay,b) }
+        }
+        return
+    }
     // The clipboard has windows of its own. The kit hears it through any one.
     if w == null && a.count > 0 { w = a.windows[0] }
     if w != null && !w.done {
@@ -1136,6 +1172,7 @@ fn pick_field(w: *kit.Window, px: i64, py: i64) {
 fn window_event(w: *kit.Window, e: *const ev.Event, old: ControlKey) {
     let c = &w.app.native
     let n = &w.native
+    if resizing.event(&n.resizing,e) { return }
     match e.kind {
         21,22 => {
             let before = n.client
@@ -1242,12 +1279,6 @@ fn event(w: *kit.Window, e: *const ev.Event, repeat: bool) {
     else { turn = fi.dispatch(&n.editor.stream,fi.Site {},e,true,repeat,kit.now()) }
     let r = turn.result
     field_result(w,editing,&r)
-    if e.kind == 12 {
-        let b = Box { x:e.raw.shorts[4] as i64,y:e.raw.shorts[5] as i64,w:e.width as i64,h:e.height as i64 }
-        if mine { backing_expose(&n.backing,b) }
-        else if n.child != 0 && e.window == n.child { backing_expose(&n.overlay,b) }
-        return
-    }
     if mine { window_event(w,e,old) }
     if e.kind < 2 || e.kind > 6 || e.synthetic || (!mine && (n.child == 0 || e.window != n.child)) { return }
     if e.kind == 2 || e.kind == 4 { leaving.went_on(w) }

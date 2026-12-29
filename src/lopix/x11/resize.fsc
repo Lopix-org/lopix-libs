@@ -1,0 +1,61 @@
+// EWMH synchronized resize. One offer per connection, one counter per
+// participating window. A missing SYNC extension leaves ordinary resizing.
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.properties as prop
+import lopix.x11.sync as sync
+
+struct Support { request: u32, property: u32 }
+struct Resize {
+    counter: u32, protocols: u32, request: u32,
+    // A request may arrive a turn before its ConfigureNotify. Only pairs
+    // are acknowledged, even when another frame is still in flight.
+    requested: i64, configured: i64,
+}
+
+fn support(d: *const Display) -> Support {
+    var info: sync.SyncInfo
+    var s: Support
+    if !sync.initialize(d,&info) { return s }
+    let batch = [prop.ask_atom(d,"_NET_WM_SYNC_REQUEST"[..],&s.request),
+        prop.ask_atom(d,"_NET_WM_SYNC_REQUEST_COUNTER"[..],&s.property)]
+    if !prop.take_atoms(d,batch[..]) { return Support {} }
+    return s
+}
+
+// Append a nonzero result to WM_PROTOCOLS before mapping the window.
+fn offer(r: *Resize, d: *const Display, s: Support, window: u32, protocols: u32) -> u32 {
+    if r.counter != 0 || s.request == 0 || sync.create_counter(d,&r.counter) != 0 { return 0 }
+    if !prop.put32(d,window,s.property,6,(&r.counter)[..1]) { close(r,d); return 0 }
+    r.protocols = protocols
+    r.request = s.request
+    return r.request
+}
+fn close(r: *Resize, d: *const Display) {
+    if r.counter != 0 { sync.destroy_counter(d,r.counter) }
+    *r = Resize {}
+}
+
+// Only for events addressed to this window. A ConfigureNotify still needs
+// its normal handling. Only the protocol message itself is consumed.
+fn event(r: *Resize, e: *const Event) -> bool {
+    if r.counter == 0 { return false }
+    if e.kind == 33 && e.detail == 32 && e.atom == r.protocols && e.raw.words[3] == r.request {
+        r.requested = sync.value(e.raw.words[6] as i32,e.raw.words[5])
+        return true
+    }
+    if e.kind == 22 && r.requested != 0 {
+        r.configured = r.requested
+        r.requested = 0
+    }
+    return false
+}
+
+// After successful submission, before the frame flush. Even a configure
+// that didn't change any pixels can have a waiting window manager.
+fn acknowledge(r: *Resize, d: *const Display) -> bool {
+    if r.configured == 0 { return false }
+    sync.queue_counter(d,r.counter,r.configured)
+    r.configured = 0
+    return true
+}
