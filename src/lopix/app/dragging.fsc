@@ -32,6 +32,7 @@ const EDGE_MS = 40
 // Passing over the edge on the way into the list does not scroll it.
 const EDGE_WAIT_MS = 300
 const TEXT_MAX = 1048576
+const NOT_HERE = "This could not be put here"
 // What leaves. On: it is at the pointer. After the drop the source goes on until
 // the other program has it. Stirred: the pointer or a key moved. Shown anew: only the
 // picture beside the pointer, since an answer says nothing about the pointer.
@@ -305,6 +306,12 @@ fn weigh(w: *kit.Window, x: i64, y: i64, files: bool, text: bool, wish_kind: kit
     if s.kind == kit.DropKind.Move && !may_move { s.kind = kit.DropKind.Copy }
     return s
 }
+// The list had no files of this computer and a text came in its place, for which the
+// place may do something else.
+fn weigh_text(w: *kit.Window) -> Spot {
+    let h = &w.guest.held
+    return weigh(w,h.x,h.y,false,true,h.wish,h.may_move)
+}
 fn point(w: *kit.Window, s: Spot) {
     let g = &w.guest
     let on = s.kind != kit.DropKind.None
@@ -370,12 +377,18 @@ fn edge_tick(w: *kit.Window, now: i64) -> bool {
     input.follow(w)
     let s = weigh(w,h.x,h.y,h.files,h.text,h.wish,h.may_move)
     let other = s.kind != w.guest.spot.kind || s.at.files != w.guest.spot.at.files
-    reply(t,&s)
+    reply(w,&s)
     point(w,s)
     if other && !dnd.target_again(t) { unpoint(w) }
     return true
 }
-fn reply(t: *dnd.Target, s: *const Spot) {
+// Also call hold before, for what is offered at this place.
+fn reply(w: *kit.Window, s: *const Spot) {
+    let t = &w.guest.target
+    let h = &w.guest.held
+    var other: Spot
+    var p: *const parts.Part
+    t.or_text = s.at.files && h.text && find(w,h.x,h.y,false,true,&other,&p)
     t.refused = s.kind == kit.DropKind.None
     t.only = dnd.TEXT
     if s.at.files { t.only = dnd.FILES }
@@ -461,20 +474,26 @@ fn guest(w: *kit.Window, e: *const ev.Event) -> bool {
             let y = (m.data[2] & 0xffff) as i16 as i64-c.y
             let may = may_move(t,m.data[4])
             let s = weigh(w,x,y,files,text,kind_of(t,m.data[4]),may)
-            reply(t,&s)
-            point(w,s)
             hold(w,x,y,files,text,kind_of(t,m.data[4]),may)
+            reply(w,&s)
+            point(w,s)
         }
     }
-    let spot = w.guest.spot
+    var spot = w.guest.spot
     let fetching = t.recv_active
     if !dnd.target_handle_event(t,e) { return false }
     if t.result_valid {
         let files = t.result_target == t.uri
-        let ok = deliver(w,&spot,files,t.result_data,t.result_len)
+        if spot.at.files && !files {
+            spot = weigh_text(w)
+            t.finish_action = t.action_copy
+            if spot.kind == kit.DropKind.Move { t.finish_action = t.action_move }
+        }
+        let ok = spot.kind != kit.DropKind.None && deliver(w,&spot,files,t.result_data,t.result_len)
+        if spot.kind == kit.DropKind.None { let _ = aside.notice(w,0,NOT_HERE,null) }
         dnd.target_finish(t,t.finish_win,t.finish_action,ok)
         dnd.target_clear_result(t)
-    } else if fetching && !t.recv_active { let _ = aside.notice(w,0,"This could not be put here",null) }
+    } else if fetching && !t.recv_active { let _ = aside.notice(w,0,NOT_HERE,null) }
     if !t.active && !t.recv_active { unpoint(w) }
     return true
 }
@@ -510,7 +529,12 @@ fn tick(a: *kit.App) -> bool {
     else if g.on && g.anew { show(a); busy = true }
     if drag_source_tick(&g.source,now) && g.let_go { ended(a,0); busy = true }
     for w in a.windows[..a.count] {
-        if dnd.tick_target(&w.guest.target,now) { unpoint(w); busy = true }
+        let fetching = w.guest.target.recv_active
+        if dnd.tick_target(&w.guest.target,now) {
+            unpoint(w)
+            if fetching && !w.done { let _ = aside.notice(w,0,NOT_HERE,null) }
+            busy = true
+        }
         if !w.done { announce(w) }
         if !w.done && edge_tick(w,now) { busy = true }
     }

@@ -7,6 +7,7 @@ import lopix.x11.properties
 import lopix.x11.events
 import lopix.x11.windows
 import lopix.draw.boundaries as unicode
+import std.math
 import std.mem
 import std.os
 
@@ -14,6 +15,10 @@ const CHUNK = 8192
 const MAX_PAYLOAD = 4194304
 const MAX_TYPES = 16
 const DEADLINE_MS = 5000
+// For everything after a drop, however steadily the parts come.
+const TOTAL_MS = 60000
+// A source may offer more. What comes behind these is not looked at.
+const OFFERED_TYPES = 256
 const ATOM = 4u32
 const FILES = 1u32
 const TEXT = 2u32
@@ -42,7 +47,7 @@ struct Target {
     position: u32, status: u32, leave: u32, drop: u32, finished: u32, typelist: u32,
     action_copy: u32, action_move: u32, action_ask: u32, utf8: u32, plain_utf8: u32,
     uri: u32, png: u32, incr: u32, xa_atom: u32,
-    active: bool, source_win: u32, timestamp: u32, deadline: i64,
+    active: bool, source_win: u32, timestamp: u32, deadline: i64, recv_end: i64,
     types: [16]u32, type_count: i64, pending_action: u32,
     recv_active: bool, recv_id: u32, recv_key: u32, recv_kind: u32,
     recv_incremental: bool, recv_minimum: i64, recv_chunks: i64,
@@ -53,6 +58,9 @@ struct Target {
     // owner sets refused for a place that takes nothing before it passes on a
     // position. Offered is the last answer.
     only: u32, refused: bool, offered: bool,
+    // The place takes a text as well, so ask for that when the list has no files of
+    // this computer.
+    or_text: bool,
     // The action to allow in place of the wished one, zero for none.
     answer: u32,
     // Late: the owner says with target_finish() how it went, to this window.
@@ -80,23 +88,30 @@ fn valid_utf8(data: *u8, len: i64) -> bool {
     return len == 0 || (data != null && unicode.g_utf8_validate_len(data, len as u64, null) != 0)
 }
 
+fn begins(data: *const u8, len: i64, with: []const u8) -> bool { return len > with.len && mem_cmp_bytes(data, with.ptr, with.len) == 0 }
+// At least one file, and nothing else but empty lines and comments.
 fn valid_uri_list(data: *u8, len: i64) -> bool {
     if data == null || len <= 0 || !valid_utf8(data, len) { return false }
+    var files = false
     var start: i64 = 0
     while start < len {
         var end: i64 = start
         while end < len && data[end] != 10 { end += 1 }
         var line_end: i64 = end
         if line_end > start && data[line_end - 1] == 13 { line_end -= 1 }
-        if line_end <= start { return false }
-        if line_end - start < 8 { return false }
-        if data[start] != 102 || data[start + 1] != 105 || data[start + 2] != 108 ||
-           data[start + 3] != 101 || data[start + 4] != 58 || data[start + 5] != 47 ||
-           data[start + 6] != 47 || data[start + 7] != 47 { return false }
-        for i in start..line_end { if data[i] == 32 || data[i] < 32 { return false } }
+        let line = data + start
+        let n = line_end - start
         start = end + 1
+        if n == 0 { continue }
+        if line[0] == '#' {
+            for i in 0..n { if line[i] == 0 { return false } }
+            continue
+        }
+        if !begins(line, n, "file:///"[..]) && !begins(line, n, "file://localhost/"[..]) { return false }
+        for i in 0..n { if line[i] <= 32 { return false } }
+        files = true
     }
-    return true
+    return files
 }
 
 fn read_prop_delete(d: *const Display, id: u32, key: u32, out_kind: *u32, out_format: *u8,
@@ -128,7 +143,8 @@ fn append_bytes(cur: **u8, len: *i64, cap: *i64, data: *const u8, n: i64) -> boo
     if data == null { return false }
     if *len + n > MAX_PAYLOAD { return false }
     if *cap == 0 {
-        let buf = heap_alloc(MAX_PAYLOAD)
+        // Who takes a list apart writes a zero behind it.
+        let buf = heap_alloc(MAX_PAYLOAD + 1)
         if buf == null { return false }
         *cur = buf
         *cap = MAX_PAYLOAD
@@ -410,6 +426,7 @@ fn clear_target_pending(t: *Target) {
     t.deadline = 0
     t.type_count = 0
     t.pending_action = 0
+    t.or_text = false
     t.last_accepted = false
     t.last_action = 0
 }
@@ -483,6 +500,38 @@ fn validate_recv(t: *Target) -> bool {
     return true
 }
 
+// The source has another while. After the drop never more than recv_end.
+fn wait_on(t: *Target) {
+    t.deadline = now_ms() + DEADLINE_MS
+    if t.recv_active && t.deadline > t.recv_end { t.deadline = t.recv_end }
+}
+// Asks for the data. False when that did not work, and nothing has changed then.
+fn fetch(t: *Target, kind: u32) -> bool {
+    let id = window(t.display, t.display.screen.root, 0, 0, 1, 1, 0, PROPERTY, true)
+    if id == 0 { return false }
+    if check(t.display, xcb_convert_selection_checked(t.display.conn, id, t.selection, kind, kind, t.timestamp)) != 0 {
+        destroy(t.display, id)
+        return false
+    }
+    free_recv(t)
+    t.recv_active = true
+    t.recv_id = id
+    t.recv_key = kind
+    t.recv_kind = kind
+    t.recv_end = now_ms() + TOTAL_MS
+    wait_on(t)
+    return true
+}
+// Everything is there, but it is not what it should be. A link comes as such a list.
+fn wrong_data(t: *Target) {
+    if t.recv_kind == t.uri && t.or_text {
+        for kind in t.types[..t.type_count] {
+            if (kind == t.utf8 || kind == t.plain_utf8) && fetch(t, kind) { return }
+        }
+    }
+    fail_drop(t)
+}
+
 fn handle_recv_notify(t: *Target, q: *const Selection) -> bool {
     if q.property == 0 || q.property != t.recv_key { fail_drop(t); return true }
     var kind: u32
@@ -497,13 +546,14 @@ fn handle_recv_notify(t: *Target, q: *const Selection) -> bool {
         if minimum > MAX_PAYLOAD { fail_drop(t); return true }
         t.recv_incremental = true
         t.recv_minimum = minimum
+        wait_on(t)
         return true
     }
     if format != 8 { fail_drop(t); return true }
     if count > MAX_PAYLOAD { fail_drop(t); return true }
     if !append_bytes(&t.recv_data, &t.recv_len, &t.recv_cap, data, count) { fail_drop(t); return true }
     if t.recv_incremental { return true }
-    if !validate_recv(t) { fail_drop(t); return true }
+    if !validate_recv(t) { wrong_data(t); return true }
     t.result_valid = true
     t.result_target = t.recv_kind
     t.result_data = t.recv_data
@@ -526,8 +576,10 @@ fn handle_recv_chunk(t: *Target) -> bool {
     t.recv_chunks += 1
     if t.recv_chunks > 1024 { fail_drop(t); return true }
     if !append_bytes(&t.recv_data, &t.recv_len, &t.recv_cap, data, count) { fail_drop(t); return true }
+    wait_on(t)
     if count == 0 {
-        if t.recv_len < t.recv_minimum || !validate_recv(t) { fail_drop(t); return true }
+        if t.recv_len < t.recv_minimum { fail_drop(t); return true }
+        if !validate_recv(t) { wrong_data(t); return true }
         t.result_valid = true
         t.result_target = t.recv_kind
         t.result_data = t.recv_data
@@ -540,8 +592,7 @@ fn handle_recv_chunk(t: *Target) -> bool {
 fn target_answer(t: *Target, action: u32, eligible: bool) -> bool {
     t.pending_action = action
     t.offered = eligible
-    // Somebody may hold a file over the target for a long time.
-    t.deadline = now_ms() + DEADLINE_MS
+    wait_on(t)
     var flags: u32 = 0
     var act: u32 = 0
     if eligible { flags = 1; act = action }
@@ -556,6 +607,20 @@ fn target_again(t: *Target) -> bool {
     var action = t.pending_action
     if t.answer != 0 { action = t.answer }
     return target_answer(t, action, eligible)
+}
+// The types that a target can know, from the list of the source. The others do not count.
+fn read_types(t: *Target) {
+    let p = xcb_get_property_reply(t.display.conn, xcb_get_property(t.display.conn, 0, t.source_win, t.typelist, t.xa_atom, 0, OFFERED_TYPES), null)
+    if p == null { return }
+    defer t.display.release(p as *void)
+    if p.kind != t.xa_atom || p.format != 32 { return }
+    let list = ((p as *u8) + 32) as *const u32
+    for i in 0..min_i64(OFFERED_TYPES, p.count as i64) {
+        if t.type_count < MAX_TYPES && eligible_atom(t.utf8, t.plain_utf8, t.uri, t.png, list[i]) {
+            t.types[t.type_count] = list[i]
+            t.type_count += 1
+        }
+    }
 }
 fn target_handle_event(t: *Target, ev: *const Event) -> bool {
     if t.display == null { return false }
@@ -581,19 +646,16 @@ fn target_handle_event(t: *Target, ev: *const Event) -> bool {
             t.source_win = m.data[0]
             t.refused = false
             t.offered = false
+            t.or_text = false
             t.timestamp = 0
-            t.deadline = now_ms() + DEADLINE_MS
+            wait_on(t)
             t.type_count = 0
             t.pending_action = 0
             t.last_accepted = false
             t.last_action = 0
-            if (m.data[1] & 1) != 0 {
-                var buf: [16]u32
-                let n = get32(t.display, m.data[0], t.typelist, t.xa_atom, buf[..])
-                if n < 0 || n == 0 || n > MAX_TYPES { clear_target_pending(t); return true }
-                for i in 0..n { t.types[i] = buf[i] }
-                t.type_count = n
-            } else {
+            if (m.data[1] & 1) != 0 { read_types(t) }
+            // Without a list that can be read, the message has the first three.
+            if t.type_count == 0 {
                 for j in 2..5 {
                     if m.data[j] != 0 && t.type_count < MAX_TYPES {
                         t.types[t.type_count] = m.data[j]
@@ -629,24 +691,7 @@ fn target_handle_event(t: *Target, ev: *const Event) -> bool {
             for i in 0..t.type_count { if !t.refused && takes(t, t.types[i]) { chosen = t.types[i]; break } }
             if (t.only & FILES) != 0 { for kind in t.types[..t.type_count] { if !t.refused && kind == t.uri { chosen = kind } } }
             if chosen == 0 { fail_drop(t); return true }
-            let id = window(t.display, t.display.screen.root, 0, 0, 1, 1, 0, PROPERTY, true)
-            if id == 0 { fail_drop(t); return true }
-            if check(t.display, xcb_convert_selection_checked(t.display.conn, id, t.selection, chosen, chosen, t.timestamp)) != 0 {
-                destroy(t.display, id)
-                fail_drop(t)
-                return true
-            }
-            free_recv(t)
-            t.recv_active = true
-            t.recv_id = id
-            t.recv_key = chosen
-            t.recv_kind = chosen
-            t.recv_incremental = false
-            t.recv_minimum = 0
-            t.recv_chunks = 0
-            t.recv_data = null
-            t.recv_len = 0
-            t.recv_cap = 0
+            if !fetch(t, chosen) { fail_drop(t) }
             return true
         }
         return false
@@ -660,7 +705,13 @@ fn target_deadline(t: *const Target) -> i64 {
     return 0
 }
 
+// True when that ended a drag or a drop. A source says nothing while the pointer rests,
+// so only one whose window is gone is given up before the drop.
 fn tick_target(t: *Target, now: i64) -> bool {
-    if (t.active || t.recv_active) && now >= t.deadline { clear_target_pending(t); return true }
-    return false
+    if (!t.active && !t.recv_active) || now < t.deadline { return false }
+    if t.recv_active { fail_drop(t); return true }
+    var a: Attributes
+    if attributes(t.display, t.source_win, &a) == 0 { t.deadline = now + DEADLINE_MS; return false }
+    clear_target_pending(t)
+    return true
 }
