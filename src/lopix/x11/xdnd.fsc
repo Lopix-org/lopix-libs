@@ -15,6 +15,8 @@ const CHUNK = 8192
 const MAX_PAYLOAD = 4194304
 const MAX_TYPES = 16
 const DEADLINE_MS = 5000
+// For everything after a drop, however steadily the parts come.
+const TOTAL_MS = 60000
 // A source may offer more. What comes behind these is not looked at.
 const OFFERED_TYPES = 256
 const ATOM = 4u32
@@ -45,7 +47,7 @@ struct Target {
     position: u32, status: u32, leave: u32, drop: u32, finished: u32, typelist: u32,
     action_copy: u32, action_move: u32, action_ask: u32, utf8: u32, plain_utf8: u32,
     uri: u32, png: u32, incr: u32, xa_atom: u32,
-    active: bool, source_win: u32, timestamp: u32, deadline: i64,
+    active: bool, source_win: u32, timestamp: u32, deadline: i64, recv_end: i64,
     types: [16]u32, type_count: i64, pending_action: u32,
     recv_active: bool, recv_id: u32, recv_key: u32, recv_kind: u32,
     recv_incremental: bool, recv_minimum: i64, recv_chunks: i64,
@@ -131,7 +133,8 @@ fn append_bytes(cur: **u8, len: *i64, cap: *i64, data: *const u8, n: i64) -> boo
     if data == null { return false }
     if *len + n > MAX_PAYLOAD { return false }
     if *cap == 0 {
-        let buf = heap_alloc(MAX_PAYLOAD)
+        // Who takes a list apart writes a zero behind it.
+        let buf = heap_alloc(MAX_PAYLOAD + 1)
         if buf == null { return false }
         *cur = buf
         *cap = MAX_PAYLOAD
@@ -486,6 +489,28 @@ fn validate_recv(t: *Target) -> bool {
     return true
 }
 
+// The source has another while. After the drop never more than recv_end.
+fn wait_on(t: *Target) {
+    t.deadline = now_ms() + DEADLINE_MS
+    if t.recv_active && t.deadline > t.recv_end { t.deadline = t.recv_end }
+}
+// Asks for the data. False when that did not work, and nothing has changed then.
+fn fetch(t: *Target, kind: u32) -> bool {
+    let id = window(t.display, t.display.screen.root, 0, 0, 1, 1, 0, PROPERTY, true)
+    if id == 0 { return false }
+    if check(t.display, xcb_convert_selection_checked(t.display.conn, id, t.selection, kind, kind, t.timestamp)) != 0 {
+        destroy(t.display, id)
+        return false
+    }
+    free_recv(t)
+    t.recv_active = true
+    t.recv_id = id
+    t.recv_key = kind
+    t.recv_kind = kind
+    t.recv_end = now_ms() + TOTAL_MS
+    wait_on(t)
+    return true
+}
 fn handle_recv_notify(t: *Target, q: *const Selection) -> bool {
     if q.property == 0 || q.property != t.recv_key { fail_drop(t); return true }
     var kind: u32
@@ -500,6 +525,7 @@ fn handle_recv_notify(t: *Target, q: *const Selection) -> bool {
         if minimum > MAX_PAYLOAD { fail_drop(t); return true }
         t.recv_incremental = true
         t.recv_minimum = minimum
+        wait_on(t)
         return true
     }
     if format != 8 { fail_drop(t); return true }
@@ -529,8 +555,10 @@ fn handle_recv_chunk(t: *Target) -> bool {
     t.recv_chunks += 1
     if t.recv_chunks > 1024 { fail_drop(t); return true }
     if !append_bytes(&t.recv_data, &t.recv_len, &t.recv_cap, data, count) { fail_drop(t); return true }
+    wait_on(t)
     if count == 0 {
-        if t.recv_len < t.recv_minimum || !validate_recv(t) { fail_drop(t); return true }
+        if t.recv_len < t.recv_minimum { fail_drop(t); return true }
+        if !validate_recv(t) { fail_drop(t); return true }
         t.result_valid = true
         t.result_target = t.recv_kind
         t.result_data = t.recv_data
@@ -543,8 +571,7 @@ fn handle_recv_chunk(t: *Target) -> bool {
 fn target_answer(t: *Target, action: u32, eligible: bool) -> bool {
     t.pending_action = action
     t.offered = eligible
-    // Somebody may hold a file over the target for a long time.
-    t.deadline = now_ms() + DEADLINE_MS
+    wait_on(t)
     var flags: u32 = 0
     var act: u32 = 0
     if eligible { flags = 1; act = action }
@@ -599,7 +626,7 @@ fn target_handle_event(t: *Target, ev: *const Event) -> bool {
             t.refused = false
             t.offered = false
             t.timestamp = 0
-            t.deadline = now_ms() + DEADLINE_MS
+            wait_on(t)
             t.type_count = 0
             t.pending_action = 0
             t.last_accepted = false
@@ -642,24 +669,7 @@ fn target_handle_event(t: *Target, ev: *const Event) -> bool {
             for i in 0..t.type_count { if !t.refused && takes(t, t.types[i]) { chosen = t.types[i]; break } }
             if (t.only & FILES) != 0 { for kind in t.types[..t.type_count] { if !t.refused && kind == t.uri { chosen = kind } } }
             if chosen == 0 { fail_drop(t); return true }
-            let id = window(t.display, t.display.screen.root, 0, 0, 1, 1, 0, PROPERTY, true)
-            if id == 0 { fail_drop(t); return true }
-            if check(t.display, xcb_convert_selection_checked(t.display.conn, id, t.selection, chosen, chosen, t.timestamp)) != 0 {
-                destroy(t.display, id)
-                fail_drop(t)
-                return true
-            }
-            free_recv(t)
-            t.recv_active = true
-            t.recv_id = id
-            t.recv_key = chosen
-            t.recv_kind = chosen
-            t.recv_incremental = false
-            t.recv_minimum = 0
-            t.recv_chunks = 0
-            t.recv_data = null
-            t.recv_len = 0
-            t.recv_cap = 0
+            if !fetch(t, chosen) { fail_drop(t) }
             return true
         }
         return false
@@ -673,7 +683,13 @@ fn target_deadline(t: *const Target) -> i64 {
     return 0
 }
 
+// True when that ended a drag or a drop. A source says nothing while the pointer rests,
+// so only one whose window is gone is given up before the drop.
 fn tick_target(t: *Target, now: i64) -> bool {
-    if (t.active || t.recv_active) && now >= t.deadline { clear_target_pending(t); return true }
-    return false
+    if (!t.active && !t.recv_active) || now < t.deadline { return false }
+    if t.recv_active { fail_drop(t); return true }
+    var a: Attributes
+    if attributes(t.display, t.source_win, &a) == 0 { t.deadline = now + DEADLINE_MS; return false }
+    clear_target_pending(t)
+    return true
 }
