@@ -919,6 +919,53 @@ fn test_tray_folder_without_index() {
         res.source == ilook.LookupSource.Theme, "a name the program does not ship is of the system")
 }
 
+// A file given by its path, or in the folder of a tray item. No theme folder tells of it.
+fn test_files_outside_themes() {
+    mkd("/tmp/home/loose")
+    mkd("/tmp/home/loose/tray")
+    var dirs: idirs.BaseDirs
+    idirs.add_base_dir(&dirs, "/tmp/home/loose/none"[..], ""[..])
+    let store = icache.store_open(icache.CACHE_APP, &dirs, "None", null, null)
+    check(store != null, "store_open")
+    if store == null { return }
+    defer icache.store_close(store)
+    let colors = idec.SymbolicColors { ink: 0xffffffu32, ok: 0x33d17au32, warning: 0xf6d32du32, error: 0xe01b24u32 }
+    for i in 0..2 {
+        var names: [1]*const u8 = ["/tmp/home/loose/app.png"]
+        var extra: *const u8 = null
+        var file = names[0]
+        if i == 1 { names[0] = "app"; extra = "/tmp/home/loose/tray"; file = "/tmp/home/loose/tray/app.png" }
+        check(icache.store_acquire_sync(store, names[..], extra, 16, 100, 0u32, colors) == null, "no file yet")
+        check(make_solid_png(file, 16, 16, 0xffff0000u32), "write icon")
+        check(icache.store_acquire_sync(store, names[..], extra, 16, 100, 0u32, colors) == null, "not asked again at once")
+        icache.store_expire_mtime_check(store)
+        let red = icache.store_acquire_sync(store, names[..], extra, 16, 100, 0u32, colors)
+        check(red != null && count_opaque_rgb(red, 0xff0000u32, 2) == 256, "a file that came later")
+        if red != null { cairo_surface_destroy(red) }
+        os_sleep_ms(15)
+        check(make_solid_png(file, 16, 16, 0xff00ff00u32), "write another icon")
+        icache.store_expire_mtime_check(store)
+        // The window keeps the old picture until the new one is read.
+        var ready: AtomicI64
+        icache.store_set_callback(store, on_async_ready, &ready as *void)
+        let old = icache.store_acquire_cached(store, names[..], extra, 16, 100, 0u32, colors, true)
+        check(old != null && count_opaque_rgb(old, 0xff0000u32, 2) == 256, "the old picture meanwhile")
+        if old != null { cairo_surface_destroy(old) }
+        for k in 0..200 { if ai64_load_acquire(&ready) > 0 { break }; os_sleep_ms(5) }
+        icache.store_set_callback(store, null, null)
+        let green = icache.store_acquire_cached(store, names[..], extra, 16, 100, 0u32, colors, false)
+        check(green != null && count_opaque_rgb(green, 0x00ff00u32, 2) == 256, "a file that changed")
+        if green != null { cairo_surface_destroy(green) }
+        check(store.entry_count == i + 1, "the old picture is gone")
+        // Half written, or away for a moment.
+        let _ = write_cstr(file, "half")
+        icache.store_expire_mtime_check(store)
+        let kept = icache.store_acquire_sync(store, names[..], extra, 16, 100, 0u32, colors)
+        check(kept != null && count_opaque_rgb(kept, 0x00ff00u32, 2) == 256, "a broken file keeps the last picture")
+        if kept != null { cairo_surface_destroy(kept) }
+    }
+}
+
 // ---- 7. Combo 4-icon preview strip at 100%, 150%, 200% LTR & RTL -------------
 
 fn test_combo_preview_strip() {
@@ -994,6 +1041,7 @@ fn main() -> i64 {
     test_naming_and_mime()
     test_names_with_rules()
     test_tray_folder_without_index()
+    test_files_outside_themes()
     test_combo_preview_strip()
     test_app_icons_shutdown()
     if failures > 0 {
