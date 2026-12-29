@@ -12,6 +12,7 @@ struct Decoder {
     scale: *void, pixel_format: i32, ahead: bool, displayed: bool,
     swr: *void, pcm: *u8, used: i64, have: i64, block_us: i64, skip_to: i64,
     rate: i32, channels: i32, sample_format: i32,
+    made_format: i32, made_range: i32, made_space: i32,
 }
 fn prepare() -> bool { return load() }
 fn close_audio(d: *Decoder) {
@@ -23,7 +24,7 @@ fn close_audio(d: *Decoder) {
 fn close(d: *Decoder) {
     if d.current != null { frame_free(&d.current) }
     if d.bgra != null { frame_free(&d.bgra) }
-    if d.scale != null { scale_free(&d.scale) }
+    if d.scale != null { scale_free(d.scale) }
     input.close(&d.v)
     close_audio(d)
     *d = Decoder {}
@@ -39,9 +40,12 @@ fn initialize(d: *Decoder, bytes: []const u8) -> bool {
     d.pixel_format = pixel_format("bgra")
     d.current = frame_alloc()
     d.bgra = frame_alloc()
-    d.scale = scale_alloc()
-    if d.pixel_format < 0 || d.current == null || d.bgra == null || d.scale == null ||
-        option(d.scale,"threads","1",0) < 0 || input.next(&d.v) != 1 { return false }
+    if d.pixel_format < 0 || d.current == null || d.bgra == null { return false }
+    if scale_adapts {
+        d.scale = scale_alloc()
+        if d.scale == null || option(d.scale,"threads","1",0) < 0 { return false }
+    }
+    if input.next(&d.v) != 1 { return false }
     d.v.origin = d.v.timestamp
     d.v.timestamp = 0
     d.ahead = true
@@ -100,6 +104,38 @@ fn advance(d: *Decoder, target: i64) -> bool {
     }
     return false
 }
+// Before libswscale 9 the conversion is made for one format and its colors, on one
+// thread. A picture with others gets a new one.
+fn converter(d: *Decoder) -> bool {
+    if scale_adapts { return d.scale != null }
+    let format = d.current.format
+    let range = frame_range(d.current)
+    let space = frame_space(d.current)
+    if d.scale != null {
+        if d.made_format == format && d.made_range == range && d.made_space == space { return true }
+        scale_free(d.scale)
+    }
+    let w = d.width as i32
+    let h = d.height as i32
+    d.scale = scale_make(w,h,format,w,h,d.pixel_format,4,null,null,null) // SWS_BICUBIC
+    if d.scale == null { return false }
+    var from: *i32
+    var to: *i32
+    var full: i32
+    var full_out: i32
+    var bright: i32
+    var contrast: i32
+    var color: i32
+    if scale_colors(d.scale,&from,&full,&to,&full_out,&bright,&contrast,&color) >= 0 {
+        if range == 2 { full = 1 } // AVCOL_RANGE_JPEG
+        // Refused for pictures that are RGB already, which need none.
+        let _ = scale_set_colors(d.scale,scale_table(space),full,to,full_out,bright,contrast,color)
+    }
+    d.made_format = format
+    d.made_range = range
+    d.made_space = space
+    return true
+}
 fn video(d: *Decoder, target_us: i64, pixels: []u32) -> bool {
     if d.v.codec == null || target_us < 0 || target_us > d.duration_us || pixels.len < d.width*d.height { return false }
     if d.displayed && target_us < d.video_us && !seek(d,target_us) { return false }
@@ -109,7 +145,7 @@ fn video(d: *Decoder, target_us: i64, pixels: []u32) -> bool {
         image.width = d.width as i32
         image.height = d.height as i32
         image.format = d.pixel_format
-        if scale_frame(d.scale,image,d.current) < 0 { return false }
+        if !converter(d) || scale_frame(d.scale,image,d.current) < 0 { return false }
     }
     if image.data[0] == null || image.pitch[0] as i64 < d.width*4 { return false }
     for y in 0..d.height {
@@ -120,19 +156,21 @@ fn video(d: *Decoder, target_us: i64, pixels: []u32) -> bool {
 }
 fn convert_audio(d: *Decoder) -> bool {
     let frame = d.a.frame
+    let rate = frame_rate(frame)
+    let layout = frame_layout(frame)
     if frame.samples <= 0 || frame.samples > CAPACITY ||
-        frame.rate < 8000 || frame.rate > 384000 || frame.extended == null ||
-        frame.layout.channels < 1 || frame.layout.channels > 16 { return false }
+        rate < 8000 || rate > 384000 || frame.extended == null ||
+        layout.channels < 1 || layout.channels > 16 { return false }
     if d.swr == null {
         let stereo = Layout { order:1,channels:2,mask:3 }
         // AV_SAMPLE_FMT_S16, packed stereo.
-        if swr_setup(&d.swr,&stereo,1,48000,&frame.layout,frame.format,frame.rate,0,null) < 0 ||
+        if swr_setup(&d.swr,&stereo,1,48000,layout,frame.format,rate,0,null) < 0 ||
             swr_init(d.swr) < 0 { return false }
-        d.rate = frame.rate
-        d.channels = frame.layout.channels
+        d.rate = rate
+        d.channels = layout.channels
         d.sample_format = frame.format
     }
-    if frame.rate != d.rate || frame.layout.channels != d.channels || frame.format != d.sample_format ||
+    if rate != d.rate || layout.channels != d.channels || frame.format != d.sample_format ||
         output_count(d.swr,frame.samples) > CAPACITY { return false }
     var out = d.pcm
     d.have = convert(d.swr,&out,CAPACITY,frame.extended,frame.samples) as i64
