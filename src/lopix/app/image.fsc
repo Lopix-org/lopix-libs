@@ -3,6 +3,7 @@
 // lopix.pictures.decoder; where they go is in lopix.ui.picture_view. Nothing waits.
 import std.math
 import std.mem
+import lopix.app.files as file_board
 import lopix.app.input as input
 import lopix.app.kit as kit
 import lopix.app.memory as memory
@@ -16,6 +17,7 @@ import lopix.pictures.decoder as decoder
 import lopix.pictures.helper as helper
 import lopix.pictures.kinds
 import lopix.pictures.sheet as sheets
+import lopix.platform.pasted_picture
 import lopix.platform.picture_clipboard
 import lopix.theme.index
 import lopix.theme.metrics
@@ -67,9 +69,11 @@ struct ImageSpot { x: f64, y: f64 }
 struct Placed { spec: kit.ImageSpec, state: *ImageState, device: Box }
 // Raw: the file is a PNG already and goes as it is.
 struct Copying { job: decoder.Job, raw: bool, window: *kit.Window, id: i64, time: u32, own: i64, own_size: i64, format: Format }
+// What becomes of a pasted picture: shown, a file with a name, or bytes.
+enum Fetch { Show, File, Bytes }
 struct Images {
     first: *ImageState, copying: Copying, board: PictureClipboard, tried: bool,
-    asker: *ImageState, ask_window: *kit.Window, ask_id: i64,
+    asker: *ImageState, ask_window: *kit.Window, ask_id: i64, ask_as: Fetch, saved: PastedPictures,
 }
 
 // This program again, to decode a picture? Then it does, and never comes back.
@@ -179,6 +183,7 @@ fn stop(a: *kit.App) {
     decoder.job_stop(&l.copying.job)
     drop_file(&l.copying.own)
     picture_clipboard_close(&l.board)
+    pasted_pictures_close(&l.saved)
     *l = Images {}
     decoder.decoder_end()
 }
@@ -759,7 +764,7 @@ fn copies(a: *kit.App) -> bool {
         if c.raw { c.own = 0 } else { fd = decoder.job_file(&c.job,&size)+1 }
         if fd > 0 {
             if a.native.open { ok = picture_clipboard_give(&a.images.board,fd,size,mime_of(c.format),c.own,c.own_size,c.time) }
-            else { ok = picture_clipboard_keep(&a.images.board,fd,size) }
+            else { file_board.lost(a); ok = picture_clipboard_keep(&a.images.board,fd,size) }
             drop_file(&fd)
         }
     }
@@ -785,9 +790,52 @@ fn paste(w: *kit.Window, id: i64, s: *ImageState) {
     l.asker = s
     l.ask_window = w
     l.ask_id = id
+    l.ask_as = Fetch.Show
     // A state that no view has placed yet is not in the list, where close looks for it.
     if s.window == null { s.next = l.first; l.first = s; s.window = w; s.id = id }
     picture_clipboard_ask(board(w.app),w.app.native.time,kit.now())
+}
+fn fetch(w: *kit.Window, id: i64, how: Fetch) {
+    let l = &w.app.images
+    l.asker = null
+    l.ask_window = w
+    l.ask_id = id
+    l.ask_as = how
+    picture_clipboard_ask(board(w.app),w.app.native.time,kit.now())
+}
+// Without a display nobody but this program can have copied something.
+fn own_offer(a: *const kit.App) -> bool { return !a.native.open && a.images.board.offer.sides[0].file > 0 }
+fn lost(a: *kit.App) { if !a.native.open { picture_clipboard_close(&a.images.board) } }
+fn give_file(w: *kit.Window, id: i64, file: i64, size: i64, ending: *const u8) {
+    let path = pasted_picture_save(&w.app.images.saved,file,size,ending)
+    let paths = [path]
+    var act = kit.Action { kind:kit.ActionKind.Paste,id:id,value:kit.DropKind.None as i64 }
+    if path != null { act.value = kit.DropKind.Copy as i64; act.files = paths[..] }
+    parts.act(w,act)
+}
+fn give_bytes(w: *kit.Window, id: i64, file: i64, size: i64, mime: *const u8) {
+    var act = kit.Action { kind:kit.ActionKind.Image,id:id,value:kit.ImageNews.Nothing as i64,key:kit.key(id,1) }
+    // Read only, and a view of our own: the file has no name, but its descriptors are shared.
+    let p = @syscall(9,0,size,1,2,file,0)
+    if p < 0 && p > -4096 { parts.act(w,act); return }
+    act.value = kit.ImageNews.Taken as i64
+    act.text = (p as *const u8)[..size]
+    act.data = mime as *void
+    parts.act(w,act)
+    @syscall(11,p,size)
+}
+// PNG that is ready, such as that of a website.
+fn copy_png(w: *kit.Window, png: []const u8) -> bool {
+    let sign = [0x89u8,'P','N','G',13,10,26,10]
+    if png.len < 57 || mem_cmp_bytes(png.ptr,&sign,8) != 0 { return false }
+    let fd = decoder.picture_bytes(png.ptr,png.len)
+    if fd < 0 { return false }
+    let b = board(w.app)
+    var ok: bool
+    if w.app.native.open { ok = picture_clipboard_give(b,fd+1,png.len,null,0,0,w.app.native.time) }
+    else { file_board.lost(w.app); ok = picture_clipboard_keep(b,fd+1,png.len) }
+    @syscall(3,fd)
+    return ok
 }
 fn board_turn(a: *kit.App) -> bool {
     let l = &a.images
@@ -799,7 +847,15 @@ fn board_turn(a: *kit.App) -> bool {
     l.asker = null
     l.ask_window = null
     let fd = twin(l.board.file)
+    let size = l.board.size
+    let mime = picture_clipboard_mime(&l.board)
+    let ending = picture_clipboard_ending(&l.board)
     picture_clipboard_done(&l.board)
+    if l.ask_as != Fetch.Show && w != null && !w.done && (fd > 0 || l.ask_as == Fetch.File) {
+        if l.ask_as == Fetch.File { give_file(w,l.ask_id,fd-1,size,ending) } else { give_bytes(w,l.ask_id,fd-1,size,mime) }
+        if fd > 0 { @syscall(3,fd-1) }
+        return true
+    }
     if s != null && fd > 0 { show_file(s,fd-1,Why.None); s.window.rebuild = true; return true }
     if fd > 0 { @syscall(3,fd-1) }
     if s == null || w == null || w.done { return true }

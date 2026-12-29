@@ -1,0 +1,81 @@
+// A picture from the clipboard as a file with a name, for a program that pastes files:
+// "Pasted image.png" in a folder of its own that nobody else can read. The program copies
+// it to where the person wants it. The last few stay, because copying takes its time.
+import std.mem
+import std.env
+
+const PASTED_KEPT = 4
+struct PastedPictures { paths: [PASTED_KEPT][160]u8, next: i64, number: i64 }
+
+fn pasted_add(out: *u8, n: *i64, s: *const u8) -> bool {
+    let k = str_len(s)
+    if *n+k >= 160 { return false }
+    mem_copy_bytes(&out[*n],s,k)
+    *n += k
+    out[*n] = 0
+    return true
+}
+fn pasted_add_number(out: *u8, n: *i64, v: i64) -> bool {
+    var b: [24]u8
+    var at = 23
+    var rest = v
+    loop { at -= 1; b[at] = (48+rest%10) as u8; rest /= 10; if rest == 0 { break } }
+    return pasted_add(out,n,&b[at])
+}
+fn pasted_remove(path: *u8) {
+    if path[0] == 0 { return }
+    @syscall(87,path)
+    var n = str_len(path)
+    while n > 0 && path[n] != '/' { n -= 1 }
+    path[n] = 0
+    @syscall(84,path)
+    path[0] = 0
+}
+fn pasted_fill(path: *u8, file: i64, size: i64) -> bool {
+    // Create, never through a link. The folder is private, the file like any other one.
+    let to = @syscall(2,path,0xa00c1,0x1b6)
+    if to < 0 { return false }
+    var at = 0
+    while at < size {
+        let k = @syscall(40,to,file,&at,size-at)
+        if k == -4 { continue }
+        if k <= 0 { break }
+    }
+    @syscall(3,to)
+    return at == size
+}
+fn pasted_save_in(p: *PastedPictures, folder: *const u8, file: i64, size: i64, ending: *const u8) -> *const u8 {
+    let path = &p.paths[p.next][0]
+    pasted_remove(path)
+    for tries in 0..64 {
+        p.number += 1
+        var n: i64
+        if !pasted_add(path,&n,folder) || !pasted_add(path,&n,"/lopix-pasted-") || !pasted_add_number(path,&n,@syscall(39)) ||
+            !pasted_add(path,&n,"-") || !pasted_add_number(path,&n,p.number) { break }
+        let made = @syscall(83,path,0x1c0)
+        if made == -17 { continue }
+        if made != 0 { break }
+        if !pasted_add(path,&n,"/Pasted image.") || !pasted_add(path,&n,ending) || !pasted_fill(path,file,size) { pasted_remove(path); return null }
+        p.next = (p.next+1)%PASTED_KEPT
+        return path
+    }
+    path[0] = 0
+    return null
+}
+// The whole path, or null. File is a descriptor and stays with the caller. The path is
+// valid until a few more pictures were saved, or until pasted_pictures_close.
+fn pasted_picture_save(p: *PastedPictures, file: i64, size: i64, ending: *const u8) -> *const u8 {
+    if size < 1 { return null }
+    var folder: [108]u8
+    let n = env_get("XDG_RUNTIME_DIR",folder[..])
+    if n > 0 && n < 100 && folder[0] == '/' {
+        let path = pasted_save_in(p,&folder,file,size,ending)
+        if path != null { return path }
+    }
+    // The other one is small on some systems.
+    return pasted_save_in(p,"/tmp",file,size,ending)
+}
+fn pasted_pictures_close(p: *PastedPictures) {
+    for i in 0..PASTED_KEPT { pasted_remove(&p.paths[i][0]) }
+    *p = PastedPictures {}
+}

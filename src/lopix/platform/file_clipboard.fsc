@@ -27,8 +27,8 @@ const PROPERTY = 0x400000u32
 const SENDS = 4
 const SLOT_LIMIT = 524288
 // The names of the formats, in the order of Name.
-enum Name { Clipboard, Targets, Timestamp, Multiple, Pairs, Incr, Utf8, Gnome, Uris, Cut, Key }
-const NAMES = Name.Key+1
+enum Name { Clipboard, Targets, Timestamp, Multiple, Pairs, Incr, Utf8, Gnome, Uris, Cut, Key, Png, Webp, Jpeg, Gif, Svg }
+const NAMES = Name.Svg+1
 
 // Slots has one more than the place of a path, by its hash, to find a cut one fast.
 struct FileOffer { id: u32, time: u32, files: lists.Many, slots: *i32, slot_count: i64 }
@@ -40,8 +40,10 @@ struct FileClipboard {
     offer: FileOffer, sends: [SENDS]Outgoing, receive: Incoming, again: bool,
     // The clipboard has files, or nobody can tell.
     there: bool,
+    // It has no files but a picture, for lopix.platform.picture_clipboard.
+    picture: bool,
     // Read and clear these two. Arrived: the answer to ask is in files, which is
-    // empty when there were none. Changed: there, or what is cut, is another one.
+    // empty when there were none. Changed: there, picture, or what is cut, is another one.
     arrived: bool, changed: bool,
     files: lists.Many,
 }
@@ -49,7 +51,8 @@ struct FileClipboard {
 fn file_clipboard_open(c: *FileClipboard, d: *const x.Display, now: i64) -> bool {
     if c.display != null { return false }
     for i, name in ["CLIPBOARD","TARGETS","TIMESTAMP","MULTIPLE","ATOM_PAIR","INCR","UTF8_STRING",
-                    "x-special/gnome-copied-files","text/uri-list","application/x-kde-cutselection","_LOPIX_FILES"] {
+                    "x-special/gnome-copied-files","text/uri-list","application/x-kde-cutselection","_LOPIX_FILES",
+                    "image/png","image/webp","image/jpeg","image/gif","image/svg+xml"] {
         c.atoms[i] = prop.atom(d,name[0..str_len(name)])
         if c.atoms[i] == 0 { return false }
     }
@@ -90,6 +93,11 @@ fn release(c: *FileClipboard) {
     lists.free_many(&o.files)
     if o.slots != null { lists.g_free(o.slots as *void) }
     *o = FileOffer {}
+}
+// The server does not say it when another part of this same program copied something.
+fn let_go(c: *FileClipboard) {
+    var owner: u32
+    if c.offer.id != 0 && c.display != null && prop.owner(c.display,c.atoms[Name.Clipboard],&owner) && owner != c.offer.id { release(c) }
 }
 fn hash(path: *const u8) -> u64 {
     var h = 14695981039346656037u64
@@ -150,6 +158,7 @@ fn file_clipboard_give(c: *FileClipboard, paths: []const *const u8, cut: bool, t
     release(c)
     c.offer = o
     c.there = true
+    c.picture = false
     c.changed = true
     return true
 }
@@ -163,8 +172,16 @@ fn file_clipboard_keep(c: *FileClipboard, paths: []const *const u8, cut: bool) -
     release(c)
     c.offer = o
     c.there = true
+    c.picture = false
     c.changed = true
     return true
+}
+// The same tests: a picture was copied after them.
+fn file_clipboard_lost(c: *FileClipboard) {
+    if c.display != null { return }
+    release(c)
+    c.there = false
+    c.changed = true
 }
 // The cut files are moved, so a second paste would find nothing.
 fn file_clipboard_moved(c: *FileClipboard) {
@@ -276,11 +293,17 @@ fn has(c: *FileClipboard, yes: bool) {
     if c.there != yes { c.changed = true }
     c.there = yes
 }
+fn has_picture(c: *FileClipboard, yes: bool) {
+    if c.picture != yes { c.changed = true }
+    c.picture = yes
+}
 fn over(c: *FileClipboard, now: i64) {
     finish(c)
     if c.again { c.again = false; probe(c,now) }
 }
-fn nothing(c: *FileClipboard, now: i64) {
+fn nothing(c: *FileClipboard, now: i64) { without(c,false,now) }
+fn without(c: *FileClipboard, picture: bool, now: i64) {
+    has_picture(c,picture)
     if c.receive.id != 0 && !c.receive.probe { c.arrived = true }
     if c.watching { has(c,false) }
     over(c,now)
@@ -293,7 +316,7 @@ fn start(c: *FileClipboard, time: u32, probe_only: bool, now: i64) {
     let owned = prop.owner(d,c.atoms[Name.Clipboard],&owner) && owner != 0
     if owned { id = x.window(d,d.screen.root,0,0,1,1,0,PROPERTY,true) }
     if id == 0 {
-        if !owned && c.watching { has(c,false) }
+        if !owned { has_picture(c,false); if c.watching { has(c,false) } }
         if !probe_only { c.arrived = true }
         return
     }
@@ -307,6 +330,7 @@ fn probe(c: *FileClipboard, now: i64) {
 // The files come with arrived, perhaps at once. Free them with done.
 fn file_clipboard_ask(c: *FileClipboard, time: u32, now: i64) {
     file_clipboard_done(c)
+    let_go(c)
     if c.offer.id == 0 && c.display == null { c.arrived = true; return }
     if c.offer.id == 0 { start(c,time,false,now); return }
     lists.copy_many(lists.many_of(&c.offer.files),&c.files)
@@ -328,13 +352,15 @@ fn take_property(c: *FileClipboard, now: i64) {
     if r.target == a[Name.Targets] {
         if p.kind != 4 || p.format != 32 { nothing(c,now); return }
         let words = data as *u32
-        var gnome = false; var uris = false; var cut = false
+        var gnome = false; var uris = false; var cut = false; var picture = false
         for i in 0..n {
             if words[i] == a[Name.Gnome] { gnome = true }
             if words[i] == a[Name.Uris] { uris = true }
             if words[i] == a[Name.Cut] { cut = true }
+            for k in Name.Png as i64..NAMES as i64 { if words[i] == a[k] { picture = true } }
         }
-        if !gnome && !uris { nothing(c,now); return }
+        if !gnome && !uris { without(c,picture,now); return }
+        has_picture(c,false)
         if r.probe { has(c,true); over(c,now); return }
         if gnome { convert(c,a[Name.Gnome],now) }
         else if cut { r.asks_cut = true; convert(c,a[Name.Cut],now) }
@@ -385,7 +411,8 @@ fn file_clipboard_event(c: *FileClipboard, e: *const ev.Event, now: i64) -> bool
     if c.display == null { return false }
     let name = c.atoms[Name.Clipboard]
     if c.watching && e.kind == c.first_event && e.raw.words[1] == c.window {
-        if c.offer.id == 0 || e.raw.words[2] != c.offer.id { probe(c,now) }
+        let_go(c)
+        if c.offer.id == 0 { probe(c,now) }
         return true
     }
     if e.synthetic && e.kind != 31 { return false }
