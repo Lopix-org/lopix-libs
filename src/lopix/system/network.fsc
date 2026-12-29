@@ -1,4 +1,5 @@
 // Network devices and what went through them.
+import std.fs
 import std.mem
 import lopix.system.reading as r
 import lopix.system.drives as drives
@@ -35,14 +36,43 @@ fn read(t: *r.Page, proc: *const u8, out: *Devices) -> bool {
         let d = &out.list[out.count]
         *d = Device { received:down,sent:up }
         mem_copy_bytes(&d.name,&t.text[name],length)
-        d.counts = real(&d.name)
         out.count += 1
     }
+    choose(proc,out)
     return true
 }
+// The kernel says which device is hardware: it has a folder `device` in /sys. Without a
+// single one that carried something, as in a container or behind a serial modem, the names
+// have to do. /sys is the folder beside /proc.
+fn choose(proc: *const u8, all: *Devices) {
+    var sys: r.Path
+    r.path_of(&sys,proc,null,null,null)
+    while sys.length > 0 && sys.text[sys.length-1] != '/' { sys.length -= 1 }
+    sys.text[sys.length] = 0
+    r.put(&sys,"sys")
+    var some = false
+    for &d in all.list[..all.count] {
+        d.counts = !sys.cut && has(&sys.text,&d.name,"/device")
+        if d.counts && (d.received > 0 || d.sent > 0) { some = true }
+    }
+    if some { return }
+    for &d in all.list[..all.count] { d.counts = d.counts || (real(&d.name) && !tunnel(&sys.text,&d.name)) }
+}
+fn has(sys: *const u8, name: *const u8, what: *const u8) -> bool {
+    var p: r.Path
+    return drives.plain(name) && fs_exists(r.path_of(&p,sys,"/class/net/",name,what)) && !p.cut
+}
+// Made by a program or by WireGuard, whatever its name is.
+fn tunnel(sys: *const u8, name: *const u8) -> bool {
+    var p: r.Path
+    return drives.plain(name) && !has(sys,name,"/device") &&
+        (has(sys,name,"/tun_flags") || r.number_in(r.path_of(&p,sys,"/class/net/",name,"/type")) == 65534)
+}
+// By the name alone.
 fn real(name: *const u8) -> bool {
     if str_equal(name,"lo") { return false }
-    let copies = ["veth","docker","br","virbr","vnet","tun","tap","wg","bond","team","dummy","ifb"]
+    let copies = ["veth","docker","br","virbr","vnet","tun","tap","wg","bond","team","dummy","ifb",
+        "podman","cni","lxcbr","lxdbr","vmnet","vboxnet"]
     for c in copies { if r.starts(name,c) { return false } }
     var i = 0
     // A VLAN, as in eth0.7.
@@ -66,5 +96,5 @@ fn facts(sys: *const u8, name: *const u8, out: *Facts) {
     if r.number_in(r.path_of(&p,sys,"/class/net/",name,"/phy80211/index")) >= 0 { out.kind = Kind.Wireless }
     else if r.starts(name,"wl") { out.kind = Kind.Wireless }
     else if r.starts(name,"wg") || r.starts(name,"tun") || r.starts(name,"tap") { out.kind = Kind.Tunnel }
-    else if real(name) { out.kind = Kind.Wired }
+    else if real(name) { if tunnel(sys,name) { out.kind = Kind.Tunnel } else { out.kind = Kind.Wired } }
 }
