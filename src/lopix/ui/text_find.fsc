@@ -137,8 +137,17 @@ fn text_find_next(s: *TextState, back: bool) -> bool {
         ok = find_forward(s,selection_end(s),s.store.len,&r) || find_forward(s,0,selection_end(s),&r)
         if !ok { count_begin(s) }
     }
-    if ok { text_set(s,r.hi,false); s.anchor = r.lo }
+    if ok {
+        r = whole_letters(s,&r)
+        text_set(s,r.hi,false)
+        s.anchor = r.lo
+    }
     return ok
+}
+// A match can begin or end within a letter of several code points. No cursor stands
+// there, so the selection takes the whole letter.
+fn whole_letters(s: *const TextState, r: *const TextRange) -> TextRange {
+    return TextRange { lo:text_stop(s,r.lo,false),hi:text_stop(s,r.hi,true) }
 }
 // The selection moves to the first match from its start on, for each letter
 // typed into the search field.
@@ -178,10 +187,11 @@ fn text_find_count(s: *TextState) -> i64 {
 }
 // Which of them is selected, from 1. Zero when the selection is none.
 fn text_find_number(s: *TextState) -> i64 {
-    if !text_found(s) { return 0 }
+    var own: TextRange
+    if !selected_match(s,&own) { return 0 }
     text_find_count(s)
     let f = &s.find
-    let to = selection_start(s)
+    let to = own.lo
     var lo: i64
     var hi = f.mark_count
     while lo < hi {
@@ -199,14 +209,40 @@ fn text_find_number(s: *TextState) -> i64 {
 // Whether the selection is a match.
 fn text_found(s: *const TextState) -> bool {
     var r: TextRange
-    let a = selection_start(s)
-    return s.anchor != s.caret && find_forward(s,a,a+1,&r) && r.hi == selection_end(s)
+    return selected_match(s,&r)
+}
+// The match for which the selection stands. It begins in the first letter of it.
+fn selected_match(s: *const TextState, r: *TextRange) -> bool {
+    if s.find.count == 0 || s.anchor == s.caret { return false }
+    var at = selection_start(s)
+    let end = text_next(s,at)
+    while find_forward(s,at,end,r) {
+        let w = whole_letters(s,r)
+        if w.lo == selection_start(s) && w.hi == selection_end(s) { return true }
+        at = r.lo+1
+    }
+    return false
 }
 // Replaces the selected match and selects the next one. Without a selected match
-// it only goes to the next.
+// it only goes to the next. What else a letter has beside the match stays.
 fn text_replace_found(s: *TextState, with: []const u8) -> bool {
-    if text_found(s) && !text_replace(s,selection_start(s),selection_end(s),with,StepKind.Other) { return false }
+    var r: TextRange
+    if selected_match(s,&r) && !replace_match(s,&r,with) { return false }
     return text_find_next(s,false)
+}
+// Puts bytes in place of these, which may begin or end within a letter.
+fn replace_match(s: *TextState, r: *const TextRange, with: []const u8) -> bool {
+    let w = whole_letters(s,r)
+    if w.lo == r.lo && w.hi == r.hi { return text_replace(s,r.lo,r.hi,with,StepKind.Other) }
+    let head = r.lo-w.lo
+    let size = head+with.len+w.hi-r.hi
+    let out = store_memory(max_i64(1,size))
+    if out == null { return false }
+    defer heap_free(out)
+    store_read(&s.store,w.lo,r.lo,out)
+    if with.len > 0 { mem_copy_bytes(out+head,with.ptr,with.len) }
+    store_read(&s.store,r.hi,w.hi,out+head+with.len)
+    return text_replace(s,w.lo,w.hi,out[..size],StepKind.Other)
 }
 // All of them, as one step of Undo. Returns how many, or -1 when the text would
 // become too long.
@@ -238,6 +274,7 @@ fn text_replace_all(s: *TextState, with: []const u8) -> i64 {
         n += with.len
         at = r.hi
     }
-    if !text_replace(s,first,last,out[..n],StepKind.Other) { return -1 }
+    r = TextRange { lo:first,hi:last }
+    if !replace_match(s,&r,out[..n]) { return -1 }
     return count
 }

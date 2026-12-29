@@ -9,10 +9,14 @@ import lopix.ui.text_store
 import lopix.ui.text_find
 import lopix.ui.text_view
 
+extern "libglib-2.0.so.0" fn g_unichar_type(c: u32) -> i32
+
 const STEP_LIMIT = 4096
 // Bytes around a place that decide about its stops.
 const STOP_REACH = 1024
 const STOP_SPAN = 2048
+// Behind a place. The rest of the span is for what stands before it.
+const STOP_AFTER = 256
 
 enum StepKind { Other, Typing, Back, Forward }
 struct Step {
@@ -196,7 +200,52 @@ fn read_stops(t: *const TextStore, line: *const TextLine, lo: i64, hi: i64, out:
 }
 fn is_stop(p: *const Stops, at: i64) -> bool { return p.flags[at-p.lo] != 0 }
 
-// This place, or the nearest before or behind it where a cursor may stand.
+// Whether this can be one with a letter beside it: marks, joiners, halves of flags,
+// colors of emoji and parts of Korean letters.
+fn clings(c: u32) -> bool {
+    if c < 0x300 { return false }
+    if (c >= 0x1100 && c < 0x1200) || (c >= 0xa960 && c < 0xa980) || (c >= 0xd7b0 && c < 0xd800) { return true }
+    if (c >= 0x1f1e6 && c < 0x1f200) || (c >= 0x1f3fb && c < 0x1f400) { return true }
+    if c == 0xe33 || c == 0xeb3 || c == 0xff9e || c == 0xff9f { return true }
+    let kind = g_unichar_type(c)
+    // Format, and the three kinds of marks.
+    return kind == 1 || (kind >= 10 && kind <= 12)
+}
+// Where the part begins that decides about the stops at a place: not within a
+// letter, however many code points it has. -1 when none is near enough.
+fn stops_from(t: *const TextStore, l: *const TextLine, at: i64) -> i64 {
+    let from = at-STOP_AFTER
+    if from <= l.start { return l.start }
+    let lo = max_i64(l.start,at-(STOP_SPAN-STOP_AFTER))
+    // With the rest of a character that begins before from.
+    var bytes: [STOP_SPAN]u8
+    let part = bytes[..from-lo+3]
+    store_read(t,lo,from+3,&bytes)
+    var next = -1
+    for i in 0..from-lo rev {
+        if (part[i] & 0xc0) == 0x80 { continue }
+        if clings(letter_at(part,i).code) { next = -1; continue }
+        if next >= 0 { return lo+next }
+        next = i
+    }
+    if lo == l.start { return lo }
+    return -1
+}
+// The start of the character around a place, or its end. The place itself between two.
+fn letter_edge(t: *const TextStore, at: i64, forward: bool) -> i64 {
+    var b: [8]u8
+    let lo = max_i64(0,at-3)
+    let part = b[..min_i64(t.len,at+3)-lo]
+    store_read(t,lo,lo+part.len,&b)
+    for i in lo..at {
+        let n = utf8_size(part,i-lo)
+        if i+n > at { if forward { return i+n }; return i }
+    }
+    return at
+}
+
+// This place, or the nearest before or behind it where a cursor may stand. In a
+// letter with so many marks that its start is too far away, that is every code point.
 fn text_stop(s: *const TextState, at: i64, forward: bool) -> i64 {
     let t = &s.store
     let pos = max_i64(0,min_i64(at,t.len))
@@ -207,10 +256,21 @@ fn text_stop(s: *const TextState, at: i64, forward: bool) -> i64 {
         return l.end
     }
     var p: Stops
-    read_stops(t,&l,pos-256,pos+256,&p)
     var i = pos
-    if i <= p.lo || i >= p.hi { return i }
-    while i > p.lo && i < p.hi && !is_stop(&p,i) { if forward { i += 1 } else { i -= 1 } }
+    while i > l.start && i < l.end {
+        let from = stops_from(t,&l,i)
+        if from < 0 {
+            let edge = letter_edge(t,i,forward)
+            if edge == i { return i }
+            i = edge
+            continue
+        }
+        read_stops(t,&l,from,i+STOP_AFTER,&p)
+        if i <= p.lo || i >= p.hi { return i }
+        while i > p.lo && i < p.hi && !is_stop(&p,i) { if forward { i += 1 } else { i -= 1 } }
+        // The end of the part may lie within a letter.
+        if i < p.hi || p.hi == l.end { return i }
+    }
     return i
 }
 fn text_next(s: *const TextState, at: i64) -> i64 {
@@ -483,6 +543,26 @@ fn text_copy_range(s: *const TextState, lo: i64, hi: i64, size: *i64) -> *u8 {
     if out != null { *size = utf8_clean(raw[..n],out) }
     heap_free(raw)
     return out
+}
+// Whether a copy of this part differs from it, because some bytes are no letters.
+fn text_broken(s: *const TextState, lo: i64, hi: i64) -> bool {
+    var part: [4096]u8
+    var at = lo
+    while at < hi {
+        let n = min_i64(hi-at,4096)
+        store_read(&s.store,at,at+n,&part)
+        // A character at the end of a part is for the next one.
+        var stop = n
+        if at+n < hi { stop = n-3 }
+        var i: i64
+        while i < stop {
+            let step = utf8_size(part[..n],i)
+            if step == 0 { return true }
+            i += step
+        }
+        at += i
+    }
+    return false
 }
 
 // ---- News for the screen reader ----
