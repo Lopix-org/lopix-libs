@@ -58,6 +58,9 @@ struct Target {
     // owner sets refused for a place that takes nothing before it passes on a
     // position. Offered is the last answer.
     only: u32, refused: bool, offered: bool,
+    // The place takes a text as well, so ask for that when the list has no files of
+    // this computer.
+    or_text: bool,
     // The action to allow in place of the wished one, zero for none.
     answer: u32,
     // Late: the owner says with target_finish() how it went, to this window.
@@ -85,23 +88,30 @@ fn valid_utf8(data: *u8, len: i64) -> bool {
     return len == 0 || (data != null && unicode.g_utf8_validate_len(data, len as u64, null) != 0)
 }
 
+fn begins(data: *const u8, len: i64, with: []const u8) -> bool { return len > with.len && mem_cmp_bytes(data, with.ptr, with.len) == 0 }
+// At least one file, and nothing else but empty lines and comments.
 fn valid_uri_list(data: *u8, len: i64) -> bool {
     if data == null || len <= 0 || !valid_utf8(data, len) { return false }
+    var files = false
     var start: i64 = 0
     while start < len {
         var end: i64 = start
         while end < len && data[end] != 10 { end += 1 }
         var line_end: i64 = end
         if line_end > start && data[line_end - 1] == 13 { line_end -= 1 }
-        if line_end <= start { return false }
-        if line_end - start < 8 { return false }
-        if data[start] != 102 || data[start + 1] != 105 || data[start + 2] != 108 ||
-           data[start + 3] != 101 || data[start + 4] != 58 || data[start + 5] != 47 ||
-           data[start + 6] != 47 || data[start + 7] != 47 { return false }
-        for i in start..line_end { if data[i] == 32 || data[i] < 32 { return false } }
+        let line = data + start
+        let n = line_end - start
         start = end + 1
+        if n == 0 { continue }
+        if line[0] == '#' {
+            for i in 0..n { if line[i] == 0 { return false } }
+            continue
+        }
+        if !begins(line, n, "file:///"[..]) && !begins(line, n, "file://localhost/"[..]) { return false }
+        for i in 0..n { if line[i] <= 32 { return false } }
+        files = true
     }
-    return true
+    return files
 }
 
 fn read_prop_delete(d: *const Display, id: u32, key: u32, out_kind: *u32, out_format: *u8,
@@ -416,6 +426,7 @@ fn clear_target_pending(t: *Target) {
     t.deadline = 0
     t.type_count = 0
     t.pending_action = 0
+    t.or_text = false
     t.last_accepted = false
     t.last_action = 0
 }
@@ -511,6 +522,16 @@ fn fetch(t: *Target, kind: u32) -> bool {
     wait_on(t)
     return true
 }
+// Everything is there, but it is not what it should be. A link comes as such a list.
+fn wrong_data(t: *Target) {
+    if t.recv_kind == t.uri && t.or_text {
+        for kind in t.types[..t.type_count] {
+            if (kind == t.utf8 || kind == t.plain_utf8) && fetch(t, kind) { return }
+        }
+    }
+    fail_drop(t)
+}
+
 fn handle_recv_notify(t: *Target, q: *const Selection) -> bool {
     if q.property == 0 || q.property != t.recv_key { fail_drop(t); return true }
     var kind: u32
@@ -532,7 +553,7 @@ fn handle_recv_notify(t: *Target, q: *const Selection) -> bool {
     if count > MAX_PAYLOAD { fail_drop(t); return true }
     if !append_bytes(&t.recv_data, &t.recv_len, &t.recv_cap, data, count) { fail_drop(t); return true }
     if t.recv_incremental { return true }
-    if !validate_recv(t) { fail_drop(t); return true }
+    if !validate_recv(t) { wrong_data(t); return true }
     t.result_valid = true
     t.result_target = t.recv_kind
     t.result_data = t.recv_data
@@ -558,7 +579,7 @@ fn handle_recv_chunk(t: *Target) -> bool {
     wait_on(t)
     if count == 0 {
         if t.recv_len < t.recv_minimum { fail_drop(t); return true }
-        if !validate_recv(t) { fail_drop(t); return true }
+        if !validate_recv(t) { wrong_data(t); return true }
         t.result_valid = true
         t.result_target = t.recv_kind
         t.result_data = t.recv_data
@@ -625,6 +646,7 @@ fn target_handle_event(t: *Target, ev: *const Event) -> bool {
             t.source_win = m.data[0]
             t.refused = false
             t.offered = false
+            t.or_text = false
             t.timestamp = 0
             wait_on(t)
             t.type_count = 0

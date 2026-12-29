@@ -417,6 +417,8 @@ fn main(argc: i64, argv: **u8) -> i64 {
     // A target that takes only files, and only at some places.
     let code = file_target(&src, &tgt)
     if code != 0 { return code }
+    let slow = patience(&src, &tgt)
+    if slow != 0 { return slow }
 
     close_source(&src)
     let rest = resting(&src_display, src_win, &tgt)
@@ -505,6 +507,96 @@ fn resting(d: *Display, id: u32, t: *Target) -> i64 {
     if !drag_source_taken(&s) || !drag_source_drop(&s) { return 119 }
     hold(&s, t, &found, 10, DRAG_COPY, &seen)
     if seen != 12 || t.result_valid || t.active || drag_source_busy(&s) { io_println("refused at the end"); return 120 }
+    return 0
+}
+
+// What a source says when it does not follow this library's own habits.
+fn say(s: *Source, t: *Target, kind: u32, d1: u32, d2: u32, d3: u32, d4: u32) -> bool {
+    let ok = send_msg(s.display, t.win, t.win, kind, s.win, d1, d2, d3, d4)
+    pump_both(s, t, 20)
+    return ok
+}
+// Drops and pumps until both sides are done. True with a result.
+fn dropped(s: *Source, t: *Target) -> bool { return source_drop(s) && pump_until_result(s, t, 800) }
+fn patience(s: *Source, t: *Target) -> i64 {
+    let list = "https://example.org/\r\n"[..]
+    let words = "https://example.org/"[..]
+    t.only = 0
+    // The pointer rests, and a source need not say anything meanwhile.
+    if !hover(s, t, s.utf8, "text"[..], 9201) { return 130 }
+    if tick_target(t, clock_ms() + 6000) || !t.active || t.deadline < clock_ms() + 8000 { io_println("a resting pointer"); return 131 }
+    s.status_accepted = false
+    if !source_position(s, 11, 20) { return 132 }
+    pump_both(s, t, 30)
+    if !s.status_accepted || !dropped(s, t) { io_println("after a rest"); return 133 }
+    target_clear_result(t)
+    // Its window is gone.
+    let gone = window(s.display, s.display.screen.root, 0, 0, 1, 1, 0, PROPERTY, true)
+    let own = s.win
+    s.win = gone
+    if !say(s, t, s.enter, 5u32 << 24, s.utf8, 0, 0) || !t.active { return 134 }
+    s.win = own
+    destroy(s.display, gone)
+    if !tick_target(t, clock_ms() + 6000) || t.active { io_println("a source that vanished"); return 135 }
+    // More types than anybody knows.
+    var many: [300]u32
+    for i in 0..300 { many[i] = i as u32 % 60 + 1 }
+    many[19] = s.uri
+    many[299] = s.utf8
+    for n in [20,300] {
+        if !put32(s.display, s.win, s.typelist, s.xa_atom, many[..n]) { return 136 }
+        if !say(s, t, s.enter, (5u32 << 24) | 1, many[0], many[1], many[2]) || t.type_count != 1 || t.types[0] != t.uri { io_println("many types"); return 137 }
+    }
+    // Without the list there are the three of the message.
+    xcb_delete_property_checked(s.display.conn, s.win, s.typelist)
+    if !say(s, t, s.enter, (5u32 << 24) | 1, s.utf8, 0, 0) || !t.active || t.type_count != 1 { io_println("no list of types"); return 138 }
+    if !say(s, t, s.leave, 0, 0, 0, 0) || t.active { return 139 }
+    // Each part gives the source another while, but not for ever. The end is told.
+    let size = 200000
+    let data = heap_alloc_zeroed(size)
+    if data == null { return 140 }
+    defer heap_free(data)
+    if !hover(s, t, s.png, data[..size], 9202) || !source_drop(s) { return 141 }
+    var parts: i64
+    for i in 0..2000 {
+        var ev: Event
+        while next(s.display, false, &ev) == 1 { source_handle_event(s, &ev) }
+        if next(t.display, false, &ev) != 1 { os_sleep_ms(1); continue }
+        let before = t.recv_chunks
+        t.deadline = clock_ms() + 1000
+        target_handle_event(t, &ev)
+        if t.recv_chunks == before { continue }
+        parts += 1
+        if parts < 5 && t.deadline < clock_ms() + 3000 { io_println("a part gives more time"); return 142 }
+        if parts == 4 { t.recv_end = clock_ms() + 500 }
+        if parts == 5 { break }
+    }
+    if parts != 5 || t.deadline > t.recv_end || !tick_target(t, t.recv_end) || t.recv_active { io_println("but not for ever"); return 143 }
+    pump_both(s, t, 30)
+    if s.active || !s.ended || s.ended_ok { io_println("the source hears of it"); return 144 }
+    // A link comes as a list and as a text. Where both are welcome the text is taken.
+    let long = heap_alloc(20000)
+    if long == null { return 145 }
+    defer heap_free(long)
+    for i in 0..20000 { long[i] = list[i%list.len] }
+    var e: [16]Entry
+    e[1] = Entry { target: s.utf8, data: words.ptr as *u8, len: words.len }
+    // Also when the list comes in parts.
+    for i in 0..3 {
+        e[0] = Entry { target: s.uri, data: list.ptr as *u8, len: list.len }
+        if i == 1 { e[0] = Entry { target: s.uri, data: long, len: 20000/list.len*list.len } }
+        t.only = FILES
+        if !source_begin(s, t.win, 9203 + i as u32, s.action_copy, e, 2) || !source_position(s, 10, 20) { return 146 }
+        pump_both(s, t, 30)
+        t.or_text = i < 2
+        let ok = dropped(s, t)
+        if i == 2 {
+            if ok || s.ended_ok { io_println("a link where only files go"); return 147 }
+            break
+        }
+        if !ok || t.result_target != t.utf8 || !s.ended_ok || expect_bytes(t.result_data, t.result_len, words.ptr, words.len, "link mismatch") != 0 { io_println("a link as text"); return 148 }
+        target_clear_result(t)
+    }
     return 0
 }
 
