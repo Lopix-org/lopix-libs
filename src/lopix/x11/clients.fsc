@@ -1,6 +1,7 @@
 // The windows of all programs, as the window manager lists them, and the process
 // behind each. Only questions to the X server, all at once.
 import std.mem
+import lopix.draw.boundaries as unicode
 import lopix.x11.core
 import lopix.x11.events as ev
 import lopix.x11.properties as prop
@@ -11,6 +12,8 @@ extern "libxcb-res.so.0" fn xcb_res_query_client_ids(conn: *void, count: u32, sp
 extern "libxcb-res.so.0" fn xcb_res_query_client_ids_reply(conn: *void, seq: u32, err: **void) -> *u32
 
 const MOST = 256
+// Words of four bytes.
+const OLD_TITLE = 39
 struct Client {
     window: u32,
     // Zero when the server knows none, as for a program on another computer.
@@ -71,7 +74,7 @@ fn read(d: *const Display, n: *const Names, out: *Clients) -> bool {
         a.pid = xcb_res_query_client_ids(d.conn,1,&spec[0])
         a.class = prop.xcb_get_property(d.conn,0,id,67,31,0,48)
         a.name = prop.xcb_get_property(d.conn,0,id,n.name,n.utf8,0,39)
-        a.old_name = prop.xcb_get_property(d.conn,0,id,39,31,0,39)
+        a.old_name = prop.xcb_get_property(d.conn,0,id,39,31,0,OLD_TITLE as u32)
         a.parent = prop.ask32(d,id,68,33,1)
         a.kind = prop.ask32(d,id,n.kind,4,4)
     }
@@ -90,7 +93,7 @@ fn read(d: *const Display, n: *const Names, out: *Clients) -> bool {
         let titled = text_of(d,a.name,words[..])
         if titled > 0 { copy(words[..titled],c.title[..]) }
         let old = text_of(d,a.old_name,words[..])
-        if titled <= 0 && old > 0 { copy(words[..old],c.title[..]) }
+        if titled <= 0 && old > 0 { copy_old(words[..old],c.title[..]) }
         var kinds: [4]u32
         c.minor = prop.take32(d,a.parent,33,one[..]) == 1 && one[0] != 0 && one[0] != root
         let k = prop.take32(d,a.kind,4,kinds[..])
@@ -188,6 +191,26 @@ fn copy(s: []const u8, out: []u8) {
     // No half letter at the end.
     if n < s.len && n == out.len-1 { while n > 0 && (out[n-1] & 192) == 128 { n -= 1 }; if n > 0 && out[n-1] >= 192 { n -= 1 } }
     out[n] = 0
+}
+// The words of an old property of the type STRING are Latin-1. Some programs put UTF-8 there all
+// the same, which hardly ever makes sense as Latin-1, so that stays.
+fn copy_old(s: []const u8, out: []u8) {
+    var end = s.len
+    // Only the beginning was asked for, perhaps with half a letter.
+    if end == OLD_TITLE*4 { while end > 0 && s[end-1] >= 128 && s.len-end < 4 { end -= 1 } }
+    if end == 0 || unicode.g_utf8_validate_len(s.ptr,end as u64,null) != 0 { copy(s[..end],out); return }
+    var wide: [OLD_TITLE*8]u8
+    var n = 0
+    for b in s {
+        if n+2 > wide[..].len { break }
+        if b < 128 { wide[n] = b; n += 1; continue }
+        // The second row of control bytes.
+        if b < 160 { wide[n] = ' '; n += 1; continue }
+        wide[n] = 192 | (b >> 6)
+        wide[n+1] = 128 | (b & 63)
+        n += 2
+    }
+    copy(wide[..n],out)
 }
 fn process(d: *const Display, seq: u32, out: *i64) -> bool {
     *out = 0

@@ -56,6 +56,8 @@ struct ThemeChain {
     active_name: [128]u8,
     themes: [MAX_CHAIN]ThemeEntry,
     theme_count: i64,
+    // Icons only from the first base, the others only describe the folders.
+    first_only: bool,
     overrides: DirIndex,
     fallbacks: DirIndex,
     last_check_ns: i64,
@@ -206,16 +208,28 @@ fn ends_exact4(s: []const u8, tail: *const u8) -> bool {
     return true
 }
 
-// Ensures candidate directory resolves inside theme_root (blocks symlink subdir escapes).
-fn dir_within_root(theme_root: *const u8, candidate_dir: *const u8) -> bool {
-    var root_real: [idirs.PATH_CAP]u8
-    var cand_real: [idirs.PATH_CAP]u8
-    if realpath(theme_root, &root_real[0]) == null { return false }
-    if realpath(candidate_dir, &cand_real[0]) == null { return false }
-    let rlen = str_len(&root_real[0])
-    let clen = str_len(&cand_real[0])
-    if clen < rlen || mem_cmp_bytes(&cand_real[0], &root_real[0], rlen) != 0 { return false }
-    return clen == rlen || cand_real[rlen] == '/'
+fn path_below(root: []const u8, path: *const u8) -> bool {
+    let n = str_len(path)
+    if root.len < 2 || n < root.len || mem_cmp_bytes(path, root.ptr, root.len) != 0 { return false }
+    return n == root.len || path[root.len] == '/'
+}
+
+// Whether a theme folder really lies below one of the base directories, or beside the real
+// place of its theme. Themes share folders with a sister by links, as Papirus-Dark does with
+// Papirus. The bases and the theme may be links themselves. Anything else is an escape.
+fn dir_within_bases(dirs: *const idirs.BaseDirs, theme_root: *const u8, candidate_dir: *const u8) -> bool {
+    var root: [idirs.PATH_CAP]u8
+    var real: [idirs.PATH_CAP]u8
+    if realpath(candidate_dir, &real[0]) == null || realpath(theme_root, &root[0]) == null { return false }
+    var n = str_len(&root[0])
+    if path_below(root[..n], &real[0]) { return true }
+    while n > 0 && root[n - 1] != '/' { n -= 1 }
+    if n > 1 && path_below(root[..n - 1], &real[0]) { return true }
+    for b in 0..dirs.count {
+        if realpath(&dirs.dirs[b][0], &root[0]) == null { continue }
+        if path_below(root[..str_len(&root[0])], &real[0]) { return true }
+    }
+    return false
 }
 
 fn scan_one_folder(folder: *const u8, base_idx: i8, out: *DirIndex) {
@@ -246,14 +260,15 @@ fn ensure_subdir_indexed(c: *ThemeChain, t_idx: i64, sd_idx: i64) -> *const DirI
     var root_path: [idirs.PATH_CAP]u8
     var dir_path: [idirs.PATH_CAP]u8
     for b in 0..c.dirs.count {
+        if c.first_only && b > 0 { break }
         let rparts: [3]*const u8 = [&c.dirs.dirs[b][0], "/", &te.meta.id[0]]
         if idirs.join_cstrs(rparts[..], root_path[..]) <= 0 { continue }
         let dparts: [3]*const u8 = [&root_path[0], "/", &sd.path[0]]
         if idirs.join_cstrs(dparts[..], dir_path[..]) <= 0 { continue }
         var st: FsStat
         if fs_stat(&dir_path[0], &st) != 0 || st.kind != FS_KIND_DIR { continue }
-        // Block direct or intermediate symlinked subdirectories escaping the theme root.
-        if !dir_within_root(&root_path[0], &dir_path[0]) { continue }
+        // Block direct or intermediate symlinked subdirectories that leave the icon folders.
+        if !dir_within_bases(&c.dirs, &root_path[0], &dir_path[0]) { continue }
         d.mtimes[b] = st.mtime_ns
         d.exists_mask |= (1u32 << (b as u32))
         scan_one_folder(&dir_path[0], b as i8, d)

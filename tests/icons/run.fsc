@@ -597,6 +597,55 @@ fn on_async_ready(data: *void) {
     let _ = ai64_fetch_add(flag, 1)
 }
 
+fn link(target: *const u8, path: *const u8) { let _ = @syscall(88, target, path) }
+
+fn tree(root: *const u8, parts: []const *const u8, out: []u8) {
+    var n = str_len(root)
+    mem_copy_bytes(&out[0], root, n + 1)
+    for p in parts {
+        out[n] = '/'
+        mem_copy_bytes(&out[n + 1], p, str_len(p) + 1)
+        n += str_len(p) + 1
+        mkd(&out[0])
+    }
+}
+
+const SQUARE = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' fill='#ff0000'/></svg>"
+const SMALL_THEME = "[Icon Theme]\nName=Small\nDirectories=16x16/apps\n\n[16x16/apps]\nSize=16\nType=Fixed\n"
+
+// Themes that share folders by links, as Papirus-Dark does with Papirus. The sister is not
+// inherited. In the first the size is a link, in the second only the folder in it.
+fn test_linked_themes() {
+    var p: [256]u8
+    mkd("/tmp/home/linked")
+    tree("/tmp/home/linked", ["icons" as *const u8, "Main", "16x16", "apps"][..], p[..])
+    let _ = write_cstr("/tmp/home/linked/icons/Main/16x16/apps/shared.svg", SQUARE)
+    let _ = write_cstr("/tmp/home/linked/icons/Main/index.theme", SMALL_THEME)
+    tree("/tmp/home/linked/icons", ["Dark" as *const u8][..], p[..])
+    let _ = write_cstr("/tmp/home/linked/icons/Dark/index.theme", SMALL_THEME)
+    link("../Main/16x16", "/tmp/home/linked/icons/Dark/16x16")
+    tree("/tmp/home/linked/icons", ["Light" as *const u8, "16x16"][..], p[..])
+    let _ = write_cstr("/tmp/home/linked/icons/Light/index.theme", SMALL_THEME)
+    link("../../Main/16x16/apps", "/tmp/home/linked/icons/Light/16x16/apps")
+    // A base that is a link itself, and a theme kept elsewhere with its sister.
+    link("/tmp/home/linked/icons", "/tmp/home/linked/base")
+    mkd("/tmp/home/linked/user")
+    link("/tmp/home/linked/icons/Dark", "/tmp/home/linked/user/Dark")
+    for base in ["/tmp/home/linked/icons" as *const u8, "/tmp/home/linked/base", "/tmp/home/linked/user"] {
+        for name in ["Dark" as *const u8, "Light"] {
+            if str_ends_with(base, "/user") && str_equal(name, "Light") { continue }
+            var dirs: idirs.BaseDirs
+            idirs.add_base_dir(&dirs, base[..str_len(base)], ""[..])
+            var chain: iidx.ThemeChain
+            iidx.chain_init(&chain, &dirs, "en_US", name)
+            defer iidx.chain_free(&chain)
+            var res: ilook.LookupResult
+            check(ilook.find_icon(&chain, "shared", 16, 100, 0u32, &res) &&
+                res.source == ilook.LookupSource.Theme, "folder linked into a sister theme")
+        }
+    }
+}
+
 // ---- 4. Transparent aspect-preserving PNG + SVG base_uri=null isolation ------
 
 fn test_decode_safety() {
@@ -616,6 +665,25 @@ fn test_decode_safety() {
         check(((top_px >> 24) & 0xffu32) == 0u32, "aspect-preserving letterbox top strip is transparent")
         let mid_a = ((mid_px >> 24) & 0xffu32) as i64
         check(mid_a >= 115 && mid_a <= 140, "downscaled PNG preserves ~50% alpha channel")
+    }
+
+    // 16 bits per channel, larger and smaller than the box.
+    let deep = cairo_image_surface_create(7, 60, 60)
+    check(deep != null && cairo_surface_status(deep) == 0, "floating point surface")
+    let ink = cairo_create(deep)
+    cairo_set_source_rgba(ink, 0.0, 1.0, 0.0, 1.0)
+    cairo_paint(ink)
+    cairo_destroy(ink)
+    check(cairo_surface_write_to_png(deep, "/tmp/home/deep.png") == 0, "write 16-bit PNG")
+    cairo_surface_destroy(deep)
+    var head: [32]u8
+    let fd = os_open("/tmp/home/deep.png", 0, 0)
+    check(os_read(fd, &head[0], 32) == 32 && head[24] == 16, "the PNG has 16 bits per channel")
+    let _ = os_close(fd)
+    for px in [40, 80] {
+        let green = idec.decode_icon_file("/tmp/home/deep.png", iidx.IconExt.Png, px, false, colors, false)
+        check(green != null && count_opaque_rgb(green, 0x00ff00u32, 2) == px * px, "16-bit PNG decodes")
+        if green != null { cairo_surface_destroy(green) }
     }
 
     // SVG referencing external file URI must not crash or leak external content (base_uri = null).
@@ -797,6 +865,107 @@ fn test_naming_and_mime() {
         "long extensionless filename (>= 60 B) hashes into MimeCache")
 }
 
+fn same_icons(a: *const inaming.IconNameList, b: *const inaming.IconNameList) -> bool {
+    if a.count != b.count { return false }
+    for i in 0..a.count { if !str_equal(&a.names[i][0], &b.names[i][0]) { return false } }
+    return true
+}
+
+// A name with a rule of its own neither gives its icon to others with the same ending nor
+// takes theirs, whichever comes first.
+fn test_names_with_rules() {
+    let pairs: [4][2]*const u8 = [["pom.xml", "a.xml"], ["CMakeLists.txt", "a.txt"], ["Makefile.in", "a.in"], ["README.xyzzy", "a.xyzzy"]]
+    for i in 0..4 {
+        let special = pairs[i][0][..str_len(pairs[i][0])]
+        let plain = pairs[i][1][..str_len(pairs[i][1])]
+        var icons: [2][2]inaming.IconNameList
+        for order in 0..2 {
+            var mc: inaming.MimeCache
+            check(inaming.mime_cache_open(&mc), "mime_cache_open")
+            defer inaming.mime_cache_close(&mc)
+            if order == 0 { inaming.mime_cache_resolve(&mc, special, 0x1a4u32, &icons[0][0]) }
+            inaming.mime_cache_resolve(&mc, plain, 0x1a4u32, &icons[order][1])
+            if order == 1 { inaming.mime_cache_resolve(&mc, special, 0x1a4u32, &icons[1][0]) }
+        }
+        check(!same_icons(&icons[0][0], &icons[0][1]), "special name first")
+        check(!same_icons(&icons[1][0], &icons[1][1]), "special name last")
+        check(same_icons(&icons[0][0], &icons[1][0]) && same_icons(&icons[0][1], &icons[1][1]), "order does not matter")
+    }
+}
+
+// The folder of a tray icon as programs ship it: hicolor without an index.theme. The system has
+// the exact size of the same name and must not win over the size of the program.
+fn test_tray_folder_without_index() {
+    var p: [256]u8
+    mkd("/tmp/home/tray")
+    tree("/tmp/home/tray", ["system" as *const u8, "hicolor", "24x24", "status"][..], p[..])
+    tree("/tmp/home/tray", ["system" as *const u8, "hicolor", "22x22", "status"][..], p[..])
+    tree("/tmp/home/tray", ["program" as *const u8, "hicolor", "22x22", "status"][..], p[..])
+    let _ = write_cstr("/tmp/home/tray/system/hicolor/index.theme",
+        "[Icon Theme]\nName=Hicolor\nDirectories=22x22/status,24x24/status\n\n[22x22/status]\nSize=22\nType=Fixed\n\n[24x24/status]\nSize=24\nType=Fixed\n")
+    let _ = write_cstr("/tmp/home/tray/system/hicolor/24x24/status/x.svg", SQUARE)
+    let _ = write_cstr("/tmp/home/tray/system/hicolor/24x24/status/y.svg", SQUARE)
+    let _ = make_solid_png("/tmp/home/tray/program/hicolor/22x22/status/x.png", 22, 22, 0xff00ff00u32)
+    var dirs: idirs.BaseDirs
+    idirs.add_base_dir(&dirs, "/tmp/home/tray/system"[..], ""[..])
+    var chain: iidx.ThemeChain
+    iidx.chain_init(&chain, &dirs, "en_US", "hicolor")
+    defer iidx.chain_free(&chain)
+    var res: ilook.LookupResult
+    check(ilook.find_best_icon(&chain, ["x" as *const u8][..], "/tmp/home/tray/program", 24, 100, 0u32, &res) &&
+        res.source == ilook.LookupSource.ExtraDir &&
+        str_equal(&res.path[0], "/tmp/home/tray/program/hicolor/22x22/status/x.png"), "tray folder without index.theme")
+    check(ilook.find_best_icon(&chain, ["y" as *const u8][..], "/tmp/home/tray/program", 24, 100, 0u32, &res) &&
+        res.source == ilook.LookupSource.Theme, "a name the program does not ship is of the system")
+}
+
+// A file given by its path, or in the folder of a tray item. No theme folder tells of it.
+fn test_files_outside_themes() {
+    mkd("/tmp/home/loose")
+    mkd("/tmp/home/loose/tray")
+    var dirs: idirs.BaseDirs
+    idirs.add_base_dir(&dirs, "/tmp/home/loose/none"[..], ""[..])
+    let store = icache.store_open(icache.CACHE_APP, &dirs, "None", null, null)
+    check(store != null, "store_open")
+    if store == null { return }
+    defer icache.store_close(store)
+    let colors = idec.SymbolicColors { ink: 0xffffffu32, ok: 0x33d17au32, warning: 0xf6d32du32, error: 0xe01b24u32 }
+    for i in 0..2 {
+        var names: [1]*const u8 = ["/tmp/home/loose/app.png"]
+        var extra: *const u8 = null
+        var file = names[0]
+        if i == 1 { names[0] = "app"; extra = "/tmp/home/loose/tray"; file = "/tmp/home/loose/tray/app.png" }
+        check(icache.store_acquire_sync(store, names[..], extra, 16, 100, 0u32, colors) == null, "no file yet")
+        check(make_solid_png(file, 16, 16, 0xffff0000u32), "write icon")
+        check(icache.store_acquire_sync(store, names[..], extra, 16, 100, 0u32, colors) == null, "not asked again at once")
+        icache.store_expire_mtime_check(store)
+        let red = icache.store_acquire_sync(store, names[..], extra, 16, 100, 0u32, colors)
+        check(red != null && count_opaque_rgb(red, 0xff0000u32, 2) == 256, "a file that came later")
+        if red != null { cairo_surface_destroy(red) }
+        os_sleep_ms(15)
+        check(make_solid_png(file, 16, 16, 0xff00ff00u32), "write another icon")
+        icache.store_expire_mtime_check(store)
+        // The window keeps the old picture until the new one is read.
+        var ready: AtomicI64
+        icache.store_set_callback(store, on_async_ready, &ready as *void)
+        let old = icache.store_acquire_cached(store, names[..], extra, 16, 100, 0u32, colors, true)
+        check(old != null && count_opaque_rgb(old, 0xff0000u32, 2) == 256, "the old picture meanwhile")
+        if old != null { cairo_surface_destroy(old) }
+        for k in 0..200 { if ai64_load_acquire(&ready) > 0 { break }; os_sleep_ms(5) }
+        icache.store_set_callback(store, null, null)
+        let green = icache.store_acquire_cached(store, names[..], extra, 16, 100, 0u32, colors, false)
+        check(green != null && count_opaque_rgb(green, 0x00ff00u32, 2) == 256, "a file that changed")
+        if green != null { cairo_surface_destroy(green) }
+        check(store.entry_count == i + 1, "the old picture is gone")
+        // Half written, or away for a moment.
+        let _ = write_cstr(file, "half")
+        icache.store_expire_mtime_check(store)
+        let kept = icache.store_acquire_sync(store, names[..], extra, 16, 100, 0u32, colors)
+        check(kept != null && count_opaque_rgb(kept, 0x00ff00u32, 2) == 256, "a broken file keeps the last picture")
+        if kept != null { cairo_surface_destroy(kept) }
+    }
+}
+
 // ---- 7. Combo 4-icon preview strip at 100%, 150%, 200% LTR & RTL -------------
 
 fn test_combo_preview_strip() {
@@ -866,9 +1035,13 @@ fn main() -> i64 {
     test_dirs_and_validators()
     test_host_hicolor_and_adwaita()
     test_lookup_and_cache()
+    test_linked_themes()
     test_decode_safety()
     test_directory_files()
     test_naming_and_mime()
+    test_names_with_rules()
+    test_tray_folder_without_index()
+    test_files_outside_themes()
     test_combo_preview_strip()
     test_app_icons_shutdown()
     if failures > 0 {
