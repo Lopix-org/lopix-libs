@@ -38,7 +38,7 @@ run: build/$(PROGRAM)
 build/lopix-$(LOPIX_LIBS_REV)/lib/src:
 	$(if $(wildcard $(LOPIX_LIBS_REPO)),,$(error No lopix-libs at $(LOPIX_LIBS_REPO). Say where: make LOPIX_LIBS_REPO=/path/to/lopix-libs))
 	mkdir -p build/lopix-$(LOPIX_LIBS_REV)
-	git -C $(LOPIX_LIBS_REPO) archive --prefix=lib/ --output=$(abspath build)/lopix.tar $(LOPIX_LIBS_REV) src
+	git -C $(LOPIX_LIBS_REPO) archive --prefix=lib/ --output=$(abspath build)/lopix.tar $(LOPIX_LIBS_REV) src LICENSE NOTICE
 	tar -xmf build/lopix.tar -C build/lopix-$(LOPIX_LIBS_REV)
 	rm build/lopix.tar
 build:
@@ -62,13 +62,15 @@ picture: build/quick
 	$(ISOLATE) /build/quick /build/window.png
 
 install: all
+	install -Dm644 -t $(DESTDIR)$(PREFIX)/share/licenses/$(PROGRAM) LICENSE
+	install -Dm644 -t $(DESTDIR)$(PREFIX)/share/licenses/$(PROGRAM)/lopix-libs $(LIBS)/LICENSE $(LIBS)/NOTICE
 	install -Dm755 build/$(PROGRAM) $(DESTDIR)$(PREFIX)/bin/$(PROGRAM)
 	install -Dm644 $(ENTRY) $(DESTDIR)$(PREFIX)/share/applications/$(ID).desktop
 	install -Dm644 data/icon.svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/$(ID).svg
 
 package: build/package/PKGBUILD
 	tar -czf build/package/$(PROGRAM)-$(VERSION).tar.gz --sort=name --owner=0 --group=0 \
-		--transform='s,^,$(PROGRAM)-$(VERSION)/,' Makefile lopix.lock src tests data -C $(dir $(LIBS)) lib
+		--transform='s,^,$(PROGRAM)-$(VERSION)/,' LICENSE Makefile lopix.lock src tests data -C $(dir $(LIBS)) lib
 build/package/PKGBUILD: data/PKGBUILD.in src/about.fsc Makefile $(LIBS)/src
 	mkdir -p build/package
 	$(MAKE) --no-print-directory fill FROM=$< TO=$@
