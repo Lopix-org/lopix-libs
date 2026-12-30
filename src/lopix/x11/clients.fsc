@@ -21,7 +21,7 @@ struct Client {
     // Untrusted words of the program. The class is what desktop entries name.
     instance: [96]u8, class: [96]u8, title: [160]u8,
     // The dialog of another window, or a part of the desktop such as its taskbar.
-    minor: bool,
+    minor: bool, can_ping: bool,
     // It does not answer. Only feel knows that.
     quiet: bool,
 }
@@ -52,7 +52,7 @@ fn show(d: *const Display, n: *const Names, window: u32) -> bool {
     let m = ev.Message { window:window,atom:n.active,data:[2,0,0,0,0] }
     return ev.send_message(d,d.screen.root,ev.REDIRECT|ev.SUBSTRUCTURE,&m) == 0
 }
-struct Asked { pid: u32, class: u32, name: u32, old_name: u32, parent: u32, kind: u32 }
+struct Asked { pid: u32, class: u32, name: u32, old_name: u32, parent: u32, kind: u32, protocols: u32 }
 // False without a window manager that lists them, or without the server's X-Resource.
 fn read(d: *const Display, n: *const Names, out: *Clients) -> bool {
     out.count = 0
@@ -62,10 +62,13 @@ fn read(d: *const Display, n: *const Names, out: *Clients) -> bool {
     if data == null || data[8] != 1 || d.screen == null { return false }
     let root = d.screen.root
     var ids: [MOST]u32
-    let count = first_of(d,prop.xcb_get_property(d.conn,0,root,n.listed,33,0,MOST),ids[..])
-    if count < 0 { return false }
+    // Keep the bounded prefix even if more than MOST windows are listed.
+    let listed = prop.ask32(d,root,n.listed,33,MOST)
+    let active = prop.ask32(d,root,n.active,33,1)
+    let count = first_of(d,listed,ids[..])
     var one: [1]u32
-    if prop.take32(d,prop.ask32(d,root,n.active,33,1),33,one[..]) == 1 { out.active = one[0] }
+    if prop.take32(d,active,33,one[..]) == 1 { out.active = one[0] }
+    if count < 0 { return false }
     var asked: [MOST]Asked
     for i in 0..count {
         let id = ids[i]
@@ -77,6 +80,7 @@ fn read(d: *const Display, n: *const Names, out: *Clients) -> bool {
         a.old_name = prop.xcb_get_property(d.conn,0,id,39,31,0,OLD_TITLE as u32)
         a.parent = prop.ask32(d,id,68,33,1)
         a.kind = prop.ask32(d,id,n.kind,4,4)
+        a.protocols = prop.ask32(d,id,n.protocols,4,32)
     }
     // Every question needs its answer taken, also of a window that has gone.
     for i in 0..count {
@@ -98,6 +102,7 @@ fn read(d: *const Display, n: *const Names, out: *Clients) -> bool {
         c.minor = prop.take32(d,a.parent,33,one[..]) == 1 && one[0] != 0 && one[0] != root
         let k = prop.take32(d,a.kind,4,kinds[..])
         for j in 0..k { if kinds[j] == n.dock || kinds[j] == n.desktop { c.minor = true } }
+        c.can_ping = take_protocol(d,a.protocols,n.ping)
         if there { out.count += 1 }
     }
     return true
@@ -108,51 +113,81 @@ fn read(d: *const Display, n: *const Names, out: *Clients) -> bool {
 // A program that knows _NET_WM_PING sends the question back to the root window as soon as it looks
 // at its events. Anybody may ask, not only the window manager, which has a time of its own in it.
 const FEEL_NS = 5000000000
-struct Beat { window: u32, knows: bool, asked: i64, last: i64, quiet: bool }
+struct Beat { window: u32, pid: i64, stamp: u32, sent: u32, asked: i64, last: i64, quiet: bool }
 struct Pulse { on: bool, stamp: u32, list: [MOST]Beat, count: i64 }
 
 // Call it at each reading, with the windows of now. Marks those that have not answered for five
 // seconds. While it is on, the connection hears of every window that moves, so rest when nobody looks.
 fn feel(d: *const Display, n: *const Names, p: *Pulse, c: *Clients, now: i64) {
-    let root = d.screen.root
-    if !p.on { if select_events(d,root,ev.SUBSTRUCTURE) != 0 { return }; p.on = true }
     hear(d,n,p)
     let old = p.list
     let had = p.count
     p.count = 0
     for &q in c.list[..c.count] {
         q.quiet = false
-        if q.minor { continue }
+        if q.minor || !q.can_ping { continue }
         let b = &p.list[p.count]
         p.count += 1
-        *b = Beat { window:q.window }
-        var there = false
-        for i in 0..had { if old[i].window == q.window { *b = old[i]; there = true; break } }
-        if !there { b.knows = knows(d,q.window,n.protocols,n.ping) }
-        if !b.knows { continue }
+        *b = Beat { window:q.window,pid:q.pid }
+        for i in 0..had {
+            if old[i].window == q.window && old[i].pid == q.pid { *b = old[i]; break }
+        }
         if b.asked != 0 && now-b.asked >= FEEL_NS { b.quiet = true }
         q.quiet = b.quiet
         if b.asked != 0 || b.last != 0 && now-b.last < FEEL_NS { continue }
+        // Only subscribe while at least one answer is due. Verify the subscription
+        // once before attributing missing answers to the programs.
+        if !p.on {
+            if select_events(d,d.screen.root,ev.SUBSTRUCTURE) != 0 { return }
+            p.on = true
+        }
         p.stamp += 1
-        let m = ev.Message { window:q.window,atom:n.protocols,data:[n.ping,p.stamp,q.window,0,0] }
-        if ev.send_message(d,q.window,0,&m) == 0 { b.asked = now; b.last = now }
+        if p.stamp == 0 { p.stamp = 1 }
+        b.stamp = p.stamp
+        let m = ev.Message { window:q.window,atom:n.protocols,data:[n.ping,b.stamp,q.window,0,0] }
+        b.sent = ev.queue_message(d,q.window,0,&m)
+        b.asked = now
+        b.last = now
     }
+    idle(d,p)
+    let _ = flush_display(d)
+}
+fn idle(d: *const Display, p: *Pulse) {
+    if !p.on { return }
+    for &b in p.list[..p.count] { if b.asked != 0 { return } }
+    queue_select_events(d,d.screen.root,0)
+    p.on = false
+    let _ = flush_display(d)
 }
 fn hear(d: *const Display, n: *const Names, p: *Pulse) {
     var e: Event
     while ev.next(d,false,&e) > 0 {
+        if e.kind == 0 && e.raw.bytes[10] == 25 {
+            // A failed SendEvent is not an unresponsive client. Do not retire
+            // a newer ping to a reused window ID.
+            for &b in p.list[..p.count] {
+                if b.sent == e.sequence && b.window == e.raw.words[1] { b.asked = 0; b.quiet = false }
+            }
+            continue
+        }
         var m: ev.Message
         if e.kind != 33 || !ev.message32(&e,&m) || m.window != d.screen.root || m.atom != n.protocols || m.data[0] != n.ping { continue }
-        for &b in p.list[..p.count] { if b.window == m.data[2] { b.asked = 0; b.quiet = false } }
+        for &b in p.list[..p.count] {
+            if b.window == m.data[2] && b.stamp == m.data[1] { b.asked = 0; b.quiet = false }
+        }
     }
+    idle(d,p)
 }
 fn rest(d: *const Display, n: *const Names, p: *Pulse) {
-    if p.on { let _ = select_events(d,d.screen.root,0); hear(d,n,p) }
+    if p.on { queue_select_events(d,d.screen.root,0); p.on = false; let _ = flush_display(d); hear(d,n,p) }
     *p = Pulse { stamp:p.stamp }
 }
 fn knows(d: *const Display, window: u32, list: u32, what: u32) -> bool {
+    return take_protocol(d,prop.ask32(d,window,list,4,32),what)
+}
+fn take_protocol(d: *const Display, seq: u32, what: u32) -> bool {
     var all: [32]u32
-    let count = prop.take32(d,prop.ask32(d,window,list,4,32),4,all[..])
+    let count = prop.take32(d,seq,4,all[..])
     for i in 0..count { if all[i] == what { return true } }
     return false
 }

@@ -1,0 +1,167 @@
+//  quick test: verifies kit.out_of_sight does 0 X11 round trips, tracks
+// _NET_WM_STATE_HIDDEN via PropertyNotify into w.native.hidden, and skips painting while hidden.
+import std.io
+import std.sync
+import x11.pretend as pt
+import lopix.app.kit as kit
+import lopix.app.surface as surface
+import lopix.app.trial as trial
+import lopix.draw.backing as backing
+import lopix.app.input as input
+import lopix.draw.canvas
+import lopix.ui.layout
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL app/visibility: "); io_eprintln(name)
+    failures += 1
+}
+
+var srv: pt.Pretend
+var cache: x.AtomCache
+var app: kit.App
+var draws: i64
+var changes: i64
+var visibility: i64
+var focus_changes: i64
+var model: i64
+var arranged: i64
+var painted: i64
+
+fn draw_box(data: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) {
+    draws += 1
+    painted = arranged
+}
+fn view(data: *void, w: *kit.Window) {
+    arranged = model
+    let a = kit.Area { name: "Box", draw: draw_box }
+    kit.area(w, 1, Box { x: 0, y: 0, w: 100, h: 100 }, &a)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    if a.kind == kit.ActionKind.Visibility {
+        changes += 1
+        visibility = a.value
+        check((a.value == 0) == kit.out_of_sight(w), "callback sees the new visibility")
+    }
+    if a.kind == kit.ActionKind.Active { focus_changes += 1 }
+}
+
+fn main() -> i64 {
+    var d: x.Display
+    var th: Thread
+    if !pt.open(&d, &cache, &srv, &th) { io_eprintln("FAIL app/visibility: open"); return 1 }
+    defer pt.close(&d, &srv, &th)
+
+    let prog = kit.Program { id: "org.example.Visibility", name: "Visibility", view: view, act: act }
+    let w = trial.open(&app, &prog, null, 400, 300)
+    if w == null { io_eprintln("FAIL app/visibility: trial.open"); return 1 }
+    defer {
+        app.native.open = false
+        app.native.display = x.Display {}
+        trial.close(w)
+    }
+
+    let c = &app.native
+    c.display = d
+    c.open = true
+    let batch = [
+        prop.ask_atom(&d, "_NET_WM_STATE"[..], &c.state),
+        prop.ask_atom(&d, "_NET_WM_STATE_MAXIMIZED_HORZ"[..], &c.wide),
+        prop.ask_atom(&d, "_NET_WM_STATE_MAXIMIZED_VERT"[..], &c.tall),
+        prop.ask_atom(&d, "_NET_WM_STATE_FULLSCREEN"[..], &c.whole),
+        prop.ask_atom(&d, "_NET_WM_STATE_HIDDEN"[..], &c.away),
+    ]
+    check(prop.take_atoms(&d, batch[..]), "intern state atoms")
+    w.native.id = 0x00400020u32
+    // Trial opens mapped. Start like the real kit, just before its first map.
+    w.native.mapped = false
+    w.native.map_reported = false
+    check(backing.backing_configure(&w.native.backing,&c.display,w.native.id,400,300,100) == 0,
+        "real XCB backing on the private socket")
+    defer backing.backing_close(&w.native.backing)
+
+    // Before MapNotify: out_of_sight is true, 0 X11 requests!
+    pt.reset_counts(&srv)
+    for i in 0..5 { check(kit.out_of_sight(w), "out_of_sight before map is true") }
+    check(pt.count_of(&srv, 3) == 0 && pt.count_of(&srv, 20) == 0, "out_of_sight sends 0 X11 requests before map")
+
+    // MapNotify: becomes visible.
+    let map_ev = ev.Event { kind: 19, window: w.native.id }
+    surface.window_event(w, &map_ev, ControlKey {})
+    pt.reset_counts(&srv)
+    for i in 0..5 { check(!kit.out_of_sight(w), "out_of_sight after map is false") }
+    check(pt.count_of(&srv, 3) == 0 && pt.count_of(&srv, 20) == 0, "out_of_sight sends 0 X11 requests when visible")
+
+    check(changes == 1 && visibility == 1, "one visible notification at map")
+    input.follow(w)
+    check(surface.paint(w), "first frame")
+    pt.sync_barrier(&d)
+
+    // WM sets _NET_WM_STATE_HIDDEN (minimized / switched to another workspace).
+    let hidden_state = [c.away]
+    pt.set_prop32(&srv, w.native.id, c.state, 4, hidden_state[..])
+    let prop_ev = ev.Event { kind: 28, window: w.native.id, atom: c.state, state: 0 }
+    surface.window_event(w, &prop_ev, ControlKey {})
+    pt.reset_counts(&srv)
+    check(kit.out_of_sight(w), "out_of_sight is true when _NET_WM_STATE_HIDDEN is set")
+    check(w.native.hidden, "w.native.hidden is true under _NET_WM_STATE_HIDDEN")
+    check(pt.count_of(&srv, 3) == 0 && pt.count_of(&srv, 20) == 0, "out_of_sight sends 0 X11 requests when hidden")
+
+    // While hidden via _NET_WM_STATE_HIDDEN, painting skips draw callbacks!
+    surface.window_event(w,&prop_ev,ControlKey {})
+    check(changes == 2 && visibility == 0, "no duplicate hide")
+    draws = 0
+    model = 1
+    w.repaint = true
+    check(surface.paint(w), "paint while hidden succeeds via unseen()")
+    check(draws == 0, "nothing is drawn while _NET_WM_STATE_HIDDEN is set")
+
+    model = 2
+    backing.backing_expose(&w.native.backing,Box { w:10,h:10 })
+    pt.sync_barrier(&d)
+    check(pt.count_of(&srv,62) == 0, "no CopyArea while hidden")
+
+    // WM clears _NET_WM_STATE_HIDDEN (restored / back on workspace).
+    pt.clear_prop(&srv, w.native.id, c.state)
+    surface.window_event(w, &prop_ev, ControlKey {})
+    check(!kit.out_of_sight(w) && !w.native.hidden && w.repaint, "restoring clears hidden and schedules repaint")
+
+    input.follow(w)
+    check(surface.paint(w), "restored frame")
+    pt.sync_barrier(&d)
+    check(pt.count_of(&srv,62) == 1 && draws == 1 && painted == 2,
+        "first and only copy after restore uses the latest model, even with pending Expose")
+    check(changes == 3 && visibility == 1, "one restore notification")
+
+    // UnmapNotify also marks out_of_sight = true with 0 requests.
+    let unmap_ev = ev.Event { kind: 18, window: w.native.id }
+    surface.window_event(w, &unmap_ev, ControlKey {})
+    pt.reset_counts(&srv)
+    check(kit.out_of_sight(w) && w.native.hidden, "UnmapNotify marks out_of_sight and hidden")
+    check(pt.count_of(&srv, 3) == 0 && pt.count_of(&srv, 20) == 0, "out_of_sight sends 0 X11 requests after unmap")
+
+    pt.set_prop32(&srv,w.native.id,c.state,4,hidden_state[..])
+    surface.window_event(w,&map_ev,ControlKey {})
+    check(changes == 4 && visibility == 0 && kit.out_of_sight(w), "map while hidden never flashes visible")
+    surface.window_event(w,&unmap_ev,ControlKey {})
+    pt.clear_prop(&srv,w.native.id,c.state)
+    surface.window_event(w,&prop_ev,ControlKey {})
+    check(changes == 4 && kit.out_of_sight(w), "state removal while unmapped stays hidden")
+    surface.window_event(w,&map_ev,ControlKey {})
+    check(changes == 5 && visibility == 1, "remap restores visibility once")
+    let lost = ev.Event { kind:10,window:w.native.id }
+    let got = ev.Event { kind:9,window:w.native.id }
+    surface.window_event(w,&lost,ControlKey {})
+    surface.window_event(w,&lost,ControlKey {})
+    surface.window_event(w,&got,ControlKey {})
+    check(focus_changes == 2, "active notifications follow focus transitions only")
+
+    if failures > 0 { return 1 }
+    io_println("app/visibility passed")
+    return 0
+}

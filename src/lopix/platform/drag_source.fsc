@@ -93,26 +93,57 @@ fn drag_source_find(s: *const DragSource, x: i64, y: i64, stop: u32) -> DragFoun
     var out: DragFound
     let d = s.display
     let root = d.screen.root
-    var at = root
+    // Validate the path on every move, since another window may now
+    // cover the old target. Ask for the next child alongside the two
+    // properties, even on a level that turns out to be the target.
+    var at = drag_child(d,places.xcb_translate_coordinates(d.conn,root,root,x as i16,y as i16))
     for i in 0..DRAG_DEEPEST {
-        let r = places.xcb_translate_coordinates_reply(d.conn,places.xcb_translate_coordinates(d.conn,root,at,x as i16,y as i16),null)
-        if r == null { break }
-        at = r.words[2]
-        d.release(r as *void)
         if at == 0 { break }
         if at == stop { out.desktop = true; break }
-        // A proxy that is gone does not name itself any more.
+        // Pipeline XdndProxy and XdndAware on at in one round trip.
         var by: [1]u32
-        var same: [1]u32
-        if get32(d,at,s.proxy,33,by[..]) == 1 && by[0] != 0 &&
-           get32(d,by[0],s.proxy,33,same[..]) == 1 && same[0] == by[0] {
-            out.version = drag_version(s,by[0])
-            if out.version != 0 { out.window = at; out.proxy = by[0]; break }
+        var by_n: i64
+        var ver: [1]u32
+        var ver_n: i64
+        let q1 = [
+            ask_prop32(d,at,s.proxy,33,by[..],&by_n),
+            ask_prop32(d,at,s.protocol.aware,4,ver[..],&ver_n),
+        ]
+        let next = drag_child(d,places.xcb_translate_coordinates(d.conn,root,at,x as i16,y as i16))
+        let _ = take_properties(d,q1[..])
+        // A proxy that is gone does not name itself any more.
+        if by_n == 1 && by[0] != 0 {
+            var same: [1]u32
+            var same_n: i64
+            var pver: [1]u32
+            var pver_n: i64
+            let q2 = [
+                ask_prop32(d,by[0],s.proxy,33,same[..],&same_n),
+                ask_prop32(d,by[0],s.protocol.aware,4,pver[..],&pver_n),
+            ]
+            let _ = take_properties(d,q2[..])
+            if same_n == 1 && same[0] == by[0] && pver_n == 1 && pver[0] >= 3 {
+                out.version = pver[0]
+                out.window = at
+                out.proxy = by[0]
+                break
+            }
         }
-        out.version = drag_version(s,at)
-        if out.version != 0 { out.window = at; break }
+        if ver_n == 1 && ver[0] >= 3 {
+            out.version = ver[0]
+            out.window = at
+            break
+        }
+        at = next
     }
     return out
+}
+fn drag_child(d: *const Display, seq: u32) -> u32 {
+    let r = places.xcb_translate_coordinates_reply(d.conn,seq,null)
+    if r == null { return 0 }
+    defer d.release(r as *void)
+    if r.bytes[1] == 0 { return 0 }
+    return r.words[2]
 }
 
 // Which is DRAG_COPY, DRAG_MOVE or both. With both the wish is a copy.
@@ -125,7 +156,7 @@ fn drag_source_actions(s: *DragSource, which: i64) {
     var n: i64
     if (which & DRAG_COPY) != 0 { list[n] = p.action_copy; n += 1 }
     if (which & DRAG_MOVE) != 0 { list[n] = p.action_move; n += 1 }
-    if put32(s.display,s.window,s.list,4,list[..n]) { s.offered = which }
+    if queue_put32(s.display,s.window,s.list,4,list[..n]) && flush_display(s.display) { s.offered = which }
 }
 
 // The pointer is over this window, or over none that takes anything. True when
@@ -156,7 +187,7 @@ fn drag_source_send(s: *DragSource, x: i64, y: i64) {
     s.owed = false
     s.asked = drag_now()
     s.sent = s.asked; s.sent_x = x; s.sent_y = y; s.sent_for = s.wish
-    if !dnd.source_position(&s.protocol,x as i16,y as i16) { drag_source_forget(s) }
+    if !dnd.queue_position(&s.protocol,x as i16,y as i16) { drag_source_forget(s) }
 }
 fn drag_source_forget(s: *DragSource) {
     dnd.clear_source_session(&s.protocol)
@@ -224,7 +255,9 @@ fn drag_source_busy(s: *const DragSource) -> bool { return s.protocol.active }
 fn drag_source_tick(s: *DragSource, now: i64) -> bool {
     let was = s.dropped || s.dropping
     if s.dropped && now >= s.protocol.deadline { drag_source_forget(s) }
-    if s.dropping && s.asked != 0 && now-s.asked > DRAG_REPLY_MS { drag_source_leave(s) }
+    // An unchecked position can meet a vanished target. Never keep
+    // the one outstanding slot forever or drop using an older status.
+    if s.asked != 0 && now-s.asked > DRAG_REPLY_MS { drag_source_leave(s) }
     if drag_source_stale(s,now) { drag_source_send(s,s.sent_x,s.sent_y) }
     return was && !s.protocol.active
 }

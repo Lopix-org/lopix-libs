@@ -1,4 +1,4 @@
-// A picture on the clipboard, in both directions and of any size. The bytes are in
+// A picture on the clipboard, in both directions with a bounded transfer. The bytes are in
 // files without a name, never copied into memory as a whole, and travel in parts. It
 // stands beside the text of lopix.x11.selection and the files of file_clipboard, and
 // works as those do: event for each event, tick when deadline has come. Nothing here
@@ -13,6 +13,8 @@ import lopix.x11.windows as win
 
 const PROPERTY = 0x400000u32
 const SENDS = 8
+// Encoded bytes received from another program. A hint does not bound the chunks.
+const PICTURE_MAX = 134217728
 enum Name { Clipboard, Targets, Timestamp, Multiple, Pairs, Incr, Key, Png, Webp, Jpeg, Gif, Svg, Bmp }
 const NAMES = Name.Bmp+1
 // What is taken first: nothing is lost in it, and it may be clear.
@@ -22,8 +24,8 @@ const LAST = Name.Svg
 // Descriptors are one more than they are, so that zero is none.
 struct Side { kind: u32, file: i64, size: i64 }
 struct Offer { id: u32, time: u32, sides: [2]Side }
-struct Outgoing { id: u32, key: u32, kind: u32, subscribed: bool, file: i64, size: i64, offset: i64, due: i64 }
-struct Incoming { id: u32, time: u32, target: u32, incremental: bool, file: i64, size: i64, due: i64 }
+struct Outgoing { id: u32, key: u32, kind: u32, subscribed: bool, file: i64, size: i64, offset: i64, due: i64, last: i64 }
+struct Incoming { id: u32, time: u32, target: u32, incremental: bool, file: i64, size: i64, due: i64, last: i64, chunks: i64, minimum: i64 }
 struct PictureClipboard {
     display: *const x.Display, atoms: [NAMES]u32, offer: Offer, sends: [SENDS]Outgoing, receive: Incoming,
     // Read and clear with picture_clipboard_done. File is what came, or zero.
@@ -35,11 +37,12 @@ var piece: [clip.PART_MAX]u8
 
 fn picture_clipboard_open(c: *PictureClipboard, d: *const x.Display) -> bool {
     if c.display != null { return true }
+    var batch: [NAMES]prop.AtomRequest
     for i, name in ["CLIPBOARD","TARGETS","TIMESTAMP","MULTIPLE","ATOM_PAIR","INCR","_LOPIX_PICTURE",
                     "image/png","image/webp","image/jpeg","image/gif","image/svg+xml","image/bmp"] {
-        c.atoms[i] = prop.atom(d,name[0..str_len(name)])
-        if c.atoms[i] == 0 { return false }
+        batch[i] = prop.ask_atom(d,name[0..str_len(name)],&c.atoms[i])
     }
+    if !prop.take_atoms(d,batch[..]) { return false }
     c.display = d
     return true
 }
@@ -115,6 +118,7 @@ fn stop_send(c: *PictureClipboard, s: *Outgoing) {
     *s = Outgoing {}
 }
 fn send_part(c: *PictureClipboard, s: *Outgoing, now: i64) {
+    if now >= s.due { stop_send(c,s); return }
     let d = c.display
     let r = prop.xcb_get_property_reply(d.conn,prop.xcb_get_property(d.conn,0,s.id,s.key,0,0,0),null)
     if r == null { stop_send(c,s); return }
@@ -125,8 +129,7 @@ fn send_part(c: *PictureClipboard, s: *Outgoing, now: i64) {
     // An empty part is the end. Less than was promised ends it, too.
     if n < 0 || !prop.put8(d,s.id,s.key,s.kind,piece[..max_i64(0,n)]) || n == 0 { stop_send(c,s); return }
     s.offset += n
-    // As long as the other side goes on, it may take any time.
-    s.due = now+clip.LIFETIME_MS
+    s.due = clip.extend(now,s.last)
 }
 fn part_of(file: i64, at: i64, want: i64) -> i64 {
     var n = 0
@@ -169,7 +172,8 @@ fn provide(c: *PictureClipboard, id: u32, key: u32, target: u32, now: i64) -> bo
         if free == null || win.attributes(d,id,&now_has) != 0 { return false }
         let subscribed = (now_has.your_events & PROPERTY) == 0
         if subscribed && x.select_events(d,id,now_has.your_events | PROPERTY) != 0 { return false }
-        *free = Outgoing { id:id,key:key,kind:target,subscribed:subscribed,file:twin(side.file),size:side.size,due:now+clip.LIFETIME_MS }
+        *free = Outgoing { id:id,key:key,kind:target,subscribed:subscribed,file:twin(side.file),size:side.size,
+            due:now+clip.LIFETIME_MS,last:now+clip.TOTAL_MS }
         let hint = [min_i64(side.size,0x7fffffff) as u32]
         if free.file > 0 && prop.put32(d,id,key,a[Name.Incr],hint[..]) { return true }
         stop_send(c,free)
@@ -206,7 +210,7 @@ fn convert(c: *PictureClipboard, target: u32, now: i64) {
     let r = &c.receive
     let d = c.display
     r.target = target
-    r.due = now+clip.LIFETIME_MS
+    r.due = clip.extend(now,r.last)
     if x.check(d,ev.xcb_convert_selection_checked(d.conn,r.id,c.atoms[Name.Clipboard],target,c.atoms[Name.Key],r.time)) != 0 { nothing(c) }
 }
 // The answer comes with arrived, perhaps at once.
@@ -224,7 +228,7 @@ fn picture_clipboard_ask(c: *PictureClipboard, time: u32, now: i64) {
     let id = x.window(d,d.screen.root,0,0,1,1,0,PROPERTY,true)
     if id == 0 { return }
     c.arrived = false
-    c.receive = Incoming { id:id,time:time }
+    c.receive = Incoming { id:id,time:time,last:now+clip.TOTAL_MS }
     convert(c,c.atoms[Name.Targets],now)
 }
 fn came_as(c: *const PictureClipboard, target: u32) -> Name {
@@ -255,6 +259,8 @@ fn picture_clipboard_ending(c: *const PictureClipboard) -> *const u8 {
 }
 fn picture_clipboard_done(c: *PictureClipboard) { c.arrived = false; drop_file(&c.file); c.size = 0 }
 fn keep_part(r: *Incoming, p: *const u8, n: i64) -> bool {
+    if n <= 0 || n > PICTURE_MAX-r.size || r.chunks >= clip.PART_LIMIT { return false }
+    r.chunks += 1
     if r.file == 0 {
         let fd = @syscall(319,"lopix-pasted",1)
         if fd < 0 { return false }
@@ -274,15 +280,19 @@ fn take_property(c: *PictureClipboard, now: i64) {
     let r = &c.receive
     let d = c.display
     let a = &c.atoms
-    // Nobody sends more than this at once: a request has at most 16 MiB.
-    let p = prop.xcb_get_property_reply(d.conn,prop.xcb_get_property(d.conn,1,r.id,a[Name.Key],0,0,16777216),null)
+    // An event can arrive before the loop has had a chance to run tick.
+    if now >= r.due { nothing(c); return }
+    // GetProperty counts words, 16 MiB per piece. TARGETS needs far less.
+    var words_max = 4194304u32
+    if r.target == a[Name.Targets] { words_max = 1024 }
+    let p = prop.xcb_get_property_reply(d.conn,prop.xcb_get_property(d.conn,1,r.id,a[Name.Key],0,0,words_max),null)
     if p == null { nothing(c); return }
     defer d.release(p as *void)
     let data = (p as *u8)+32
     let n = p.count as i64
     if p.remaining != 0 { nothing(c); return }
     if r.target == a[Name.Targets] {
-        if p.kind != 4 || p.format != 32 { nothing(c); return }
+        if p.kind != 4 || p.format != 32 || n != p.length as i64 { nothing(c); return }
         let words = data as *u32
         for want in FIRST as i64..LAST as i64+1 {
             for i in 0..n { if words[i] == a[want] { convert(c,a[want],now); return } }
@@ -291,13 +301,17 @@ fn take_property(c: *PictureClipboard, now: i64) {
         return
     }
     if !r.incremental && p.kind == a[Name.Incr] {
+        if p.format != 32 || n != 1 || p.length != 1 { nothing(c); return }
+        r.minimum = (data as *u32)[0] as i64
+        if r.minimum > PICTURE_MAX { nothing(c); return }
         r.incremental = true
-        r.due = now+clip.LIFETIME_MS
+        r.due = clip.extend(now,r.last)
         return
     }
-    if n > 0 && (p.format != 8 || !keep_part(r,data,n)) { nothing(c); return }
-    if r.incremental && n > 0 { r.due = now+clip.LIFETIME_MS; return }
-    if r.size > 0 { c.came = came_as(c,r.target); c.file = r.file; c.size = r.size; r.file = 0 }
+    if p.kind != r.target || p.format != 8 || (n+3)/4 != p.length as i64 { nothing(c); return }
+    if n > 0 && !keep_part(r,data,n) { nothing(c); return }
+    if r.incremental && n > 0 { r.due = clip.extend(now,r.last); return }
+    if r.size >= r.minimum && r.size > 0 { c.came = came_as(c,r.target); c.file = r.file; c.size = r.size; r.file = 0 }
     nothing(c)
 }
 
@@ -336,7 +350,7 @@ fn picture_clipboard_event(c: *PictureClipboard, e: *const ev.Event, now: i64) -
         return true
     }
     if e.kind != 31 || r.id == 0 || q.requestor != r.id { return false }
-    if q.target != r.target || r.incremental { return true }
-    if q.property != 0 { take_property(c,now) } else { nothing(c) }
+    if q.target != r.target || q.time != r.time || r.incremental { return true }
+    if q.property == c.atoms[Name.Key] { take_property(c,now) } else { nothing(c) }
     return true
 }

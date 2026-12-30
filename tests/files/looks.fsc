@@ -1,0 +1,170 @@
+// App and file looks: zero synchronous icon decode in looks.app, non-blocking
+// async metadata lookup, LRU cache beyond 64 entries, and clean teardown.
+import lopix.draw.canvas
+import lopix.files.looks as looks
+import lopix.files.pictures as pictures
+import lopix.icons.cache as icache
+import std.env
+import std.fs
+import std.io
+import std.mem
+import std.os
+import std.sync
+
+extern "libc.so.6" fn setenv(name: *const u8, value: *const u8, replace: i32) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *u8
+extern "libcairo.so.2" fn cairo_image_surface_get_width(s: *void) -> i32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+
+const RED_SVG = "<svg xmlns='http://www.w3.org/2000/svg' width='48' height='48'><rect width='48' height='48' fill='#cc2222'/></svg>"
+const THEME_IDX = "[Icon Theme]\nName=LooksTheme\nDirectories=scalable\n\n[scalable]\nSize=48\nType=Scalable\nMinSize=16\nMaxSize=512\n"
+
+var failures: i64
+var ready_calls: i64
+
+fn on_meta_ready(data: *void) {
+    let _ = @atomic_fetch_add(&ready_calls, 1, seq_cst)
+}
+
+fn check(ok: bool, what: *const u8) {
+    if ok { return }
+    io_eprint("FAIL looks: ")
+    io_eprintln(what)
+    failures += 1
+}
+
+fn write_file(path: *const u8, s: *const u8) -> bool {
+    let fd = os_open(path, 0x80241, 0x1a4)
+    if fd < 0 { return false }
+    defer { let _ = os_close(fd) }
+    let n = str_len(s)
+    return os_write(fd, s, n) == n
+}
+
+fn center_is_red(surf: *void) -> bool {
+    if surf == null { return false }
+    let w = cairo_image_surface_get_width(surf) as i64
+    let stride = cairo_image_surface_get_stride(surf) as i64
+    let data = cairo_image_surface_get_data(surf)
+    if w <= 0 || data == null { return false }
+    let mid = w / 2
+    let p = data + mid * stride + mid * 4
+    return p[2] > 150u8 && p[1] < 80u8 && p[0] < 80u8
+}
+
+fn format_app_id(i: i64, out: *u8) {
+    let prefix = "org.lopix.App"
+    let plen = str_len(prefix)
+    mem_copy_bytes(out, prefix, plen)
+    out[plen] = ('0' + (i / 10) % 10) as u8
+    out[plen + 1] = ('0' + i % 10) as u8
+    mem_copy_bytes(out + plen + 2, ".desktop", 9)
+}
+
+fn main() -> i64 {
+    if !env_has("LOPIX_ISOLATED") { return 1 }
+    let _ = setenv("XDG_DATA_HOME", "/tmp/home/.local/share", 1)
+    let _ = setenv("XDG_DATA_DIRS", "/tmp/home/.local/share", 1)
+    let _ = fs_mkdir_p("/tmp/home/.local/share/applications", 0x1c0)
+    let _ = fs_mkdir_p("/tmp/home/.local/share/icons/LooksTheme/scalable", 0x1c0)
+    check(write_file("/tmp/home/.local/share/icons/LooksTheme/index.theme", THEME_IDX), "write theme")
+    check(write_file("/tmp/home/.local/share/icons/LooksTheme/scalable/looks-sample.svg", RED_SVG), "write svg")
+    let desktop = "[Desktop Entry]\nType=Application\nName=Looks Sample\nExec=/usr/bin/true\nIcon=looks-sample\n"
+    check(write_file("/tmp/home/.local/share/applications/org.lopix.LooksSample.desktop", desktop), "write desktop")
+    for i in 0..70 {
+        var id: [64]u8
+        format_app_id(i, &id[0])
+        var path: [128]u8
+        let dir = "/tmp/home/.local/share/applications/"
+        let dlen = str_len(dir)
+        mem_copy_bytes(&path[0], dir, dlen)
+        mem_copy_bytes(&path[dlen], &id[0], str_len(&id[0]) + 1)
+        let _ = write_file(&path[0], desktop)
+    }
+
+    icache.default_configure(icache.CACHE_APP, null, null)
+    let _ = icache.default_set_theme("LooksTheme")
+    let store = icache.default_store()
+    check(store != null, "store")
+    if store == null { return 1 }
+
+    // 1. looks.app reads desktop metadata without synchronous icon decode.
+    let before_entries = store.entry_count
+    let before_misses = store.stat_misses
+    let l = looks.app("org.lopix.LooksSample.desktop")
+    check(!l.missing && str_equal(&l.name[0], "Looks Sample"), "app metadata read")
+    check(l.desktop_icon && l.cand_count >= 1 && str_equal(&l.candidates[0][0], "looks-sample"), "icon candidate extracted")
+    check(l.picture == null, "looks.app does not decode synchronously into Look.picture")
+    check(store.entry_count == before_entries && store.stat_misses == before_misses, "looks.app triggers zero synchronous icache decodes")
+
+    // Async decode still yields the real themed icon through image_for_scaled.
+    var got_red = false
+    for _ in 0..200 {
+        let surf = looks.image_for_scaled(&l, 48, 100)
+        if center_is_red(surf) { got_red = true; break }
+        os_sleep_ms(5)
+    }
+    check(got_red, "themed app icon decodes asynchronously on paint/row lookup")
+
+    // 2. Cache holds more than 64 entries without re-reading disk.
+    for i in 0..70 {
+        var id: [64]u8
+        format_app_id(i, &id[0])
+        let loaded = looks.app(&id[0])
+        check(!loaded.missing, "initial app load")
+    }
+    let reads_before = @atomic_load(&looks.app_disk_reads, relaxed)
+    for i in 0..70 {
+        var id: [64]u8
+        format_app_id(i, &id[0])
+        let hit = looks.app(&id[0])
+        check(!hit.missing, "cached entry hit")
+    }
+    check(@atomic_load(&looks.app_disk_reads, relaxed) == reads_before, "70 cached apps incur zero extra disk reads")
+
+    // 3. Non-blocking app_cached() and file_cached() perform zero caller-thread I/O.
+    looks.invalidate()
+    @atomic_store(&ready_calls, 0, seq_cst)
+    looks.set_callback(on_meta_ready, null)
+
+    let app_reads_before = @atomic_load(&looks.app_disk_reads, relaxed)
+    let first_app = looks.app_cached("org.lopix.LooksSample.desktop")
+    check(first_app.missing && str_equal(&first_app.name[0], "org.lopix.LooksSample.desktop"), "app_cached miss returns immediate fallback")
+    // Wait for worker completion
+    var app_ready = false
+    for _ in 0..400 {
+        if @atomic_load(&ready_calls, seq_cst) > 0 {
+            let hit = looks.app_cached("org.lopix.LooksSample.desktop")
+            if !hit.missing && str_equal(&hit.name[0], "Looks Sample") { app_ready = true; break }
+        }
+        os_sleep_ms(5)
+    }
+    check(app_ready && @atomic_load(&looks.app_disk_reads, relaxed) == app_reads_before + 1, "app_cached resolves once on worker and caches hit")
+
+    // file_cached() on a folder with custom .directory
+    let _ = fs_mkdir_p("/tmp/home/customdir", 0x1c0)
+    check(write_file("/tmp/home/customdir/.directory", "[Desktop Entry]\nIcon=looks-sample\n"), "write .directory")
+    let prev_ready = @atomic_load(&ready_calls, seq_cst)
+    let first_file = looks.file_cached("/tmp/home/customdir")
+    check(str_equal(&first_file.name[0], "customdir"), "file_cached miss returns immediate name fallback")
+    var dir_ready = false
+    for _ in 0..400 {
+        if @atomic_load(&ready_calls, seq_cst) > prev_ready {
+            let hit = looks.file_cached("/tmp/home/customdir")
+            if hit.folder && hit.cand_count >= 1 && str_equal(&hit.candidates[0][0], "looks-sample") { dir_ready = true; break }
+        }
+        os_sleep_ms(5)
+    }
+    check(dir_ready, "file_cached resolves folder and .directory icon on worker")
+
+    // Invalidate drops cached entries cleanly.
+    looks.invalidate()
+    let after_inv = looks.app_cached("org.lopix.LooksSample.desktop")
+    check(after_inv.missing, "invalidate clears app_cached entry")
+
+    looks.forget()
+    icache.default_shutdown()
+    if failures != 0 { return 1 }
+    io_println("PASS files/looks")
+    return 0
+}

@@ -50,6 +50,7 @@ struct Watch { window: *kit.Window, id: i64, fd: i64 }
 struct Envelope { to: *kit.Window, message: kit.Message }
 struct Rounds {
     timers: [TIMER_LIMIT]Timer, watches: [WATCH_LIMIT]Watch,
+    icons_due: i64, icons_next: i64,
     // Other threads touch only what follows.
     lock: Mutex, wake: i64, open: bool, icons_dirty: bool, first: i64, count: i64, ring: [MESSAGE_LIMIT]Envelope,
 }
@@ -123,12 +124,30 @@ fn on_icon_ready(data: *void) {
     let a = data as *kit.App
     let l = &a.rounds
     mutex_lock(&l.lock)
-    if l.open {
+    if l.open && !l.icons_dirty {
         l.icons_dirty = true
         var one = 1u64
         @syscall(1,l.wake,&one,8)
     }
     mutex_unlock(&l.lock)
+}
+
+// A completion is a hint to look up the current generation. Include cached hits
+// (loose files can be revalidated), but at most once per 32 ms, even in a burst.
+// A hidden window gets a fresh full view when it becomes visible.
+fn icons_ready(a: *kit.App, now: i64) {
+    let l = &a.rounds
+    if l.icons_due == 0 || l.icons_due > now { return }
+    mutex_lock(&l.lock)
+    l.icons_dirty = false
+    mutex_unlock(&l.lock)
+    l.icons_due = 0
+    l.icons_next = now+32
+    for w in a.windows[..a.count] {
+        if w.done || w.native.hidden || (!w.view_icons && !w.paint_icons) { continue }
+        w.rebuild = true
+        w.repaint = true
+    }
 }
 
 fn after(w: *kit.Window, id: i64, ms: i64) -> bool { return after_as(w,id,ms,false) }
@@ -223,7 +242,7 @@ fn timers(a: *kit.App) -> bool {
         if t.window.done { continue }
         if t.inner { parts.tick(t.window,t.id) }
         else if t.id == text_areas.SCROLL_TIMER { text_areas.tick(t.window) }
-        else if long_lists.timer(t.window,t.id) || tab_lists.timer(t.window,t.id) || sides.timer(t.window,t.id) {}
+        else if voice.timer(t.window,t.id) || long_lists.timer(t.window,t.id) || tab_lists.timer(t.window,t.id) || sides.timer(t.window,t.id) {}
         else { parts.act(t.window,kit.Action { kind:kit.ActionKind.Timer,id:t.id }) }
     }
     return busy
@@ -302,6 +321,7 @@ fn wait(a: *kit.App, block: bool) -> bool {
     fds[n+4] = PollFd { fd:session.fd,events:session.events }
     n += 5
     var due = earliest(surface.deadline(a),single.deadline(&a.single))
+    due = earliest(due,l.icons_due)
     for t in l.timers { if t.window != null { due = earliest(due,max_i64(1,t.due)) } }
     for w in a.windows[..a.count] {
         if !w.voice.online { due = earliest(due,w.voice.retry); continue }
@@ -336,14 +356,11 @@ fn wait(a: *kit.App, block: bool) -> bool {
         var count: u64
         @syscall(0,l.wake,&count,8)
         mutex_lock(&l.lock)
-        let dirty = l.icons_dirty
-        l.icons_dirty = false
+        if l.icons_dirty && l.icons_due == 0 { l.icons_due = max_i64(1,l.icons_next) }
         mutex_unlock(&l.lock)
-        if dirty {
-            for w in a.windows[..a.count] { w.rebuild = true; w.repaint = true }
-        }
         messages(a)
     }
+    icons_ready(a,kit.now())
     if single.serve(&a.single,kit.now()) { opened(a) }
     for i, t in asked {
         if t.window == null || fds[i].returned == 0 { continue }

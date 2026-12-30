@@ -13,13 +13,15 @@ import lopix.x11.windows as win
 const FADES = 16
 const CARDINAL = 6u32
 struct Fade { id: u32, x: i64, y: i64, rise: i64, start: i64, ms: i64, from: f64, at: f64, blend: bool, going: bool }
-struct Fades { display: *const x.Display, opacity: u32, able: u32, items: [FADES]Fade }
+struct Fades { display: *const x.Display, opacity: u32, able: u32, shapes: bool, items: [FADES]Fade }
 
 fn fades_open(f: *Fades, d: *const x.Display) {
     if f.display != null { return }
     f.display = d
-    f.opacity = prop.atom(d,"_NET_WM_WINDOW_OPACITY"[..])
-    f.able = prop.atom(d,"_LOPIX_COMPOSITE_CAPABILITIES"[..])
+    let batch = [prop.ask_atom(d,"_NET_WM_WINDOW_OPACITY"[..],&f.opacity),
+                 prop.ask_atom(d,"_LOPIX_COMPOSITE_CAPABILITIES"[..],&f.able)]
+    let _ = prop.take_atoms(d,batch[..])
+    f.shapes = shape_supported(d)
 }
 // Whether the compositor fades in new windows by itself. Ours says so on the window
 // that owns its selection. Of others nobody can know it.
@@ -32,12 +34,12 @@ fn fades_itself(f: *const Fades, manager: u32) -> bool {
 fn blend(f: *Fades, q: *Fade, value: f64) {
     q.at = value
     if !q.blend { return }
-    if value >= 1.0 { let _ = x.check(f.display,prop.xcb_delete_property_checked(f.display.conn,q.id,f.opacity)); return }
+    if value >= 1.0 { prop.queue_delete(f.display,q.id,f.opacity); return }
     let word = [(value*4294967295.0) as i64 as u32]
-    let _ = prop.put32(f.display,q.id,f.opacity,CARDINAL,word[..])
+    let _ = prop.queue_put32(f.display,q.id,f.opacity,CARDINAL,word[..])
 }
 fn put(f: *Fades, q: *const Fade, down: i64) {
-    let _ = win.configure(f.display,q.id,win.POSITION,win.Changes { x:q.x as i16,y:(q.y+down) as i16 })
+    win.queue_configure(f.display,q.id,win.POSITION,win.Changes { x:q.x as i16,y:(q.y+down) as i16 })
 }
 fn free_fade(f: *Fades) -> *Fade {
     for &q in f.items { if q.id == 0 { return q } }
@@ -67,12 +69,15 @@ fn fade_out(f: *Fades, d: *const x.Display, id: u32, ms: i64, now: i64) {
     if id == 0 { return }
     var q: *Fade
     if f != null { q = fade_of(f,id); if q == null { q = free_fade(f) } }
-    let none = (null as *const Rectangle)[0..0]
-    if q == null || ms <= 0 || f.display == null || input_region(d,id,none) != 0 {
+    if q == null || ms <= 0 || f.display == null || !f.shapes {
         if q != null && q.id == id { *q = Fade {} }
-        x.destroy(d,id)
+        x.queue_destroy(d,id)
+        let _ = x.flush_display(d)
         return
     }
+    let none = (null as *const Rectangle)[0..0]
+    queue_input_region(d,id,none)
+    let _ = x.flush_display(d)
     var from = 1.0
     if q.id == id && q.blend { from = q.at }
     // It stays where it is.
@@ -89,12 +94,15 @@ fn fades_active(f: *const Fades) -> bool {
 }
 // One picture. Call it at the pace of the display while fades_active.
 fn fades_step(f: *Fades, now: i64) {
+    if f.display == null { return }
+    var sent = false
     for &q in f.items {
         if q.id == 0 { continue }
+        sent = true
         let part = motion_part(q.start,q.ms,now)
         if q.going {
             if part < 1.0 { blend(f,q,q.from*(1.0-part)); continue }
-            x.destroy(f.display,q.id)
+            x.queue_destroy(f.display,q.id)
             *q = Fade {}
             continue
         }
@@ -102,9 +110,19 @@ fn fades_step(f: *Fades, now: i64) {
         blend(f,q,part)
         if part >= 1.0 { *q = Fade {} }
     }
+    if sent { let _ = x.flush_display(f.display) }
 }
 // Before disconnecting. Those on their way out go now.
 fn fades_close(f: *Fades) {
-    for &q in f.items { if q.id != 0 && q.going { x.destroy(f.display,q.id) } }
+    if f.display != null {
+        var sent = false
+        for &q in f.items {
+            if q.id != 0 && q.going {
+                x.queue_destroy(f.display,q.id)
+                sent = true
+            }
+        }
+        if sent { let _ = x.flush_display(f.display) }
+    }
     *f = Fades {}
 }

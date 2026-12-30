@@ -1,5 +1,6 @@
 import std.math
 import lopix.x11.core
+import lopix.x11.wire as wire
 import lopix.x11.windows
 
 const EXPOSURE = 0x8000u32
@@ -13,7 +14,7 @@ const KEYBOARD = 3u32
 // Keep the complete 32-byte core record, including client message payload.
 union Record { bytes: [32]u8, words: [8]u32, shorts: [16]u16 }
 struct Event {
-    raw: Record, kind: u8, synthetic: bool, detail: u8,
+    raw: Record, sequence: u32, kind: u8, synthetic: bool, detail: u8,
     window: u32, parent: u32, atom: u32, time: u32,
     x: i16, y: i16, width: u16, height: u16, state: u16,
     root: u32, child: u32, root_x: i16, root_y: i16, new_parent: u32,
@@ -28,6 +29,7 @@ struct Event {
 const SCROLLED = 36u8
 const MORE_WORDS = 48
 extern "libxcb.so.1" fn xcb_poll_for_event(c: *void) -> *Record
+extern "libxcb.so.1" fn xcb_poll_for_queued_event(c: *void) -> *Record
 extern "libxcb.so.1" fn xcb_wait_for_event(c: *void) -> *Record
 
 fn decode(r: *const Record) -> Event {
@@ -81,13 +83,20 @@ fn decode(r: *const Record) -> Event {
 
 // 1 event (kind 0 is a protocol error), 0 idle, -1 disconnected.
 fn next(d: *const Display, wait: bool, out: *Event) -> i64 {
-    var p: *Record
-    if wait { p = xcb_wait_for_event(d.conn) } else { p = xcb_poll_for_event(d.conn) }
+    // A blocking reader and a poll loop that just drained its last event
+    // must both submit queued work before sleeping. A flush can itself read.
+    var p = xcb_poll_for_queued_event(d.conn)
+    if p == null {
+        if !flush_display(d) { return -1 }
+        if wait { p = xcb_wait_for_event(d.conn) } else { p = xcb_poll_for_event(d.conn) }
+    }
     if p == null {
         if xcb_connection_has_error(d.conn) != 0 { return -1 }
         return 0
     }
     *out = decode(p)
+    // XCB appends the full request sequence to the 32-byte wire record.
+    out.sequence = (p as *u32)[8]
     if out.kind == 35 {
         out.more_count = min_i64(MORE_WORDS,p.words[1] as i64)
         // xcb puts its own number of the event between.
@@ -140,11 +149,23 @@ fn send_message(d: *const Display, dest: u32, mask: u32, m: *const Message) -> i
     for i in 0..5 { r.words[3+i] = m.data[i] }
     return check(d, xcb_send_event_checked(d.conn, 0, dest, mask, &r))
 }
+fn queue_message(d: *const Display, dest: u32, mask: u32, m: *const Message) -> u32 {
+    var r: Record
+    r.bytes[0] = 33; r.bytes[1] = 32; r.words[1] = m.window; r.words[2] = m.atom
+    for i in 0..5 { r.words[3+i] = m.data[i] }
+    return wire.xcb_send_event(d.conn, 0, dest, mask, &r as *const void)
+}
 fn notify_selection(d: *const Display, q: *const Selection, property: u32) -> i32 {
     var r: Record
     r.bytes[0] = 31; r.words[1] = q.time; r.words[2] = q.requestor
     r.words[3] = q.selection; r.words[4] = q.target; r.words[5] = property
     return check(d, xcb_send_event_checked(d.conn, 0, q.requestor, 0, &r))
+}
+fn queue_notify_selection(d: *const Display, q: *const Selection, property: u32) {
+    var r: Record
+    r.bytes[0] = 31; r.words[1] = q.time; r.words[2] = q.requestor
+    r.words[3] = q.selection; r.words[4] = q.target; r.words[5] = property
+    let _ = wire.xcb_send_event(d.conn, 0, q.requestor, 0, &r as *const void)
 }
 
 // Expose has unsigned coordinates, unlike input and structure events.
@@ -166,4 +187,13 @@ fn notify_configure(d: *const Display, id: u32, g: Geometry, above: u32, bypass:
     r.shorts[10] = g.width; r.shorts[11] = g.height; r.shorts[12] = g.border
     if bypass { r.bytes[26] = 1 }
     return check(d, xcb_send_event_checked(d.conn, 0, id, STRUCTURE, &r))
+}
+fn queue_notify_configure(d: *const Display, id: u32, g: Geometry, above: u32, bypass: bool) {
+    var r: Record
+    r.bytes[0] = 22
+    r.words[1] = id; r.words[2] = id; r.words[3] = above
+    r.shorts[8] = g.x as u16; r.shorts[9] = g.y as u16
+    r.shorts[10] = g.width; r.shorts[11] = g.height; r.shorts[12] = g.border
+    if bypass { r.bytes[26] = 1 }
+    let _ = wire.xcb_send_event(d.conn, 0, id, STRUCTURE, &r as *const void)
 }

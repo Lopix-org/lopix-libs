@@ -1,0 +1,284 @@
+//  quick test: counts X11 round trips on app-kit & platform hot paths
+// (workarea_at, beside_others, ConfigureNotify moves, title/ping/activate,
+// popup_menu sync/motion, dragging may_move, and clock.coming).
+import std.io
+import std.mem
+import std.sync
+import x11.pretend as pt
+import lopix.app.clock as clock
+import lopix.app.dragging as dragging
+import lopix.app.kit as kit
+import lopix.app.surface as surface
+import lopix.app.trial as trial
+import lopix.platform.popup_menu as pm
+import lopix.platform.drag_source as source
+import lopix.x11.windows as win
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.layout
+import lopix.ui.menu
+import lopix.ui.popup
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+import lopix.x11.xdnd as dnd
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL app/roundtrips: "); io_eprintln(name)
+    failures += 1
+}
+
+var srv: pt.Pretend
+var cache: x.AtomCache
+var app: kit.App
+var menu_state: pm.PopupMenu
+var actions: i64
+
+fn view(data: *void, w: *kit.Window) {}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) { actions += 1 }
+
+fn menu_rows(data: *void, level: i64, parent: ControlKey, out: []MenuItem) -> i64 {
+    if level > 0 { return 0 }
+    out[0] = MenuItem { target: kit.key(1, 1), name: "One" }
+    out[1] = MenuItem { target: kit.key(1, 2), name: "Two" }
+    return 2
+}
+
+fn attach_pretend(a: *kit.App, d: *x.Display) -> bool {
+    let c = &a.native
+    c.display = *d
+    c.open = true
+    let batch = [
+        prop.ask_atom(d, "WM_PROTOCOLS"[..], &c.protocols),
+        prop.ask_atom(d, "WM_DELETE_WINDOW"[..], &c.delete),
+        prop.ask_atom(d, "_NET_WM_PING"[..], &c.ping),
+        prop.ask_atom(d, "UTF8_STRING"[..], &c.utf8),
+        prop.ask_atom(d, "_NET_WM_NAME"[..], &c.name),
+        prop.ask_atom(d, "_NET_WM_STATE"[..], &c.state),
+        prop.ask_atom(d, "_NET_WM_STATE_MAXIMIZED_HORZ"[..], &c.wide),
+        prop.ask_atom(d, "_NET_WM_STATE_MAXIMIZED_VERT"[..], &c.tall),
+        prop.ask_atom(d, "_NET_WM_STATE_FULLSCREEN"[..], &c.whole),
+        prop.ask_atom(d, "_NET_WM_STATE_HIDDEN"[..], &c.away),
+        prop.ask_atom(d, "_NET_WM_STATE_ABOVE"[..], &c.front),
+        prop.ask_atom(d, "_NET_ACTIVE_WINDOW"[..], &c.activate),
+        prop.ask_atom(d, "_LOPIX_APP_CLOCK"[..], &c.clock),
+    ]
+    return prop.take_atoms(d, batch[..])
+}
+
+fn main() -> i64 {
+    var d: x.Display
+    var th: Thread
+    if !pt.open(&d, &cache, &srv, &th) { io_eprintln("FAIL app/roundtrips: open"); return 1 }
+    defer pt.close(&d, &srv, &th)
+
+    let prog = kit.Program { id: "org.example.Roundtrips", name: "Roundtrips", view: view, act: act }
+    let w = trial.open(&app, &prog, null, 800, 600)
+    if w == null { io_eprintln("FAIL app/roundtrips: trial.open"); return 1 }
+    defer {
+        app.native.open = false
+        app.native.display = x.Display {}
+        trial.close(w)
+    }
+
+    check(attach_pretend(&app, &d), "attach_pretend")
+    app.native.desk.on = true
+    w.native.id = 0x00400010u32
+    w.native.editor.stream.keys = &app.native.keymap
+    w.native.editor.stream.exchange = &app.native.exchange
+    w.native.mapped = true
+    w.native.work = Box { x: 0, y: 0, w: 1280, h: 800 }
+
+    // 1. workarea_at called 8 times (typing in address bar): cached after first call.
+    let wa_atom = pt.seed_atom(&srv, "_NET_WORKAREA"[..])
+    let desk_atom = pt.seed_atom(&srv, "_NET_CURRENT_DESKTOP"[..])
+    let wa_vals = [0u32, 0u32, 1280u32, 760u32]
+    let cur_desk = [0u32]
+    pt.set_prop32(&srv, 1, wa_atom, 6, wa_vals[..])
+    pt.set_prop32(&srv, 1, desk_atom, 6, cur_desk[..])
+    pt.reset_counts(&srv)
+    for i in 0..8 {
+        let r = surface.workarea_at(w, Box { x: 100, y: 100, w: 200, h: 30 })
+        check(r.h == 760, "workarea_at returns _NET_WORKAREA height")
+    }
+    // Cached: at most 2 GetProperty calls (1 for _NET_WORKAREA + 1 for _NET_CURRENT_DESKTOP), not 16!
+    check(pt.count_of(&srv, 20) <= 2, "workarea_at caches _NET_WORKAREA across calls")
+
+    // Invalidation via root PropertyNotify refreshes cleanly.
+    let wa_vals2 = [0u32, 0u32, 1280u32, 720u32]
+    pt.set_prop32(&srv, 1, wa_atom, 6, wa_vals2[..])
+    let pn = ev.Event { kind: 28, window: 1, atom: wa_atom, state: 0 }
+    surface.one(&app, &pn, null, false, false)
+    let r2 = surface.workarea_at(w, Box { x: 100, y: 100, w: 200, h: 30 })
+    check(r2.h == 720, "workarea_at invalidates on root PropertyNotify")
+
+    // 2. Synthetic ConfigureNotify moves (20 steps): 0 GetProperty(_NET_WM_STATE) RTs!
+    pt.reset_counts(&srv)
+    for i in 0..20 {
+        let cn = ev.Event {
+            kind: 22, synthetic: true, window: w.native.id,
+            x: (50 + i) as i16, y: (60 + i) as i16,
+            width: w.native.client.w as u16, height: w.native.client.h as u16,
+        }
+        surface.window_event(w, &cn, ControlKey {})
+    }
+    check(pt.count_of(&srv, 20) == 0, "synthetic ConfigureNotify moves send 0 GetProperty RTs")
+
+    // 3. title + activate_from + _NET_WM_PING reply: 0 GetInputFocus sync RTs.
+    pt.reset_counts(&srv)
+    surface.title(w, "Title One")
+    surface.title(w, "Title Two")
+    surface.activate_from(w, 55, 0)
+    var ping = ev.Event { kind: 33, detail: 32, window: w.native.id, atom: app.native.protocols }
+    ping.raw.words[3] = app.native.ping
+    ping.raw.words[4] = 99
+    ping.raw.words[5] = w.native.id
+    surface.window_event(w, &ping, ControlKey {})
+    pt.sync_barrier(&d)
+    check(pt.count_of(&srv, 43) - 1 == 0, "title, activate_from and ping reply use 0 sync RTs")
+
+    // 4. dragging.may_move across 10 XdndPosition messages: 1 GetProperty(XdndActionList), not 10!
+    check(dnd.target_init(&w.guest.target, &d, w.native.id), "xdnd target_init")
+    let t = &w.guest.target
+    t.active = true
+    t.source_win = 0x555u32
+    t.type_count = 1
+    t.types[0] = t.uri
+    let alist = pt.seed_atom(&srv, "XdndActionList"[..])
+    let acts = [t.action_copy, t.action_move]
+    pt.set_prop32(&srv, t.source_win, alist, 4, acts[..])
+    // Ensure atom intern is out of the way.
+    let _ = prop.atom(&d, "XdndActionList"[..])
+    // The kit normally selects PropertyChange on its own source window.
+    mutex_lock(&srv.lock)
+    srv.owner_events = ev.PROPERTY
+    mutex_unlock(&srv.lock)
+    pt.reset_counts(&srv)
+    for i in 0..10 {
+        var pos = ev.Event { kind: 33, detail: 32, window: t.win, atom: t.position }
+        pos.raw.words[3] = t.source_win
+        pos.raw.words[5] = (((10 + i) as u32) << 16) | 20u32
+        pos.raw.words[7] = t.action_copy
+        let _ = dragging.guest(w, &pos)
+    }
+    check(pt.count_of(&srv, 20) <= 1, "dragging caches XdndActionList across XdndPosition events")
+    pt.sync_barrier(&d)
+    check(pt.count_of(&srv,25) == 10 && pt.count_of(&srv,43) == 1,
+        "position replies were sent without a per-motion barrier")
+    check(w.guest.action_move, "move was offered")
+    pt.set_prop32(&srv,t.source_win,alist,4,acts[..1])
+    let change = ev.Event { kind:28,window:t.source_win,atom:alist }
+    let _ = dragging.guest(w,&change)
+    check(!dragging.may_move(&w.guest,t.action_copy), "a changed action list revokes move")
+    dragging.unpoint(w)
+    dnd.close_target(&w.guest.target)
+
+    // A vanished target cannot keep the one pending position forever.
+    var drag: source.DragSource
+    drag.display = &d
+    drag.protocol = dnd.Source { display:&d,win:w.native.id,target_win:777,active:true,position:alist,leave:alist }
+    pt.fail(&srv,25,3)
+    source.drag_source_send(&drag,12,34)
+    pt.sync_barrier(&d)
+    let before = actions
+    var busy = false
+    check(surface.pump(&app,&busy) && busy && actions == before && !w.done && !app.failed,
+        "BadWindow never becomes input or closes the window")
+    busy = false
+    check(surface.pump(&app,&busy) && !busy, "BadWindow drained without spinning")
+    check(!source.drag_source_tick(&drag,drag.asked+source.DRAG_REPLY_MS+1) && !drag.protocol.active,
+        "unanswered position expires without accepting a drop")
+    pt.fail(&srv,0,0)
+    pt.sync_barrier(&d)
+    check(pt.count_of(&srv,25) == 12, "no reply to an X error")
+    pt.fail(&srv,12,3)
+    let _ = win.queue_configure(&d,778,win.POSITION,win.Changes {})
+    pt.sync_barrier(&d)
+    pt.fail(&srv,0,0)
+    busy = false
+    check(surface.pump(&app,&busy) && busy && actions == before && !app.failed, "ignores late configure error")
+    pt.reset_counts(&srv)
+    surface.one(&app,&ping,null,false,false)
+    pt.sync_barrier(&d)
+    check(pt.count_of(&srv,25) == 1 && pt.get_u32(&srv.last_event[0],16) == 99,
+        "valid ping following a late error gets precisely its own answer")
+
+    // 5. clock.coming() called 6 times: fades_itself cached on App.glass (1 GetSelectionOwner, not 6).
+    srv.sel_owner = 0x888u32
+    let caps_atom = pt.seed_atom(&srv, "_LOPIX_COMPOSITE_CAPABILITIES"[..])
+    let caps = [2u32, 0, 0, 0, 0, 0, 1, 0]
+    pt.set_prop32(&srv, 0x888u32, caps_atom, 6, caps[..])
+    app.pulse.less = 0
+    w.theme.motion_ms = 100
+    // Prime glass.
+    app.glass.asked = true
+    app.glass.shapes = true
+    app.glass.watched = true
+    app.glass.on = true
+    app.glass.visual.manager = pt.seed_atom(&srv, "_NET_WM_CM_S0"[..])
+    app.glass.visual.colormap = 2
+    app.glass.visual.visual = 0x21
+    pt.reset_counts(&srv)
+    for i in 0..6 {
+        let coming = clock.coming(w)
+        check(coming.itself, "clock.coming reports compositor self-fade")
+    }
+    check(pt.count_of(&srv, 23) <= 1, "clock.coming caches fades_itself (<= 1 GetSelectionOwner)")
+
+    // 6. popup_menu_sync + motion events: 0 GetWindowAttributes on owner after open!
+    srv.owner_events = ev.STRUCTURE | ev.POINTER | ev.KEYBOARD
+    let model = pm.PopupModel { rows: menu_rows }
+    let req = pm.PopupMenuRequest {
+        owner: w.native.id, anchor: Box { x: 20, y: 20, w: 40, h: 20 },
+        work: Box { x: 0, y: 0, w: 1280, h: 800 }, monitor: Box { x: 0, y: 0, w: 1280, h: 800 },
+        theme: &w.theme, held: true,
+        keys:&app.native.keymap, visual: &app.glass.visual, composited_known: true, composited: false,
+    }
+    pt.reset_counts(&srv)
+    check(pm.popup_menu_open(&menu_state, &d, model, req), "popup_menu_open")
+    check(menu_state.keys_ptr == &app.native.keymap && menu_state.keys.context == null, "borrowed keyboard")
+    // Borrowed visual + composited_known skips GetSelectionOwner and CreateColormap!
+    check(pt.count_of(&srv, 23) == 0 && pt.count_of(&srv, 78) == 0,
+        "popup_menu_open with borrowed visual skips GetSelectionOwner and CreateColormap")
+    // The kit normally selects PropertyChange on its own source window.
+    mutex_lock(&srv.lock)
+    srv.owner_events = ev.PROPERTY
+    mutex_unlock(&srv.lock)
+    pt.reset_counts(&srv)
+    for i in 0..10 {
+        check(pm.popup_menu_sync(&menu_state), "popup_menu_sync stays live")
+        let mv = ev.Event { kind: 6, window: w.native.id, root_x: (30 + i) as i16, root_y: 50, x: 30, y: 50 }
+        let _ = pm.popup_menu_event(&menu_state, &mv, 1000 + i * 16)
+    }
+    check(pt.count_of(&srv, 3) == 0, "popup_menu_sync and motion send 0 GetWindowAttributes RTs")
+    // UnmapNotify on owner closes menu cleanly with 0 GetWindowAttributes!
+    let unmap_ev = ev.Event { kind: 18, parent: 1, window: w.native.id }
+    let _ = pm.popup_menu_event(&menu_state, &unmap_ev, 2000)
+    check(!pm.popup_menu_live(&menu_state), "UnmapNotify on owner closes menu")
+    check(pt.owner_queries(&srv) == 0, "owner UnmapNotify closes menu without querying owner")
+    pm.popup_menu_cancel(&menu_state)
+
+    // 7. beside_others pipelines WM_CLASS + _NET_WM_DESKTOP across windows without GetInputFocus.
+    let list_atom = pt.seed_atom(&srv, "_NET_CLIENT_LIST"[..])
+    let wdesk_atom = pt.seed_atom(&srv, "_NET_WM_DESKTOP"[..])
+    let cids = [0x901u32, 0x902u32, 0x903u32, 0x904u32]
+    pt.set_prop32(&srv, 1, list_atom, 33, cids[..])
+    pt.set_prop8(&srv, 0x901u32, 67, 31, "other\0Other\0"[..])
+    pt.set_prop8(&srv, 0x902u32, 67, 31, "app\0App\0"[..])
+    pt.set_prop32(&srv, 0x902u32, wdesk_atom, 6, cur_desk[..])
+    pt.set_prop8(&srv, 0x903u32, 67, 31, "other\0Other\0"[..])
+    pt.set_prop8(&srv, 0x904u32, 67, 31, "other\0Other\0"[..])
+    w.native.wanted = surface.beside_others(w, "app\0App\0"[..], 400, 300, 100)
+    pt.reset_counts(&srv)
+    let corner = surface.beside_others(w, "app\0App\0"[..], 400, 300, 100)
+    check(corner.x >= 0 && corner.y >= 0, "beside_others places window cleanly")
+    check(pt.count_of(&srv, 16) == 0 && pt.count_of(&srv, 43) == 0 && pt.count_of(&srv, 40) == 1,
+        "beside_others uses cached atoms, 0 GetInputFocus, and 1 TranslateCoordinates for matching window")
+
+    if failures > 0 { return 1 }
+    io_println("app/roundtrips passed")
+    return 0
+}
