@@ -1,5 +1,6 @@
 // The name and the picture of a file or an application. File/app metadata is
-// read in file() / app() (run from a worker thread for large lists). Painting
+// read in file() / app() (run from a worker thread for large lists), or
+// non-blockingly on the UI thread via file_cached() / app_cached(). Painting
 // (paint / paint_scaled) and row pictures (image_for / image_for_scaled) are
 // strictly non-blocking on the UI thread: they hit lopix.icons.cache or enqueue
 // async decode while immediately showing Tier 7 compiled-in Lopix artwork.
@@ -32,9 +33,14 @@ const TYPE_BYTES = 96
 const WORDS = 256
 const PATH_BYTES = 512
 const CAND_LIMIT = 6
-const KEEP = 64
+const KEEP = 256
+const FILE_KEEP = 256
+const META_Q_CAP = 64
+const FILE_TTL_NS = 5000000000
 const RETIRED_LIMIT = 256
 const BORROW_CAP = 1024
+
+type MetaReadyCallback = fn(*void)
 
 struct Look {
     // What to show. Always letters that can be drawn.
@@ -54,12 +60,39 @@ struct Look {
     // Generation of picture (0 if caller-supplied outside this module).
     picture_gen: u64,
 }
-struct Kept { id: [WORDS]u8, look: Look, gen: u64, owned_picture: *void }
+struct Kept { occupied: bool, id: [WORDS]u8, look: Look, gen: u64, used: u64, owned_picture: *void }
+struct FileKept { occupied: bool, inflight: bool, path: [PATH_BYTES]u8, look: Look, gen: u64, used: u64, checked_ns: i64 }
+struct MetaReq { is_file: bool, gen: u64, key: [PATH_BYTES]u8 }
+struct MetaWorker {
+    mtx: Mutex,
+    cb_mtx: Mutex,
+    cv: CondVar,
+    thread: Thread,
+    started: bool,
+    stop: bool,
+    done: bool,
+    detached: bool,
+    q: [META_Q_CAP]MetaReq,
+    head: i64,
+    tail: i64,
+    count: i64,
+    on_ready: MetaReadyCallback,
+    on_ready_data: *void,
+}
 
 var g_mtx: Mutex
 var g_gen: AtomicU64
 var kept: [KEEP]Kept
 var kept_count: i64
+var kept_tick: u64
+var file_kept: [FILE_KEEP]FileKept
+var file_kept_tick: u64
+var g_meta: *MetaWorker
+var g_cb: MetaReadyCallback
+var g_cb_data: *void
+// Test counters: synchronous metadata disk reads in app() and file().
+var app_disk_reads: i64
+var file_disk_reads: i64
 // Retired kept app pictures stay alive until forget() so copied Look values never UAF.
 var retired_kept: [RETIRED_LIMIT]*void
 var retired_count: i64
@@ -99,7 +132,7 @@ fn borrow_put(surf: *void) -> *void {
 }
 
 fn retire_kept_locked() {
-    for i in 0..kept_count {
+    for i in 0..KEEP {
         let p = kept[i].owned_picture
         if p != null {
             if retired_count < RETIRED_LIMIT {
@@ -110,11 +143,60 @@ fn retire_kept_locked() {
             }
             kept[i].owned_picture = null
         }
+        kept[i].occupied = false
     }
     kept_count = 0
+    for i in 0..FILE_KEEP {
+        file_kept[i].occupied = false
+        file_kept[i].inflight = false
+    }
 }
 
-// Clears cached app Look entries on theme change. Retired surfaces remain valid
+fn detach_meta_worker(mw: *MetaWorker) {
+    if mw == null { return }
+    mutex_lock(&mw.cb_mtx)
+    mw.on_ready = null
+    mw.on_ready_data = null
+    mutex_unlock(&mw.cb_mtx)
+    mutex_lock(&mw.mtx)
+    mw.stop = true
+    let started = mw.started
+    let done = mw.done
+    if started && !done {
+        mw.detached = true
+        let _ = thread_detach(&mw.thread)
+    }
+    cond_notify_all(&mw.cv)
+    mutex_unlock(&mw.mtx)
+    if !started {
+        heap_free(mw as *u8)
+        return
+    }
+    if done {
+        let _ = thread_join(&mw.thread)
+        heap_free(mw as *u8)
+    }
+}
+
+// Registers a callback invoked from the metadata worker when an async app_cached()
+// or file_cached() lookup completes. Passing null detaches synchronously.
+fn set_callback(on_ready: MetaReadyCallback, data: *void) {
+    mutex_lock(&g_mtx)
+    g_cb = on_ready
+    g_cb_data = data
+    let mw = g_meta
+    if mw == null {
+        mutex_unlock(&g_mtx)
+        return
+    }
+    mutex_lock(&mw.cb_mtx)
+    mutex_unlock(&g_mtx)
+    mw.on_ready = on_ready
+    mw.on_ready_data = data
+    mutex_unlock(&mw.cb_mtx)
+}
+
+// Clears cached app/file Look entries on theme change. Retired surfaces remain valid
 // until forget() so copied Look structs in active frames never UAF.
 fn invalidate() {
     mutex_lock(&g_mtx)
@@ -124,18 +206,28 @@ fn invalidate() {
     mutex_unlock(&g_mtx)
 }
 
-// Destroys all module-owned surfaces (call on clean process shutdown).
+// Destroys all module-owned surfaces and detaches any running metadata worker
+// without blocking on a hung mount (call on clean process shutdown).
 fn forget() {
     mutex_lock(&g_mtx)
     let next = current_gen() + 1u64
     au64_store(&g_gen, next)
-    for i in 0..kept_count {
+    let mw = g_meta
+    g_meta = null
+    g_cb = null
+    g_cb_data = null
+    for i in 0..KEEP {
         if kept[i].owned_picture != null {
             cairo_surface_destroy(kept[i].owned_picture)
             kept[i].owned_picture = null
         }
+        kept[i].occupied = false
     }
     kept_count = 0
+    for i in 0..FILE_KEEP {
+        file_kept[i].occupied = false
+        file_kept[i].inflight = false
+    }
     for i in 0..retired_count {
         if retired_kept[i] != null {
             cairo_surface_destroy(retired_kept[i])
@@ -151,6 +243,7 @@ fn forget() {
     }
     borrow_head = 0
     mutex_unlock(&g_mtx)
+    detach_meta_worker(mw)
 }
 
 fn copy(out: []u8, s: *const u8) {
@@ -210,6 +303,7 @@ fn type_of(name: *const u8, path: *const u8, regular: bool, out: []u8) {
 fn file(path: *const u8) -> Look {
     var l = Look { thing: pictures.Thing.Document }
     if path == null || path[0] == 0 { l.missing = true; return l }
+    let _ = @atomic_fetch_add(&file_disk_reads, 1, relaxed)
     let name = g_filename_display_basename(path)
     copy(l.name[..], name)
     if name != null { g_free(name as *void) }
@@ -279,13 +373,40 @@ fn extract_app_icon_candidates(info: *void, l: *Look) {
     }
 }
 
+// Pure in-memory file Look derived only from the path basename (zero syscalls,
+// zero GIO I/O). Used as the immediate fallback for file_cached() misses.
+fn file_quick(path: *const u8) -> Look {
+    var l = Look { thing: pictures.Thing.Document }
+    if path == null || path[0] == 0 { l.missing = true; return l }
+    let n = str_len(path)
+    var end = n
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    var start = end
+    while start > 0 && path[start - 1] != '/' { start -= 1 }
+    var base: [WORDS]u8
+    var blen = end - start
+    if blen >= WORDS { blen = WORDS - 1 }
+    if blen > 0 { mem_copy_bytes(&base[0], path + start, blen) }
+    base[blen] = 0
+    copy(l.name[..], &base[0])
+    l.thing = kinds.thing_of(&l.name[0], null, 0u32)
+    var tlist: inaming.IconNameList
+    inaming.thing_icons(l.thing, &tlist)
+    copy_from_name_list(&l, &tlist)
+    return l
+}
+
 // Id is the name of its desktop file, such as "org.gnome.Loupe.desktop".
+// Reads desktop metadata only; icon surfaces are decoded asynchronously on paint
+// / image_for via lopix.icons.cache (never synchronously decoded here).
 fn app(id: *const u8) -> Look {
     if id != null {
         let cur_gen = current_gen()
         mutex_lock(&g_mtx)
-        for i in 0..kept_count {
-            if kept[i].gen == cur_gen && str_equal(&kept[i].id[0], id) {
+        for i in 0..KEEP {
+            if kept[i].occupied && kept[i].gen == cur_gen && str_equal(&kept[i].id[0], id) {
+                kept_tick += 1u64
+                kept[i].used = kept_tick
                 let res = kept[i].look
                 mutex_unlock(&g_mtx)
                 return res
@@ -296,6 +417,7 @@ fn app(id: *const u8) -> Look {
     var l = Look { thing: pictures.Thing.Document, missing: true }
     copy(l.name[..], id)
     if id == null || id[0] == 0 { return l }
+    let _ = @atomic_fetch_add(&app_disk_reads, 1, relaxed)
     let info = g_desktop_app_info_new(id)
     if info == null { return l }
     defer g_object_unref(info)
@@ -303,26 +425,205 @@ fn app(id: *const u8) -> Look {
     copy(l.name[..], g_app_info_get_display_name(info))
     l.thing = pictures.of_app(apps.kind_of(info))
     extract_app_icon_candidates(info, &l)
-    let surf = apps.picture_of(info, &l.symbolic)
     let cur_gen = current_gen()
-    if surf != null {
-        l.picture = surf
-        l.picture_gen = cur_gen
-    }
+    var drop_surf: *void
     mutex_lock(&g_mtx)
-    if kept_count < KEEP && str_len(id) < WORDS {
-        copy(kept[kept_count].id[..], id)
-        kept[kept_count].look = l
-        kept[kept_count].gen = cur_gen
-        kept[kept_count].owned_picture = surf
-        kept_count += 1
-        mutex_unlock(&g_mtx)
-        return l
+    if cur_gen == current_gen() && str_len(id) < WORDS {
+        kept_tick += 1u64
+        var slot: i64 = -1
+        var oldest: i64 = 0
+        var oldest_tick: u64 = 0xffffffffffffffffu64
+        for i in 0..KEEP {
+            if kept[i].occupied && kept[i].gen == cur_gen && str_equal(&kept[i].id[0], id) {
+                slot = i
+                break
+            }
+            if !kept[i].occupied && slot < 0 { slot = i }
+            if kept[i].occupied && kept[i].used < oldest_tick {
+                oldest_tick = kept[i].used
+                oldest = i
+            }
+        }
+        if slot < 0 { slot = oldest }
+        if !kept[slot].occupied { kept_count += 1 }
+        if kept[slot].owned_picture != null {
+            if retired_count < RETIRED_LIMIT {
+                retired_kept[retired_count] = kept[slot].owned_picture
+                retired_count += 1
+            } else {
+                drop_surf = kept[slot].owned_picture
+            }
+            kept[slot].owned_picture = null
+        }
+        kept[slot].occupied = true
+        copy(kept[slot].id[..], id)
+        kept[slot].look = l
+        kept[slot].gen = cur_gen
+        kept[slot].used = kept_tick
     }
     mutex_unlock(&g_mtx)
-    // Kept table full: hand surface to borrowed ring so it still stays alive and never leaks.
-    if surf != null { l.picture = borrow_put(surf) }
+    if drop_surf != null { cairo_surface_destroy(drop_surf) }
     return l
+}
+
+fn meta_worker_main(mw: *MetaWorker) {
+    loop {
+        mutex_lock(&mw.mtx)
+        while !mw.stop && mw.count == 0 {
+            cond_wait(&mw.cv, &mw.mtx)
+        }
+        if mw.stop {
+            mw.done = true
+            let detached = mw.detached
+            mutex_unlock(&mw.mtx)
+            if detached { heap_free(mw as *u8) }
+            return
+        }
+        let req = mw.q[mw.head]
+        mw.head = (mw.head + 1) % META_Q_CAP
+        mw.count -= 1
+        mutex_unlock(&mw.mtx)
+
+        if req.gen != current_gen() { continue }
+        var updated = false
+        if req.is_file {
+            let l = file(&req.key[0])
+            let now = os.os_clock_ns()
+            mutex_lock(&g_mtx)
+            if req.gen == current_gen() {
+                file_kept_tick += 1u64
+                var slot: i64 = -1
+                var oldest: i64 = 0
+                var oldest_tick: u64 = 0xffffffffffffffffu64
+                for i in 0..FILE_KEEP {
+                    if file_kept[i].occupied && str_equal(&file_kept[i].path[0], &req.key[0]) {
+                        slot = i
+                        break
+                    }
+                    if !file_kept[i].occupied && slot < 0 { slot = i }
+                    if file_kept[i].occupied && file_kept[i].used < oldest_tick {
+                        oldest_tick = file_kept[i].used
+                        oldest = i
+                    }
+                }
+                if slot < 0 { slot = oldest }
+                file_kept[slot].occupied = true
+                file_kept[slot].inflight = false
+                copy(file_kept[slot].path[..], &req.key[0])
+                file_kept[slot].look = l
+                file_kept[slot].gen = req.gen
+                file_kept[slot].used = file_kept_tick
+                file_kept[slot].checked_ns = now
+                updated = true
+            }
+            mutex_unlock(&g_mtx)
+        } else {
+            let _ = app(&req.key[0])
+            updated = req.gen == current_gen()
+        }
+
+        if updated {
+            mutex_lock(&mw.cb_mtx)
+            let cb = mw.on_ready
+            let data = mw.on_ready_data
+            if cb != null { cb(data) }
+            mutex_unlock(&mw.cb_mtx)
+        }
+    }
+}
+
+fn enqueue_meta(is_file: bool, key: *const u8, gen: u64) {
+    if key == null || key[0] == 0 { return }
+    let klen = str_len(key)
+    if klen < 1 || klen >= PATH_BYTES { return }
+    mutex_lock(&g_mtx)
+    var mw = g_meta
+    if mw == null {
+        mw = heap_alloc_zeroed(sizeof(MetaWorker)) as *MetaWorker
+        if mw == null { mutex_unlock(&g_mtx); return }
+        mw.on_ready = g_cb
+        mw.on_ready_data = g_cb_data
+        g_meta = mw
+    }
+    mutex_lock(&mw.mtx)
+    mutex_unlock(&g_mtx)
+    if mw.stop { mutex_unlock(&mw.mtx); return }
+    for i in 0..mw.count {
+        let idx = (mw.head + i) % META_Q_CAP
+        if mw.q[idx].is_file == is_file && str_equal(&mw.q[idx].key[0], key) {
+            mw.q[idx].gen = gen
+            mutex_unlock(&mw.mtx)
+            return
+        }
+    }
+    if !mw.started {
+        mem_enable_mt()
+        let t = thread_spawn(meta_worker_main, mw)
+        if !thread_valid(t) { mutex_unlock(&mw.mtx); return }
+        mw.thread = t
+        mw.started = true
+    }
+    if mw.count == META_Q_CAP {
+        mw.head = (mw.head + 1) % META_Q_CAP
+        mw.count -= 1
+    }
+    var req = MetaReq { is_file: is_file, gen: gen }
+    mem_copy_bytes(&req.key[0], key, klen + 1)
+    mw.q[mw.tail] = req
+    mw.tail = (mw.tail + 1) % META_Q_CAP
+    mw.count += 1
+    cond_notify_one(&mw.cv)
+    mutex_unlock(&mw.mtx)
+}
+
+// Non-blocking UI-thread app Look lookup: returns cached Look on hit, or an
+// immediate fallback while enqueuing off-thread desktop metadata resolution.
+fn app_cached(id: *const u8) -> Look {
+    var fallback = Look { thing: pictures.Thing.Document, missing: true }
+    copy(fallback.name[..], id)
+    if id == null || id[0] == 0 { return fallback }
+    let cur_gen = current_gen()
+    mutex_lock(&g_mtx)
+    for i in 0..KEEP {
+        if kept[i].occupied && kept[i].gen == cur_gen && str_equal(&kept[i].id[0], id) {
+            kept_tick += 1u64
+            kept[i].used = kept_tick
+            let res = kept[i].look
+            mutex_unlock(&g_mtx)
+            return res
+        }
+    }
+    mutex_unlock(&g_mtx)
+    enqueue_meta(false, id, cur_gen)
+    return fallback
+}
+
+// Non-blocking UI-thread file Look lookup: returns cached Look on hit (and
+// revalidates off-thread after 5s), or a zero-I/O name fallback on miss while
+// enqueuing off-thread stat/sniff/.directory resolution.
+fn file_cached(path: *const u8) -> Look {
+    if path == null || path[0] == 0 { return Look { thing: pictures.Thing.Document, missing: true } }
+    let cur_gen = current_gen()
+    let now = os.os_clock_ns()
+    var need_refresh = false
+    mutex_lock(&g_mtx)
+    for i in 0..FILE_KEEP {
+        if file_kept[i].occupied && file_kept[i].gen == cur_gen && str_equal(&file_kept[i].path[0], path) {
+            file_kept_tick += 1u64
+            file_kept[i].used = file_kept_tick
+            let res = file_kept[i].look
+            if !file_kept[i].inflight && now - file_kept[i].checked_ns >= FILE_TTL_NS {
+                file_kept[i].inflight = true
+                need_refresh = true
+            }
+            mutex_unlock(&g_mtx)
+            if need_refresh { enqueue_meta(true, path, cur_gen) }
+            return res
+        }
+    }
+    mutex_unlock(&g_mtx)
+    enqueue_meta(true, path, cur_gen)
+    return file_quick(path)
 }
 
 // Builds candidate pointer slice from precomputed Look fields (zero disk/GIO I/O).
