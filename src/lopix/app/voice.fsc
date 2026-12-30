@@ -37,13 +37,14 @@ import lopix.ui.splitter
 import lopix.ui.state
 import lopix.ui.text_store
 
+const MOVE_TIMER = 4611686018427387915
 const SLOTS = 1024
 const ITEMS = 900
 enum Extra { Rows = 90, Group = 92, Wrong }
 // Up is the index of the parent in this list, or -1 for the window.
 struct Item { p: at.Publication, up: i64, children: i64, field: *const parts.Part, out: bool }
 struct Voice {
-    bridge: at.Bridge, slots: *at.Node, online: bool, revision: i64,
+    moved: bool, bridge: at.Bridge, slots: *at.Node, online: bool, revision: i64,
     memory: [2]memory.Memory, bank: i64, items: []Item, count: i64,
     keys: [ITEMS]ControlKey, known: i64, page: *pages.Page,
     // When to connect again, zero for never, and how long to wait the next time.
@@ -75,14 +76,28 @@ fn connect(w: *kit.Window) -> bool {
 fn soon(w: *kit.Window, timer: i64, ms: i64) { if w.voice.online { rounds.soon(w,timer,ms) } }
 // The timer is up. A full picture tells it anyway, and otherwise no pixel is new.
 fn again(w: *kit.Window) { if !w.repaint && !w.rebuild { publish(w) } }
-// The window was moved and nothing else is new, so nothing is published.
+// A drag moves every accessible child. Update queries immediately but announce
+// the new bounds once after the last move, including moves during a repaint.
 fn follow_place(w: *kit.Window) {
     let v = &w.voice
     if !v.online || v.bridge.failed { return }
     let c = w.native.client
-    if !at.geometry(&v.bridge,c.x,c.y,w.view.percent as f64/100.0) { v.bridge.failed = true }
+    let moved = v.bridge.screen_x != c.x || v.bridge.screen_y != c.y
+    if !at.place_geometry(&v.bridge,c.x,c.y,w.view.percent as f64/100.0,false) { v.bridge.failed = true; return }
+    if moved {
+        v.moved = true
+        if !rounds.after(w,MOVE_TIMER,100) { let _ = timer(w,MOVE_TIMER) }
+    }
+}
+fn timer(w: *kit.Window, id: i64) -> bool {
+    if id != MOVE_TIMER { return false }
+    let v = &w.voice
+    if v.moved && v.online && !v.bridge.failed && !at.bounds_changed(&v.bridge) { v.bridge.failed = true }
+    v.moved = false
+    return true
 }
 fn offline(w: *kit.Window) {
+    if w.voice.moved { rounds.cancel(w,MOVE_TIMER); w.voice.moved = false }
     if w.voice.online { at.close(&w.voice.bridge) }
     w.voice.online = false
 }
@@ -443,7 +458,8 @@ fn tell(w: *kit.Window) -> bool {
     let b = &v.bridge
     let c = w.native.client
     let items = v.items[..v.count]
-    if !at.geometry(b,c.x,c.y,w.view.percent as f64/100.0) ||
+    follow_place(w)
+    if b.failed ||
         !at.frame(b,&w.title,c.w,c.h,w.native.active && w.native.mapped,w.native.mapped) { return false }
     for &i in items {
         let old = at.access_find_key(b,i.p.key)

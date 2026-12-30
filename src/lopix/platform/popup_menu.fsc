@@ -5,6 +5,7 @@
 import lopix.access.bridge as at
 import lopix.access.menu_rows
 import lopix.draw.canvas
+import lopix.draw.layer as layers
 import lopix.draw.damage
 import lopix.draw.xcb as render
 import lopix.theme.index
@@ -91,6 +92,8 @@ struct PopupMenuRequest {
     fades: *Fades, come: i64, go: i64, rise: i64, itself: bool,
     // How long the ground of a row below the pointer takes, and one picture. Zero is at once.
     glow: i64, frame: i64, start: i64,
+    // Optional borrowed keyboard, visual and composited state owned by the caller.
+    keys: *kb.Keyboard, visual: *const PopupVisual, composited_known: bool, composited: bool,
     // No window, no grab and no display. For tests, which send popup_menu_input.
     dry: bool,
 }
@@ -106,7 +109,7 @@ struct PopupMenuLevel {
     // The row that the last picture showed below the pointer.
     hot: ControlKey,
     // Panel and shadow only. Rows, scroll thumb and backdrop stay live.
-    panel: Canvas,
+    panel: Canvas, picture: layers.Layer, row: layers.Layer,
 }
 
 struct PopupMenuStamp {
@@ -122,7 +125,8 @@ struct PopupMenuStamp {
 struct PopupMenu {
     display: *const x.Display, model: PopupModel, request: PopupMenuRequest, theme: Theme, percent: i64,
     live: bool, told: bool, pressing: bool, root_events: u32,
-    visual: PopupVisual, keys: kb.Keyboard, keys_ready: bool, held: [256]bool,
+    owner_watched: bool, owner_destroyed: bool,
+    visual: PopupVisual, keys: kb.Keyboard, keys_ptr: *kb.Keyboard, keys_ready: bool, held: [256]bool,
     stack: PopupStack, input: InputState, grabs: ActiveGrabs,
     nodes: [PM_NODES]InputNode, node_count: i64,
     views: [PM_LEVELS]MenuView, levels: [PM_LEVELS]PopupMenuLevel, level_count: i64,
@@ -222,21 +226,22 @@ fn pm_paint_stale(p: *PopupMenu, level: i64) -> bool {
     defer finish(&c)
     // Replace every pixel at once. A compositor would show a half drawn menu.
     // Not a cairo group: popup_begin moves the origin of the canvas surface.
-    var whole: Canvas
-    if !begin(cairo_surface_create_similar(c.surface,0x3000,b.w as i32,b.h as i32),p.theme.scale,&whole) { return false }
-    defer finish(&whole)
+    if !layers.prepare(&a.picture,&c,b.w,b.h,p.theme.scale,false) { return false }
+    let whole = &a.picture.canvas
+    cairo_save(whole.cr)
+    defer cairo_restore(whole.cr)
     if part {
         // Area begins at the menu, and the window at its shadow.
         area.x += v.bounds.x-b.x
         area.y += v.bounds.y-b.y
-        pm_clip(&whole,area)
+        pm_clip(whole,area)
         cairo_scale(whole.cr,p.theme.scale,p.theme.scale)
         pm_clip(&c,area)
     }
-    if !pm_paint_glows(p,level,&whole,b,area,part) {
-        pm_layer(p,level,&whole,b,&p.input,pm_child(p,level),area,Box {})
+    if !pm_paint_glows(p,level,whole,b,area,part) {
+        pm_layer(p,level,whole,b,&p.input,pm_child(p,level),area,Box {})
     }
-    if a.composited && p.request.layer != 0 && !pm_backdrop(p,&whole,b) { return false }
+    if a.composited && p.request.layer != 0 && !pm_backdrop(p,whole,b) { return false }
     cairo_identity_matrix(c.cr)
     cairo_set_source_surface(c.cr,whole.surface,0.0,0.0)
     cairo_set_operator(c.cr,1)
@@ -332,12 +337,11 @@ fn pm_paint_glows(p: *PopupMenu, level: i64, whole: *const Canvas, b: Box, area:
         var on = Box { x:row.x+v.bounds.x-b.x,y:row.y+v.bounds.y-b.y,w:row.w,h:row.h }
         if part { on = intersect_device(on,area) }
         if on.w <= 0 || on.h <= 0 { continue }
-        var over: Canvas
-        if !begin(cairo_surface_create_similar(whole.surface,0x3000,on.w as i32,on.h as i32),p.theme.scale,&over) { return true }
-        defer finish(&over)
+        if !layers.prepare(&a.row,whole,row.w,row.h,p.theme.scale,true) { return true }
+        let over = &a.row.canvas
         var lit = p.input
         lit.hover = q.key
-        pm_layer(p,level,&over,b,&lit,ControlKey {},on,on)
+        pm_layer(p,level,over,b,&lit,ControlKey {},on,on)
         cairo_save(whole.cr)
         pm_clip(whole,on)
         cairo_set_source_surface(whole.cr,over.surface,on.x as f64,on.y as f64)
@@ -415,7 +419,7 @@ fn pm_arrange(p: *PopupMenu, level: i64, token: i64, anchor: ControlKey, box: Bo
 fn pm_window(p: *PopupMenu, level: i64) -> bool {
     let a = &p.levels[level]
     if p.request.dry { return true }
-    a.composited = popup_composited(p.display,&p.visual)
+    if p.request.composited_known { a.composited = p.request.composited } else { a.composited = popup_composited(p.display,&p.visual) }
     let b = popup_window(p.views[level].bounds,p.percent,a.composited)
     if p.request.layer != 0 {
         a.window = x.window(p.display,p.request.layer,b.x as i16,b.y as i16,b.w as u16,b.h as u16,p.theme.base,PM_EVENTS,true)
@@ -426,12 +430,16 @@ fn pm_window(p: *PopupMenu, level: i64) -> bool {
         glaze_round(p.display,a.window,(v.x-b.x) as u32,(v.y-b.y) as u32,v.w as u32,v.h as u32,snap_edge(p.theme.popup_radius,p.percent) as u32)
     }
     if a.composited && p.request.fades != null { fade_in(p.request.fades,a.window,b.x,b.y,p.request.rise,p.request.come,p.request.itself,pm_time()) }
-    return x.map_window(p.display,a.window) && pm_paint(p,level)
+    x.queue_map(p.display,a.window)
+    return pm_paint(p,level)
 }
 fn pm_time() -> i64 { return os_clock_ns()/1000000 }
 // In place of destroying the window.
 fn pm_gone(p: *PopupMenu, a: *const PopupMenuLevel) -> bool {
-    if !a.composited || p.request.fades == null { return x.destroy(p.display,a.window) }
+    if !a.composited || p.request.fades == null {
+        x.queue_destroy(p.display,a.window)
+        return x.flush_display(p.display)
+    }
     fade_out(p.request.fades,p.display,a.window,p.request.go,pm_time())
     return true
 }
@@ -447,7 +455,8 @@ fn popup_watch(d: *const x.Display, added: *u32, on: bool) -> bool {
     var a: win.Attributes
     if win.attributes(d,root,&a) != 0 { return false }
     if !on {
-        x.select_events(d,root,a.your_events & ~*added)
+        x.queue_select_events(d,root,a.your_events & ~*added)
+        let _ = x.flush_display(d)
         *added = 0
         return true
     }
@@ -481,13 +490,19 @@ fn pm_tell(p: *PopupMenu) {
 
 fn pm_viewable(p: *const PopupMenu) -> bool { return p.request.dry || popup_viewable(p.display,p.request.owner) }
 
+fn pm_free_buffers(a: *PopupMenuLevel) {
+    finish(&a.panel)
+    layers.close(&a.picture)
+    layers.close(&a.row)
+}
+
 // Everything goes, a pending release too.
 fn pm_end(p: *PopupMenu) {
     if !p.live { return }
     p.live = false
     if !p.request.dry { pace_forget(&p.moves,p.display) }
     for i in 0..PM_LEVELS {
-        finish(&p.levels[i].panel)
+        pm_free_buffers(&p.levels[i])
         if p.levels[i].window != 0 { let _ = pm_gone(p,&p.levels[i]) }
         p.levels[i] = PopupMenuLevel {}
     }
@@ -498,8 +513,23 @@ fn pm_end(p: *PopupMenu) {
     pm_rebuild(p)
     release_grabs(p.display,&p.grabs)
     pm_watch(p,false)
-    if p.keys_ready { kb.close(&p.keys); p.keys_ready = false }
-    if p.visual.owned { close_popup_visual(p.display,&p.visual) }
+    if p.owner_watched {
+        if !p.owner_destroyed && !p.request.dry {
+            var oa: win.Attributes
+            if win.attributes(p.display,p.request.owner,&oa) == 0 {
+                let _ = x.select_events(p.display,p.request.owner,oa.your_events & ~ev.STRUCTURE)
+            }
+        }
+        p.owner_watched = false
+    }
+    p.owner_destroyed = false
+    if p.keys_ready {
+        if p.keys_ptr == &p.keys { kb.close(&p.keys) }
+        else if p.keys_ptr != null { kb.reset(p.keys_ptr) }
+    }
+    p.keys_ready = false
+    p.keys_ptr = null
+    if p.visual.owned { close_popup_visual(p.display,&p.visual) } else { p.visual = PopupVisual {} }
     if menu_current == p { menu_current = null }
     pm_tell(p)
 }
@@ -510,7 +540,7 @@ fn pm_apply(p: *PopupMenu, change: PopupChange) -> bool {
         for j in 0..p.level_count {
             let a = &p.levels[j]
             if a.window == 0 || p.views[j].request.token != change.closed[i] { continue }
-            finish(&a.panel)
+            pm_free_buffers(a)
             if !pm_gone(p,a) { ok = false }
             a.window = 0
         }
@@ -534,7 +564,9 @@ fn popup_menu_cancel(p: *PopupMenu) { pm_end(p) }
 // For the WM, which puts other windows on top while a menu is open.
 fn popup_menu_raise(p: *const PopupMenu) {
     if !p.live { return }
-    for i in 0..p.level_count { if p.levels[i].window != 0 { win.stack(p.display,p.levels[i].window,0,0) } }
+    var sent = false
+    for i in 0..p.level_count { if p.levels[i].window != 0 { win.queue_stack(p.display,p.levels[i].window,0,0); sent = true } }
+    if sent { let _ = x.flush_display(p.display) }
 }
 
 // For a change of monitors and for shutdown. Closes whichever menu is open.
@@ -586,6 +618,11 @@ fn popup_menu_open(p: *PopupMenu, d: *const x.Display, model: PopupModel, r: Pop
     p.now = r.start
     p.next = 0
     p.root_events = 0
+    p.owner_watched = false
+    p.owner_destroyed = false
+    p.keys_ptr = null
+    p.keys_ready = false
+    p.visual = PopupVisual {}
     p.level_count = 0
     p.grabs = held
     for i in 0..256 { p.held[i] = false }
@@ -610,10 +647,29 @@ fn pm_down(d: *const x.Display, button: u8) -> bool {
 
 fn pm_start(p: *PopupMenu) -> bool {
     let r = &p.request
-    if !pm_viewable(p) { return false }
     if !r.dry {
-        popup_visual(p.display,&p.visual)
-        p.keys_ready = kb.open(p.display,null,&p.keys)
+        var oa: win.Attributes
+        if win.attributes(p.display,r.owner,&oa) != 0 || oa.map_state != 2 { return false }
+        if (oa.your_events & ev.STRUCTURE) == 0 {
+            if x.select_events(p.display,r.owner,oa.your_events | ev.STRUCTURE) != 0 { return false }
+            p.owner_watched = true
+            // The owner could have gone away before we selected StructureNotify.
+            if !pm_viewable(p) { return false }
+        }
+        if r.visual != null {
+            p.visual = *r.visual
+            p.visual.owned = false
+        } else {
+            popup_visual(p.display,&p.visual)
+        }
+        if r.keys != null {
+            kb.reset(r.keys)
+            p.keys_ptr = r.keys
+            p.keys_ready = true
+        } else {
+            p.keys_ready = kb.open(p.display,null,&p.keys)
+            if p.keys_ready { p.keys_ptr = &p.keys }
+        }
     }
     menu_token += 1
     if !pm_arrange(p,0,menu_token,pm_anchor(),r.anchor,r.edge,r.keyboard) { return false }
@@ -737,14 +793,23 @@ fn popup_menu_event(p: *PopupMenu, e: *const ev.Event, now: i64) -> PopupMenuRes
         pm_catch_up(p)
         if !p.live { return PopupMenuResult {} }
     }
-    if p.keys_ready { kb.observe(&p.keys,e) }
+    // The caller observes mapping changes on a borrowed keyboard.
+    if p.keys_ready && p.keys_ptr == &p.keys { kb.observe(&p.keys,e) }
     let root = p.display.screen.root
     if e.kind >= 16 && e.kind <= 28 {
+        var is_menu_win = false
+        for i in 0..p.level_count { if p.levels[i].window == e.window { is_menu_win = true } }
+        let owner_extra = p.owner_watched && e.parent == p.request.owner && e.window == p.request.owner
+        let extra = (e.parent == root && e.window != root && (p.root_events & ev.SUBSTRUCTURE) != 0) || owner_extra
         if e.kind == 19 && e.parent == root && pm_foreign_cover(p,e) { pm_end(p) }
         else if e.kind == 22 && e.window == root { pm_end(p) }
-        else if (e.kind == 17 || e.kind == 18) && !pm_viewable(p) { pm_end(p) }
+        else if e.window == p.request.owner && (e.kind == 17 || e.kind == 18) {
+            if e.kind == 17 { p.owner_destroyed = true }
+            pm_end(p)
+        } else if !is_menu_win && (e.kind == 17 || e.kind == 18 || (e.kind == 21 && e.window == p.request.owner)) && !pm_viewable(p) {
+            pm_end(p)
+        }
         // Only events nobody asked for before the menu stay here.
-        let extra = e.parent == root && e.window != root && (p.root_events & ev.SUBSTRUCTURE) != 0
         return PopupMenuResult { handled:extra }
     }
     var mine = e.window == p.request.owner
@@ -785,18 +850,14 @@ fn pm_catch_up(p: *PopupMenu) {
 
 fn pm_input(p: *PopupMenu, e: *const ev.Event, now: i64) -> PopupMenuResult {
     let handled = PopupMenuResult { handled:true }
-    // The question waits for the server. For keys and the wheel it is asked only
-    // when nothing is on the way, or each of them would wait for a picture.
-    let ask = e.kind == 6 || ((e.kind == 4 || e.kind == 5) && (e.detail < 4 || e.detail > 7)) || pace_idle(&p.moves,p.display)
-    if ask && !pm_viewable(p) { pm_end(p); return handled }
     var event: InputEvent
     var button: u8
     match e.kind {
         2,3 => {
             var key: kb.Key
-            if !p.keys_ready { return handled }
+            if !p.keys_ready || p.keys_ptr == null { return handled }
             var known = false
-            if e.kind == 2 { known = kb.press(&p.keys,e,&key) } else { known = kb.resolve(&p.keys,e,&key) }
+            if e.kind == 2 { known = kb.press(p.keys_ptr,e,&key) } else { known = kb.resolve(p.keys_ptr,e,&key) }
             if !known { return handled }
             event = InputEvent { kind:InputKind.KeyUp,sym:key.sym,backwards:(e.state & 1) != 0 }
             if e.kind == 2 { event.kind = InputKind.KeyDown; event.repeat = p.held[e.detail] }
@@ -873,10 +934,10 @@ fn popup_menu_tick(p: *PopupMenu, now: i64) -> bool {
     return pm_repaint(p,&before) || acted || followed
 }
 
-// Call once per turn of the event loop. Closes when the owner has gone.
+// Call once per turn of the event loop. Closes when the connection is lost.
+// Owner unmap/destroy is handled event-driven in popup_menu_event.
 fn popup_menu_sync(p: *PopupMenu) -> bool {
-    // The question waits for the server, so ask only when it is not painting.
-    if p.live && !p.request.dry && pace_idle(&p.moves,p.display) && !pm_viewable(p) { pm_end(p) }
+    if p.live && !p.request.dry && x.xcb_connection_has_error(p.display.conn) != 0 { pm_end(p) }
     return p.live
 }
 
@@ -906,8 +967,10 @@ fn popup_menu_refresh(p: *PopupMenu) -> bool {
         p.stack.entries[i].request = v.request
         p.stack.entries[i].placement = place_popup(v.request.measure)
         let b = popup_window(v.bounds,p.percent,p.levels[i].composited)
-        if !p.request.dry && win.configure(p.display,p.levels[i].window,win.POSITION | win.SIZE,win.Changes {
-            x:b.x as i16,y:b.y as i16,width:b.w as u16,height:b.h as u16 }) != 0 { break }
+        if !p.request.dry {
+            win.queue_configure(p.display,p.levels[i].window,win.POSITION | win.SIZE,win.Changes {
+                x:b.x as i16,y:b.y as i16,width:b.w as u16,height:b.h as u16 })
+        }
         kept = i+1
     }
     if kept == 0 { pm_end(p); return false }

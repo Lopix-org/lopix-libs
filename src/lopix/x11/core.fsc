@@ -1,4 +1,5 @@
 import std.sync as sync
+import lopix.x11.wire as wire
 
 // Public xcb.h, xproto.h and xcb_aux.h. Single-u32 cookies use their
 // SysV register representation. All XIDs and format-32 values stay u32.
@@ -11,7 +12,7 @@ struct Screen {
 // Event-thread protocol setup shares a bounded set of short atom names. A
 // borrowed display and these IDs live only until the owning disconnect.
 struct CachedAtom { name: [48]u8, len: i64, id: u32 }
-struct AtomCache { used: sync.AtomicBool, entries: [64]CachedAtom, count: i64 }
+struct AtomCache { used: sync.AtomicBool, entries: [128]CachedAtom, count: i64 }
 struct Display { conn: *void, screen: *Screen, visual: *void, number: i32, release: extern fn(*void), atoms: *AtomCache }
 
 // Connections may be opened on different threads. Each exclusively borrows
@@ -83,6 +84,23 @@ fn check(d: *const Display, cookie: u32) -> i32 {
     return 0
 }
 
+// Check a batch of *_checked cookies in one round trip. Checks every cookie so no
+// error buffer is leaked or stranded, returning the first X error code or -1.
+fn check_all(d: *const Display, cookies: []const u32) -> i32 {
+    var first: i32
+    for c in cookies {
+        let code = check(d,c)
+        if first == 0 { first = code }
+    }
+    if first != 0 { return first }
+    if xcb_connection_has_error(d.conn) != 0 { return -1 }
+    return 0
+}
+
+fn flush_display(d: *const Display) -> bool {
+    return xcb_flush(d.conn) > 0
+}
+
 extern "libxcb.so.1" fn xcb_create_window_checked(c: *void, depth: u8, id: u32,
     parent: u32, x: i16, y: i16, w: u16, h: u16, border: u16, kind: u16,
     visual: u32, mask: u32, values: *const u32) -> u32
@@ -107,18 +125,38 @@ fn window(d: *const Display, parent: u32, x: i16, y: i16, w: u16, h: u16,
 fn select_events(d: *const Display, id: u32, mask: u32) -> i32 {
     return check(d, xcb_change_window_attributes_checked(d.conn, id, 0x800, &mask))
 }
+// Unchecked fire-and-forget variants for owned resources or callers that ignore
+// async X errors (e.kind == 0). Call flush_display() at the end of a turn or batch.
+fn queue_select_events(d: *const Display, id: u32, mask: u32) {
+    let _ = wire.xcb_change_window_attributes(d.conn, id, 0x800, &mask)
+}
 // NorthWest bit gravity preserves the overlapping client pixels during a
 // resize. The window background still covers newly exposed strips.
 fn keep_contents(d: *const Display, id: u32) -> bool {
     let north_west = 1u32
     return check(d,xcb_change_window_attributes_checked(d.conn,id,16,&north_west)) == 0
 }
+fn queue_keep_contents(d: *const Display, id: u32) -> bool {
+    let north_west = 1u32
+    let _ = wire.xcb_change_window_attributes(d.conn, id, 16, &north_west)
+    return xcb_connection_has_error(d.conn) == 0
+}
 fn window_background(d: *const Display, id: u32, pixel: u32) -> bool {
     return check(d,xcb_change_window_attributes_checked(d.conn,id,2,&pixel)) == 0
+}
+fn queue_window_background(d: *const Display, id: u32, pixel: u32) -> bool {
+    let _ = wire.xcb_change_window_attributes(d.conn, id, 2, &pixel)
+    return xcb_connection_has_error(d.conn) == 0
 }
 fn map_window(d: *const Display, id: u32) -> bool {
     return check(d, xcb_map_window_checked(d.conn, id)) == 0
 }
+fn queue_map(d: *const Display, id: u32) {
+    let _ = wire.xcb_map_window(d.conn, id)
+}
 fn destroy(d: *const Display, id: u32) -> bool {
     return check(d, xcb_destroy_window_checked(d.conn, id)) == 0
+}
+fn queue_destroy(d: *const Display, id: u32) {
+    let _ = wire.xcb_destroy_window(d.conn, id)
 }

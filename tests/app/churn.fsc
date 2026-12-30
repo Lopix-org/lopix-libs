@@ -1,0 +1,214 @@
+//  quick test: verifies (1) icons_dirty only rebuilds visible windows that missed icons,
+// (2) voice.follow_place debounces live window drag updates instead of emitting O(N) per move,
+// and (3) repeated paints of sheets, popup menus and questions do 0 per-paint CreatePixmap churn.
+import std.io
+import std.sync
+import x11.pretend as pt
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.panels as panels
+import lopix.app.rounds as rounds
+import lopix.app.sheets as sheets
+import lopix.app.surface as surface
+import lopix.app.trial as trial
+import lopix.app.voice as voice
+import lopix.draw.backing as backing
+import lopix.draw.canvas
+import lopix.x11.events as ev
+import lopix.draw.xcb as render
+import lopix.files.looks as looks
+import lopix.icons.cache as icache
+import lopix.platform.popup_menu as pm
+import lopix.ui.layout
+import lopix.ui.menu
+import lopix.ui.state
+import lopix.x11.core as x
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL app/churn: "); io_eprintln(name)
+    failures += 1
+}
+
+var srv: pt.Pretend
+var cache: x.AtomCache
+var app: kit.App
+var menu_state: pm.PopupMenu
+var plain_views: i64
+var icon_views: i64
+var hidden_views: i64
+var drop_draws: i64
+
+fn draw_drop(data: *void, w: *kit.Window, c: *const Canvas, a: *const kit.AreaView) {
+    drop_draws += 1
+}
+fn view_plain(data: *void, w: *kit.Window) {
+    plain_views += 1
+    kit.label(w, 1, Box { x: 10, y: 10, w: 120, h: 24 }, "Plain window")
+}
+fn view_icon(data: *void, w: *kit.Window) {
+    if data != null { hidden_views += 1 } else { icon_views += 1 }
+    let l = looks.Look { thing: 0, folder: true }
+    kit.icon(w, Box { x: 10, y: 10, w: 32, h: 32 }, &l)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+
+fn menu_rows(data: *void, level: i64, parent: ControlKey, out: []MenuItem) -> i64 {
+    if level > 0 { return 0 }
+    out[0] = MenuItem { target: kit.key(1, 1), name: "First" }
+    out[1] = MenuItem { target: kit.key(1, 2), name: "Second" }
+    return 2
+}
+
+fn main() -> i64 {
+    var d: x.Display
+    var th: Thread
+    if !pt.open(&d, &cache, &srv, &th) { io_eprintln("FAIL app/churn: open"); return 1 }
+    defer pt.close(&d, &srv, &th)
+
+    let p_plain = kit.Program { id: "org.example.Plain", name: "Plain", view: view_plain, act: act }
+    let p_icon = kit.Program { id: "org.example.Icon", name: "Icon", view: view_icon, act: act }
+    var hidden_tag: i64 = 1
+    let w_plain = trial.open(&app, &p_plain, null, 400, 300)
+    let w_icon = trial.open(&app, &p_icon, null, 400, 300)
+    let w_hidden = trial.open(&app, &p_icon, &hidden_tag as *void, 400, 300)
+    if w_plain == null || w_icon == null || w_hidden == null { io_eprintln("FAIL app/churn: trial.open"); return 1 }
+    w_hidden.native.hidden = true
+
+    // Attach pretended display and real eventfd so rounds.wait() executes the real icons_dirty wakeup path.
+    let wake = @syscall(290, 0, 0x80800)
+    check(wake >= 0, "eventfd created")
+    app.rounds.wake = wake
+    app.rounds.open = true
+    app.native.display = d
+    app.single.socket = -1
+    app.single.client = -1
+
+    // 1. icons_dirty scoping: plain window (no icons) and hidden window must NOT be rebuilt/repainted.
+    // Force an icon miss on w_icon by settling it (view_icon draws Kind.Icon via looks.paint_themed).
+    w_plain.native.id = 0x00400030u32
+    check(backing.backing_configure(&w_plain.native.backing,&app.native.display,w_plain.native.id,400,300,100) == 0, "plain backing")
+    w_plain.repaint = true
+    check(surface.paint(w_plain),"first picture")
+    w_icon.native.id = 0x00400031u32
+    check(backing.backing_configure(&w_icon.native.backing,&app.native.display,w_icon.native.id,400,300,100) == 0, "icon backing")
+    w_icon.rebuild = true
+    trial.settle(w_icon)
+    plain_views = 0; icon_views = 0; hidden_views = 0
+    w_plain.rebuild = false; w_plain.repaint = false
+    w_icon.rebuild = false; w_icon.repaint = false
+    w_hidden.rebuild = false; w_hidden.repaint = false
+    rounds.on_icon_ready(&app as *void)
+    check(rounds.wait(&app, false),"first icon wake")
+    check(plain_views == 0 && !w_plain.rebuild && !w_plain.repaint, "icons_dirty does not rebuild non-icon window")
+    check(hidden_views == 0 && !w_hidden.rebuild && !w_hidden.repaint, "icons_dirty does not rebuild hidden window")
+    check(icon_views == 1, "icons_dirty rebuilds visible window with icon misses")
+
+    app.rounds.icons_next = 1000000000000000
+    for i in 0..5 { rounds.on_icon_ready(&app as *void) }
+    check(rounds.wait(&app,false) && icon_views == 1, "burst held until one deadline")
+    rounds.icons_ready(&app,app.rounds.icons_next)
+    check(w_icon.rebuild && app.rounds.icons_due == 0, "one new picture after burst")
+
+    // 2. voice.follow_place debounces rapid moves during a window drag.
+    w_plain.voice.online = true
+    w_plain.voice.bridge.scale = 1.0
+    w_plain.voice.bridge.screen_x = 10
+    w_plain.voice.bridge.screen_y = 20
+    for i in 1..21 {
+        w_plain.native.client.x = 10 + i
+        w_plain.native.client.y = 20 + i
+        voice.follow_place(w_plain)
+    }
+    check(w_plain.voice.moved && w_plain.voice.bridge.screen_x == 30, "notifications pending, hit testing already current")
+    var fired = false
+    for &t in app.rounds.timers {
+        if t.window == w_plain { t.due = 1; fired = true }
+    }
+    check(fired && rounds.timers(&app), "debounce timer armed and fired")
+    check(!w_plain.voice.moved && w_plain.voice.bridge.screen_x == 30 && w_plain.voice.bridge.screen_y == 40, "debounce timer delivers final coordinates")
+    w_plain.voice.online = false
+
+    // 3. Per-paint server pixmap churn: popup_menu repeated paints do 0 CreatePixmap after first paint.
+    // Open question popup while in trial mode (before app.native.open = true) so editor/exchange stay idle.
+    let q_btns = ["Cancel", "OK"]
+    let q_spec = kit.Question { title: "Check", body: "Continue?", buttons: q_btns[..] }
+    kit.ask(w_plain, 1, &q_spec)
+    input.follow(w_plain)
+    check(w_plain.popup.kind == input.PopupKind.Question, "question popup opened")
+
+    app.native.open = true
+    w_plain.native.id = 0x00400030u32
+    w_plain.native.mapped = true
+    srv.owner_events = 0x20000u32
+    let model = pm.PopupModel { rows: menu_rows }
+    let req = pm.PopupMenuRequest {
+        owner: w_plain.native.id, anchor: Box { x: 20, y: 20, w: 40, h: 20 },
+        work: Box { x: 0, y: 0, w: 1280, h: 800 }, monitor: Box { x: 0, y: 0, w: 1280, h: 800 },
+        theme: &w_plain.theme, held: true,
+    }
+    check(pm.popup_menu_open(&menu_state, &d, model, req), "popup_menu_open for churn test")
+    let menu_pixels = menu_state.levels[0].picture.canvas.surface
+    pt.sync_barrier(&d)
+    pt.reset_counts(&srv)
+    for i in 0..5 {
+        check(pm.pm_paint(&menu_state, 0), "popup_menu repaint")
+    }
+    pt.sync_barrier(&d)
+    check(pt.count_of(&srv, 53) == 0 && pt.count_of(&srv, 54) == 0,
+        "popup_menu repaints allocate 0 server pixmaps (CreatePixmap/FreePixmap == 0)")
+    check(menu_pixels != null && menu_pixels == menu_state.levels[0].picture.canvas.surface, "same menu surface on image fallback")
+    pm.popup_menu_cancel(&menu_state)
+    check(menu_state.levels[0].picture.canvas.surface == null,"menu closed")
+
+    // 4. Per-paint server pixmap churn: surface.paint_question repeated paints do 0 CreatePixmap after first.
+    var xc: Canvas
+    check(render.target(&d, w_plain.native.id, 400, 300, 1.0, &xc), "xcb target canvas")
+    surface.paint_question(w_plain, &xc)
+    let question_pixels = w_plain.popup.question.canvas.surface
+    pt.sync_barrier(&d)
+    pt.reset_counts(&srv)
+    for i in 0..5 {
+        surface.paint_question(w_plain, &xc)
+    }
+    pt.sync_barrier(&d)
+    check(pt.count_of(&srv, 53) == 0 && pt.count_of(&srv, 54) == 0,
+        "paint_question repaints allocate 0 server pixmaps")
+    check(question_pixels != null && question_pixels == w_plain.popup.question.canvas.surface, "same question surface on image fallback")
+    finish(&xc)
+
+    // 5. Sheet open must paint once (not double-paint before and after map).
+    let drop_box = Box { x: 10, y: 10, w: 200, h: 120 }
+    panels.enter(w_plain, panels.Sheet.Drop, 9, place_box(w_plain.view, drop_box), false)
+    kit.drawing(w_plain, drop_box, draw_drop, null)
+    panels.leave(w_plain)
+    drop_draws = 0
+    w_plain.sheets.frame = w_plain.native.id
+    let _ = sheets.show(w_plain, true, Box {})
+    check(drop_draws == 1, "new sheet paints once on open (no double-paint)")
+    let shown = &w_plain.sheets.items[panels.Sheet.Drop as i64]
+    let pixels = shown.kept.canvas.surface
+    var expose = ev.Event { kind:12,window:shown.id }
+    check(sheets.event(&app,&expose) && drop_draws == 1, "sheet Expose copies retained pixels")
+    let _ = sheets.show(w_plain,true,Box {})
+    check(pixels != null && pixels == shown.kept.canvas.surface && drop_draws == 2, "sheet reuses surface")
+    sheets.close(w_plain)
+
+    // Clean shutdown.
+    app.rounds.open = false
+    if wake >= 0 { @syscall(3, wake); app.rounds.wake = -1 }
+    app.native.open = false
+    input.dismiss(w_plain)
+    backing.backing_close(&w_plain.native.backing)
+    backing.backing_close(&w_icon.native.backing)
+    app.native.display = x.Display {}
+    trial.close(w_hidden)
+    trial.close(w_icon)
+    trial.close(w_plain)
+    icache.default_shutdown()
+
+    if failures > 0 { return 1 }
+    io_println("app/churn passed")
+    return 0
+}

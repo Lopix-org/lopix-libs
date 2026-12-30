@@ -21,6 +21,8 @@ import lopix.ui.layout
 import lopix.ui.long_rows
 import lopix.ui.scroll as scrolls
 import lopix.ui.state
+import lopix.x11.core as x11
+import lopix.x11.windows as win
 import lopix.x11.events as ev
 import lopix.x11.grabs
 import lopix.x11.keyboard as kb
@@ -39,10 +41,14 @@ const NOT_HERE = "This could not be put here"
 struct Dragging {
     source: DragSource, window: *kit.Window, from: ControlKey, asked: bool,
     on: bool, let_go: bool, stirred: bool, anew: bool, can: i64, x: i64, y: i64,
+    have_ptr: bool, mods: u32,
     files: lists.Texts, text: *u8, grabs: ActiveGrabs, picture: DragPicture, look: looks.Look,
 }
 // What comes. Spot is where it would go now.
-struct Guest { target: dnd.Target, on: bool, spot: Spot, refused: bool, held: Held }
+struct Guest {
+    target: dnd.Target, on: bool, spot: Spot, refused: bool, held: Held,
+    action_win: u32, action_key: u32, action_watch: bool, action_known: bool, action_move: bool,
+}
 // The last place of the pointer. The other program says nothing while it rests,
 // so the clock scrolls what is below it.
 struct Held { on: bool, x: i64, y: i64, files: bool, text: bool, wish: kit.DropKind, may_move: bool, due: i64 }
@@ -100,6 +106,7 @@ fn lift(w: *kit.Window, can: i64, entries: []const dnd.Entry) -> bool {
     g.let_go = false
     g.x = w.drag.rx
     g.y = w.drag.ry
+    g.have_ptr = false
     cancel_input(&w.state)
     w.repaint = true
     if !a.native.open { return true }
@@ -152,8 +159,11 @@ fn wish(can: i64, mods: u32) -> i64 {
 fn look(a: *kit.App) {
     let g = &a.dragging
     g.stirred = false
-    var mods: u32
-    if !drag_pointer(&a.native.display,&g.x,&g.y,&mods) { return }
+    var mods = g.mods
+    if !g.have_ptr {
+        if !drag_pointer(&a.native.display,&g.x,&g.y,&mods) { return }
+        g.mods = mods
+    }
     let s = &g.source
     let found = drag_source_find(s,g.x,g.y,0)
     let _ = drag_source_over(s,&found,g.x,g.y,wish(g.can,mods))
@@ -206,13 +216,20 @@ fn take_input(a: *kit.App, e: *const ev.Event) -> bool {
         2,3 => {
             var key: kb.Key
             kb.observe(&a.native.keymap,e)
-            if e.kind == 2 && kb.resolve(&a.native.keymap,e,&key) && key.sym == 0xff1b { cancel(a) } else { g.stirred = true }
+            if e.kind == 2 && kb.resolve(&a.native.keymap,e,&key) && key.sym == 0xff1b { cancel(a) }
+            else { g.have_ptr = false; g.stirred = true }
         }
         4 => { if e.detail < 4 { cancel(a) } }
-        5 => { if e.detail == 1 { drop(a) } }
+        5 => {
+            if e.detail == 1 {
+                g.x = e.root_x as i64; g.y = e.root_y as i64; g.mods = e.state as u32; g.have_ptr = true
+                drop(a)
+            }
+        }
         _ => {
             // Somebody else had the release.
-            if (e.state & 256) == 0 { cancel(a) } else { g.stirred = true }
+            if (e.state & 256) == 0 { cancel(a) }
+            else { g.x = e.root_x as i64; g.y = e.root_y as i64; g.mods = e.state as u32; g.have_ptr = true; g.stirred = true }
         }
     }
     return true
@@ -319,7 +336,26 @@ fn point(w: *kit.Window, s: Spot) {
     g.on = on
     g.spot = s
 }
-fn unpoint(w: *kit.Window) { if w.guest.on { w.repaint = true }; w.guest.on = false; w.guest.spot = Spot {}; w.guest.held.on = false }
+fn unpoint(w: *kit.Window) {
+    if w.guest.on { w.repaint = true }
+    w.guest.on = false
+    w.guest.spot = Spot {}
+    w.guest.held.on = false
+    forget_actions(&w.guest)
+}
+fn forget_actions(g: *Guest) {
+    let d = g.target.display
+    if g.action_watch && d != null {
+        var a: win.Attributes
+        if win.attributes(d,g.action_win,&a) == 0 {
+            let _ = x11.select_events(d,g.action_win,a.your_events & ~ev.PROPERTY)
+        }
+    }
+    g.action_watch = false
+    g.action_known = false
+    g.action_win = 0
+    g.action_move = false
+}
 
 // ---- Along the edge ----
 
@@ -449,19 +485,41 @@ fn kind_of(t: *const dnd.Target, action: u32) -> kit.DropKind {
     return kit.DropKind.Copy
 }
 // It says in a list what may become of its files, else only with the wish.
-fn may_move(t: *const dnd.Target, action: u32) -> bool {
+fn may_move(g: *Guest, action: u32) -> bool {
+    let t = &g.target
     if action == t.action_move { return true }
-    var list: [16]u32
-    let n = prop.get32(t.display,t.source_win,prop.atom(t.display,"XdndActionList"[..]),4,list[..])
-    for i in 0..n { if list[i] == t.action_move { return true } }
-    return false
+    if g.action_win != t.source_win { forget_actions(g) }
+    if !g.action_known {
+        // Modifiers can change the offered actions without a new Enter.
+        // Cache only while subscribed, and remove only the bit we added.
+        if g.action_win == 0 {
+            var a: win.Attributes
+            if win.attributes(t.display,t.source_win,&a) != 0 { return false }
+            if (a.your_events & ev.PROPERTY) == 0 {
+                if x11.select_events(t.display,t.source_win,a.your_events | ev.PROPERTY) != 0 { return false }
+                g.action_watch = true
+            }
+            g.action_win = t.source_win
+            g.action_key = prop.atom(t.display,"XdndActionList"[..])
+        }
+        g.action_known = true
+        g.action_move = false
+        var list: [16]u32
+        let n = prop.get32(t.display,t.source_win,g.action_key,4,list[..])
+        for i in 0..n { if list[i] == t.action_move { g.action_move = true; break } }
+    }
+    return g.action_move
 }
 fn guest(w: *kit.Window, e: *const ev.Event) -> bool {
     let t = &w.guest.target
     if t.display == null { return false }
+    if e.kind == 28 && e.window == w.guest.action_win && e.atom == w.guest.action_key {
+        w.guest.action_known = false
+    }
     if e.kind == 33 {
         var m: ev.Message
         if e.window != t.win || !ev.message32(e,&m) { return false }
+        if m.atom == t.enter { forget_actions(&w.guest) }
         if m.atom == t.position && t.active && m.data[0] == t.source_win {
             var files = false
             var text = false
@@ -472,7 +530,8 @@ fn guest(w: *kit.Window, e: *const ev.Event) -> bool {
             let c = w.native.client
             let x = (m.data[2] >> 16) as i16 as i64-c.x
             let y = (m.data[2] & 0xffff) as i16 as i64-c.y
-            let may = may_move(t,m.data[4])
+            t.queue_status = true
+            let may = may_move(&w.guest,m.data[4])
             let s = weigh(w,x,y,files,text,kind_of(t,m.data[4]),may)
             hold(w,x,y,files,text,kind_of(t,m.data[4]),may)
             reply(w,&s)
@@ -554,6 +613,7 @@ fn deadline(a: *const kit.App) -> i64 {
 // The window is about to go.
 fn forget(w: *kit.Window) {
     let g = &w.app.dragging
+    forget_actions(&w.guest)
     dnd.close_target(&w.guest.target)
     if g.window != w { return }
     if g.on { let_loose(w.app) }

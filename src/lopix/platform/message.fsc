@@ -59,9 +59,10 @@ struct MessageResult { handled: bool, undone: i64, closed: bool }
 // outlive the host. Call close_message before disconnecting.
 fn open_message(m: *MessageHost, d: *const x.Display, surface: i64) -> bool {
     if d.conn == null || surface <= 0 { return false }
-    *m = MessageHost { display: d, surface: surface, shapes: shape_supported(d),
-        kind: prop.atom(d,"_NET_WM_WINDOW_TYPE"[..]),
-        notification: prop.atom(d,"_NET_WM_WINDOW_TYPE_NOTIFICATION"[..]) }
+    *m = MessageHost { display: d, surface: surface, shapes: shape_supported(d) }
+    let batch = [prop.ask_atom(d,"_NET_WM_WINDOW_TYPE"[..],&m.kind),
+        prop.ask_atom(d,"_NET_WM_WINDOW_TYPE_NOTIFICATION"[..],&m.notification)]
+    let _ = prop.take_atoms(d,batch[..])
     return true
 }
 
@@ -92,7 +93,7 @@ fn message_window(m: *MessageHost, r: *const MessageRequest) -> u32 {
         width: m.width as u16, height: m.height as u16, depth: 32 },MESSAGE_EVENTS,true)
     // The shadow must not take clicks from the taskbar or an app.
     let solid = [Rectangle { x: part.x as i16, y: part.y as i16, w: part.w as u16, h: part.h as u16 }]
-    if id != 0 && input_region(d,id,solid[..]) != 0 { x.destroy(d,id); return 0 }
+    if id != 0 { queue_input_region(d,id,solid[..]) }
     return id
 }
 
@@ -140,13 +141,20 @@ fn show_message(m: *MessageHost, r: MessageRequest, now: i64) -> i64 {
     if token != 0 && message_arrange(m,&r) { id = message_window(m,&r) }
     if id != 0 {
         let kind = [m.notification]
-        prop.put32(d,id,m.kind,4,kind[..])
+        let _ = prop.queue_put32(d,id,m.kind,4,kind[..])
         m.window = id
         if m.composited && r.fades != null {
             let part = m.frame.outer.device
             fade_in(r.fades,id,m.bounds.x-part.x,m.bounds.y-part.y,snap_edge(6,theme_percent(r.theme)),r.come,r.itself,now)
         }
-        if !x.map_window(d,id) || !message_paint(m) { if r.fades != null { fade_forget(r.fades,id) }; x.destroy(d,id); id = 0; m.window = old }
+        x.queue_map(d,id)
+        if !message_paint(m) {
+            if r.fades != null { fade_forget(r.fades,id) }
+            x.queue_destroy(d,id)
+            let _ = x.flush_display(d)
+            id = 0
+            m.window = old
+        }
     }
     if id == 0 {
         message_hide(m)
@@ -162,7 +170,8 @@ fn show_message(m: *MessageHost, r: MessageRequest, now: i64) -> i64 {
 }
 // In place of destroying the window.
 fn message_gone(m: *MessageHost, id: u32) {
-    if m.fades == null { x.destroy(m.display,id) } else { fade_out(m.fades,m.display,id,m.go,os_clock_ns()/1000000) }
+    if m.fades == null { x.queue_destroy(m.display,id); let _ = x.flush_display(m.display) }
+    else { fade_out(m.fades,m.display,id,m.go,os_clock_ns()/1000000) }
 }
 
 fn message_paint(m: *MessageHost) -> bool {

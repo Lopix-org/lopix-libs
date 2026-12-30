@@ -1,6 +1,7 @@
 // Core X11 active grabs, asynchronous delivery to one stable viewable window.
 // One noncopyable lease per connection. No focus changes or replay.
 import lopix.x11.core
+import lopix.x11.wire as wire
 import lopix.x11.windows
 
 extern "libxcb.so.1" fn xcb_grab_pointer(c: *void, owner: u8, id: u32, mask: u16,
@@ -21,14 +22,36 @@ fn release_keyboard(d: *const Display, g: *ActiveGrabs) -> bool {
     return true
 }
 
+// Pipelines both ungrabs into one sync round trip so cross-connection observers
+// see the grabs released before return.
 fn release_grabs(d: *const Display, g: *ActiveGrabs) -> bool {
-    let ok = release_keyboard(d,g)
-    if g.pointer {
-        if g.connection != d.conn || check(d,xcb_ungrab_pointer_checked(d.conn,0)) != 0 { return false }
-        g.pointer = false
-    }
-    if ok { *g = ActiveGrabs {} }
-    return ok
+    if !g.keyboard && !g.pointer { *g = ActiveGrabs {}; return true }
+    if g.connection != d.conn { return false }
+    var cookies: [2]u32
+    var n: i64
+    if g.keyboard { cookies[n] = xcb_ungrab_keyboard_checked(d.conn, 0); n += 1 }
+    if g.pointer { cookies[n] = xcb_ungrab_pointer_checked(d.conn, 0); n += 1 }
+    if check_all(d, cookies[..n]) != 0 { return false }
+    *g = ActiveGrabs {}
+    return true
+}
+
+// Unchecked fire-and-forget ungrabs + flush (0 round trips; UngrabKeyboard and
+// UngrabPointer have no X11 protocol errors).
+fn queue_release_keyboard(d: *const Display, g: *ActiveGrabs) -> bool {
+    if !g.keyboard { return true }
+    if g.connection != d.conn { return false }
+    let _ = wire.xcb_ungrab_keyboard(d.conn, 0)
+    g.keyboard = false
+    return flush_display(d)
+}
+fn queue_release_grabs(d: *const Display, g: *ActiveGrabs) -> bool {
+    if !g.keyboard && !g.pointer { *g = ActiveGrabs {}; return true }
+    if g.connection != d.conn { return false }
+    if g.keyboard { let _ = wire.xcb_ungrab_keyboard(d.conn, 0) }
+    if g.pointer { let _ = wire.xcb_ungrab_pointer(d.conn, 0) }
+    *g = ActiveGrabs {}
+    return flush_display(d)
 }
 
 fn acquire_grabs(d: *const Display, g: *ActiveGrabs, id: u32, time: u32) -> bool {

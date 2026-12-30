@@ -1,0 +1,148 @@
+//  quick test: verifies picture_clipboard enforces TOTAL_MS ceiling on trickled INCR
+// receive & send, and caps incoming INCR size against unbounded memfd growth.
+import std.io
+import std.sync
+import x11.pretend as pt
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.selection as clip
+import lopix.platform.picture_clipboard
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL pictures/clipboard: "); io_eprintln(name)
+    failures += 1
+}
+
+var srv: pt.Pretend
+var cache: x.AtomCache
+var board: PictureClipboard
+
+fn main() -> i64 {
+    var d: x.Display
+    var th: Thread
+    if !pt.open(&d, &cache, &srv, &th) { io_eprintln("FAIL pictures/clipboard: open"); return 1 }
+    defer pt.close(&d, &srv, &th)
+
+    check(picture_clipboard_open(&board, &d), "picture_clipboard_open")
+    defer picture_clipboard_close(&board)
+
+    // 1. Trickled INCR receive: sender sends a small chunk every 4s (< LIFETIME_MS=5s) past TOTAL_MS=60s.
+    mutex_lock(&srv.lock); srv.sel_owner = 999; mutex_unlock(&srv.lock)
+    let t0: i64 = 1000
+    picture_clipboard_ask(&board, 100, t0)
+    check(board.receive.id != 0 && !board.arrived, "ask started incoming transfer")
+    let rwin = board.receive.id
+    let key = board.atoms[Name.Key]
+    let png = board.atoms[Name.Png]
+    let targets = [png]
+    pt.set_prop32(&srv, rwin, key, 4, targets[..])
+    var sel_notify = ev.Event { kind: 31, time: 100, window: rwin, atom: board.atoms[Name.Clipboard] }
+    sel_notify.raw.words[4] = board.atoms[Name.Targets]
+    sel_notify.raw.words[5] = key
+    check(picture_clipboard_event(&board, &sel_notify, t0 + 10), "targets handled")
+
+    // Owner responds with INCR hint of 1024 bytes.
+    let hint = [1024u32]
+    pt.set_prop32(&srv, rwin, key, board.atoms[Name.Incr], hint[..])
+    sel_notify.raw.words[4] = png
+    check(picture_clipboard_event(&board, &sel_notify, t0 + 20), "INCR start handled")
+    check(board.receive.incremental, "receive entered INCR mode")
+
+    // Now trickle 4 bytes every 4000ms for 20 steps (80 seconds > TOTAL_MS=60s).
+    let tiny = [0x89u8, 0x50, 0x4e, 0x47]
+    var expired = false
+    for step in 1..22 {
+        let now = t0 + step * 4000
+        picture_clipboard_tick(&board, now)
+        if board.arrived { expired = now == t0+clip.TOTAL_MS; break }
+        pt.set_prop8(&srv, rwin, key, png, tiny[..])
+        let prop_ev = ev.Event { kind: 28, window: rwin, atom: key, state: 0 }
+        let _ = picture_clipboard_event(&board, &prop_ev, now)
+    }
+    check(expired && board.receive.id == 0 && board.file == 0, "trickled INCR receive expires at TOTAL_MS")
+    picture_clipboard_done(&board)
+
+    // 2. Huge INCR hint (> 128 MiB) must be rejected immediately.
+    picture_clipboard_ask(&board, 101, 200000)
+    let rwin2 = board.receive.id
+    pt.set_prop32(&srv, rwin2, key, 4, targets[..])
+    sel_notify = ev.Event { kind: 31, time: 101, window: rwin2, atom: board.atoms[Name.Clipboard] }
+    sel_notify.raw.words[4] = board.atoms[Name.Targets]
+    sel_notify.raw.words[5] = key
+    let _ = picture_clipboard_event(&board, &sel_notify, 200010)
+    let huge = [0x20000000u32] // 512 MiB
+    pt.set_prop32(&srv, rwin2, key, board.atoms[Name.Incr], huge[..])
+    sel_notify.raw.words[4] = png
+    let _ = picture_clipboard_event(&board, &sel_notify, 200020)
+    check(board.arrived && board.receive.id == 0 && board.file == 0, "oversized INCR hint rejected immediately")
+    picture_clipboard_done(&board)
+
+    // A peer can advertise a small minimum. Set the byte counter close to
+    // the end to exercise the real write guard without allocating 128 MiB.
+    for pass in 0..4 {
+        let now = 210000+pass*10000
+        picture_clipboard_ask(&board,102,now)
+        let id = board.receive.id
+        pt.set_prop32(&srv,id,key,4,targets[..])
+        sel_notify.window = id
+        sel_notify.time = 102
+        sel_notify.raw.words[4] = board.atoms[Name.Targets]
+        let _ = picture_clipboard_event(&board,&sel_notify,now+10)
+        let small = [4u32]
+        pt.set_prop32(&srv,id,key,board.atoms[Name.Incr],small[..])
+        sel_notify.raw.words[4] = png
+        let _ = picture_clipboard_event(&board,&sel_notify,now+20)
+        check(board.receive.incremental,"fresh transfer after a failed paste")
+        let changed = ev.Event { kind:28,window:id,atom:key }
+        pt.set_prop8(&srv,id,key,png,tiny[..])
+        if pass == 0 { board.receive.size = PICTURE_MAX-3 }
+        if pass == 1 { board.receive.chunks = clip.PART_LIMIT }
+        var at = now+30
+        if pass == 2 { at = board.receive.due }
+        let _ = picture_clipboard_event(&board,&changed,at)
+        if pass == 3 {
+            pt.set_prop8(&srv,id,key,png,tiny[..0])
+            let _ = picture_clipboard_event(&board,&changed,at+1)
+            check(board.arrived && board.file != 0 && board.size == 4, "valid INCR through final empty chunk")
+        } else {
+            check(board.arrived && board.file == 0 && board.receive.id == 0, "byte, piece and event-before-tick limits")
+        }
+        picture_clipboard_done(&board)
+    }
+
+    // 3. Trickled Outgoing INCR send: requestor deletes property every 4s past TOTAL_MS=60s.
+    let fd = @syscall(319, "test-pic", 1)
+    check(fd >= 0, "memfd created")
+    if fd >= 0 {
+        // 16 MiB sparse memfd (> SMALL, requires 68 INCR chunks so 22 trickled steps exceed TOTAL_MS).
+        check(@syscall(77, fd, 16777216) == 0, "memfd sized to 16 MiB")
+        check(picture_clipboard_give(&board, fd + 1, 16777216, null, 0, 0, 200), "picture_clipboard_give")
+        @syscall(3, fd)
+        let req_win = 777u32
+        let req_prop = board.atoms[Name.Key]
+        var req_ev = ev.Event { kind: 30, time: 201, window: board.offer.id, atom: board.atoms[Name.Clipboard] }
+        req_ev.raw.words[3] = req_win
+        req_ev.raw.words[5] = png
+        req_ev.raw.words[6] = req_prop
+        let s0: i64 = 300000
+        check(picture_clipboard_event(&board, &req_ev, s0), "SelectionRequest started INCR send")
+        check(board.sends[0].id == req_win, "outgoing slot active")
+        // Ensure GetProperty on req_win returns kind=0 (deleted) so send_part sends next chunk.
+        pt.clear_prop(&srv, req_win, req_prop)
+        var send_expired = false
+        for step in 1..22 {
+            let now = s0 + step * 4000
+            picture_clipboard_tick(&board, now)
+            if board.sends[0].id == 0 { send_expired = now == s0+clip.TOTAL_MS; break }
+            let del_ev = ev.Event { kind: 28, window: req_win, atom: req_prop, state: 1 }
+            let _ = picture_clipboard_event(&board, &del_ev, now)
+        }
+        check(send_expired, "trickled INCR send expires at TOTAL_MS")
+    }
+
+    if failures > 0 { return 1 }
+    io_println("pictures/clipboard passed")
+    return 0
+}
