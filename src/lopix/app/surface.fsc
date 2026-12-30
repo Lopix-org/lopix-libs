@@ -106,7 +106,8 @@ struct Native {
     id: u32, client: Box, work: Box, backing: Backing, active: bool, mapped: bool, full: bool,
     resizing: resizing.Resize,
     // Taken off the screen after it was there. Before the first time it is painted all the same.
-    hidden: bool,
+    // map_reported is the core map state. mapped is effective visibility.
+    hidden: bool, map_reported: bool, away: bool,
     // Without a frame over the whole monitor, and that it was asked for.
     whole: bool, whole_wanted: bool,
     // Number of nodes without those of a popup.
@@ -490,14 +491,41 @@ fn in_front(w: *kit.Window, on: bool) -> bool {
 fn out_of_sight(w: *kit.Window) -> bool {
     let c = &w.app.native
     if !c.open || w.native.id == 0 { return w.native.hidden }
-    var a: win.Attributes
-    if win.attributes(&c.display,w.native.id,&a) != 0 { return false }
-    // 2 is viewable: it and everything around it is mapped.
-    if a.map_state != 2 { return true }
-    var atoms: [32]u32
-    let n = prop.take32(&c.display,ask_state(w),4,atoms[..])
-    for i in 0..n { if atoms[i] == c.away { return true } }
-    return false
+    return !w.native.mapped
+}
+
+// Visibility and focus are notifications. Applications that change their
+// controls here may call refresh. Merely hearing one needs no new layout.
+fn report_window(w: *kit.Window, kind: kit.ActionKind, on: bool) {
+    if !w.started || w.done { return }
+    let action = kit.Action { kind:kind,value:on as i64 }
+    let quiet = w.quiet
+    w.program.act(w.data,w,&action)
+    w.quiet = quiet
+}
+fn visibility(w: *kit.Window) {
+    let n = &w.native
+    let was = n.mapped
+    n.mapped = n.map_reported && !n.away
+    // Paint the initial frame even before the first MapNotify. Thereafter
+    // keep the same effective visibility for sheets, images and stage hosts.
+    n.hidden = !n.mapped && (n.away || n.hidden || was)
+    if n.mapped == was { return }
+    w.repaint = true
+    if n.mapped {
+        // An Expose can precede the restore. Discard old repair rectangles
+        // and rebuild before copying even one pixel of this generation.
+        n.backing.repairs = Damage {}
+        w.touched = Box {}
+        w.rebuild = true
+    } else {
+        if w.popup.kind != input.PopupKind.Question { input.dismiss(w) }
+        if w.app.dragging.window == w { dragging.cancel(w.app) }
+        tips.forget(w)
+        cancel_input(&w.state)
+        w.state.hover = ControlKey {}
+    }
+    report_window(w,kit.ActionKind.Visibility,n.mapped)
 }
 fn supports(d: *const x.Display, atom: u32) -> bool {
     var known: [1024]u32
@@ -765,9 +793,11 @@ fn take_state(w: *kit.Window, asked: u32) {
     let n = prop.take32(&c.display,asked,4,atoms[..])
     var found = 0
     var whole = false
+    var away = false
     for i in 0..n {
         if atoms[i] == c.wide || atoms[i] == c.tall { found += 1 }
         if atoms[i] == c.whole { whole = true }
+        if atoms[i] == c.away { away = true }
     }
     if whole != w.native.whole {
         // As below, when somebody else asked for it.
@@ -780,6 +810,8 @@ fn take_state(w: *kit.Window, asked: u32) {
     // Some window managers resize first and tell the state afterwards.
     if full && !w.native.full && kit.now()-w.native.moved < 500 && w.native.before.w > 0 { w.normal = w.native.before }
     w.native.full = full
+    w.native.away = away
+    visibility(w)
 }
 fn note_place(w: *kit.Window, state: u32) {
     if state != 0 { take_state(w,state) }
@@ -1341,22 +1373,20 @@ fn window_event(w: *kit.Window, e: *const ev.Event, old: ControlKey) {
         17 => { n.id = 0; w.done = true }
         19 => {
             let state = ask_state(w)
-            n.mapped = true
-            n.hidden = false
-            w.repaint = true
+            n.map_reported = true
             locate(w)
+            // Publish once, after both halves of the state are known.
             take_state(w,state)
         }
         18 => {
-            n.mapped = false
+            n.map_reported = false
             n.hidden = true
-            if w.popup.kind != input.PopupKind.Question { input.dismiss(w) }
-            cancel_input(&w.state)
-            w.repaint = true
+            visibility(w)
         }
         9,10 => {
             // Grabs of a popup do not change who has the keyboard.
             if e.state == 1 || e.state == 2 { return }
+            let previous = n.active
             n.active = e.kind == 9
             sheets.focused(w,e)
             if !n.active {
@@ -1366,6 +1396,7 @@ fn window_event(w: *kit.Window, e: *const ev.Event, old: ControlKey) {
                 if !valid_key(w.state.focus) { w.state.focus = old }
             }
             w.repaint = true
+            if n.active != previous { report_window(w,kit.ActionKind.Active,n.active) }
         }
         8 => {
             // Into an inner window is not away.
