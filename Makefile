@@ -84,8 +84,9 @@ SECRET_SANDBOX = timeout 30 bwrap --die-with-parent --new-session --unshare-all 
 	--setenv HOME /tmp/home --setenv LANG C.UTF-8 --setenv PATH /usr/bin --setenv LOPIX_KEYRING_TEST 1 \
 	--ro-bind $(abspath $(SECRET_CLIENT)) /suite/native --chdir /tmp
 .PHONY: secrets secrets-keyring secrets-gnome
-secrets: $(SECRET_CLIENT)
+secrets: $(SECRET_CLIENT) $(BUILD)/tests/service/secret_events
 	$(SECRET_SANDBOX) dbus-run-session -- /suite/native absent
+	$(SECRET_SANDBOX) --ro-bind "$(abspath $(BUILD)/tests/service/secret_events)" /suite/events dbus-run-session -- /suite/events
 secrets-keyring: $(SECRET_CLIENT)
 	$(SECRET_SANDBOX) --ro-bind "$(abspath $(KEYRING_FIXTURE))" /suite/provider dbus-run-session -- /suite/native fixture
 secrets-gnome: $(SECRET_CLIENT)
