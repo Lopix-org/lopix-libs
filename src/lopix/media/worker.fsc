@@ -3,6 +3,7 @@
 import std.mem
 import std.os
 import std.math
+import std.sync
 import lopix.media.channel as ch
 import lopix.media.ffmpeg as ff
 import lopix.pictures.fence as fence
@@ -23,6 +24,59 @@ fn fail(code: i64) -> i64 {
     let _ = os_write(1,&r as *const u8,sizeof(ch.Reply))
     return 1
 }
+// One reader on fd 1. It services sound itself and hands pictures to a
+// single thread. SOCK_SEQPACKET preserves each reply in either order.
+// No lock is held while doing decoder work. The two cursors share only
+// read-only source bytes and metadata. A combined order owns both slots.
+struct Pictures {
+    decoder:*ff.Decoder, memory:*u8, lock:Mutex, wake:CondVar,
+    order:ch.Order, busy:bool, stop:bool,
+}
+fn answer(d:*ff.Decoder, memory:*u8, o:ch.Order) -> ch.Reply {
+    let at = min_i64(o.position,d.duration_us-1)
+    var r = ch.Reply { code:ch.READY,generation:o.generation,width:d.width,height:d.height,
+        duration:d.duration_us,audio:d.audio,has_audio:d.has_audio,sound_only:o.sound && !o.video }
+    if o.video && d.width == 0 { r.next = d.duration_us }
+    else if o.video {
+        let out = (memory+o.slot*ch.FRAME_BYTES) as *u32
+        var w = o.width
+        var h = o.height
+        if w == 0 { w = d.width; h = d.height }
+        if (o.seek && !ff.seek_video(d,at)) || !ff.video_sized(d,at,w,h,out[..w*h]) {
+            r.code = ch.BROKEN
+            return r
+        }
+        r.stamp = d.video_us; r.next = d.next_us
+    }
+    if o.sound && d.audio {
+        if o.seek && !ff.seek_audio(d,at) { r.count = -1; return r }
+        let pcm = (memory+ch.AUDIO_AT) as *i16
+        // Several short packets (Opus, AAC) fit in one bounded reply.
+        while r.count < ch.SAMPLES {
+            let n = ff.sound(d,pcm[r.count*2..ch.SAMPLES*2])
+            if n < 0 { r.count = -1; break }
+            if n == 0 { break }
+            if r.count == 0 { r.audio_time = d.audio_us }
+            r.count += n
+        }
+    }
+    return r
+}
+fn pictures(p:*Pictures) {
+    mutex_lock(&p.lock)
+    loop {
+        while !p.busy && !p.stop { cond_wait(&p.wake,&p.lock) }
+        if p.stop { mutex_unlock(&p.lock); return }
+        let o = p.order
+        mutex_unlock(&p.lock)
+        let r = answer(p.decoder,p.memory,o)
+        mutex_lock(&p.lock)
+        p.busy = false
+        mutex_unlock(&p.lock)
+        if @syscall(1,1,&r,sizeof(ch.Reply)) != sizeof(ch.Reply) { os_exit(1) }
+        mutex_lock(&p.lock)
+    }
+}
 fn serve() -> i64 {
     if @syscall(436,3,0xffffffff,0) != 0 { return fail(ch.NO_WORKER) }
     // A peer that closes a packet socket with an unread order can discard
@@ -38,33 +92,45 @@ fn serve() -> i64 {
     if input == null || memory == null { return fail(ch.NO_WORKER) }
     @syscall(3,0); @syscall(3,2)
     maps.go_first()
+    mem_enable_mt()
     if !ff.prepare() { return fail(ch.MISSING) }
     // Preload the optional shared libraries before restricting access. No
     // input byte goes to the demuxer until the child has relinquished I/O.
-    if !fence.fence_memory(maps.used()+1536*1024*1024) || !fence.fence(false) { return fail(ch.NO_WORKER) }
+    if !fence.fence_memory(maps.used()+1536*1024*1024) || !fence.fence_worker() { return fail(ch.NO_WORKER) }
     var d: ff.Decoder
     if !ff.open(&d,input[..length]) { return fail(ch.UNSUPPORTED) }
     defer ff.close(&d)
     let music = d.v.codec == null
     if (!music && !ch.dimensions(d.width,d.height)) || d.duration_us <= 0 || d.duration_us > ch.DAY { return fail(ch.UNSUPPORTED) }
-    let sound = (memory+ch.AUDIO_AT) as *i16
+    var p = Pictures { decoder:&d,memory:memory }
+    if music || !d.audio { return orders(&p,o,false) }
+    var t = thread_spawn(pictures,&p)
+    if !thread_valid(t) { return fail(ch.NO_WORKER) }
+    let result = orders(&p,o,true)
+    // Close joins before ff.close. A parent that closes or times out
+    // kills the whole process and never joins a stalled decoder.
+    mutex_lock(&p.lock)
+    p.stop = true
+    cond_notify_one(&p.wake)
+    mutex_unlock(&p.lock)
+    if !thread_join(&t) { os_exit(1) }
+    return result
+}
+fn orders(p:*Pictures, first:ch.Order, parallel:bool) -> i64 {
+    var o = first
     loop {
-        if o.slot < 0 || o.slot > 1 || o.position < 0 { return fail(ch.BROKEN) }
-        let at = min_i64(o.position,d.duration_us-1)
-        if o.seek && !ff.seek(&d,at) { return fail(ch.BROKEN) }
-        var r = ch.Reply { code:ch.READY,generation:o.generation,width:d.width,height:d.height,duration:d.duration_us,
-            audio:d.audio,has_audio:d.has_audio }
-        if o.video && music { r.next = d.duration_us }
-        else if o.video {
-            let out = (memory+o.slot*ch.FRAME_BYTES) as *u32
-            if !ff.video(&d,at,out[..d.width*d.height]) { return fail(ch.BROKEN) }
-            r.stamp = d.video_us; r.next = d.next_us
+        if !ch.fits(&o) { return fail(ch.BROKEN) }
+        let dispatch = o.video && !o.sound && parallel
+        if o.video && parallel {
+            mutex_lock(&p.lock)
+            if p.busy { mutex_unlock(&p.lock); return fail(ch.BROKEN) }
+            if dispatch { p.order = o; p.busy = true; cond_notify_one(&p.wake) }
+            mutex_unlock(&p.lock)
         }
-        if o.sound && d.audio {
-            r.count = ff.sound(&d,sound[..ch.SAMPLES*2])
-            r.audio_time = d.audio_us
+        if !dispatch {
+            let r = answer(p.decoder,p.memory,o)
+            if @syscall(1,1,&r,sizeof(ch.Reply)) != sizeof(ch.Reply) { return 1 }
         }
-        if @syscall(1,1,&r,sizeof(ch.Reply)) != sizeof(ch.Reply) { return 1 }
         if @syscall(0,1,&o,sizeof(ch.Order)) != sizeof(ch.Order) { break }
     }
     return 0

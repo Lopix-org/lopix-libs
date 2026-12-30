@@ -13,7 +13,7 @@ struct Decoder {
     scale: *void, pixel_format: i32, ahead: bool, displayed: bool,
     swr: *void, pcm: *u8, used: i64, have: i64, block_us: i64, skip_to: i64,
     rate: i32, channels: i32, sample_format: i32,
-    made_format: i32, made_range: i32, made_space: i32,
+    made_format: i32, made_range: i32, made_space: i32, made_w: i64, made_h: i64,
 }
 fn prepare() -> bool { return load() }
 fn close_audio(d: *Decoder) {
@@ -50,7 +50,10 @@ fn initialize(d: *Decoder, bytes: []const u8) -> bool {
     if d.pixel_format < 0 || d.current == null || d.bgra == null { return false }
     if scale_adapts {
         d.scale = scale_alloc()
-        if d.scale == null || option(d.scale,"threads","1",0) < 0 { return false }
+        var threads = "1"
+        if processors > 1 { threads = "2" }
+        if d.scale == null || option(d.scale,"threads",threads,0) < 0 ||
+            option(d.scale,"sws_flags","bilinear",0) < 0 { return false }
     }
     if input.next(&d.v) != 1 { return false }
     d.v.origin = d.v.timestamp
@@ -90,19 +93,26 @@ fn open(d: *Decoder, bytes: []const u8) -> bool {
 }
 fn seek(d: *Decoder, target_us: i64) -> bool {
     if (d.v.codec == null && !d.audio) || target_us < 0 || target_us > d.duration_us { return false }
-    if d.v.codec != null {
-        if !input.jump(&d.v,target_us) { return false }
-        d.displayed = false
-        d.ahead = false
-        d.next_us = 0
-    }
-    if d.audio {
-        if !input.jump(&d.a,max_i64(0,target_us-100000)) { close_audio(d); return d.v.codec != null }
-        if d.swr != null { swr_free(&d.swr) }
-        d.skip_to = target_us
-        d.have = 0
-        d.used = 0
-    }
+    if d.v.codec != null && !seek_video(d,target_us) { return false }
+    if d.audio && !seek_audio(d,target_us) { close_audio(d); return d.v.codec != null }
+    return true
+}
+// A picture seek must not flush the sound cursor or its preroll. Each
+// cursor and all of its conversion state have just one owner during play.
+fn seek_video(d: *Decoder, target_us: i64) -> bool {
+    if d.v.codec == null || target_us < 0 || target_us > d.duration_us || !input.jump(&d.v,target_us) { return false }
+    d.displayed = false
+    d.ahead = false
+    d.next_us = 0
+    return true
+}
+fn seek_audio(d: *Decoder, target_us: i64) -> bool {
+    if !d.audio || target_us < 0 || target_us > d.duration_us ||
+        !input.jump(&d.a,max_i64(0,target_us-100000)) { return false }
+    if d.swr != null { swr_free(&d.swr) }
+    d.skip_to = target_us
+    d.have = 0
+    d.used = 0
     return true
 }
 fn advance(d: *Decoder, target: i64) -> bool {
@@ -130,18 +140,19 @@ fn advance(d: *Decoder, target: i64) -> bool {
 }
 // Before libswscale 9 the conversion is made for one format and its colors, on one
 // thread. A picture with others gets a new one.
-fn converter(d: *Decoder) -> bool {
+fn converter(d: *Decoder, width: i64, height: i64) -> bool {
     if scale_adapts { return d.scale != null }
     let format = d.current.format
     let range = frame_range(d.current)
     let space = frame_space(d.current)
     if d.scale != null {
-        if d.made_format == format && d.made_range == range && d.made_space == space { return true }
+        if d.made_format == format && d.made_range == range && d.made_space == space &&
+            d.made_w == width && d.made_h == height { return true }
         scale_free(d.scale)
     }
     let w = d.width as i32
     let h = d.height as i32
-    d.scale = scale_make(w,h,format,w,h,d.pixel_format,4,null,null,null) // SWS_BICUBIC
+    d.scale = scale_make(w,h,format,width as i32,height as i32,d.pixel_format,2,null,null,null) // SWS_BILINEAR
     if d.scale == null { return false }
     var from: *i32
     var to: *i32
@@ -158,23 +169,41 @@ fn converter(d: *Decoder) -> bool {
     d.made_format = format
     d.made_range = range
     d.made_space = space
+    d.made_w = width
+    d.made_h = height
     return true
 }
 fn video(d: *Decoder, target_us: i64, pixels: []u32) -> bool {
-    if d.v.codec == null || target_us < 0 || target_us > d.duration_us || pixels.len < d.width*d.height { return false }
     if d.displayed && target_us < d.video_us && !seek(d,target_us) { return false }
+    return video_sized(d,target_us,d.width,d.height,pixels)
+}
+// The presented dimensions are independent of the source and its limits.
+// Let libswscale own the aligned, padded AVFrame, including on odd sizes.
+fn video_sized(d: *Decoder, target_us: i64, w: i64, h: i64, pixels: []u32) -> bool {
+    if d.v.codec == null || target_us < 0 || target_us > d.duration_us ||
+        w < 1 || h < 1 || w > 32767 || h > 32767 || w*h > 33554432 || pixels.len < w*h { return false }
+    if d.displayed && target_us < d.video_us && !seek_video(d,target_us) { return false }
     if !advance(d,target_us) { return false }
     let image = d.bgra
+    if image.width as i64 != w || image.height as i64 != h { frame_unref(image) }
     if image.data[0] == null {
-        image.width = d.width as i32
-        image.height = d.height as i32
+        image.width = w as i32
+        image.height = h as i32
         image.format = d.pixel_format
-        if !converter(d) || scale_frame(d.scale,image,d.current) < 0 { return false }
+        if !converter(d,w,h) || scale_frame(d.scale,image,d.current) < 0 { frame_unref(image); return false }
     }
-    if image.data[0] == null || image.pitch[0] as i64 < d.width*4 { return false }
-    for y in 0..d.height {
+    if image.data[0] == null || image.pitch[0] as i64 < w*4 { return false }
+    // BGRA conversion supplies opaque alpha for sources without alpha.
+    let desc = describe_pixels(d.current.format)
+    let alpha = desc == null || (desc.flags & 128u64) != 0 // AV_PIX_FMT_FLAG_ALPHA
+    if !alpha && image.pitch[0] as i64 == w*4 {
+        mem_copy_bytes(pixels.ptr as *u8,image.data[0],w*h*4)
+        return true
+    }
+    for y in 0..h {
         let row = (image.data[0]+y*image.pitch[0] as i64) as *u32
-        for x in 0..d.width { pixels[y*d.width+x] = row[x] | 0xff000000u32 }
+        if !alpha { mem_copy_bytes(&pixels[y*w] as *u8,row as *u8,w*4) }
+        else { for x in 0..w { pixels[y*w+x] = row[x] | 0xff000000u32 } }
     }
     return true
 }

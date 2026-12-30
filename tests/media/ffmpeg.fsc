@@ -4,16 +4,39 @@
 import std.io
 import std.mem
 import std.os
+import std.sync
 import media.ff_fixture as mkv
 import lopix.media.ffmpeg as ff
 import lopix.media.ff_abi as abi
 import lopix.pictures.fence as sandbox
+import lopix.pictures.helper as maps
 
 var colors: [1048576]u8
 var silent: [1048576]u8
 var pixels: [129600]u32
 var samples: [8192]i16
 var failures: i64
+var get_option: extern fn(*void,*const u8,i32,*i64) -> i32
+var cpus: i64
+fn threads(ctx:*void) -> i64 {
+    var n: i64
+    if get_option == null || get_option(ctx,"threads",0,&n) != 0 { return -1 }
+    return n
+}
+fn restricted() -> bool {
+    var none: [1]*const u8
+    return @syscall(57) == -1 && @syscall(56,17,0,0,0,0) == -1 &&
+        @syscall(59,"/usr/bin/false",&none,&none) == -1 && @syscall(2,"/etc/passwd",0,0) == -1 &&
+        @syscall(257,-100,"/etc/passwd",0,0) == -1 && @syscall(41,2,1,0) == -1
+}
+fn inside(ok:*bool) { *ok = thread_id() != @syscall(39) as u64 && restricted() }
+fn limits() {
+    var ok = false
+    var t = thread_spawn(inside,&ok)
+    check(thread_valid(t) && thread_join(&t) && ok,"decoder thread starts and inherits restrictions")
+    check(restricted(),"worker refuses fork, process clone, exec, open, openat and socket")
+    check(@syscall(9,0,2147483648,3,0x22,-1,0) == -12,"worker address space is still bounded")
+}
 fn check(ok: bool, name: *const u8) {
     if ok { return }
     io_eprint("FAIL "); io_eprintln(name)
@@ -29,6 +52,11 @@ fn generated() {
     check(!ff.open(&d,"not a media file"[..]),"unrecognized container")
     check(!ff.open(&d,"1234ftypbad data"[..]),"broken MP4")
     if !ff.open(&d,f.data[..f.n]) { check(false,"open AVC in Matroska"); return }
+    if cpus > 1 {
+        check(threads(d.v.codec) > 1 && threads(d.v.codec) <= 3,"bounded parallel AVC")
+        if abi.scale_adapts { check(threads(d.scale) == 2,"two conversion threads") }
+    }
+    if d.audio { check(threads(d.a.codec) == 1,"one sound decoder") }
     check(d.has_audio && d.audio == abi.audio_available,"present audio and usable converter")
     check(d.width == 16 && d.height == 16 && d.duration_us == 20000,"display dimensions and duration")
     check(!ff.video(&d,0,pixels[..255]) && !ff.video(&d,-1,pixels[..]),"output and time bounds")
@@ -103,6 +131,11 @@ fn containers(vp8: []const u8) {
         ff.video(&d,0,pixels[..]) && near(pixels[16*96+24],0xff0000) &&
         near(pixels[16*96+72],0x00ff00) && near(pixels[48*96+24],0x0000ff) &&
         near(pixels[48*96+72],0xffffff),"WebM VP8 color quadrants")
+    pixels[47*31] = 7
+    check(ff.video_sized(&d,0,47,31,pixels[..47*31]) && near(pixels[7*47+12],0xff0000) &&
+        near(pixels[23*47+35],0xffffff) && pixels[47*31] == 7,"odd stage size and last byte bound")
+    check(!ff.video_sized(&d,0,48,32,pixels[..100]) && ff.video_sized(&d,0,160,100,pixels[..]) &&
+        near(pixels[80*160+30],0x0000ff) && d.width == 96 && d.height == 64,"refit a paused frame")
 }
 
 // Frames of an MP3 without a header about its length. All zero behind the four bytes is
@@ -248,6 +281,8 @@ fn read(path: *const u8, storage: []u8) -> i64 {
     return os_read(fd,storage.ptr,storage.len)
 }
 fn main() -> i64 {
+    mem_enable_mt()
+    cpus = cpu_count()
     var d: ff.Decoder
     var unprepared: mkv.File
     mkv.progressive(&unprepared)
@@ -260,11 +295,19 @@ fn main() -> i64 {
     let a = read("/suite/colors.mp4",colors[..])
     let b = read("/suite/silent.mp4",silent[..])
     stage()
-    if !ff.prepare() {
-        io_println("SKIP optional FFmpeg libraries unavailable")
-        return 0
+    let ready = ff.prepare()
+    if ready {
+        var h: abi.Handles
+        if abi.find_release(abi.library,&h) < 0 { return 1 }
+        get_option = abi.ff_symbol(h.util,"av_opt_get_int") as extern fn(*void,*const u8,i32,*i64) -> i32
     }
-    if !ff.prepare() || !sandbox.fence(false) { return 1 }
+    if !sandbox.fence_memory(maps.used()+1536*1024*1024) || !sandbox.fence_worker() { return 1 }
+    limits()
+    if !ready {
+        io_println("SKIP optional FFmpeg libraries unavailable")
+        return failures
+    }
+    if !ff.prepare() { return 1 }
     generated()
     music()
     containers(picture[20..])
