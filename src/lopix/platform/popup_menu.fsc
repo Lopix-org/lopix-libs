@@ -5,6 +5,7 @@
 import lopix.access.bridge as at
 import lopix.access.menu_rows
 import lopix.draw.canvas
+import lopix.draw.layer as layers
 import lopix.draw.damage
 import lopix.draw.xcb as render
 import lopix.theme.index
@@ -108,7 +109,7 @@ struct PopupMenuLevel {
     // The row that the last picture showed below the pointer.
     hot: ControlKey,
     // Panel and shadow only. Rows, scroll thumb and backdrop stay live.
-    panel: Canvas,
+    panel: Canvas, picture: layers.Layer, row: layers.Layer,
 }
 
 struct PopupMenuStamp {
@@ -225,21 +226,22 @@ fn pm_paint_stale(p: *PopupMenu, level: i64) -> bool {
     defer finish(&c)
     // Replace every pixel at once. A compositor would show a half drawn menu.
     // Not a cairo group: popup_begin moves the origin of the canvas surface.
-    var whole: Canvas
-    if !begin(cairo_surface_create_similar(c.surface,0x3000,b.w as i32,b.h as i32),p.theme.scale,&whole) { return false }
-    defer finish(&whole)
+    if !layers.prepare(&a.picture,&c,b.w,b.h,p.theme.scale,false) { return false }
+    let whole = &a.picture.canvas
+    cairo_save(whole.cr)
+    defer cairo_restore(whole.cr)
     if part {
         // Area begins at the menu, and the window at its shadow.
         area.x += v.bounds.x-b.x
         area.y += v.bounds.y-b.y
-        pm_clip(&whole,area)
+        pm_clip(whole,area)
         cairo_scale(whole.cr,p.theme.scale,p.theme.scale)
         pm_clip(&c,area)
     }
-    if !pm_paint_glows(p,level,&whole,b,area,part) {
-        pm_layer(p,level,&whole,b,&p.input,pm_child(p,level),area,Box {})
+    if !pm_paint_glows(p,level,whole,b,area,part) {
+        pm_layer(p,level,whole,b,&p.input,pm_child(p,level),area,Box {})
     }
-    if a.composited && p.request.layer != 0 && !pm_backdrop(p,&whole,b) { return false }
+    if a.composited && p.request.layer != 0 && !pm_backdrop(p,whole,b) { return false }
     cairo_identity_matrix(c.cr)
     cairo_set_source_surface(c.cr,whole.surface,0.0,0.0)
     cairo_set_operator(c.cr,1)
@@ -335,12 +337,11 @@ fn pm_paint_glows(p: *PopupMenu, level: i64, whole: *const Canvas, b: Box, area:
         var on = Box { x:row.x+v.bounds.x-b.x,y:row.y+v.bounds.y-b.y,w:row.w,h:row.h }
         if part { on = intersect_device(on,area) }
         if on.w <= 0 || on.h <= 0 { continue }
-        var over: Canvas
-        if !begin(cairo_surface_create_similar(whole.surface,0x3000,on.w as i32,on.h as i32),p.theme.scale,&over) { return true }
-        defer finish(&over)
+        if !layers.prepare(&a.row,whole,row.w,row.h,p.theme.scale,true) { return true }
+        let over = &a.row.canvas
         var lit = p.input
         lit.hover = q.key
-        pm_layer(p,level,&over,b,&lit,ControlKey {},on,on)
+        pm_layer(p,level,over,b,&lit,ControlKey {},on,on)
         cairo_save(whole.cr)
         pm_clip(whole,on)
         cairo_set_source_surface(whole.cr,over.surface,on.x as f64,on.y as f64)
@@ -489,13 +490,19 @@ fn pm_tell(p: *PopupMenu) {
 
 fn pm_viewable(p: *const PopupMenu) -> bool { return p.request.dry || popup_viewable(p.display,p.request.owner) }
 
+fn pm_free_buffers(a: *PopupMenuLevel) {
+    finish(&a.panel)
+    layers.close(&a.picture)
+    layers.close(&a.row)
+}
+
 // Everything goes, a pending release too.
 fn pm_end(p: *PopupMenu) {
     if !p.live { return }
     p.live = false
     if !p.request.dry { pace_forget(&p.moves,p.display) }
     for i in 0..PM_LEVELS {
-        finish(&p.levels[i].panel)
+        pm_free_buffers(&p.levels[i])
         if p.levels[i].window != 0 { let _ = pm_gone(p,&p.levels[i]) }
         p.levels[i] = PopupMenuLevel {}
     }
@@ -533,7 +540,7 @@ fn pm_apply(p: *PopupMenu, change: PopupChange) -> bool {
         for j in 0..p.level_count {
             let a = &p.levels[j]
             if a.window == 0 || p.views[j].request.token != change.closed[i] { continue }
-            finish(&a.panel)
+            pm_free_buffers(a)
             if !pm_gone(p,a) { ok = false }
             a.window = 0
         }
