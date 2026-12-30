@@ -1,0 +1,54 @@
+# Lopix Libraries 0.2.0-dev
+
+Build native X11 applications in FicshScript on x86-64 Linux. Lopix ships
+as source modules. Import the application kit for a complete window, or
+use individual modules for drawing, text, input and desktop services.
+
+## Render the gallery
+
+Use GNU Make, FicshScript 26.3.4.1 with its matching standard library, and
+Bubblewrap. Set `FICSH_ROOT` to the directory containing `std`. The Makefile
+looks for `build/ficshc` there, then tries `ficshc` on your path. You can
+also set `FICSHC` to the full executable path.
+
+Install Cairo, Pango, GLib and a sans and monospace font such as DejaVu.
+See the [manifest](manifest.toml) for library names by module.
+
+```sh
+make gallery
+```
+
+Open `build/fast/gallery.png` to see the controls. Compare it with
+`build/fast/gallery-contrast.png` to check high contrast. The gallery
+runs offscreen, so it works without a desktop session.
+
+## Build an application
+
+The [application guide](docs/guide.md) walks through building a small list
+editor, testing a field and using the libraries in your own project.
+
+| Start here | What you'll find |
+| --- | --- |
+| [Starter project](examples/starter/) | A working app with persistent settings, keyboard shortcuts and Undo |
+| [Note](examples/note.fsc) | A single window with editable state and a placeholder for saving |
+| [Gallery](examples/scene.fsc) | Drawing controls onto a Cairo canvas |
+| [Application kit](src/lopix/app/kit.fsc) | Window, control and action APIs |
+
+## Check a change
+
+```sh
+make test
+make -f quick.mk quick
+```
+
+`make test` builds the gallery and checks values and widget state.
+For an X11 smoke test, point `SERVER` at a built Lopix Server executable
+and run `make smoke`. The runner starts a separate display. See
+[Contributing](CONTRIBUTING.md) for change and test guidelines.
+
+## License
+
+Copyright © 2026 Gavin X. The [MIT License](LICENSE) covers the original
+code, documentation and reusable artwork. The symbolic icons and file
+artwork derive from Lopix designs. See [NOTICE](NOTICE) for permissions
+covering official logos and wordmarks.

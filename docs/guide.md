@@ -1,0 +1,103 @@
+# Build a list editor
+
+Start with the [starter project](../examples/starter/) to get a working
+window with a small data model, a menu and a test that simulates user input.
+You can exercise the entire add, remove and undo sequence before opening a
+window on your own display.
+
+## Run a copy
+
+Follow the [build prerequisites](../README.md) and install Git, GNU tar
+and `desktop-file-validate`. Use a full Git checkout of the library. From
+its root, choose a new destination beside the repository.
+
+```sh
+export LOPIX_LIBS_REPO="$PWD"
+cp -R examples/starter ../my-list
+cd ../my-list
+make quick
+make picture
+```
+
+Expect `PASS starter`. Open `build/window.png` to see three entries with
+the second selected. The test uses a temporary home. On an X11 desktop,
+run `make run` to use the app with your own settings. Type an entry,
+press Enter, select the row, press Delete and choose **Undo**.
+
+The build reads `lopix.lock` and extracts the selected revision from
+`LOPIX_LIBS_REPO`. If Git reports an unknown object, check that your local
+repository has the history containing that revision. Editing the library
+working tree leaves the extracted copy unchanged.
+
+## Make it yours
+
+1. In [about.fsc](../examples/starter/src/about.fsc), change `NAME`,
+   `PROGRAM` and `ID`. Choose a stable reverse-domain ID you control.
+   Replace `data/icon.svg`. Run `make` to build and validate the desktop entry.
+2. Change the list rules in [entries.fsc](../examples/starter/src/entries.fsc)
+   and update [the test](../examples/starter/tests/run.fsc) at the same time.
+   Keep file operations in [store.fsc](../examples/starter/src/store.fsc).
+3. Open [main.fsc](../examples/starter/src/main.fsc). The `Model` holds
+   state between frames. The `view` function lays out controls using that
+   state. The `act` function receives actions, changes the model and saves
+   edits. Keep each control's ID stable across redraws.
+
+## Reject duplicate names
+
+The [Plants example](../tests/app/guide.fsc) demonstrates a stricter
+entry field. These excerpts belong to that program. Its model keeps the
+field state in `m.name`, and `known` compares the typed text with the list.
+
+```ficsh
+fn name_row(w: *kit.Window, form: *Box, m: *Model) {
+    var error: *const u8
+    if known(m) { error = "There is a plant with this name" }
+    let box = kit.row(w,form,"Name")
+    kit.field_as(w,box,FieldSpec { key:kit.key(Id.Name,1),name:"Name",error:error },&m.name)
+}
+```
+
+The field shows the error and blocks Enter while the name is a duplicate.
+A separate **Add** button can also request an insertion. Keep the final
+checks in `add` so they apply to every route.
+
+```ficsh
+let t = typed(m)
+if m.count == 8 || t.len == 0 || t.len > 63 || known(m) { return }
+```
+
+In the action handler, the field submits through `Submit`. The adjacent
+watering control sends `Change` with the selected value.
+
+```ficsh
+kit.ActionKind.Submit => { add(m) }
+kit.ActionKind.Change => { if a.id == Id.Water { m.water = a.value } }
+```
+
+The test enters the same name a second time and checks both the event
+result and the number of rows. Use this pattern in your copied project's
+`tests/run.fsc`, adapting the field ID and model to your app.
+
+```ficsh
+trial.write(w,Id.Name,"Fern"[..])
+check(!trial.submit(w,false) && m.count == 1,"twice the same name")
+```
+
+Run `make quick` again after each change. If you add a saved setting,
+also check it after reopening the window, as the starter does for sort order.
+
+## Use the library in an existing project
+
+Add the library's `src` and the FicshScript standard library root to
+the compiler search path. For example, from a directory with `main.fsc`,
+with `FICSH_ROOT` and `LOPIX_LIBS_REPO` set and `ficshc` on your path, run
+
+```sh
+ficshc -I "$LOPIX_LIBS_REPO/src" -I "$FICSH_ROOT" -O2 --memory=fast main.fsc -o my-app
+```
+
+This command uses the checked-out sources directly. For repeatable builds,
+record a tested revision and follow the [starter Makefile](../examples/starter/Makefile)
+to extract it. Match the [runtime libraries](../manifest.toml) to the
+modules your app imports and distribute the library's [license](../LICENSE)
+and [notice](../NOTICE) with your package.
