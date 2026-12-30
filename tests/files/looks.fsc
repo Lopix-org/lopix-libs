@@ -1,6 +1,9 @@
 // App and file looks: zero synchronous icon decode in looks.app, non-blocking
 // async metadata lookup, LRU cache beyond 64 entries, and clean teardown.
 import lopix.draw.canvas
+import lopix.app.kit as kit
+import lopix.app.rounds as rounds
+import lopix.app.trial as trial
 import lopix.files.looks as looks
 import lopix.files.pictures as pictures
 import lopix.icons.cache as icache
@@ -21,6 +24,37 @@ const THEME_IDX = "[Icon Theme]\nName=LooksTheme\nDirectories=scalable\n\n[scala
 
 var failures: i64
 var ready_calls: i64
+var application: kit.App
+var shown: looks.Look
+var program: looks.Look
+fn view(data: *void, w: *kit.Window) {
+    // Only text is visible. No call into the picture decoder marks this view.
+    shown = kit.file_look("/tmp/home/customdir")
+    program = kit.app_look("org.lopix.LooksSample.desktop")
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+fn metadata_view() {
+    let p = kit.Program { id:"org.example.Metadata",name:"Metadata",view:view,act:act }
+    let w = trial.open(&application,&p,null,300,200)
+    if w == null { check(false,"trial window"); return }
+    defer trial.close(w)
+    check(!shown.folder && program.missing && w.view_icons,"first view gets stand-ins and registers interest")
+    let l = &application.rounds
+    for _ in 0..400 {
+        mutex_lock(&l.lock)
+        let dirty = l.icons_dirty
+        mutex_unlock(&l.lock)
+        if dirty {
+            l.icons_due = 1
+            rounds.icons_ready(&application,1)
+            trial.settle(w)
+            if shown.folder && !program.missing { break }
+        }
+        os_sleep_ms(5)
+    }
+    check(shown.folder && str_equal(&shown.mime,"inode/directory") && str_equal(&shown.candidates[0],"looks-sample") &&
+          str_equal(&program.name,"Looks Sample"),"metadata wake delivers type, folder override and application name")
+}
 
 fn on_meta_ready(data: *void) {
     let _ = @atomic_fetch_add(&ready_calls, 1, seq_cst)
@@ -157,6 +191,24 @@ fn main() -> i64 {
     }
     check(dir_ready, "file_cached resolves folder and .directory icon on worker")
 
+    // A missing desktop entry must not schedule work on every repaint.
+    let misses = @atomic_load(&looks.app_disk_reads,relaxed)
+    let _ = looks.app_cached("org.example.Absent.desktop")
+    for _ in 0..400 {
+        if @atomic_load(&ready_calls,seq_cst) >= prev_ready+2 { break }
+        os_sleep_ms(5)
+    }
+    for _ in 0..8 { let _ = looks.app_cached("org.example.Absent.desktop") }
+    // The same queue processes this marker after any duplicate requests.
+    let _ = looks.file_cached("/tmp/home/a\nb")
+    var raw_hit = false
+    for _ in 0..400 {
+        let raw = looks.file_cached("/tmp/home/a\nb")
+        if raw.missing { raw_hit = true; break }
+        os_sleep_ms(5)
+    }
+    check(raw_hit && @atomic_load(&looks.app_disk_reads,relaxed) == misses+1,"raw path keys and one lookup for a missing app")
+
     // Invalidate drops cached entries cleanly.
     looks.invalidate()
     let after_inv = looks.app_cached("org.lopix.LooksSample.desktop")
@@ -164,6 +216,7 @@ fn main() -> i64 {
 
     looks.forget()
     icache.default_shutdown()
+    metadata_view()
     if failures != 0 { return 1 }
     io_println("PASS files/looks")
     return 0
