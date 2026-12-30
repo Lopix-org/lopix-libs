@@ -1,6 +1,6 @@
 include Makefile
 
-# The dropdown: its page beside the concept with every way to use the list, then a
+# The dropdown: reference page with every way to use the list, then a
 # real server.
 $(BUILD)/tests/combo/live $(BUILD)/tests/combo/gallery: COMPILE += -I tests
 $(BUILD)/tests/combo/live: tests/gallery_runner/frame.fsc

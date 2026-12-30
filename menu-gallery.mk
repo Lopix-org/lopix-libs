@@ -1,4 +1,4 @@
-# The concept menus and their states: both themes, high contrast, three scales,
+# Menus and their states: both themes, high contrast, three scales,
 # with and without a compositor.
 include Makefile
 

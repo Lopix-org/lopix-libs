@@ -1,4 +1,4 @@
-# Settings bottom bar and dialogs: the concept's pictures, states, input and speech.
+# Settings bottom bar and dialogs: the reference images, states, input and speech.
 include keyed-access.mk
 
 CHANGE_PROGRAMS := examples/change_gallery tests/change_bar/unit tests/change_bar/panel

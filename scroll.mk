@@ -1,7 +1,7 @@
 # Fractions of a wheel step from a real X server: Xorg without a graphics card or devices of
 # the computer (video driver dummy), and a pointer that this test moves (input driver
 # inputtest, part of the server). lopix-server makes only whole steps, see stage.mk.
-#   make -f scroll.mk scroll     XLIBRE and DUMMY_DRIVERS as in the test queue
+#   make -f scroll.mk scroll     set XLIBRE to the executable and DUMMY_DRIVERS to the module directory
 include Makefile
 COMPILE += -I tests
 MODULES := /usr/lib/xorg/modules/xlibre-25
