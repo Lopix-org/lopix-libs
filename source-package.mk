@@ -15,7 +15,7 @@ $(PACKAGE):
 package-consumer: | $(PACKAGE)
 	$(eval override archive := $(shell mktemp -d $(abspath $(PACKAGE))/archive.XXXXXXXX))
 	$(if $(archive),,$(error cannot allocate isolated archive directory))
-	tar -cf $(PACKAGE)/src.tar src
+	tar -cf $(PACKAGE)/src.tar src LICENSE NOTICE
 	$(ISOLATE) --tmpfs /suite --bind "$(archive)" /out --chdir /tmp/home \
 		--ro-bind "$(abspath $(PACKAGE))/src.tar" /src.tar /usr/bin/tar -xf /src.tar -C /out
 	$(ISOLATE) --tmpfs /suite --bind "$(archive)" /out --chdir /tmp/home \
