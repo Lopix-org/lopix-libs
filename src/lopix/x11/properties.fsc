@@ -1,4 +1,5 @@
 import lopix.x11.core
+import lopix.x11.wire as wire
 import std.mem
 
 struct AtomReply { header: u32, length: u32, atom: u32 }
@@ -27,10 +28,36 @@ fn owner(d: *const Display, selection: u32, out: *u32) -> bool {
     return true
 }
 
+fn cache_find(d: *const Display, name: []const u8) -> u32 {
+    let cache = d.atoms
+    if cache == null { return 0 }
+    for &a in cache.entries[..cache.count] {
+        if a.len == name.len && mem_cmp_bytes(&a.name, name.ptr, a.len) == 0 { return a.id }
+    }
+    return 0
+}
+fn cache_put(d: *const Display, name: []const u8, id: u32) {
+    let cache = d.atoms
+    if id == 0 || cache == null || name.len <= 0 || name.len > cache.entries[0].name[..].len { return }
+    for &a in cache.entries[..cache.count] {
+        if a.len == name.len && mem_cmp_bytes(&a.name, name.ptr, a.len) == 0 { return }
+    }
+    if cache.count >= cache.entries[..].len { return }
+    let a = &cache.entries[cache.count]
+    mem_copy_bytes(&a.name, name.ptr, name.len)
+    a.len = name.len
+    a.id = id
+    cache.count += 1
+}
+
 fn atom(d: *const Display, name: []const u8) -> u32 {
     if name.len == 0 || name.len > 65535 { return 0 }
+    let cached = cache_find(d, name)
+    if cached != 0 { return cached }
     let seq = xcb_intern_atom(d.conn, 0, name.len as u16, name.ptr)
-    return take_atom(d,seq)
+    let id = take_atom(d, seq)
+    cache_put(d, name, id)
+    return id
 }
 fn take_atom(d: *const Display, seq: u32) -> u32 {
     let r = xcb_intern_atom_reply(d.conn, seq, null)
@@ -41,37 +68,25 @@ fn take_atom(d: *const Display, seq: u32) -> u32 {
 }
 
 // Issue a group before waiting. The name and destination are borrowed until
-// take_atoms. Only these protocol groups use the connection's cache, so
-// arbitrary calls to atom cannot fill it.
+// take_atoms. Both atom() and ask_atom()/take_atoms() share the connection's cache.
 struct AtomRequest { name: []const u8, dest: *u32, seq: u32, sent: bool }
 fn ask_atom(d: *const Display, name: []const u8, dest: *u32) -> AtomRequest {
     var q = AtomRequest { name:name,dest:dest }
     *dest = 0
     if name.len <= 0 || name.len > 65535 { return q }
-    let cache = d.atoms
-    if cache != null {
-        for &a in cache.entries[..cache.count] {
-            if a.len == name.len && mem_cmp_bytes(&a.name,name.ptr,a.len) == 0 { *dest = a.id; return q }
-        }
-    }
+    let cached = cache_find(d, name)
+    if cached != 0 { *dest = cached; return q }
     q.seq = xcb_intern_atom(d.conn,0,name.len as u16,name.ptr)
     q.sent = true
     return q
 }
 fn take_atoms(d: *const Display, batch: []const AtomRequest) -> bool {
     var ok = true
-    let cache = d.atoms
     for &q in batch {
         if q.sent {
             let id = take_atom(d,q.seq)
             *q.dest = id
-            if id != 0 && cache != null && cache.count < cache.entries[..].len && q.name.len <= cache.entries[0].name[..].len {
-                let a = &cache.entries[cache.count]
-                mem_copy_bytes(&a.name,q.name.ptr,q.name.len)
-                a.len = q.name.len
-                a.id = id
-                cache.count += 1
-            }
+            cache_put(d, q.name, id)
         }
         // Even a failed request must not strand the following replies.
         if *q.dest == 0 { ok = false }
@@ -84,10 +99,25 @@ fn put8(d: *const Display, id: u32, key: u32, kind: u32, data: []const u8) -> bo
     return check(d, xcb_change_property_checked(d.conn, 0, id, key, kind, 8,
         data.len as u32, data.ptr as *const void)) == 0
 }
+fn queue_put8(d: *const Display, id: u32, key: u32, kind: u32, data: []const u8) -> bool {
+    if data.len > 262116 { return false }
+    let _ = wire.xcb_change_property(d.conn, 0, id, key, kind, 8,
+        data.len as u32, data.ptr as *const void)
+    return xcb_connection_has_error(d.conn) == 0
+}
 fn put32(d: *const Display, id: u32, key: u32, kind: u32, data: []const u32) -> bool {
     if data.len > 65529 { return false }
     return check(d, xcb_change_property_checked(d.conn, 0, id, key, kind, 32,
         data.len as u32, data.ptr as *const void)) == 0
+}
+fn queue_put32(d: *const Display, id: u32, key: u32, kind: u32, data: []const u32) -> bool {
+    if data.len > 65529 { return false }
+    let _ = wire.xcb_change_property(d.conn, 0, id, key, kind, 32,
+        data.len as u32, data.ptr as *const void)
+    return xcb_connection_has_error(d.conn) == 0
+}
+fn queue_delete(d: *const Display, id: u32, key: u32) {
+    let _ = wire.xcb_delete_property(d.conn, id, key)
 }
 
 // Never expose a truncated property or a pointer into XCB-owned storage.
@@ -97,6 +127,7 @@ fn read_property(d: *const Display, id: u32, key: u32, kind: u32,
     return take_property(d, xcb_get_property(d.conn, 0, id, key, kind, 0, ((capacity+3)/4) as u32), kind, format, dst, capacity)
 }
 fn take_property(d: *const Display, seq: u32, kind: u32, format: u8, dst: *u8, capacity: i64) -> i64 {
+    if seq == 0 { return -1 }
     let r = xcb_get_property_reply(d.conn, seq, null)
     if r == null { return -1 }
     defer d.release(r as *void)
@@ -106,12 +137,20 @@ fn take_property(d: *const Display, seq: u32, kind: u32, format: u8, dst: *u8, c
     if bytes > 0 { mem_copy_bytes(dst, (r as *u8) + 32, bytes) }
     return r.count as i64
 }
+fn ask8(d: *const Display, id: u32, key: u32, kind: u32, capacity: i64) -> u32 {
+    if capacity < 0 || capacity > 16777216 || kind == 0 { return 0 }
+    return xcb_get_property(d.conn, 0, id, key, kind, 0, ((capacity+3)/4) as u32)
+}
+fn take8(d: *const Display, asked: u32, kind: u32, dst: []u8) -> i64 {
+    return take_property(d, asked, kind, 8, dst.ptr, dst.len)
+}
 fn get8(d: *const Display, id: u32, key: u32, kind: u32, dst: []u8) -> i64 {
     return read_property(d, id, key, kind, 8, dst.ptr, dst.len)
 }
 // get32 in two halves, to ask several things before waiting. Each question needs its
 // take32, with the same kind and as much room.
 fn ask32(d: *const Display, id: u32, key: u32, kind: u32, count: i64) -> u32 {
+    if count < 0 || count > 4194304 || kind == 0 { return 0 }
     return xcb_get_property(d.conn, 0, id, key, kind, 0, count as u32)
 }
 fn take32(d: *const Display, asked: u32, kind: u32, dst: []u32) -> i64 {
@@ -119,4 +158,42 @@ fn take32(d: *const Display, asked: u32, kind: u32, dst: []u32) -> i64 {
 }
 fn get32(d: *const Display, id: u32, key: u32, kind: u32, dst: []u32) -> i64 {
     return read_property(d, id, key, kind, 32, dst.ptr as *u8, dst.len * 4)
+}
+
+// Multi-property batch API (mirrors ask_atom / take_atoms). Issue all asks across
+// one or many windows before calling take_properties() once (1 round trip total).
+// Destinations and count pointers are borrowed until take_properties() returns.
+// Each *count receives the element count (>= 0) or -1 on absence/mismatch/error.
+// Returns the number of properties that succeeded (>= 0). Never strands replies.
+struct PropertyRequest {
+    kind: u32, format: u8, seq: u32, sent: bool,
+    dst: *u8, capacity: i64, count: *i64,
+}
+fn ask_prop8(d: *const Display, id: u32, key: u32, kind: u32, dst: []u8, count: *i64) -> PropertyRequest {
+    if count != null { *count = -1 }
+    var q = PropertyRequest { kind: kind, format: 8, dst: dst.ptr, capacity: dst.len, count: count }
+    if id == 0 || key == 0 || kind == 0 || dst.len < 0 || dst.len > 16777216 { return q }
+    q.seq = xcb_get_property(d.conn, 0, id, key, kind, 0, ((dst.len + 3) / 4) as u32)
+    q.sent = q.seq != 0
+    return q
+}
+fn ask_prop32(d: *const Display, id: u32, key: u32, kind: u32, dst: []u32, count: *i64) -> PropertyRequest {
+    if count != null { *count = -1 }
+    var q = PropertyRequest { kind: kind, format: 32, dst: dst.ptr as *u8, capacity: dst.len * 4, count: count }
+    if id == 0 || key == 0 || kind == 0 || dst.len < 0 || dst.len > 4194304 { return q }
+    q.seq = xcb_get_property(d.conn, 0, id, key, kind, 0, dst.len as u32)
+    q.sent = q.seq != 0
+    return q
+}
+fn take_properties(d: *const Display, batch: []const PropertyRequest) -> i64 {
+    var ok: i64
+    for &q in batch {
+        var n: i64 = -1
+        if q.sent {
+            n = take_property(d, q.seq, q.kind, q.format, q.dst, q.capacity)
+        }
+        if q.count != null { *q.count = n }
+        if n >= 0 { ok += 1 }
+    }
+    return ok
 }

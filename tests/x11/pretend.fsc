@@ -1,0 +1,614 @@
+// Pretended X11 wire server for quick tests without a display.
+// Speaks the public X11 core protocol and SHAPE / X-Resource / XFIXES / SYNC / XInput2 headers
+// over socketpair(2) + xcb_connect_to_fd, counting exact opcodes and replies.
+import std.mem
+import std.sync
+import lopix.x11.core
+import lopix.x11.windows as win
+
+extern "libxcb.so.1" fn xcb_connect_to_fd(fd: i32, auth: *void) -> *void
+
+const EXT_SHAPE = 130u8
+const EXT_RES = 131u8
+const EXT_XFIXES = 132u8
+const EXT_SYNC = 133u8
+const EXT_XINPUT = 134u8
+
+const MAX_ATOMS = 128
+const MAX_PROPS = 64
+const PROP_BUF = 512
+
+struct AtomEntry { name: [64]u8, len: i64, id: u32 }
+struct PropEntry {
+    used: bool, window: u32, prop: u32, kind: u32, format: u8,
+    count: u32, byte_len: i64, data: [PROP_BUF]u8,
+}
+
+struct Pretend {
+    socket: i64,
+    sequence: u16,
+    lock: Mutex,
+    counts: [256]i64,
+    grab_reqs: i64,
+    grabbed: bool,
+    sent_events: i64, owner_queries: i64,
+    last_event: [32]u8,
+    map_state: u8,
+    root_events: u32,
+    owner_events: u32,
+    tree_children: i64,
+    tree_ids: [8]u32,
+    sel_owner: u32,
+    ptr_x: i16,
+    ptr_y: i16,
+    ptr_mask: u16,
+    fail_opcode: u8,
+    fail_code: u8,
+    atoms: [MAX_ATOMS]AtomEntry,
+    atom_count: i64,
+    props: [MAX_PROPS]PropEntry,
+    prop_count: i64,
+    // Optional: per-delete auto-reply INCR stream for clipboard tests.
+    incr_prop: u32,
+    incr_win: u32,
+    incr_cleared: i64,
+    // Optional: fixed buffer for large requests.
+    scratch: *u8,
+}
+
+fn read_exact(fd: i64, dst: *u8, size: i64) -> bool {
+    var done: i64
+    while done < size {
+        let n = @syscall(0, fd, dst + done, size - done)
+        if n == -4 { continue }
+        if n <= 0 { return false }
+        done += n
+    }
+    return true
+}
+
+fn drain_exact(fd: i64, size: i64) -> bool {
+    var tmp: [4096]u8
+    var left = size
+    while left > 0 {
+        var chunk = left
+        if chunk > 4096 { chunk = 4096 }
+        if !read_exact(fd, &tmp[0], chunk) { return false }
+        left -= chunk
+    }
+    return true
+}
+
+fn write_exact(fd: i64, src: *const u8, size: i64) {
+    var done: i64
+    while done < size {
+        let n = @syscall(1, fd, src + done, size - done)
+        if n == -4 { continue }
+        if n <= 0 { return }
+        done += n
+    }
+}
+
+fn put_u16(b: *u8, at: i64, v: u16) {
+    b[at] = v as u8
+    b[at + 1] = (v >> 8) as u8
+}
+fn put_u32(b: *u8, at: i64, v: u32) {
+    b[at] = v as u8
+    b[at + 1] = (v >> 8) as u8
+    b[at + 2] = (v >> 16) as u8
+    b[at + 3] = (v >> 24) as u8
+}
+fn get_u16(b: *const u8, at: i64) -> u16 {
+    return (b[at] as u16) | ((b[at + 1] as u16) << 8)
+}
+fn get_u32(b: *const u8, at: i64) -> u32 {
+    return (b[at] as u32) | ((b[at + 1] as u32) << 8) | ((b[at + 2] as u32) << 16) | ((b[at + 3] as u32) << 24)
+}
+
+fn intern_locked(p: *Pretend, name: []const u8) -> u32 {
+    if name.len <= 0 || name.len > 63 { return 0 }
+    for i in 0..p.atom_count {
+        if p.atoms[i].len == name.len && mem_cmp_bytes(&p.atoms[i].name[0], name.ptr, name.len) == 0 {
+            return p.atoms[i].id
+        }
+    }
+    if p.atom_count >= MAX_ATOMS { return 0 }
+    let id = (200 + p.atom_count) as u32
+    let e = &p.atoms[p.atom_count]
+    mem_copy_bytes(&e.name[0], name.ptr, name.len)
+    e.len = name.len
+    e.id = id
+    p.atom_count += 1
+    return id
+}
+
+fn seed_atom(p: *Pretend, name: []const u8) -> u32 {
+    mutex_lock(&p.lock)
+    let id = intern_locked(p, name)
+    mutex_unlock(&p.lock)
+    return id
+}
+
+fn set_prop32(p: *Pretend, win: u32, prop: u32, kind: u32, vals: []const u32) {
+    mutex_lock(&p.lock)
+    var slot = -1
+    for i in 0..p.prop_count {
+        if p.props[i].used && p.props[i].window == win && p.props[i].prop == prop { slot = i; break }
+    }
+    if slot < 0 && p.prop_count < MAX_PROPS { slot = p.prop_count; p.prop_count += 1 }
+    if slot >= 0 {
+        let e = &p.props[slot]
+        *e = PropEntry { used: true, window: win, prop: prop, kind: kind, format: 32, count: vals.len as u32 }
+        let n = vals.len * 4
+        if n <= PROP_BUF {
+            if n > 0 { mem_copy_bytes(&e.data[0], vals.ptr as *const u8, n) }
+            e.byte_len = n
+        }
+    }
+    mutex_unlock(&p.lock)
+}
+
+fn set_prop8(p: *Pretend, win: u32, prop: u32, kind: u32, bytes: []const u8) {
+    mutex_lock(&p.lock)
+    var slot = -1
+    for i in 0..p.prop_count {
+        if p.props[i].used && p.props[i].window == win && p.props[i].prop == prop { slot = i; break }
+    }
+    if slot < 0 && p.prop_count < MAX_PROPS { slot = p.prop_count; p.prop_count += 1 }
+    if slot >= 0 {
+        let e = &p.props[slot]
+        *e = PropEntry { used: true, window: win, prop: prop, kind: kind, format: 8, count: bytes.len as u32 }
+        if bytes.len <= PROP_BUF {
+            if bytes.len > 0 { mem_copy_bytes(&e.data[0], bytes.ptr, bytes.len) }
+            e.byte_len = bytes.len
+        }
+    }
+    mutex_unlock(&p.lock)
+}
+
+fn clear_prop(p: *Pretend, win: u32, prop: u32) {
+    mutex_lock(&p.lock)
+    for i in 0..p.prop_count {
+        if p.props[i].used && p.props[i].window == win && p.props[i].prop == prop {
+            p.props[i].used = false
+        }
+    }
+    mutex_unlock(&p.lock)
+}
+
+fn reset_counts(p: *Pretend) {
+    mutex_lock(&p.lock)
+    for i in 0..256 { p.counts[i] = 0 }
+    p.grab_reqs = 0
+    p.sent_events = 0
+    p.owner_queries = 0
+    mutex_unlock(&p.lock)
+}
+
+fn owner_queries(p: *Pretend) -> i64 {
+    mutex_lock(&p.lock)
+    let n = p.owner_queries
+    mutex_unlock(&p.lock)
+    return n
+}
+
+fn fail(p: *Pretend, opcode: u8, code: u8) {
+    mutex_lock(&p.lock)
+    p.fail_opcode = opcode
+    p.fail_code = code
+    mutex_unlock(&p.lock)
+}
+
+fn count_of(p: *Pretend, opcode: u8) -> i64 {
+    mutex_lock(&p.lock)
+    let n = p.counts[opcode as i64]
+    mutex_unlock(&p.lock)
+    return n
+}
+
+// Force all queued requests to be processed by the pretended server before reading counts.
+fn sync_barrier(d: *const Display) {
+    var f: win.Focus
+    let _ = win.input_focus(d, &f)
+}
+
+fn reply_header(seq: u16, extra_words: u32) -> [64]u8 {
+    var r: [64]u8
+    r[0] = 1
+    put_u16(&r[0], 2, seq)
+    put_u32(&r[0], 4, extra_words)
+    return r
+}
+
+fn send_error(fd: i64, seq: u16, code: u8, opcode: u8, resource: u32) {
+    var r: [32]u8
+    r[0] = 0
+    r[1] = code
+    put_u16(&r[0], 2, seq)
+    put_u32(&r[0], 4, resource)
+    r[10] = opcode
+    write_exact(fd, &r[0], 32)
+}
+
+fn eq_str(b: *const u8, n: i64, s: *const u8) -> bool {
+    let m = str_len(s)
+    return n == m && mem_cmp_bytes(b, s, m) == 0
+}
+
+fn serve(data: *void) {
+    let p = data as *Pretend
+    var b: [4096]u8
+    if !read_exact(p.socket, &b[0], 12) { return }
+    let auth_name = get_u16(&b[0], 6) as i64
+    let auth_data = get_u16(&b[0], 8) as i64
+    let pad_n = (auth_name + 3) & ~3
+    let pad_d = (auth_data + 3) & ~3
+    if pad_n + pad_d > 0 && !drain_exact(p.socket, pad_n + pad_d) { return }
+
+    // 120-byte X11 setup reply: 1 screen (1280x800, root=1, depth=24, TrueColor visual=0x21).
+    var hello: [120]u8
+    hello[0] = 1
+    put_u16(&hello[0], 2, 11)
+    put_u16(&hello[0], 6, 28) // (120 - 8) / 4
+    put_u32(&hello[0], 8, 1)
+    put_u32(&hello[0], 12, 0x00400000u32)
+    put_u32(&hello[0], 16, 0x001fffffu32)
+    put_u32(&hello[0], 20, 256)
+    put_u16(&hello[0], 26, 65535)
+    hello[28] = 1 // roots_len
+    hello[29] = 1 // pixmap_formats_len
+    hello[32] = 32
+    hello[33] = 32
+    hello[34] = 8
+    hello[35] = 255
+    // PixmapFormat at 40: depth=24, bpp=32, pad=32
+    hello[40] = 24; hello[41] = 32; hello[42] = 32
+    // Screen at 48 (40 bytes)
+    put_u32(&hello[0], 48, 1)          // root
+    put_u32(&hello[0], 52, 2)          // colormap
+    put_u32(&hello[0], 56, 0x00ffffff) // white
+    put_u32(&hello[0], 60, 0)          // black
+    put_u16(&hello[0], 68, 1280)       // width
+    put_u16(&hello[0], 70, 800)        // height
+    put_u16(&hello[0], 72, 338)
+    put_u16(&hello[0], 74, 211)
+    put_u16(&hello[0], 76, 1)
+    put_u16(&hello[0], 78, 1)
+    put_u32(&hello[0], 80, 0x21)       // root_visual
+    hello[86] = 24                     // root_depth
+    hello[87] = 1                      // allowed_depths_len
+    // Depth at 88 (8 bytes)
+    hello[88] = 24
+    put_u16(&hello[0], 90, 1)          // visuals_len
+    // VisualType at 96 (24 bytes)
+    put_u32(&hello[0], 96, 0x21)       // visual_id
+    hello[100] = 4                     // TrueColor
+    hello[101] = 8                     // bits_per_rgb
+    put_u16(&hello[0], 102, 256)       // colormap_entries
+    put_u32(&hello[0], 104, 0x00ff0000)
+    put_u32(&hello[0], 108, 0x0000ff00)
+    put_u32(&hello[0], 112, 0x000000ff)
+    write_exact(p.socket, &hello[0], 120)
+
+    loop {
+        if !read_exact(p.socket, &b[0], 4) { return }
+        let op = b[0]
+        let minor = b[1]
+        let words_len = get_u16(&b[0], 2) as i64
+        let size = words_len * 4
+        if size < 4 { return }
+        if size <= 4096 {
+            if size > 4 && !read_exact(p.socket, &b[4], size - 4) { return }
+        } else {
+            if !read_exact(p.socket, &b[4], 4092) { return }
+            if !drain_exact(p.socket, size - 4096) { return }
+        }
+        p.sequence += 1
+        mutex_lock(&p.lock)
+        p.counts[op as i64] += 1
+        if p.grabbed && op != 37 { p.grab_reqs += 1 }
+        let fail_op = p.fail_opcode
+        let fail_code = p.fail_code
+        mutex_unlock(&p.lock)
+
+        if fail_op != 0 && op == fail_op {
+            send_error(p.socket, p.sequence, fail_code, op, get_u32(&b[0],4))
+            continue
+        }
+
+        match op {
+            2 => {
+                // ChangeWindowAttributes
+                let wid = get_u32(&b[0], 4)
+                let mask = get_u32(&b[0], 8)
+                if (mask & 0x800u32) != 0 {
+                    // Find value index of bit 11 (0x800)
+                    var idx = 0
+                    for bit in 0..11 { if (mask & (1u32 << bit)) != 0 { idx += 1 } }
+                    if 12 + idx * 4 + 4 <= size {
+                        let evm = get_u32(&b[0], 12 + idx * 4)
+                        mutex_lock(&p.lock)
+                        if wid == 1 { p.root_events = evm } else { p.owner_events = evm }
+                        mutex_unlock(&p.lock)
+                    }
+                }
+            }
+            3 => {
+                // GetWindowAttributes (44 bytes = 32 + 3*4)
+                let wid = get_u32(&b[0], 4)
+                var r = reply_header(p.sequence, 3)
+                put_u32(&r[0], 8, 0x21)
+                put_u16(&r[0], 12, 1)
+                mutex_lock(&p.lock)
+                if wid != 1 { p.owner_queries += 1 }
+                r[26] = p.map_state
+                put_u32(&r[0], 28, 2)
+                if wid == 1 { put_u32(&r[0], 36, p.root_events) } else { put_u32(&r[0], 36, p.owner_events) }
+                mutex_unlock(&p.lock)
+                write_exact(p.socket, &r[0], 44)
+            }
+            14 => {
+                // GetGeometry
+                var r = reply_header(p.sequence, 0)
+                r[1] = 24
+                put_u32(&r[0], 8, 1)
+                put_u16(&r[0], 16, 800)
+                put_u16(&r[0], 18, 600)
+                write_exact(p.socket, &r[0], 32)
+            }
+            15 => {
+                // QueryTree
+                var r: [64]u8
+                mutex_lock(&p.lock)
+                let nc = p.tree_children
+                r = reply_header(p.sequence, nc as u32)
+                put_u32(&r[0], 8, 1)
+                put_u32(&r[0], 12, 1)
+                put_u16(&r[0], 16, nc as u16)
+                for i in 0..nc { put_u32(&r[0], 32 + i * 4, p.tree_ids[i]) }
+                mutex_unlock(&p.lock)
+                write_exact(p.socket, &r[0], 32 + nc * 4)
+            }
+            16 => {
+                // InternAtom
+                let nlen = get_u16(&b[0], 4) as i64
+                var aid = 0u32
+                if 8 + nlen <= size {
+                    mutex_lock(&p.lock)
+                    aid = intern_locked(p, b[8..8 + nlen])
+                    mutex_unlock(&p.lock)
+                }
+                var r = reply_header(p.sequence, 0)
+                put_u32(&r[0], 8, aid)
+                write_exact(p.socket, &r[0], 32)
+            }
+            20 => {
+                // GetProperty
+                let del = b[1]
+                let wid = get_u32(&b[0], 4)
+                let prop = get_u32(&b[0], 8)
+                var found = false
+                var entry: PropEntry
+                mutex_lock(&p.lock)
+                for i in 0..p.prop_count {
+                    if p.props[i].used && p.props[i].window == wid && p.props[i].prop == prop {
+                        entry = p.props[i]
+                        found = true
+                        if del != 0 && p.incr_prop == prop && p.incr_win == wid {
+                            p.incr_cleared += 1
+                        }
+                        break
+                    }
+                }
+                if !found {
+                    for i in 0..p.prop_count {
+                        if p.props[i].used && p.props[i].window == 0 && p.props[i].prop == prop {
+                            entry = p.props[i]
+                            found = true
+                            break
+                        }
+                    }
+                }
+                mutex_unlock(&p.lock)
+                if !found {
+                    var r = reply_header(p.sequence, 0)
+                    write_exact(p.socket, &r[0], 32)
+                } else {
+                    let want = get_u32(&b[0],12)
+                    let limit = get_u32(&b[0],20) as i64 * 4
+                    let total = entry.byte_len
+                    if want != 0 && want != entry.kind { entry.byte_len = 0 }
+                    if entry.byte_len > limit { entry.byte_len = limit }
+                    entry.count = (entry.byte_len / (entry.format as i64 / 8)) as u32
+                    let padded = (entry.byte_len + 3) & ~3
+                    var out: [544]u8
+                    out[0] = 1
+                    out[1] = entry.format
+                    put_u16(&out[0], 2, p.sequence)
+                    put_u32(&out[0], 4, (padded / 4) as u32)
+                    put_u32(&out[0], 8, entry.kind)
+                    put_u32(&out[0], 12, (total - entry.byte_len) as u32)
+                    put_u32(&out[0], 16, entry.count)
+                    if entry.byte_len > 0 { mem_copy_bytes(&out[32], &entry.data[0], entry.byte_len) }
+                    write_exact(p.socket, &out[0], 32 + padded)
+                }
+            }
+            22 => {
+                // SetSelectionOwner
+                let owner_id = get_u32(&b[0], 4)
+                mutex_lock(&p.lock)
+                p.sel_owner = owner_id
+                mutex_unlock(&p.lock)
+            }
+            23 => {
+                // GetSelectionOwner
+                var r = reply_header(p.sequence, 0)
+                mutex_lock(&p.lock)
+                put_u32(&r[0], 8, p.sel_owner)
+                mutex_unlock(&p.lock)
+                write_exact(p.socket, &r[0], 32)
+            }
+            25 => {
+                // SendEvent
+                mutex_lock(&p.lock)
+                p.sent_events += 1
+                if size >= 44 { mem_copy_bytes(&p.last_event[0], &b[12], 32) }
+                mutex_unlock(&p.lock)
+            }
+            26, 31 => {
+                // GrabPointer / GrabKeyboard -> Success
+                var r = reply_header(p.sequence, 0)
+                r[1] = 0
+                write_exact(p.socket, &r[0], 32)
+            }
+            36 => {
+                mutex_lock(&p.lock); p.grabbed = true; mutex_unlock(&p.lock)
+            }
+            37 => {
+                mutex_lock(&p.lock); p.grabbed = false; mutex_unlock(&p.lock)
+            }
+            38 => {
+                // QueryPointer
+                var r = reply_header(p.sequence, 0)
+                r[1] = 1
+                put_u32(&r[0], 8, 1)
+                mutex_lock(&p.lock)
+                put_u16(&r[0], 16, p.ptr_x as u16)
+                put_u16(&r[0], 18, p.ptr_y as u16)
+                put_u16(&r[0], 24, p.ptr_mask)
+                mutex_unlock(&p.lock)
+                write_exact(p.socket, &r[0], 32)
+            }
+            40 => {
+                // TranslateCoordinates
+                var r = reply_header(p.sequence, 0)
+                r[1] = 1
+                put_u32(&r[0], 8, 0)
+                put_u16(&r[0], 12, 100)
+                put_u16(&r[0], 14, 100)
+                write_exact(p.socket, &r[0], 32)
+            }
+            43 => {
+                // GetInputFocus
+                var r = reply_header(p.sequence, 0)
+                r[1] = 1
+                put_u32(&r[0], 8, 1)
+                write_exact(p.socket, &r[0], 32)
+            }
+            73 => {
+                // GetImage: depth=24, visual=0x21, w*h 32-bit zero pixels
+                let w = get_u16(&b[0], 12) as i64
+                let h = get_u16(&b[0], 14) as i64
+                let pixels = w * h
+                var r = reply_header(p.sequence, pixels as u32)
+                r[1] = 24
+                put_u32(&r[0], 8, 0x21)
+                write_exact(p.socket, &r[0], 32)
+                var zeros: [4096]u8
+                var left = pixels * 4
+                while left > 0 {
+                    var chunk = left
+                    if chunk > 4096 { chunk = 4096 }
+                    write_exact(p.socket, &zeros[0], chunk)
+                    left -= chunk
+                }
+            }
+            99 => {
+                // ListExtensions -> 0 extensions
+                var r = reply_header(p.sequence, 0)
+                write_exact(p.socket, &r[0], 32)
+            }
+            101 => {
+                // GetKeyboardMapping -> 1 keysym per keycode
+                let cnt = b[5] as i64
+                var r = reply_header(p.sequence, cnt as u32)
+                r[1] = 1
+                write_exact(p.socket, &r[0], 32)
+                var zeros: [1024]u8
+                if cnt > 0 { write_exact(p.socket, &zeros[0], cnt * 4) }
+            }
+            119 => {
+                // GetModifierMapping -> 0 keycodes per modifier
+                var r = reply_header(p.sequence, 0)
+                write_exact(p.socket, &r[0], 32)
+            }
+            98 => {
+                // QueryExtension
+                let nlen = get_u16(&b[0], 4) as i64
+                var r = reply_header(p.sequence, 0)
+                if 8 + nlen <= size {
+                    if eq_str(&b[8], nlen, "SHAPE") { r[8] = 1; r[9] = EXT_SHAPE; r[10] = 64 }
+                    else if eq_str(&b[8], nlen, "X-Resource") { r[8] = 1; r[9] = EXT_RES; r[10] = 0 }
+                    else if eq_str(&b[8], nlen, "XFIXES") { r[8] = 1; r[9] = EXT_XFIXES; r[10] = 85 }
+                    else if eq_str(&b[8], nlen, "SYNC") { r[8] = 1; r[9] = EXT_SYNC; r[10] = 90 }
+                    else if eq_str(&b[8], nlen, "XInputExtension") { r[8] = 1; r[9] = EXT_XINPUT; r[10] = 0 }
+                }
+                write_exact(p.socket, &r[0], 32)
+            }
+            EXT_RES => {
+                if minor == 4 {
+                    // ResQueryClientIds: reply 48 bytes (4 extra words)
+                    let cid = get_u32(&b[0], 8)
+                    var r = reply_header(p.sequence, 4)
+                    put_u32(&r[0], 8, 1)       // num_ids = 1
+                    put_u32(&r[0], 32, cid)    // spec.client
+                    put_u32(&r[0], 36, 2)      // spec.mask = LocalClientPID
+                    put_u32(&r[0], 40, 4)      // length = 4 bytes
+                    put_u32(&r[0], 44, 4242)   // pid = 4242
+                    write_exact(p.socket, &r[0], 48)
+                }
+            }
+            EXT_XFIXES => {
+                if minor == 0 {
+                    var r = reply_header(p.sequence, 0)
+                    put_u32(&r[0], 8, 5)
+                    write_exact(p.socket, &r[0], 32)
+                }
+            }
+            EXT_SYNC => {
+                if minor == 0 {
+                    var r = reply_header(p.sequence, 0)
+                    r[8] = 3
+                    r[9] = 1
+                    write_exact(p.socket, &r[0], 32)
+                }
+            }
+            EXT_XINPUT => {
+                if minor == 47 {
+                    var r = reply_header(p.sequence, 0)
+                    put_u16(&r[0], 8, 2)
+                    put_u16(&r[0], 10, 4)
+                    write_exact(p.socket, &r[0], 32)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn open(d: *Display, cache: *AtomCache, p: *Pretend, thread: *Thread) -> bool {
+    *p = Pretend { map_state: 2 }
+    *cache = AtomCache {}
+    var pair: [2]i32
+    if @syscall(53, 1, 0x80001, 0, &pair) != 0 { return false }
+    p.socket = pair[1] as i64
+    mem_enable_mt()
+    *thread = thread_spawn[void](serve, p as *void)
+    if !thread_valid(*thread) { @syscall(3, pair[0]); @syscall(3, pair[1]); return false }
+    d.conn = xcb_connect_to_fd(pair[0], null)
+    d.release = dlsym(null, "free") as extern fn(*void)
+    if d.conn == null || xcb_connection_has_error(d.conn) != 0 { return false }
+    d.number = 0
+    d.screen = xcb_aux_get_screen(d.conn, 0)
+    if d.screen == null { return false }
+    d.visual = xcb_aux_find_visual_by_id(d.screen, d.screen.visual)
+    d.atoms = cache
+    return d.visual != null
+}
+
+fn close(d: *Display, p: *Pretend, thread: *Thread) {
+    if d.conn != null { xcb_disconnect(d.conn); d.conn = null }
+    let _ = thread_join(thread)
+    if p.socket > 0 { @syscall(3, p.socket); p.socket = 0 }
+}

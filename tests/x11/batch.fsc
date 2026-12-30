@@ -1,0 +1,175 @@
+//  quick test: counts X11 sync barriers (GetInputFocus, opcode 43), InternAtom (16),
+// and requests under GrabServer on a pretended X11 wire server.
+import std.io
+import std.sync
+import x11.pretend as pt
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.grabs
+import lopix.x11.pinch
+import lopix.x11.pixmap as px
+import lopix.x11.popups
+import lopix.x11.properties as prop
+import lopix.x11.windows as win
+import lopix.platform.fades
+import lopix.platform.glass
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL x11/batch: "); io_eprintln(name)
+    failures += 1
+}
+
+var srv: pt.Pretend
+var cache: x.AtomCache
+
+fn main() -> i64 {
+    var d: x.Display
+    var th: Thread
+    if !pt.open(&d, &cache, &srv, &th) { io_eprintln("FAIL x11/batch: open"); return 1 }
+    defer pt.close(&d, &srv, &th)
+
+    // 1. prop.atom() caches per-connection (second lookup sends 0 InternAtom).
+    pt.reset_counts(&srv)
+    let a1 = prop.atom(&d, "_NET_WORKAREA"[..])
+    let a2 = prop.atom(&d, "_NET_WORKAREA"[..])
+    check(a1 != 0 && a1 == a2, "atom resolves consistently")
+    check(pt.count_of(&srv, 16) == 1, "repeated prop.atom uses connection cache (1 InternAtom)")
+
+    // 2. create_pixmap + queue_release_pixmap: 1 sync barrier total (was 4: create_pixmap + create_gc + free_gc + free_pixmap).
+    pt.reset_counts(&srv)
+    var pm: px.Pixmap
+    check(px.create_pixmap(&d, 100, 64, 64, &pm) == 0, "create_pixmap succeeds")
+    check(px.queue_release_pixmap(&d, &pm) == 0, "queue_release_pixmap succeeds")
+    pt.sync_barrier(&d)
+    // Subtract the 1 GetInputFocus from our own sync_barrier call.
+    check(pt.count_of(&srv, 43) - 1 == 1, "create_pixmap + queue_release_pixmap uses 1 sync RT")
+    check(pt.count_of(&srv, 53) == 1 && pt.count_of(&srv, 54) == 1 && pt.count_of(&srv, 60) == 1, "pixmap + gc created and freed")
+
+    // 3. destroy_empty: 1 round trip under GrabServer (QueryTree only; 0 GetInputFocus).
+    pt.reset_counts(&srv)
+    check(win.destroy_empty(&d, 100), "destroy_empty succeeds on empty window")
+    pt.sync_barrier(&d)
+    check(pt.count_of(&srv, 43) - 1 == 0, "destroy_empty sends 0 GetInputFocus syncs")
+    check(pt.count_of(&srv, 36) == 1 && pt.count_of(&srv, 37) == 1 && pt.count_of(&srv, 15) == 1 && pt.count_of(&srv, 4) == 1,
+        "destroy_empty grabs, queries tree, destroys, ungrabs")
+
+    // 4. keep_contents + window_background: 0 sync barriers.
+    pt.reset_counts(&srv)
+    check(x.queue_keep_contents(&d, 100) && x.queue_window_background(&d, 100, 0x112233u32), "keep_contents + window_background succeed")
+    pt.sync_barrier(&d)
+    check(pt.count_of(&srv, 43) - 1 == 0, "keep_contents and window_background use 0 sync RTs")
+
+    // 5. release_grabs (pointer + keyboard): 1 pipelined sync RT (was 2).
+    var g = ActiveGrabs { connection: d.conn, keyboard: true, pointer: true }
+    pt.reset_counts(&srv)
+    check(release_grabs(&d, &g), "release_grabs succeeds")
+    pt.sync_barrier(&d)
+    check(pt.count_of(&srv, 43) - 1 == 1, "release_grabs uses 1 sync RT")
+    check(pt.count_of(&srv, 27) == 1 && pt.count_of(&srv, 32) == 1, "both ungrabs sent")
+
+    // 6. fades: fade_in + 5 fades_step + fade_out = 0 sync RTs.
+    var f: Fades
+    fades_open(&f, &d)
+    pt.reset_counts(&srv)
+    fade_in(&f, 200, 10, 20, 6, 100, false, 1000)
+    for step in 1..6 { fades_step(&f, 1000 + step * 20) }
+    fade_out(&f, &d, 200, 80, 1200)
+    fades_step(&f, 1240)
+    fades_step(&f, 1300)
+    pt.sync_barrier(&d)
+    check(pt.count_of(&srv, 43) - 1 == 0, "fades run with 0 sync RTs")
+    check(pt.count_of(&srv, 12) >= 5 && pt.count_of(&srv, 18) >= 5 && pt.count_of(&srv, 4) == 1, "fades sent configure, opacity and destroy")
+
+    // 7. glass: glaze_round + unglaze = 0 sync RTs after atom intern.
+    let _ = glaze_all(&d, 201)
+    pt.reset_counts(&srv)
+    check(glaze_round(&d, 201, 0, 0, 200, 100, 8), "glaze_round succeeds")
+    unglaze(&d, 201)
+    pt.sync_barrier(&d)
+    check(pt.count_of(&srv, 43) - 1 == 0, "glaze and unglaze use 0 sync RTs")
+
+    // 8. check_all pipelines multiple checked requests into 1 GetInputFocus sync barrier.
+    pt.reset_counts(&srv)
+    let c1 = x.xcb_map_window_checked(d.conn, 300)
+    let c2 = x.xcb_unmap_window_checked(d.conn, 300)
+    let c3 = x.xcb_destroy_window_checked(d.conn, 300)
+    let batch_cookies = [c1, c2, c3]
+    check(x.check_all(&d, batch_cookies[..]) == 0, "check_all succeeds")
+    pt.sync_barrier(&d)
+    check(pt.count_of(&srv, 43) - 1 == 1, "check_all uses 1 sync RT for 3 checked requests")
+
+    // 9. Multi-property batch API (ask_prop8 / ask_prop32 / take_properties) + ask_attributes / ask_geometry.
+    let title_atom = prop.atom(&d, "_NET_WM_NAME"[..])
+    let desk_atom = prop.atom(&d, "_NET_WM_DESKTOP"[..])
+    let missing_atom = prop.atom(&d, "_LOPIX_MISSING_PROP"[..])
+    pt.set_prop8(&srv, 401, title_atom, 31, "Alpha"[..])
+    let d401 = [2u32]
+    pt.set_prop32(&srv, 401, desk_atom, 6, d401[..])
+    pt.set_prop8(&srv, 402, title_atom, 31, "Beta"[..])
+    pt.reset_counts(&srv)
+    var name1: [32]u8
+    var name2: [32]u8
+    var desk1: [4]u32
+    var miss1: [4]u32
+    var n1: i64
+    var n2: i64
+    var nd1: i64
+    var nm1: i64
+    let preqs = [
+        prop.ask_prop8(&d, 401, title_atom, 31, name1[..], &n1),
+        prop.ask_prop32(&d, 401, desk_atom, 6, desk1[..], &nd1),
+        prop.ask_prop8(&d, 402, title_atom, 31, name2[..], &n2),
+        prop.ask_prop32(&d, 401, missing_atom, 6, miss1[..], &nm1),
+    ]
+    let ag = win.ask_geometry(&d, 401)
+    let aa = win.ask_attributes(&d, 401)
+    let ok_props = prop.take_properties(&d, preqs[..])
+    var geom: win.Geometry
+    var attrs: win.Attributes
+    check(ok_props == 3 && n1 == 5 && nd1 == 1 && desk1[0] == 2 && n2 == 4 && nm1 == -1,
+        "take_properties returns 3 present props and -1 for missing")
+    check(win.take_geometry(&d, ag, &geom) == 0 && win.take_attributes(&d, aa, &attrs) == 0,
+        "pipelined ask_geometry and ask_attributes succeed")
+    check(pt.count_of(&srv, 20) == 4 && pt.count_of(&srv, 43) == 0,
+        "batched properties + geometry + attributes send 0 GetInputFocus")
+
+    var short: [3]u8
+    let over = [prop.ask_prop8(&d,401,title_atom,31,short[..],&n1),
+        prop.ask_prop8(&d,402,title_atom,31,name2[..],&n2)]
+    check(prop.take_properties(&d,over[..]) == 1 && n1 == -1 && n2 == 4 && short[0] == 0,
+        "truncated property refused and following reply drained")
+
+    // 10. queue_release_grabs, close_popup_visual, queue_pinch_select use 0 sync RTs.
+    var g2 = ActiveGrabs { connection: d.conn, keyboard: true, pointer: true }
+    var pv = PopupVisual { visual: 0x21, colormap: 777, owned: true }
+    var pw: PinchWatch
+    check(pinch_open(&pw, &d), "pinch_open succeeds")
+    pt.reset_counts(&srv)
+    queue_release_grabs(&d, &g2)
+    close_popup_visual(&d, &pv)
+    check(queue_pinch_select(&pw, &d, 401, 0), "queue_pinch_select succeeds")
+    pt.sync_barrier(&d)
+    check(pt.count_of(&srv, 43) - 1 == 0, "queue_release_grabs + close_popup_visual + queue_pinch_select use 0 sync RTs")
+    check(pt.count_of(&srv, 79) == 1 && pt.count_of(&srv, pt.EXT_XINPUT) == 1, "FreeColormap and XISelectEvents sent")
+
+    // The checked path owns its errors. The queued path gives one type 0
+    // event, even when the next call is a blocking wait without a flush.
+    pt.fail(&srv, 12, 3)
+    let gone = 0x00400888u32
+    check(win.configure(&d,gone,win.POSITION,win.Changes {}) == 3, "checked BadWindow")
+    var err: ev.Event
+    check(ev.next(&d,false,&err) == 0, "checked error was consumed")
+    check(win.queue_configure(&d,gone,win.POSITION,win.Changes {}), "queued configure")
+    check(ev.next(&d,true,&err) == 1 && err.kind == 0 && err.detail == 3 &&
+        err.raw.bytes[10] == 12 && err.raw.words[1] == gone, "BadWindow delivered once")
+    check(ev.next(&d,false,&err) == 0, "drains without spinning")
+    pt.fail(&srv,0,0)
+    var focus: win.Focus
+    check(win.input_focus(&d,&focus) == 0 && focus.window == 1, "connection usable after BadWindow")
+
+    if failures > 0 { return 1 }
+    io_println("x11/batch passed")
+    return 0
+}

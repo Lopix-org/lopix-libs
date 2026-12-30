@@ -1,5 +1,6 @@
 // Core X11, xcb/xproto.h. See core for the cookie ABI.
 import lopix.x11.core
+import lopix.x11.wire as wire
 
 struct Pixmap { id: u32, gc: u32 }
 struct Rectangle { x: i16, y: i16, w: u16, h: u16 }
@@ -13,29 +14,47 @@ extern "libxcb.so.1" fn xcb_set_clip_rectangles(c: *void, order: u8, gc: u32, x:
 extern "libxcb.so.1" fn xcb_copy_area(c: *void, src: u32, dst: u32, gc: u32, sx: i16, sy: i16,
     dx: i16, dy: i16, w: u16, h: u16) -> u32
 
+// Callers that need the server's result get both releases behind one barrier.
 fn release_pixmap(d: *const Display, p: *Pixmap) -> i32 {
-    var status: i32
-    if p.gc != 0 { status = check(d,xcb_free_gc_checked(d.conn,p.gc)) }
-    if p.id != 0 {
-        let result = check(d,xcb_free_pixmap_checked(d.conn,p.id))
-        if status == 0 { status = result }
-    }
+    var cookies: [2]u32
+    var n: i64
+    if p.gc != 0 { cookies[n] = xcb_free_gc_checked(d.conn,p.gc); n += 1 }
+    if p.id != 0 { cookies[n] = xcb_free_pixmap_checked(d.conn,p.id); n += 1 }
     *p = Pixmap {}
-    return status
+    if n == 0 { return 0 }
+    return check_all(d,cookies[..n])
 }
 
-// One default-depth pixmap and a dedicated CopyArea GC without graphics exposures.
+// Owned storage is retired locally. As for copy_pixmap, only connection
+// errors can be reported here. X errors arrive on the event queue.
+fn queue_release_pixmap(d: *const Display, p: *Pixmap) -> i32 {
+    let had = p.gc != 0 || p.id != 0
+    if p.gc != 0 { let _ = wire.xcb_free_gc(d.conn, p.gc) }
+    if p.id != 0 { let _ = wire.xcb_free_pixmap(d.conn, p.id) }
+    *p = Pixmap {}
+    if had && !flush_display(d) { return -1 }
+    return 0
+}
+
+// One default-depth pixmap and a dedicated CopyArea GC without graphics exposures,
+// pipelined into one checked round trip.
 fn create_pixmap(d: *const Display, window: u32, w: u16, h: u16, p: *Pixmap) -> i32 {
     if p.id != 0 || p.gc != 0 || w == 0 || h == 0 { return -2 }
     let id = xcb_generate_id(d.conn)
     let gc = xcb_generate_id(d.conn)
-    if id == 0xffffffff || gc == 0xffffffff { return -1 }
-    let status = check(d,xcb_create_pixmap_checked(d.conn,d.screen.depth,id,window,w,h))
-    if status != 0 { return status }
-    p.id = id
+    if id == 0 || id == 0xffffffff || gc == 0 || gc == 0xffffffff { return -1 }
     let off = 0u32
-    let result = check(d,xcb_create_gc_checked(d.conn,gc,id,65536,&off))
-    if result != 0 { release_pixmap(d,p); return result }
+    let c1 = xcb_create_pixmap_checked(d.conn, d.screen.depth, id, window, w, h)
+    let c2 = xcb_create_gc_checked(d.conn, gc, id, 65536, &off)
+    let e1 = check(d, c1)
+    let e2 = check(d, c2)
+    if e1 != 0 { return e1 }
+    if e2 != 0 {
+        let _ = wire.xcb_free_pixmap(d.conn, id)
+        let _ = flush_display(d)
+        return e2
+    }
+    p.id = id
     p.gc = gc
     return 0
 }
