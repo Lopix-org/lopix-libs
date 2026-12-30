@@ -52,7 +52,7 @@ struct Sheets {
 // Once in the program.
 // On is whether a compositor runs now, watched whether the server
 // tells when that changes.
-struct Glass { asked: bool, visual: PopupVisual, shapes: bool, on: bool, watched: bool, news: u8 }
+struct Glass { asked: bool, visual: PopupVisual, shapes: bool, on: bool, watched: bool, news: u8, itself: bool, itself_asked: bool }
 
 // ---- Pixels ----
 
@@ -150,8 +150,11 @@ fn show(w: *kit.Window, whole: bool, ink: Box) -> Submission {
         }
         var part: Box
         if !new && same && !whole { part = ink }
-        if !paint_part(w,s,q,part,!same) || (new && !x.map_window(&a.native.display,q.id)) { drop(w,q); return Submission.Failed }
-        if new && !paint(w,s,q) { return Submission.Failed }
+        if !paint_part(w,s,q,part,!same) { drop(w,q); return Submission.Failed }
+        if new {
+            x.queue_map(&a.native.display,q.id)
+            if !x.flush_display(&a.native.display) || !paint(w,s,q) { drop(w,q); return Submission.Failed }
+        }
         out = Submission.Copied
     }
     w.clock.slid = false
@@ -181,9 +184,9 @@ fn open(w: *kit.Window, q: *Shown, b: Box) -> bool {
     let r = popup_window(b,w.view.percent,q.composited)
     q.id = create_popup(d,&g.visual,q.composited,r.x,r.y,r.w,r.h,w.theme.base,ev.EXPOSURE|ev.POINTER)
     let c = &w.app.native
-    if q.id != 0 { let _ = pinch_select_with(&c.pinch,d,q.id,wheel_events(&c.wheels)) }
+    if q.id != 0 { let _ = queue_pinch_select(&c.pinch,d,q.id,wheel_events(&c.wheels)) }
     // A list that grows keeps its rows until the new ones are there. Without this the server empties it first.
-    return q.id != 0 && x.keep_contents(d,q.id) && region(w,q) && prop.put32(d,q.id,68,33,(&w.native.id)[..1])
+    return q.id != 0 && x.queue_keep_contents(d,q.id) && region(w,q) && prop.queue_put32(d,q.id,68,33,(&w.native.id)[..1])
 }
 // The shadow takes no clicks, and a mark nothing at all.
 fn region(w: *kit.Window, q: *const Shown) -> bool {
@@ -194,20 +197,23 @@ fn region(w: *kit.Window, q: *const Shown) -> bool {
         let b = q.bounds
         let edge = [Rectangle { w:b.w as u16,h:n as u16 },Rectangle { y:(b.h-n) as i16,w:b.w as u16,h:n as u16 },
             Rectangle { w:n as u16,h:b.h as u16 },Rectangle { x:(b.w-n) as i16,w:n as u16,h:b.h as u16 }]
-        if !q.composited && window_region(d,q.id,edge[..]) != 0 { return false }
-        return input_region(d,q.id,edge[..0]) == 0
+        if !q.composited { queue_window_region(d,q.id,edge[..]) }
+        queue_input_region(d,q.id,edge[..0])
+        return x.xcb_connection_has_error(d.conn) == 0
     }
     if !q.composited { return true }
     let m = snap_edge(style.POPUP_MARGIN,w.view.percent)
     let one = [Rectangle { x:m as i16,y:m as i16,w:q.bounds.w as u16,h:q.bounds.h as u16 }]
-    return input_region(d,q.id,one[..]) == 0
+    queue_input_region(d,q.id,one[..])
+    return x.xcb_connection_has_error(d.conn) == 0
 }
 fn place(w: *kit.Window, q: *Shown, b: Box) -> bool {
     q.bounds = b
     let r = popup_window(b,w.view.percent,q.composited)
     fade_moved(&w.app.pulse.fades,q.id,r.x,r.y)
-    return win.configure(&w.app.native.display,q.id,win.POSITION|win.SIZE,
-        win.Changes { x:r.x as i16,y:r.y as i16,width:r.w as u16,height:r.h as u16 }) == 0 && region(w,q)
+    win.queue_configure(&w.app.native.display,q.id,win.POSITION|win.SIZE,
+        win.Changes { x:r.x as i16,y:r.y as i16,width:r.w as u16,height:r.h as u16 })
+    return region(w,q) && x.flush_display(&w.app.native.display)
 }
 // In one step, so that nothing flickers.
 fn paint(w: *kit.Window, s: panels.Sheet, q: *Shown) -> bool { return paint_part(w,s,q,Box {},false) }
@@ -229,17 +235,16 @@ fn paint_part(w: *kit.Window, s: panels.Sheet, q: *Shown, part: Box, fit: bool) 
     let _ = flush(&under)
     // The picture is ready, so the size and the copy go out together. Waiting for an answer between them would show the
     // new size without its rows.
-    var sent: u32
     if fit {
         fade_moved(&w.app.pulse.fades,q.id,r.x,r.y)
-        let to = [r.x as i32 as u32,r.y as i32 as u32,r.w as u32,r.h as u32]
-        sent = x.xcb_configure_window_checked(d.conn,q.id,win.POSITION|win.SIZE,&to[0])
+        win.queue_configure(d,q.id,win.POSITION|win.SIZE,win.Changes { x:r.x as i16,y:r.y as i16,width:r.w as u16,height:r.h as u16 })
     }
     images.cairo_set_source_surface(c.cr,under.surface,0.0,0.0)
     style.cairo_set_operator(c.cr,1)
     cairo_paint(c.cr)
     let shown = render.present(d,&c)
-    return (!fit || (x.check(d,sent) == 0 && region(w,q))) && shown
+    if fit { return region(w,q) && x.flush_display(d) && shown }
+    return shown
 }
 // These pixels of the window, on the sheet.
 fn moved(w: *kit.Window, q: *const Shown, b: Box) -> Box {
@@ -261,7 +266,8 @@ fn slides_away(w: *kit.Window, q: *Shown) -> bool {
     if !slide(w,q,0.0) { return false }
     q.leaving = true
     let none = (null as *const Rectangle)[0..0]
-    let _ = input_region(&w.app.native.display,q.id,none)
+    queue_input_region(&w.app.native.display,q.id,none)
+    let _ = x.flush_display(&w.app.native.display)
     return true
 }
 fn paint_kept(w: *kit.Window, q: *Shown, part: Box) -> bool {
@@ -327,7 +333,11 @@ fn pixels(w: *kit.Window, s: panels.Sheet, out: *Pixels) -> bool {
 }
 fn drop(w: *kit.Window, q: *Shown) {
     finish(&q.kept)
-    if q.id != 0 { fade_forget(&w.app.pulse.fades,q.id); x.destroy(&w.app.native.display,q.id) }
+    if q.id != 0 {
+        fade_forget(&w.app.pulse.fades,q.id)
+        x.queue_destroy(&w.app.native.display,q.id)
+        let _ = x.flush_display(&w.app.native.display)
+    }
     *q = Shown {}
 }
 // The window manager raises the frame around the window, such as for a click in it, and says
@@ -356,10 +366,12 @@ fn listen(w: *kit.Window) {
 // The server says nothing when they are there already.
 fn lift(w: *kit.Window) {
     if w.sheets.frame == 0 { return }
+    var sent = false
     for s in [panels.Sheet.Carry,panels.Sheet.Mark,panels.Sheet.Drop,panels.Sheet.Panel,panels.Sheet.Ask,panels.Sheet.Side] {
         let id = w.sheets.items[s as i64].id
-        if id != 0 { let _ = win.stack(&w.app.native.display,id,w.sheets.frame,0) }
+        if id != 0 { win.queue_stack(&w.app.native.display,id,w.sheets.frame,0); sent = true }
     }
+    if sent { let _ = x.flush_display(&w.app.native.display) }
 }
 fn close(w: *kit.Window) {
     if !w.app.native.open { return }
@@ -409,6 +421,7 @@ fn event(a: *kit.App, e: *ev.Event) -> bool {
     let g = &a.glass
     if g.watched && e.kind == g.news && e.raw.words[3] == g.visual.manager && e.raw.words[1] == a.native.display.screen.root {
         let on = g.shapes && g.visual.colormap != 0 && e.raw.words[2] != 0
+        g.itself_asked = false
         if on != g.on { g.on = on; for w in a.windows[..a.count] { w.repaint = true } }
         return true
     }

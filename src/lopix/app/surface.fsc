@@ -87,6 +87,9 @@ const FOCUS_CHANGE = 0x200000u32
 struct Connection {
     display: x.Display, keymap: kb.Keyboard, exchange: clip.Exchange, open: bool,
     protocols: u32, delete: u32, ping: u32, utf8: u32, name: u32, state: u32, wide: u32, tall: u32, whole: u32, away: u32, front: u32, activate: u32, clock: u32,
+    workarea_atom: u32, desktop_atom: u32,
+    root_watched: bool, workarea_valid: bool,
+    workarea_data: [128]u32, workarea_count: i64, current_desktop: u32,
     pinch: fingers.PinchWatch, wheels: wheels.Wheels,
     resizing: resizing.Support,
     // Of the last key or button, for the clipboard.
@@ -130,6 +133,8 @@ fn connect(a: *kit.App) -> bool {
     if !x.connect(null,&c.display) { return false }
     let d = &c.display
     c.open = true
+    c.root_watched = false
+    c.workarea_valid = false
     if !clip.open_exchange(&c.exchange,d) { return false }
     var locale: [64]u8
     var name = "en_US.UTF-8"
@@ -143,7 +148,8 @@ fn connect(a: *kit.App) -> bool {
         prop.ask_atom(d,"_NET_WM_STATE"[..],&c.state),prop.ask_atom(d,"_NET_WM_STATE_MAXIMIZED_HORZ"[..],&c.wide),
         prop.ask_atom(d,"_NET_WM_STATE_MAXIMIZED_VERT"[..],&c.tall),prop.ask_atom(d,"_NET_WM_STATE_FULLSCREEN"[..],&c.whole),
         prop.ask_atom(d,"_NET_WM_STATE_HIDDEN"[..],&c.away),prop.ask_atom(d,"_NET_WM_STATE_ABOVE"[..],&c.front),
-        prop.ask_atom(d,"_NET_ACTIVE_WINDOW"[..],&c.activate),prop.ask_atom(d,"_LOPIX_APP_CLOCK"[..],&c.clock)]
+        prop.ask_atom(d,"_NET_ACTIVE_WINDOW"[..],&c.activate),prop.ask_atom(d,"_LOPIX_APP_CLOCK"[..],&c.clock),
+        prop.ask_atom(d,"_NET_WORKAREA"[..],&c.workarea_atom),prop.ask_atom(d,"_NET_CURRENT_DESKTOP"[..],&c.desktop_atom)]
     if !prop.take_atoms(d,batch[..]) { return false }
     c.resizing = resizing.support(d)
     let _ = fingers.pinch_open(&c.pinch,d)
@@ -164,11 +170,12 @@ fn disconnect(a: *kit.App) {
     aside.stop(a)
     outside.stop(a)
     file_board.stop(a)
-    if c.across != 0 { cursors.free_cursor(&c.display,c.across); c.across = 0 }
+    if c.across != 0 { cursors.queue_free_cursor(&c.display,c.across); c.across = 0 }
     c.asked = false
-    if c.leader != 0 { x.destroy(&c.display,c.leader); c.leader = 0 }
+    if c.leader != 0 { x.queue_destroy(&c.display,c.leader); c.leader = 0 }
     kb.close(&c.keymap)
     clip.close_exchange(&c.exchange)
+    let _ = x.flush_display(&c.display)
     x.disconnect(&c.display)
     c.open = false
 }
@@ -178,6 +185,7 @@ fn deadline(a: *const kit.App) -> i64 { return clip.deadline(&a.native.exchange)
 fn follow_look(a: *kit.App) -> bool {
     let c = &a.native
     if !desk.settings_watch(&c.desk,&c.display,published.THEME_PROPERTY[..]) { return false }
+    c.root_watched = true
     published_look(a,false)
     if !a.look.lopix { shared_look(a) }
     return true
@@ -260,7 +268,8 @@ fn open(a: *kit.App, p: *const kit.Program, data: *void) -> *kit.Window {
     parts.act(w,kit.Action { kind:kit.ActionKind.Start })
     again.began(w)
     input.follow(w)
-    if !x.map_window(&a.native.display,w.native.id) || !paint(w) { close(w,true); return null }
+    x.queue_map(&a.native.display,w.native.id)
+    if !x.flush_display(&a.native.display) || !paint(w) { close(w,true); return null }
     return w
 }
 fn create(w: *kit.Window) -> bool {
@@ -311,23 +320,23 @@ fn create(w: *kit.Window) -> bool {
     }
     n.id = x.window(d,d.screen.root,px as i16,py as i16,width as u16,height as u16,w.app.style.theme.base,
         ev.KEYBOARD|ev.POINTER|ev.STRUCTURE|ev.EXPOSURE|ev.PROPERTY|FOCUS_CHANGE,false)
-    if n.id == 0 || !x.keep_contents(d,n.id) { return false }
+    if n.id == 0 || !x.queue_keep_contents(d,n.id) { return false }
     n.client = Box { x:px,y:py }
-    let _ = fingers.pinch_select_with(&c.pinch,d,n.id,wheels.wheel_events(&c.wheels))
+    let _ = fingers.queue_pinch_select(&c.pinch,d,n.id,wheels.wheel_events(&c.wheels))
     let atoms = [c.delete,c.ping,resizing.offer(&n.resizing,d,c.resizing,n.id,c.protocols)]
     var protocols = 2
     if atoms[2] != 0 { protocols = 3 }
     let wm = [1u32,1,0,0,0,0,0,0,0]
-    if !prop.put8(d,n.id,67,31,class_name) || !prop.put32(d,n.id,40,41,hints[..]) ||
-        !prop.put32(d,n.id,35,35,wm[..]) || !prop.put32(d,n.id,c.protocols,4,atoms[..protocols]) { return false }
+    if !prop.queue_put8(d,n.id,67,31,class_name) || !prop.queue_put32(d,n.id,40,41,hints[..]) ||
+        !prop.queue_put32(d,n.id,35,35,wm[..]) || !prop.queue_put32(d,n.id,c.protocols,4,atoms[..protocols]) { return false }
     if known && place.full {
         let full = [c.wide,c.tall]
-        prop.put32(d,n.id,c.state,4,full[..])
+        let _ = prop.queue_put32(d,n.id,c.state,4,full[..])
     }
     var startup: [256]u8
     let length = env_get("DESKTOP_STARTUP_ID",startup[..])
     if length > 0 && length < 256 && w.app.count == 1 {
-        prop.put8(d,n.id,prop.atom(d,"_NET_STARTUP_ID"[..]),c.utf8,startup[..length])
+        let _ = prop.queue_put8(d,n.id,prop.atom(d,"_NET_STARTUP_ID"[..]),c.utf8,startup[..length])
         env_unset("DESKTOP_STARTUP_ID")
     }
     say_client(w.app)
@@ -371,8 +380,9 @@ fn close(w: *kit.Window, tell: bool) {
     input.close_popups(w)
     rounds.forget(w)
     backing_close(&n.backing)
-    if n.id != 0 { x.destroy(d,n.id) }
+    if n.id != 0 { x.queue_destroy(d,n.id) }
     resizing.close(&n.resizing,d)
+    if a.native.open { let _ = x.flush_display(d) }
     var to = 0
     for i in 0..a.count {
         if a.windows[i] != w { a.windows[to] = a.windows[i]; to += 1 }
@@ -398,8 +408,9 @@ fn title(w: *kit.Window, name: *const u8) {
     w.title[end] = 0
     let c = &w.app.native
     if !c.open { return }
-    prop.put8(&c.display,w.native.id,39,31,w.title[..end])
-    prop.put8(&c.display,w.native.id,c.name,c.utf8,w.title[..end])
+    let _ = prop.queue_put8(&c.display,w.native.id,39,31,w.title[..end])
+    let _ = prop.queue_put8(&c.display,w.native.id,c.name,c.utf8,w.title[..end])
+    let _ = x.flush_display(&c.display)
     w.repaint = true
 }
 // Under which name the session manager knows the program, so that the window manager
@@ -409,13 +420,17 @@ fn say_client(a: *kit.App) {
     let d = &c.display
     let id = bytes_of(&a.again.client)
     if !c.open || id.len == 0 { return }
-    let key = prop.atom(d,"WM_CLIENT_LEADER"[..])
+    var key: u32
+    var sm_id: u32
+    let batch = [prop.ask_atom(d,"WM_CLIENT_LEADER"[..],&key),prop.ask_atom(d,"SM_CLIENT_ID"[..],&sm_id)]
+    if !prop.take_atoms(d,batch[..]) { return }
     if c.leader == 0 { c.leader = x.window(d,d.screen.root,-10,-10,1,1,0,0,false) }
     if c.leader == 0 { return }
     let ids = [c.leader]
-    prop.put8(d,c.leader,prop.atom(d,"SM_CLIENT_ID"[..]),31,id)
-    prop.put32(d,c.leader,key,33,ids[..])
-    for w in a.windows[..a.count] { if w.native.id != 0 { prop.put32(d,w.native.id,key,33,ids[..]) } }
+    let _ = prop.queue_put8(d,c.leader,sm_id,31,id)
+    let _ = prop.queue_put32(d,c.leader,key,33,ids[..])
+    for w in a.windows[..a.count] { if w.native.id != 0 { let _ = prop.queue_put32(d,w.native.id,key,33,ids[..]) } }
+    let _ = x.flush_display(d)
 }
 // Which of its windows it is, the same number next time.
 fn say_role(w: *kit.Window, number: i64) {
@@ -425,7 +440,8 @@ fn say_role(w: *kit.Window, number: i64) {
     mem_copy_bytes(&s,"window-",7)
     var n = 7
     if !rules.add_number(s[..],&n,number) { return }
-    prop.put8(&c.display,w.native.id,prop.atom(&c.display,"WM_WINDOW_ROLE"[..]),31,s[..n-1])
+    let _ = prop.queue_put8(&c.display,w.native.id,prop.atom(&c.display,"WM_WINDOW_ROLE"[..]),31,s[..n-1])
+    let _ = x.flush_display(&c.display)
 }
 fn activate(w: *kit.Window, time: u32) { activate_from(w,time,0) }
 // Front is the window that has the keyboard now, as far as this program knows.
@@ -433,7 +449,8 @@ fn activate_from(w: *kit.Window, time: u32, front: u32) {
     let c = &w.app.native
     if !c.open { return }
     let m = ev.Message { window:w.native.id,atom:c.activate,data:[1,time,front,0,0] }
-    ev.send_message(&c.display,c.display.screen.root,ev.REDIRECT|ev.SUBSTRUCTURE,&m)
+    ev.queue_message(&c.display,c.display.screen.root,ev.REDIRECT|ev.SUBSTRUCTURE,&m)
+    let _ = x.flush_display(&c.display)
 }
 
 // To the front for something that the person started elsewhere just now, such as a
@@ -441,7 +458,7 @@ fn activate_from(w: *kit.Window, time: u32, front: u32) {
 // may be old, so the server says the time first, with the event of this property.
 fn come_forward(w: *kit.Window) {
     let c = &w.app.native
-    if c.open { prop.put8(&c.display,w.native.id,c.clock,31,""[..0]) }
+    if c.open { let _ = prop.queue_put8(&c.display,w.native.id,c.clock,31,""[..0]); let _ = x.flush_display(&c.display) }
 }
 
 // False when the window manager does not know it. The state says when it is so.
@@ -457,7 +474,8 @@ fn full_screen(w: *kit.Window, on: bool) -> bool {
     // From now on size and place are not those to remember.
     n.whole_wanted = on
     let m = ev.Message { window:n.id,atom:c.state,data:[on as u32,c.whole,0,1,0] }
-    return ev.send_message(&c.display,c.display.screen.root,ev.REDIRECT|ev.SUBSTRUCTURE,&m) == 0
+    ev.queue_message(&c.display,c.display.screen.root,ev.REDIRECT|ev.SUBSTRUCTURE,&m)
+    return x.flush_display(&c.display)
 }
 // Above other windows, for a small one that is only looked at. The window manager decides.
 fn in_front(w: *kit.Window, on: bool) -> bool {
@@ -465,7 +483,8 @@ fn in_front(w: *kit.Window, on: bool) -> bool {
     if !c.open { return true }
     if on && !supports(&c.display,c.front) { return false }
     let m = ev.Message { window:w.native.id,atom:c.state,data:[on as u32,c.front,0,1,0] }
-    return ev.send_message(&c.display,c.display.screen.root,ev.REDIRECT|ev.SUBSTRUCTURE,&m) == 0
+    ev.queue_message(&c.display,c.display.screen.root,ev.REDIRECT|ev.SUBSTRUCTURE,&m)
+    return x.flush_display(&c.display)
 }
 // Minimized, on another workspace, or not there yet. A window behind others counts as seen.
 fn out_of_sight(w: *kit.Window) -> bool {
@@ -514,7 +533,7 @@ fn restyle(w: *kit.Window) {
     if !fit(w) { w.app.failed = true }
     if w.native.id != 0 {
         // The server fills new room with it before the window is painted.
-        x.window_background(&w.app.native.display,w.native.id,w.theme.base)
+        x.queue_window_background(&w.app.native.display,w.native.id,w.theme.base)
     }
     // Other colors leave everything where it is.
     if before.percent != w.view.percent || before.rtl != w.view.rtl || dense != w.compact || text != w.theme.text_size || !str_equal(font,w.theme.font) { unsettle(w) }
@@ -557,23 +576,53 @@ fn usable(w: *kit.Window, b: Box) -> Box {
     let c = &w.app.native
     if !c.open { return b }
     let d = &c.display
-    var now: [1]u32
-    var all: [128]u32
-    let n = prop.get32(d,d.screen.root,prop.atom(d,"_NET_WORKAREA"[..]),6,all[..])
+    let root = d.screen.root
+    if c.workarea_atom == 0 || c.desktop_atom == 0 {
+        let ab = [prop.ask_atom(d,"_NET_WORKAREA"[..],&c.workarea_atom),
+            prop.ask_atom(d,"_NET_CURRENT_DESKTOP"[..],&c.desktop_atom)]
+        if !prop.take_atoms(d,ab[..]) { return b }
+    }
+    if !c.workarea_valid {
+        // Subscribe before reading. A change between the read and subscription
+        // would leave the cache stale until the next desktop switch.
+        if !c.root_watched {
+            var a: win.Attributes
+            if win.attributes(d,root,&a) == 0 {
+                c.root_watched = (a.your_events & ev.PROPERTY) != 0 ||
+                    x.select_events(d,root,a.your_events | ev.PROPERTY) == 0
+            }
+        }
+        var now: [1]u32
+        var wa_n: i64
+        var cur_n: i64
+        let batch = [
+            prop.ask_prop32(d,root,c.workarea_atom,6,c.workarea_data[..],&wa_n),
+            prop.ask_prop32(d,root,c.desktop_atom,6,now[..],&cur_n),
+        ]
+        let _ = prop.take_properties(d,batch[..])
+        c.workarea_count = max_i64(0,wa_n)
+        c.current_desktop = 0
+        if cur_n >= 1 { c.current_desktop = now[0] }
+        if c.root_watched { c.workarea_valid = true }
+    }
+    let n = c.workarea_count
     if n < 4 { return b }
-    prop.get32(d,d.screen.root,prop.atom(d,"_NET_CURRENT_DESKTOP"[..]),6,now[..])
-    var i = now[0] as i64*4
+    var i = c.current_desktop as i64*4
     if i+4 > n { i = 0 }
+    let all = &c.workarea_data
     let r = intersect_device(b,Box { x:all[i] as i32 as i64,y:all[i+1] as i32 as i64,w:all[i+2] as i64,h:all[i+3] as i64 })
     if r.w < b.w/2 || r.h < b.h/2 { return b }
     return r
 }
 // The corner of the contents on the root.
 fn root_corner(d: *const x.Display, window: u32, out: *rules.Corner) -> bool {
+    return take_corner(d,window,places.xcb_translate_coordinates(d.conn,window,d.screen.root,0,0),out)
+}
+fn take_corner(d: *const x.Display, window: u32, seq: u32, out: *rules.Corner) -> bool {
     var px: i16
     var py: i16
     // The answer has 16 bits. Far outside it may have lost some, so there the way up is added.
-    if places.window_point(d,window,d.screen.root,0,0,&px,&py) == 0 && rules.sure_place(px as i64,py as i64) {
+    if places.take_point(d,seq,&px,&py) == 0 && rules.sure_place(px as i64,py as i64) {
         *out = rules.Corner { x:px as i64,y:py as i64 }
         return true
     }
@@ -583,8 +632,10 @@ fn root_corner(d: *const x.Display, window: u32, out: *rules.Corner) -> bool {
         var shape: win.Geometry
         var tree: win.Tree
         var children: [64]u32
-        if win.geometry(d,id,&shape) != 0 { return false }
-        let rc = win.query_tree(d,id,children[..],&tree)
+        let geom = win.ask_geometry(d,id)
+        let asked = win.xcb_query_tree(d.conn,id)
+        let rc = win.take_tree(d,asked,children[..],&tree)
+        if win.take_geometry(d,geom,&shape) != 0 { return false }
         // Too many children do not matter, only the parent does.
         if rc != 0 && rc != -2 { return false }
         c.x += shape.x as i64+shape.border as i64
@@ -613,17 +664,67 @@ fn beside_others(w: *kit.Window, class: []const u8, width: i64, height: i64, per
     var count: i64
     var edges: [4]u32
     var here: [1]u32
-    let known = prop.get32(d,root,prop.atom(d,"_NET_CURRENT_DESKTOP"[..]),6,here[..]) == 1
-    let on = prop.atom(d,"_NET_WM_DESKTOP"[..])
-    let total = prop.get32(d,root,prop.atom(d,"_NET_CLIENT_LIST"[..]),33,ids[..])
-    for id in ids[..max_i64(0,min_i64(256,total))] {
-        var name: [256]u8
-        var at_desktop: [1]u32
-        if count == 64 || prop.get8(d,id,67,31,name[..]) != class.len || mem_cmp_bytes(&name,class.ptr,class.len) != 0 { continue }
-        if known && prop.get32(d,id,on,6,at_desktop[..]) == 1 && at_desktop[0] != here[0] && at_desktop[0] != all_desktops { continue }
-        if !root_corner(d,id,&taken[count]) { continue }
-        prop.get32(d,id,prop.atom(d,"_NET_FRAME_EXTENTS"[..]),6,edges[..])
-        count += 1
+    var cur_atom: u32
+    var on: u32
+    var list_atom: u32
+    var frame_atom: u32
+    let ab = [
+        prop.ask_atom(d,"_NET_CURRENT_DESKTOP"[..],&cur_atom),
+        prop.ask_atom(d,"_NET_WM_DESKTOP"[..],&on),
+        prop.ask_atom(d,"_NET_CLIENT_LIST"[..],&list_atom),
+        prop.ask_atom(d,"_NET_FRAME_EXTENTS"[..],&frame_atom),
+    ]
+    let _ = prop.take_atoms(d,ab[..])
+    var cur_n: i64
+    var total: i64
+    let root_batch = [
+        prop.ask_prop32(d,root,cur_atom,6,here[..],&cur_n),
+        prop.ask_prop32(d,root,list_atom,33,ids[..],&total),
+    ]
+    let _ = prop.take_properties(d,root_batch[..])
+    let known = cur_n == 1
+    let limit = max_i64(0,min_i64(256,total))
+    var pos: i64
+    while pos < limit && count < 64 {
+        var chunk = limit - pos
+        if chunk > 32 { chunk = 32 }
+        var names: [32][256]u8
+        var name_lens: [32]i64
+        var desks: [32][1]u32
+        var desk_lens: [32]i64
+        var batch: [64]prop.PropertyRequest
+        var m: i64
+        for j in 0..chunk {
+            let id = ids[pos + j]
+            batch[m] = prop.ask_prop8(d,id,67,31,names[j][..],&name_lens[j]); m += 1
+            if known { batch[m] = prop.ask_prop32(d,id,on,6,desks[j][..],&desk_lens[j]); m += 1 }
+        }
+        let _ = prop.take_properties(d,batch[..m])
+        // Only matching clients need a translation and frame extents.
+        var matched: [32]u32
+        var points: [32]u32
+        var extents: [32]u32
+        var hits: i64
+        for j in 0..chunk {
+            if name_lens[j] != class.len || mem_cmp_bytes(&names[j][0],class.ptr,class.len) != 0 { continue }
+            if known && desk_lens[j] == 1 && desks[j][0] != here[0] && desks[j][0] != all_desktops { continue }
+            let id = ids[pos + j]
+            matched[hits] = id
+            points[hits] = places.xcb_translate_coordinates(d.conn,id,root,0,0)
+            extents[hits] = prop.ask32(d,id,frame_atom,6,4)
+            hits += 1
+        }
+        for j in 0..hits {
+            var corner: rules.Corner
+            var edge: [4]u32
+            let found = take_corner(d,matched[j],points[j],&corner)
+            let size = prop.take32(d,extents[j],6,edge[..])
+            if count == 64 || !found { continue }
+            if size == 4 { edges = edge }
+            taken[count] = corner
+            count += 1
+        }
+        pos += chunk
     }
     let r = workarea(w)
     let room = rules.Range { left:r.x+edges[0] as i64,top:r.y+edges[2] as i64,
@@ -681,7 +782,7 @@ fn take_state(w: *kit.Window, asked: u32) {
     w.native.full = full
 }
 fn note_place(w: *kit.Window, state: u32) {
-    take_state(w,state)
+    if state != 0 { take_state(w,state) }
     if w.native.full || w.native.whole || w.native.whole_wanted { return }
     let c = w.native.client
     let p = (w.app.style.theme.scale*100.0+0.5) as i64
@@ -788,8 +889,10 @@ fn show_popup(w: *kit.Window, b: Box) -> bool {
     let n = &w.native
     if !w.app.native.open { return true }
     n.child = x.window(d,d.screen.root,b.x as i16,b.y as i16,b.w as u16,b.h as u16,w.theme.base,ev.EXPOSURE|ev.POINTER,true)
-    return n.child != 0 && prop.put32(d,n.child,68,33,(&n.id)[..1]) &&
-        backing_configure(&n.overlay,d,n.child,b.w,b.h,w.view.percent) == 0 && come(w,n.child,b.x,b.y) && x.map_window(d,n.child)
+    if n.child == 0 || !prop.queue_put32(d,n.child,68,33,(&n.id)[..1]) ||
+        backing_configure(&n.overlay,d,n.child,b.w,b.h,w.view.percent) != 0 || !come(w,n.child,b.x,b.y) { return false }
+    x.queue_map(d,n.child)
+    return x.flush_display(d)
 }
 // Before a small window at this place is mapped, and in place of destroying it.
 fn come(w: *kit.Window, id: u32, left: i64, top: i64) -> bool {
@@ -813,7 +916,11 @@ fn grab(w: *kit.Window) -> bool {
 fn hide_popup(w: *kit.Window) {
     if w.native.child == 0 { return }
     backing_close(&w.native.overlay)
-    if w.done || !w.native.mapped { fade_forget(&w.app.pulse.fades,w.native.child); x.destroy(&w.app.native.display,w.native.child) } else { leave(w,w.native.child) }
+    if w.done || !w.native.mapped {
+        fade_forget(&w.app.pulse.fades,w.native.child)
+        x.queue_destroy(&w.app.native.display,w.native.child)
+        let _ = x.flush_display(&w.app.native.display)
+    } else { leave(w,w.native.child) }
     w.native.child = 0
 }
 fn popups_changed(w: *kit.Window, r: PopupChange) {
@@ -1071,6 +1178,7 @@ fn monitors_event(a: *kit.App, e: *const ev.Event) -> bool {
     // The size of the root is also for others.
     let only = e.kind != 22
     if monitors.update_monitors(&c.display,&c.monitors,e) != 1 { return only }
+    c.workarea_valid = false
     for w in a.windows[..a.count] {
         if w.done || w.native.id == 0 { continue }
         if w.popup.kind != input.PopupKind.Question { input.dismiss(w) }
@@ -1095,7 +1203,15 @@ fn one(a: *kit.App, given: *const ev.Event, next: *const ev.Event, pair: bool, r
     // Of a panel with a window of its own it becomes one of the window below.
     var own = *given
     let e = &own
+    // Core errors (for example a drawable lost after queuing a copy) are
+    // neither input nor an invitation to reply. Present and SHM keep their
+    // own recovery. No window lookup by the failed resource ID.
+    if e.kind == 0 { let _ = stages.event(a,e); return }
     if monitors_event(a,e) { return }
+    if e.kind == 28 && e.window == c.display.screen.root &&
+        (e.atom == c.workarea_atom || e.atom == c.desktop_atom) {
+        c.workarea_valid = false
+    }
     if sheets.event(a,e) || aside.event(a,e) || tips.event(a,e) || file_board.event(a,e) || image_part.event(a,e) || stages.event(a,e) || menu.event(a,e) || dragging.event(a,e) || look_event(a,e) { return }
     if next != null && joins(e,next) { return }
     if e.kind == ev.SCROLLED {
@@ -1156,11 +1272,12 @@ fn shape(w: *kit.Window) {
         var ids: [2]u32
         if cursors.load_cursors(&c.display,names[..],ids[..]) == 0 {
             c.across = ids[0]
-            if c.across == 0 { c.across = ids[1] } else if ids[1] != 0 { cursors.free_cursor(&c.display,ids[1]) }
+            if c.across == 0 { c.across = ids[1] } else if ids[1] != 0 { cursors.queue_free_cursor(&c.display,ids[1]) }
         }
     }
     // Zero is the pointer of the desktop.
-    if !want { cursors.window_cursor(&c.display,n.id,0) } else if c.across != 0 { cursors.window_cursor(&c.display,n.id,c.across) }
+    if !want { cursors.queue_window_cursor(&c.display,n.id,0); let _ = x.flush_display(&c.display) }
+    else if c.across != 0 { cursors.queue_window_cursor(&c.display,n.id,c.across); let _ = x.flush_display(&c.display) }
 }
 fn pick_field(w: *kit.Window, px: i64, py: i64) {
     let p = parts.of(w,parts.hit(w,px,py))
@@ -1176,7 +1293,8 @@ fn window_event(w: *kit.Window, e: *const ev.Event, old: ControlKey) {
     match e.kind {
         21,22 => {
             let before = n.client
-            let state = ask_state(w)
+            var state: u32
+            if e.kind == 21 { state = ask_state(w) }
             // The window manager names the place on the root, so there is nothing to ask. In
             // an event of the server it is the place within the frame.
             if e.kind == 22 && e.synthetic && e.border == 0 {
@@ -1203,7 +1321,8 @@ fn window_event(w: *kit.Window, e: *const ev.Event, old: ControlKey) {
             if e.detail == 32 && e.atom == c.protocols && e.raw.words[3] == c.ping && e.window == w.native.id {
                 let root = c.display.screen.root
                 let m = ev.Message { window:root,atom:c.protocols,data:[c.ping,e.raw.words[4],e.raw.words[5],e.raw.words[6],e.raw.words[7]] }
-                let _ = ev.send_message(&c.display,root,ev.REDIRECT|ev.SUBSTRUCTURE,&m)
+                ev.queue_message(&c.display,root,ev.REDIRECT|ev.SUBSTRUCTURE,&m)
+                let _ = x.flush_display(&c.display)
                 return
             }
             if e.detail == 32 && e.atom == c.protocols && e.raw.words[3] == c.delete && w.popup.kind != input.PopupKind.Question {
@@ -1220,7 +1339,14 @@ fn window_event(w: *kit.Window, e: *const ev.Event, old: ControlKey) {
             }
         }
         17 => { n.id = 0; w.done = true }
-        19 => { n.mapped = true; n.hidden = false; w.repaint = true; locate(w) }
+        19 => {
+            let state = ask_state(w)
+            n.mapped = true
+            n.hidden = false
+            w.repaint = true
+            locate(w)
+            take_state(w,state)
+        }
         18 => {
             n.mapped = false
             n.hidden = true
@@ -1258,7 +1384,7 @@ fn moves(e: *const ev.Event) -> i64 { if e.kind == 6 { return InputKind.Move }; 
 fn event(w: *kit.Window, e: *const ev.Event, repeat: bool) {
     let c = &w.app.native
     let n = &w.native
-    // Protocol errors come as events. The call that failed has reported it.
+    // Protocol errors never belong to the text editor.
     if e.kind == 0 { return }
     if e.kind >= 2 && e.kind <= 5 && !e.synthetic { c.time = e.time }
     let old = w.state.focus
