@@ -1,6 +1,6 @@
 // Two sealed frame slots and a bounded chunk of interleaved stereo PCM.
-// One request may be outstanding. Its slot stays private to the decoder
-// until the matching reply. The receiver validates all lengths and times.
+// At most one picture and one sound request can be outstanding. Their
+// slots stay private to the decoder until the corresponding tagged packet.
 import std.mem
 import std.os
 import std.process
@@ -30,9 +30,12 @@ struct Order {
 struct Reply {
     code:i64, generation:i64, width:i64, height:i64, duration:i64,
     stamp:i64, next:i64, audio_time:i64, count:i64, audio:bool, has_audio:bool,
+    sound_only:bool,
 }
+struct Pending { order:Order, busy:bool, until:i64 }
 struct Session {
     child:*Process, socket:i64, memory:*u8, order:Order, busy:bool, until:i64,
+    picture:Pending, audio:Pending,
 }
 fn dimensions(w:i64, h:i64) -> bool {
     return w > 0 && h > 0 && w <= 8192 && h <= 8192 && w*h <= PIXELS
@@ -46,6 +49,7 @@ fn fits(o:*const Order) -> bool {
 // A file with sound only.
 fn music(r: *const Reply) -> bool { return r.width == 0 && r.height == 0 && r.audio }
 fn valid(r: *const Reply, o:*const Order) -> bool {
+    if r.sound_only != (o.sound && !o.video) { return false }
     if r.generation != o.generation || (!dimensions(r.width,r.height) && !music(r)) ||
         r.duration <= 0 || r.duration > DAY || r.count < -1 || r.count > SAMPLES { return false }
     if r.audio && !r.has_audio { return false }
@@ -98,26 +102,38 @@ fn open(s: *Session, path:*const u8) -> bool {
     s.memory = memory as *u8
     return true
 }
+fn pending(s:*Session) {
+    s.busy = s.picture.busy || s.audio.busy
+    s.until = s.picture.until
+    if s.audio.busy && (!s.picture.busy || s.audio.until < s.until) { s.until = s.audio.until }
+}
 fn ask(s: *Session, o:Order, now:i64) -> bool {
-    if s.busy || s.child == null || !fits(&o) { return false }
+    if s.child == null || !fits(&o) { return false }
+    var q = &s.picture
+    if o.sound && !o.video { q = &s.audio }
+    if q.busy || (o.sound && (s.audio.busy || (s.picture.busy && s.picture.order.sound))) { return false }
     if @syscall(44,s.socket,&o,sizeof(Order),0x4040,0,0) != sizeof(Order) { return false }
-    s.busy = true; s.order = o; s.until = now+15000
+    *q = Pending { order:o,busy:true,until:now+15000 }
+    s.order = o
+    pending(s)
     return true
 }
 fn poll(s:*Session, reply:*Reply, now:i64) -> i64 {
     if !s.busy { return WAIT }
+    if now >= s.until { return TIMEOUT }
     let n = @syscall(45,s.socket,reply,sizeof(Reply),0x60,0,0)
-    if n == -4 || n == -11 {
-        if now >= s.until { return TIMEOUT }
-        return WAIT
-    }
-    s.busy = false
+    if n == -4 || n == -11 { return WAIT }
     if n != sizeof(Reply) { return NO_WORKER }
     if reply.code != READY {
         if reply.code >= MISSING && reply.code <= NO_WORKER { return reply.code }
         return BROKEN
     }
-    if !valid(reply,&s.order) { return BROKEN }
+    var q = &s.picture
+    if reply.sound_only { q = &s.audio }
+    if !q.busy || !valid(reply,&q.order) { return BROKEN }
+    s.order = q.order
+    q.busy = false
+    pending(s)
     return READY
 }
 fn pixels(s:*const Session, slot:i64) -> *const u32 {

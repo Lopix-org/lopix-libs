@@ -3,10 +3,38 @@ import std.os
 import std.io
 import std.mem
 import std.fs
+import std.sync
+import media.ff_fixture as mkv
+import lopix.media.ff_abi as abi
 import lopix.media.worker as worker
 import lopix.media.channel as ch
 import lopix.pictures.decoder as jobs
 
+// In the test child, stop scaling the 31x21 picture until the sound seek
+// has converted a fresh block. A sequential worker cannot pass this gate.
+var convert: extern fn(*void,**u8,i32,**u8,i32) -> i32
+var scale: extern fn(*void,*abi.Frame,*abi.Frame) -> i32
+var lock: Mutex
+var wake: CondVar
+var blocks: i64
+fn gated(ctx:*void, dst:*abi.Frame, src:*abi.Frame) -> i32 {
+    if dst.width == 31 {
+        mutex_lock(&lock)
+        while blocks < 2 { cond_wait(&wake,&lock) }
+        mutex_unlock(&lock)
+    }
+    return scale(ctx,dst,src)
+}
+fn counted(ctx:*void, dst:**u8, room:i32, src:**u8, n:i32) -> i32 {
+    let wrote = convert(ctx,dst,room,src,n)
+    if wrote > 0 {
+        mutex_lock(&lock)
+        blocks += 1
+        cond_notify_one(&wake)
+        mutex_unlock(&lock)
+    }
+    return wrote
+}
 fn response(s:*ch.Session, r:*ch.Reply) -> i64 {
     loop {
         let code = ch.poll(s,r,jobs.now_ms())
@@ -14,7 +42,37 @@ fn response(s:*ch.Session, r:*ch.Reply) -> i64 {
         os_sleep_ms(2)
     }
 }
+fn independent(s:*ch.Session) -> bool {
+    var f: mkv.File
+    mkv.make(&f,""[..])
+    let fd = os_open("/tmp/av.mkv",OS_O_WRONLY_CREAT_TRUNC,384)
+    if fd < 0 { return false }
+    let n = os_write(fd,&f.data,f.n)
+    let _ = os_close(fd)
+    if n != f.n || !ch.open(s,"/tmp/av.mkv") { return false }
+    var r: ch.Reply
+    let image = ch.Order { generation:1,video:true,position:10000,width:31,height:21 }
+    let pcm = ch.Order { generation:2,sound:true,seek:true,position:5000 }
+    if !ch.ask(s,image,jobs.now_ms()) || ch.ask(s,image,jobs.now_ms()) { return false }
+    if !ch.ask(s,pcm,jobs.now_ms()) { io_eprintln("sound blocked by outstanding picture"); return false }
+    if ch.ask(s,pcm,jobs.now_ms()) || ch.ask(s,ch.Order { video:true,sound:true },jobs.now_ms()) { return false }
+    var heard = false
+    var seen = false
+    for i in 0..2 {
+        if response(s,&r) != ch.READY { return false }
+        if r.generation != s.order.generation || s.busy != (i == 0) { return false }
+        if r.generation == 1 { seen = r.stamp == 10000 && ch.pixels(s,0)[650] == 0xffffffffu32 }
+        if r.generation == 2 { heard = r.audio_time == 5000 && r.count == 720 && ch.sound(s)[0] == 1000 }
+    }
+    return seen && heard && !s.busy
+}
 fn checks() -> bool {
+    var big = ch.Order { video:true,width:7680,height:4320 }
+    if !ch.fits(&big) { return false }
+    big.slot = 1
+    if ch.fits(&big) { return false }
+    big.width = 0x7fffffffffffffff
+    if ch.fits(&big) { return false }
     let o = ch.Order { generation:8,video:true,sound:true }
     var r = ch.Reply { code:ch.READY,generation:8,width:480,height:270,audio:true,has_audio:true,count:960,duration:500 }
     if !ch.valid(&r,&o) { return false }
@@ -44,6 +102,7 @@ fn checks() -> bool {
     io_print("invalid file status "); io_print_i64(code); io_println("")
     if code != ch.MISSING && code != ch.UNSUPPORTED { return false }
     if code != ch.MISSING && !music(&s) { return false }
+    if code != ch.MISSING && !independent(&s) { return false }
     if code == ch.MISSING || !fs_exists("/suite/colors.mp4") { return true }
     if !ch.open(&s,"/suite/colors.mp4") || !ch.ask(&s,o,jobs.now_ms()) { return false }
     if ch.ask(&s,o,jobs.now_ms()) { return false }
@@ -80,7 +139,11 @@ fn music(s:*ch.Session) -> bool {
     let move = ch.Order { generation:2,slot:1,video:true,sound:true,seek:true,position:750000 }
     return ch.ask(s,move,jobs.now_ms()) && response(s,&r) == ch.READY && r.count > 0 && r.audio_time == 750000
 }
-fn main() -> i64 {
+fn main(argc:i64, argv:**u8) -> i64 {
+    if argc > 1 && str_equal(argv[1],ch.OPTION) && abi.load() && abi.audio_available {
+        scale = abi.scale_frame; convert = abi.convert
+        abi.scale_frame = gated; abi.convert = counted
+    }
     worker.helper()
     if !env_has("LOPIX_ISOLATED") { return 1 }
     defer jobs.decoder_end()
