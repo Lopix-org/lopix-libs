@@ -4,6 +4,47 @@ import std.env
 import std.io
 import std.os
 
+var locks: i64
+var changes: i64
+fn locked(p: *void) { locks += 1 }
+fn unlocked(p: *void) {}
+fn changed(p: *void, on: bool) -> i32 { changes += 1; return 0 }
+fn steady() -> bool {
+    let save = sound.api
+    defer { sound.api = save }
+    sound.api.lock = locked
+    sound.api.unlock = unlocked
+    sound.api.active = changed
+    sound.api.flush = changed
+    var s = sound.Output { started:true,offered:123,played:23 }
+    sound.state(&s,true,100,false)
+    sound.state(&s,true,100,false)
+    let pos = sound.state(&s,true,40,false)
+    io_print("loop locks after start, query and volume "); io_print_i64(locks); io_println("")
+    if locks != 1 || changes != 1 || pos.queued != 100 || pos.played != 23 || s.level != 40 { return false }
+    sound.state(&s,false,0,true)
+    return locks == 2 && changes == 3 && s.played == 0 && s.offered == 0
+}
+fn edges() -> bool {
+    let fd = @syscall(290,0,0x80800)
+    if fd < 0 { return false }
+    defer @syscall(3,fd)
+    var s = sound.Output { started:true,wake:fd+1,on:true,offered:sound.REFILL+2 }
+    var dst: [sound.ROOM*2]i16
+    if !sound.notify_at(&s,5) { return false }
+    sound.render(&s,&dst,2)
+    if sound.drain(&s) { return false }
+    sound.render(&s,&dst,1)
+    if !sound.drain(&s) { return false } // below refill
+    sound.render(&s,&dst,1)
+    if sound.drain(&s) { return false }
+    sound.render(&s,&dst,2)
+    if !sound.drain(&s) || sound.notify_at(&s,6) { return false } // crossed frame 5
+    sound.render(&s,&dst,sound.ROOM)
+    if !sound.drain(&s) { return false } // drained
+    sound.render(&s,&dst,10)
+    return !sound.drain(&s) && s.played == s.offered
+}
 fn ring() -> bool {
     var source: [sound.ROOM*2]i16
     var dst: [12]i16
@@ -24,7 +65,7 @@ fn ring() -> bool {
 }
 fn main() -> i64 {
     mem_enable_mt()
-    if !env_has("LOPIX_ISOLATED") || !ring() { return 1 }
+    if !env_has("LOPIX_ISOLATED") || !ring() || !steady() || !edges() { return 1 }
     if !env_has("LOPIX_TEST_AUDIO") { return 0 }
     var s: sound.Output
     if !sound.open(&s) { io_eprintln("PipeWire stream unavailable"); return 2 }
