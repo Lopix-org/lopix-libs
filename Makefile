@@ -74,3 +74,22 @@ media-audio: $(BUILD)/tests/media/speaker $(BUILD)/tests/media/sink
 .PHONY: secret-transfer
 secret-transfer: $(BUILD)/tests/service/transfer
 	$(ISOLATE) /suite/tests/service/transfer
+# No ambient bus, service activation, persistent home, or real keyring.
+KEYRING_FIXTURE ?= ../lopix-keyring/build/crypto4-$(MEMORY)/provider
+SECRET_CLIENT := $(BUILD)/tests/service/secrets
+SECRET_SANDBOX = timeout 30 bwrap --die-with-parent --new-session --unshare-all --clearenv \
+	--ro-bind /usr /usr --ro-bind /etc /etc --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+	--tmpfs /usr/share/dbus-1/services --tmpfs /etc/pam.d --dev /dev --proc /proc --tmpfs /tmp \
+	--perms 0700 --dir /tmp/home --perms 0700 --dir /tmp/run --setenv XDG_RUNTIME_DIR /tmp/run \
+	--setenv HOME /tmp/home --setenv LANG C.UTF-8 --setenv PATH /usr/bin --setenv LOPIX_KEYRING_TEST 1 \
+	--ro-bind $(abspath $(SECRET_CLIENT)) /suite/native --chdir /tmp
+.PHONY: secrets secrets-keyring secrets-gnome
+secrets: $(SECRET_CLIENT)
+	$(SECRET_SANDBOX) dbus-run-session -- /suite/native absent
+secrets-keyring: $(SECRET_CLIENT)
+	$(SECRET_SANDBOX) --ro-bind "$(abspath $(KEYRING_FIXTURE))" /suite/provider dbus-run-session -- /suite/native fixture
+secrets-gnome: $(SECRET_CLIENT)
+	$(SECRET_SANDBOX) --setenv LOPIX_OTHER_PROVIDER 1 dbus-run-session -- sh -ec \
+	'head -c 24 /dev/urandom | base64 | gnome-keyring-daemon --daemonize --unlock --components=secrets >/dev/null; \
+	gnome-keyring-daemon --start --components=secrets >/dev/null; \
+	/suite/native store; /suite/native verify; /suite/native remove; /suite/native missing'
