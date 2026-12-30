@@ -152,6 +152,12 @@ fn retire_kept_locked() {
     }
 }
 
+// Not from the heap. A worker that still reads a slow folder may outlive the
+// program's last line, and memory of the heap that is left then makes the
+// program end with an error.
+fn worker_memory() -> *MetaWorker { return os.os_mmap(sizeof(MetaWorker)) as *MetaWorker }
+fn worker_free(mw: *MetaWorker) { let _ = os.os_munmap(mw as *u8,sizeof(MetaWorker)) }
+
 fn detach_meta_worker(mw: *MetaWorker) {
     if mw == null { return }
     mutex_lock(&mw.cb_mtx)
@@ -161,20 +167,18 @@ fn detach_meta_worker(mw: *MetaWorker) {
     mutex_lock(&mw.mtx)
     mw.stop = true
     let started = mw.started
-    let done = mw.done
-    if started && !done {
-        mw.detached = true
-        let _ = thread_detach(&mw.thread)
-    }
     cond_notify_all(&mw.cv)
     mutex_unlock(&mw.mtx)
-    if !started {
-        heap_free(mw as *u8)
-        return
-    }
-    if done {
-        let _ = thread_join(&mw.thread)
-        heap_free(mw as *u8)
+    if !started { worker_free(mw); return }
+    // A file that is being read takes a moment. A folder that does not
+    // answer gets no more than this.
+    for i in 0..100 {
+        mutex_lock(&mw.mtx)
+        let done = mw.done
+        if !done && i == 99 { mw.detached = true; let _ = thread_detach(&mw.thread) }
+        mutex_unlock(&mw.mtx)
+        if done { let _ = thread_join(&mw.thread); worker_free(mw); return }
+        if i < 99 { os.os_sleep_ms(1) }
     }
 }
 
@@ -206,8 +210,8 @@ fn invalidate() {
     mutex_unlock(&g_mtx)
 }
 
-// Destroys all module-owned surfaces and detaches any running metadata worker
-// without blocking on a hung mount (call on clean process shutdown).
+// Destroys all module-owned surfaces and ends the metadata worker. One that hangs
+// on a dead mount is left alone after 100 ms (call on clean process shutdown).
 fn forget() {
     mutex_lock(&g_mtx)
     let next = current_gen() + 1u64
@@ -483,7 +487,7 @@ fn meta_worker_main(mw: *MetaWorker) {
             mw.done = true
             let detached = mw.detached
             mutex_unlock(&mw.mtx)
-            if detached { heap_free(mw as *u8) }
+            if detached { worker_free(mw) }
             return
         }
         let req = mw.q[mw.head]
@@ -548,7 +552,7 @@ fn enqueue_meta(is_file: bool, key: *const u8, gen: u64) {
     if gen != current_gen() { mutex_unlock(&g_mtx); return }
     var mw = g_meta
     if mw == null {
-        mw = heap_alloc_zeroed(sizeof(MetaWorker)) as *MetaWorker
+        mw = worker_memory()
         if mw == null { mutex_unlock(&g_mtx); return }
         mw.on_ready = g_cb
         mw.on_ready_data = g_cb_data
