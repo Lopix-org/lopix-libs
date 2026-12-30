@@ -15,7 +15,13 @@ const STORE_BLOCK = 65536
 // Block is the one it lies in.
 struct Piece { ptr: *const u8, len: i64, lines: i64, chars: i64, at: i64, line: i64, char: i64, block: *StoreBlock }
 // Live: up to where a piece uses it. Only right during a sweep.
-struct StoreBlock { next: *StoreBlock, size: i64, used: i64, live: i64 }
+struct StoreBlock { next: *StoreBlock, size: i64, used: i64, live: i64, refs: i64 }
+// The store owns one reference. Retain on its thread before passing a piece
+// to a reader. Only the indicated bytes are immutable, never the block header.
+fn store_retain(b: *StoreBlock) { let _ = @atomic_fetch_add(&b.refs,1,relaxed) }
+fn store_release(b: *StoreBlock) {
+    if @atomic_fetch_sub(&b.refs,1,acq_rel) == 1 { heap_free(b as *u8) }
+}
 struct TextStore {
     list: *Piece, count: i64, room: i64, len: i64, lines: i64, chars: i64,
     // All blocks, and the one that takes the next short text.
@@ -35,7 +41,7 @@ fn store_close(s: *TextStore) {
     var b = s.blocks
     while b != null {
         let next = b.next
-        heap_free(b as *u8)
+        store_release(b)
         b = next
     }
     if s.list != null { heap_free(s.list as *u8) }
@@ -101,7 +107,7 @@ fn join(a: *Piece, b: *const Piece) { a.len += b.len; a.lines += b.lines; a.char
 fn store_block(s: *TextStore, size: i64) -> *StoreBlock {
     let b = store_memory(size+sizeof(StoreBlock)) as *StoreBlock
     if b == null { return null }
-    *b = StoreBlock { next:s.blocks,size:size }
+    *b = StoreBlock { next:s.blocks,size:size,refs:1 }
     s.blocks = b
     s.size += size
     return b
@@ -147,14 +153,15 @@ fn store_mark(l: *const PieceList) { mark_pieces(l.list,l.count) }
 // The block for short texts stays, and goes on behind the last byte in use.
 fn store_free(s: *TextStore) {
     s.loose = 0
-    if s.hot != null { s.hot.used = s.hot.live }
+    // A retained piece may still read the tail that Undo just forgot.
+    if s.hot != null && @atomic_load(&s.hot.refs,acquire) == 1 { s.hot.used = s.hot.live }
     var from = &s.blocks
     while *from != null {
         let b = *from
         if b.live > 0 || b == s.hot { from = &b.next; continue }
         *from = b.next
         s.size -= b.size
-        heap_free(b as *u8)
+        store_release(b)
     }
 }
 
