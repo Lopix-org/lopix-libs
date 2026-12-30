@@ -132,6 +132,8 @@ struct Host {
     // The size of the whole surface. Round corners in pixels, their windows, which are
     // away below a veil, and a bit for each that has to be painted again.
     wide: i64, high: i64, round: i64, corners: [rounding.CORNERS]u32, due: u32,
+    // Render pictures of this window and its surrounding backing pixmap.
+    picture: u32, ground: rounding.Sheet,
     // The server still reads for this one. Again: more was sent since it was asked.
     busy: bool, again: bool, pace: pace.Pace, reads: *Stage,
     // A copy with what lies above the surface, such as a question.
@@ -153,7 +155,7 @@ struct Stages {
     // Graphics memory: the application wants it, the opcode of Present, what the server
     // offers, and that it refused a picture it had taken.
     allowed: bool, present: u8, offer: memory.GraphicsOffer, broken: bool,
-    rounding: rounding.Rounding,
+    rounding: rounding.Rounding, outside: rounding.Sheet, radius: i64,
 }
 
 // ---- What an application calls ----
@@ -202,6 +204,7 @@ fn stop(a: *kit.App) {
         for &h in l.hosts { if h.busy { pace.pace_forget(&h.pace,d) } }
         for s in l.shapes[..l.shape_count] { if s.id != 0 { cursors.free_cursor(d,s.id) } }
         if l.gc != 0 { shm.xcb_free_gc(d.conn,l.gc) }
+        free_mask(d,l)
         rounding.rounding_free(d,&l.rounding)
     }
     if l.strip != null { heap_free(l.strip) }
@@ -709,6 +712,8 @@ fn retire(a: *kit.App, h: *Host) {
     if h.id != 0 {
         let c = a.native.display.conn
         if h.veiled { backing_close(&h.veil) }
+        if h.picture != 0 { rounding.xcb_render_free_picture(c,h.picture) }
+        if h.ground.picture != 0 { rounding.xcb_render_free_picture(c,h.ground.picture) }
         xcb_destroy_window(c,h.id)
         // It says nothing more, so the answer after its end counts for its pictures.
         if h.listens != 0 {
@@ -818,26 +823,39 @@ fn sync(w: *kit.Window) {
     }
     for &h in l.hosts { if h.id != 0 && h.window == w && !h.keep { retire(a,h) } }
 }
-// The windows of the corners, as many as there shall be, at their places.
+// The visible corner in the coordinates of the inner window, before clipping.
+fn local_corner(h: *const Host, i: i64) -> Box {
+    return rounding.corner_box(i,Box { x:-h.off_x,y:-h.off_y,w:h.wide,h:h.high },h.round)
+}
 fn shape_corners(w: *kit.Window, h: *Host, all: Box, veil: bool) {
     let l = &w.app.stages
     let d = &w.app.native.display
     var n = round_of(w,h.stage,all)
     if n > 0 && !rounding.rounding_ready(d,&l.rounding,n) { n = 0 }
-    let here = Box { x:-h.off_x,y:-h.off_y,w:all.w,h:all.h }
-    let there = h.corners[0] != 0
-    if there && (veil || n != h.round) { rounding.corner_end(d,h.corners[..]); cover(h) }
-    if n > 0 && !veil {
-        if h.corners[0] == 0 { rounding.corner_windows(d,h.id,here,n,h.corners[..]); h.due = 15 }
-        else { rounding.corner_places(d,here,n,h.corners[..]) }
-        // What the window has around them was painted again.
-        let b = &w.native.backing
-        for q in b.ink.boxes[..b.ink.count] { if intersect_device(q,h.box).w > 0 { h.due = 15 } }
+    if h.round != n || all.w != h.wide || all.h != h.high {
+        // Growing a window also uncovers the old rounded edge.
+        if h.round > 0 {
+            for i in 0..rounding.CORNERS { damage_add(&h.ink,h.box.w,h.box.h,local_corner(h,i)) }
+        }
+        if h.corners[0] != 0 && n != h.round { rounding.corner_end(d,h.corners[..]) }
+        h.due = 15
     }
-    if all.w != h.wide || all.h != h.high { h.due = 15 }
     h.round = n
     h.wide = all.w
     h.high = all.h
+    if veil || n == 0 {
+        if h.corners[0] != 0 { rounding.corner_end(d,h.corners[..]) }
+        h.due = 0
+        return
+    }
+    if h.corners[0] != 0 { rounding.corner_places(d,Box { x:-h.off_x,y:-h.off_y,w:all.w,h:all.h },n,h.corners[..]) }
+    let b = &w.native.backing
+    for i in 0..rounding.CORNERS {
+        var corner = local_corner(h,i)
+        corner.x += h.box.x
+        corner.y += h.box.y
+        for q in b.ink.boxes[..b.ink.count] { if intersect_device(q,corner).w > 0 { h.due |= 1u32 << i } }
+    }
 }
 // Whether the pixels of the window around are all there now.
 fn painted(w: *const kit.Window) -> bool {
@@ -845,9 +863,49 @@ fn painted(w: *const kit.Window) -> bool {
     return b.storage.id != 0 && (b.painting || b.ink.count == 0)
 }
 fn corner_of(h: *const Host, i: i64) -> Box { return rounding.corner_box(i,Box { w:h.wide,h:h.high },h.round) }
-// Only these small pieces are put together before they show. The picture itself goes
-// straight into its window as ever.
-fn draw_corners(a: *kit.App, h: *Host, from: *const shm.ShmPicture, card: u32) {
+fn free_mask(d: *const x.Display, l: *Stages) {
+    if l.outside.id == 0 { return }
+    rounding.xcb_render_free_picture(d.conn,l.outside.picture)
+    xcb_free_pixmap(d.conn,l.outside.id)
+    l.outside = rounding.Sheet {}
+    l.radius = 0
+}
+// Both pictures are depth 24. Page over ground through A8 is exactly ground
+// over page through its complement, even for a page with zero in byte four.
+// Invert the actual circle once per radius, preserving its antialiasing.
+fn blend(a: *kit.App, h: *Host, i: i64, b: Box, q: Box) {
+    let d = &a.native.display
+    let l = &a.stages
+    let n = h.round
+    let r = &l.rounding
+    if l.radius != n {
+        if !rounding.rounding_ready(d,r,n) { return }
+        free_mask(d,l)
+        l.outside = rounding.sheet(d,2*n,8,r.alpha)
+        let gc = x.xcb_generate_id(d.conn)
+        let values = [12u32,0] // GXcopyInverted, no exposures
+        shm.xcb_create_gc(d.conn,gc,r.circle.id,65537,&values)
+        pixmap.xcb_copy_area(d.conn,r.circle.id,l.outside.id,gc,0,0,0,0,(2*n) as u16,(2*n) as u16)
+        shm.xcb_free_gc(d.conn,gc)
+        l.radius = n
+    }
+    if h.picture == 0 {
+        h.picture = x.xcb_generate_id(d.conn)
+        rounding.xcb_render_create_picture(d.conn,h.picture,h.id,r.color,0,null)
+    }
+    let around = &h.window.native.backing
+    if h.ground.id != around.storage.id {
+        if h.ground.picture != 0 { rounding.xcb_render_free_picture(d.conn,h.ground.picture) }
+        h.ground = rounding.Sheet { id:around.storage.id,picture:x.xcb_generate_id(d.conn) }
+        rounding.xcb_render_create_picture(d.conn,h.ground.picture,h.ground.id,r.color,0,null)
+    }
+    rounding.xcb_render_composite(d.conn,3,h.ground.picture,l.outside.picture,h.picture,
+        (h.box.x+q.x) as i16,(h.box.y+q.y) as i16,((i&1)*n+q.x-b.x) as i16,((i>>1)*n+q.y-b.y) as i16,
+        q.x as i16,q.y as i16,q.w as u16,q.h as u16)
+}
+// Present can replace the window at the next refresh, so only this path
+// needs separate windows above the picture.
+fn draw_corners(a: *kit.App, h: *Host, card: u32) {
     let l = &a.stages
     let d = &a.native.display
     let r = &h.stage.reel
@@ -864,8 +922,7 @@ fn draw_corners(a: *kit.App, h: *Host, from: *const shm.ShmPicture, card: u32) {
         let q = p.picture
         shm.fill_box(d,page,l.gc,h.stage.spec.background,p.right.x-b.x,p.right.y-b.y,p.right.w,p.right.h)
         shm.fill_box(d,page,l.gc,h.stage.spec.background,p.below.x-b.x,p.below.y-b.y,p.below.w,p.below.h)
-        if q.w > 0 && card != 0 { pixmap.xcb_copy_area(d.conn,card,page,l.gc,q.x as i16,q.y as i16,0,0,q.w as u16,q.h as u16) }
-        else if q.w > 0 && r.front != 0 { shm.shm_put(d,page,l.gc,from,q.x,q.y,q.w,q.h,0,0,l.strip) }
+        if q.w > 0 { pixmap.xcb_copy_area(d.conn,card,page,l.gc,q.x as i16,q.y as i16,0,0,q.w as u16,q.h as u16) }
         rounding.corner_show(d,&l.rounding,i,h.corners[i],l.gc,around.storage.id,h.box.x-h.off_x+b.x,h.box.y-h.off_y+b.y)
     }
 }
@@ -894,17 +951,7 @@ fn clip_ink(h: *Host) {
 fn draw(a: *kit.App, h: *Host) -> bool {
     let s = h.stage
     if h.id == 0 || s == null || !h.window.native.mapped { return false }
-    let corners = h.corners[0] != 0
-    if corners && h.ink.count > 0 {
-        for i in 0..rounding.CORNERS {
-            var b = corner_of(h,i)
-            b.x -= h.off_x
-            b.y -= h.off_y
-            for q in h.ink.boxes[..h.ink.count] { if intersect_device(b,q).w > 0 { h.due |= 1u32 << i } }
-        }
-    }
-    let around = corners && h.due != 0 && painted(h.window)
-    if h.ink.count == 0 && !around { return false }
+    if h.ink.count == 0 && h.due == 0 { return false }
     let d = &a.native.display
     let l = &a.stages
     let r = &s.reel
@@ -916,6 +963,28 @@ fn draw(a: *kit.App, h: *Host) -> bool {
         from = shm.ShmPicture { file:q.file-1,id:q.segment,width:q.width,height:q.height,stride:q.stride,offset:q.offset }
         if from.id == 0 && card == 0 && l.strip == null { l.strip = heap_alloc(shm.STRIP_BYTES) }
     }
+    let corners = h.round > 0 && !h.veiled
+    if corners && card != 0 && h.corners[0] == 0 {
+        rounding.corner_windows(d,h.id,Box { x:-h.off_x,y:-h.off_y,w:h.wide,h:h.high },h.round,h.corners[..])
+        h.due = 15
+    } else if card == 0 && h.corners[0] != 0 {
+        rounding.corner_end(d,h.corners[..])
+        h.due = 15
+    }
+    let ready = corners && painted(h.window)
+    if corners {
+        for i in 0..rounding.CORNERS {
+            let b = local_corner(h,i)
+            if ready && card == 0 {
+                // A change of the ground alone needs the unblended page again.
+                if (h.due & (1u32 << i)) != 0 { damage_add(&h.ink,h.box.w,h.box.h,b) }
+            } else {
+                for q in h.ink.boxes[..h.ink.count] { if intersect_device(b,q).w > 0 { h.due |= 1u32 << i } }
+            }
+        }
+        if ready && card == 0 { h.due = 0 }
+    }
+    if h.ink.count == 0 && !(ready && h.due != 0) { return false }
     var to = h.id
     if h.veiled {
         for b in h.ink.boxes[..h.ink.count] { backing_damage(&h.veil,Box {},b) }
@@ -943,7 +1012,20 @@ fn draw(a: *kit.App, h: *Host) -> bool {
         shm.fill_box(d,to,l.gc,s.spec.background,p.below.x,p.below.y,p.below.w,p.below.h)
     }
     if count > 0 { present(a,h,card,rects[..count]) }
-    if around { draw_corners(a,h,&from,card) }
+    if ready && card != 0 && h.due != 0 { draw_corners(a,h,card) }
+    if ready && card == 0 {
+        // Damage boxes are disjoint. Blend each newly uploaded pixel only once.
+        var flushed = false
+        for i in 0..rounding.CORNERS {
+            let b = local_corner(h,i)
+            for box in h.ink.boxes[..h.ink.count] {
+                let q = intersect_device(b,box)
+                if q.w == 0 { continue }
+                if !flushed { cairo_surface_flush(h.window.native.backing.canvas.surface); flushed = true }
+                blend(a,h,i,b,q)
+            }
+        }
+    }
     if h.veiled {
         let sheet = h.veil.canvas.surface
         cairo_surface_mark_dirty(sheet)

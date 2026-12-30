@@ -19,6 +19,8 @@ import lopix.x11.core
 import lopix.x11.graphics as graphics
 import lopix.x11.properties as prop
 import lopix.x11.shm as shm
+import lopix.x11.rounding as rounding
+import lopix.x11.windows as windows
 
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
 extern "libX11.so.6" fn XDefaultRootWindow(d: *void) -> u64
@@ -231,6 +233,73 @@ fn looks(light: bool, scale: i64, name: *const u8) -> bool {
     return true
 }
 
+// Reference from the previous four-window path. Run its actual Render
+// operations into a pixmap and compare every visible RGB value, with no
+// tolerance. NEWS has zero alpha, like a transparent BGRA page on this
+// depth-24 stage. Its fourth byte has never contributed to the result.
+fn same_pixels(w: *kit.Window) -> bool {
+    turns(12)
+    let h = stages.host_of(&models[0].stage)
+    if h == null || h.round != snap_edge(RADIUS,w.view.percent) { return fail("radius") }
+    let d = &app.native.display
+    let n = h.round
+    let r = &app.stages.rounding
+    if !rounding.rounding_ready(d,r,n) { return false }
+    let id = xcb_generate_id(d.conn)
+    stages.xcb_create_pixmap(d.conn,24,id,w.native.id,n as u16,n as u16)
+    defer stages.xcb_free_pixmap(d.conn,id)
+    let gc = app.stages.gc
+    shm.fill_box(d,r.page.id,gc,NEWS,0,0,n,n)
+    var compared: i64
+    for k in 0..4 {
+        let b = rounding.corner_box(k,Box { x:h.box.x-h.off_x,y:h.box.y-h.off_y,w:h.wide,h:h.high },n)
+        let q = intersect_device(b,h.box)
+        if q.w == 0 { continue }
+        rounding.corner_show(d,r,k,id,gc,w.native.backing.storage.id,b.x,b.y)
+        var focus: windows.Focus
+        if windows.input_focus(d,&focus) != 0 { return false }
+        let ref = XGetImage(other,id as u64,(q.x-b.x) as i32,(q.y-b.y) as i32,q.w as u32,q.h as u32,0xffffff,2)
+        if ref == null { return fail("old corner") }
+        defer XDestroyImage(ref)
+        let now = grab(w,q)
+        if now == null { return fail("new corner") }
+        defer XDestroyImage(now)
+        for y in 0..q.h { for x in 0..q.w {
+            let old = XGetPixel(ref,x as i32,y as i32)
+            let got = XGetPixel(now,x as i32,y as i32)
+            if ((old^got)&0xffffff) != 0 {
+                io_print_hex(old); io_print(" vs "); io_print_hex(got); io_println("")
+                return fail("different corner pixel")
+            }
+            compared += 1
+        } }
+    }
+    io_print("matching corner pixels at "); io_print_i64(w.view.percent); io_print("% = "); io_print_i64(compared); io_println("")
+    if models[0].scrolls { return h.off_y == n/2 && compared == n*n }
+    return compared == 4*n*n
+}
+fn compare() -> bool {
+    let m = &models[0]
+    let w = app.windows[0]
+    let look = m.look
+    if !show(m,NEWS) || !same_pixels(w) { return false }
+    m.look = WindowLook { accent:WindowAccent.Orchid,tinted:true }
+    kit.window_look(w,m.look)
+    if !same_pixels(w) { return false }
+    m.scrolls = true
+    m.offset = RADIUS/2
+    kit.refresh(w)
+    turns(12)
+    if !show(m,NEWS) || !same_pixels(w) { return false }
+    m.scrolls = false
+    m.offset = 0
+    m.look = look
+    kit.window_look(w,m.look)
+    kit.refresh(w)
+    turns(12)
+    return true
+}
+
 // ---- What else can happen to a corner ----
 
 fn changes() -> bool {
@@ -416,6 +485,7 @@ fn run() -> bool {
     for scale in [100,150,200] {
         let names = ["/output/dark-100.png","/output/dark-150.png","/output/dark-200.png","/output/light-100.png","/output/light-150.png","/output/light-200.png"]
         if !looks(false,scale,names[(scale-100)/50]) || !looks(true,scale,names[(scale-100)/50+3]) { return false }
+        if !compare() { return false }
     }
     if !changes() || !contrasts() || !measure() { return false }
     return !app.failed || fail("no complaint")

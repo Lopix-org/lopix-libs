@@ -6,12 +6,15 @@ import std.mem
 import std.os
 import std.sync
 import lopix.app.reel
+import lopix.app.kit as kit
+import lopix.app.stage as stage
 import lopix.draw.canvas
 import lopix.draw.graphics_memory
 import lopix.x11.core
 import lopix.x11.events
 import lopix.x11.graphics
 import lopix.x11.pixmap
+import lopix.x11.windows as windows
 
 extern "libxcb.so.1" fn xcb_connect_to_fd(fd: i32, auth: *void) -> *void
 var failures: i64
@@ -26,11 +29,14 @@ fn check_that(ok: bool, name: *const u8) {
 const PRESENT = 130u8
 const FIXES = 131u8
 const DRI = 132u8
+const SHM = 133u8
+const RENDER = 134u8
 struct Vector { base: *void, size: i64 }
 struct Message { name: *void, name_size: i64, vectors: *Vector, count: i64, control: *void, control_size: i64, flags: i64 }
 struct Control { size: i64, level: i32, kind: i32, files: [6]i32 }
 // Written by its thread and read after an answer that came later.
 struct Pretended {
+    uploads: i64, dots: i64, blends: i64, waits: i64,
     socket: i64, sequence: u16, files: i64, refuse: bool, old: bool, bare: bool, spare: i64,
     pixmap: [88]u8, pixmap_files: i64, present: [72]u8, region: [32]u8, select: [16]u8, open: [12]u8, modifiers: [12]u8,
 }
@@ -94,9 +100,16 @@ fn serve(data: *void) {
                 if b[8] == 'P' { r[9] = PRESENT }
                 if b[8] == 'X' { r[9] = FIXES }
                 if b[8] == 'D' { r[9] = DRI }
+                if b[8] == 'M' { r[9] = SHM }
+                if b[8] == 'R' { r[9] = RENDER }
             }
             put(p,&r,32)
-        } else if b[0] == 43 { put(p,&r,32) }
+        } else if b[0] == 43 { p.waits += 1; put(p,&r,32) }
+        else if b[0] == SHM && minor == 3 {
+            p.uploads += 1
+            p.dots += (words(&b,5)&65535) as i64*(words(&b,5)>>16) as i64
+        }
+        else if b[0] == RENDER && minor == 8 { p.blends += 1 }
         else if b[0] == FIXES {
             if minor == 0 { word(&r,2,5); put(p,&r,32) }
             if minor == 11 { mem_copy_bytes(&p.region,&b,32) }
@@ -293,9 +306,65 @@ fn messages() {
     }
     @syscall(3,file)
 }
+var app: kit.App
+var window: kit.Window
+var surface: stage.Stage
+var screen: Screen
+fn drawing() {
+    var t: Thread
+    server = Pretended {}
+    let d = &app.native.display
+    if !open(d,&server,&t) { check_that(false,"display for drawing"); return }
+    defer close(d,&server,&t)
+    d.screen = &screen
+    d.screen.depth = 24
+    let l = &app.stages
+    l.gc = 10
+    l.present = PRESENT
+    l.rounding.asked = true
+    l.rounding.color = 11
+    l.rounding.alpha = 12
+    window.app = &app
+    window.native.mapped = true
+    window.native.backing.storage.id = 13
+    var c: Canvas
+    if !begin(cairo_image_surface_create(0,100,80),1.0,&c) { check_that(false,"around"); return }
+    defer finish(&c)
+    window.native.backing.canvas.surface = c.surface
+    window.view.percent = 100
+    let s = &surface
+    s.spec.radius = 8
+    s.window = &window
+    let h = &l.hosts[0]
+    h.id = 14
+    h.window = &window
+    h.stage = s
+    h.box = Box { w:100,h:80 }
+    s.reel.front = 1
+    s.reel.width = 100
+    s.reel.height = 80
+    s.reel.slots[0] = Slot { used:true,number:1,segment:15,width:100,height:80,stride:400 }
+    stage.shape_corners(&window,h,h.box,false)
+    stage.cover(h)
+    stage.draw(&app,h)
+    var focus: windows.Focus
+    windows.input_focus(d,&focus)
+    check_that(server.uploads == 1 && server.dots == 8000 && server.blends == 4,"each dot crosses once, including rounded corners")
+    h.ink.boxes[0] = Box { x:2,y:1,w:3,h:4 }
+    h.ink.count = 1
+    let before = server.dots
+    stage.draw(&app,h)
+    windows.input_focus(d,&focus)
+    check_that(server.dots-before == 12 && server.blends == 5,"only the changed part of one corner")
+    window.native.backing.ink.count = 1
+    window.native.backing.ink.boxes[0] = Box { x:20,y:20,w:5,h:5 }
+    stage.shape_corners(&window,h,h.box,false)
+    check_that(h.due == 0,"a repaint away from the corners leaves them alone")
+}
 fn main() -> i64 {
     numbers()
     going_back()
     messages()
+    drawing()
     return failures
 }
