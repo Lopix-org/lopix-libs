@@ -92,7 +92,7 @@ On Arch Linux and CachyOS, the `lopix-libs` package holds this library.
 
 ```sh
 curl -fsSL https://lopix.org/install.sh | sh -s -- libs
-cp -R /usr/share/doc/lopix-libs/examples/starter my-list
+cp -R /usr/share/lopix-libs/examples/starter my-list
 cd my-list
 make LIBS=/usr/share/lopix-libs
 ```
