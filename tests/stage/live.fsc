@@ -6,6 +6,7 @@ import std.mem
 import std.os
 import std.process
 import lopix.app.kit as kit
+import lopix.app.panels as panels
 import lopix.app.reel
 import lopix.app.stage as stages
 import lopix.draw.canvas
@@ -27,6 +28,10 @@ extern "libX11.so.6" fn XUngrabServer(d: *void) -> i32
 extern "libX11.so.6" fn XResizeWindow(d: *void, id: u64, w: u32, h: u32) -> i32
 extern "libX11.so.6" fn XSetInputFocus(d: *void, id: u64, revert: i32, time: u64) -> i32
 extern "libX11.so.6" fn XQueryTree(d: *void, id: u64, root: *u64, parent: *u64, children: **u64, count: *u32) -> i32
+extern "libX11.so.6" fn XFree(p: *void) -> i32
+extern "libX11.so.6" fn XCreateSimpleWindow(d: *void, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, edge: u64, bg: u64) -> u64
+extern "libX11.so.6" fn XMapWindow(d: *void, id: u64) -> i32
+extern "libX11.so.6" fn XDestroyWindow(d: *void, id: u64) -> i32
 extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
 extern "libX11.so.6" fn XGetImage(d: *void, id: u64, x: i32, y: i32, w: u32, h: u32, planes: u64, format: i32) -> *void
 extern "libX11.so.6" fn XGetPixel(i: *void, x: i32, y: i32) -> u64
@@ -36,7 +41,7 @@ extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i3
 extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
 extern "libc.so.6" fn alarm(seconds: u32) -> u32
 
-enum Id { Page = 1, Other, Sure, Row, Bare }
+enum Id { Page = 1, Other, Sure, Row, Bare, Overlay, Float, FloatBtn }
 const GROUND = 0x103050u32
 const TOP = 40
 const WIDE = 640
@@ -45,7 +50,7 @@ const STRIDE = 2688
 struct Model { stage: stages.Stage, second: stages.Stage, both: bool, released: [64]i64, count: i64, failed: i64,
     x: i64, y: i64, clicks: i64, key: u32, letter: u8, keys: i64, leaves: i64, width: i64, height: i64,
     shown: i64, number: i64, ust: u64, msc: u64, without: i64, hidden: bool, across: f64, down: f64, whole: i64,
-    menu: bool, ups: i64, presses: i64, asked: i64 }
+    menu: bool, ups: i64, presses: i64, asked: i64, show_overlay: bool, show_float: bool, float_hits: i64 }
 var m: Model
 var app: kit.App
 var other: *void
@@ -69,6 +74,14 @@ fn hear(data: *void, w: *kit.Window, e: *const stages.StageEvent) -> bool {
     }
     return true
 }
+fn draw_overlay(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {
+    // 50% translucent red spotlight inside (20, 20, 80, 60) relative to page; rest fully transparent.
+    cairo_save(c.cr)
+    cairo_rectangle(c.cr,(v.box.x+20) as f64,(v.box.y+20) as f64,80.0,60.0)
+    cairo_set_source_rgba(c.cr,1.0,0.0,0.0,0.5)
+    cairo_fill(c.cr)
+    cairo_restore(c.cr)
+}
 fn view(data: *void, w: *kit.Window) {
     var room = w.area
     var top = kit.cut_top(w,&room,TOP)
@@ -77,9 +90,18 @@ fn view(data: *void, w: *kit.Window) {
     kit.button(w,Id.Other,top,PushButton { name:"Other" },null)
     if m.both { kit.stage(w,Id.Other+10,kit.cut_end(w,&room,100),&m.second) }
     if !m.hidden { kit.stage(w,Id.Page,room,&m.stage) }
+    if m.show_overlay && kit.overlay(w,Id.Overlay as i64,room) {
+        kit.drawing(w,room,draw_overlay,null)
+        kit.end_overlay(w)
+    }
+    if m.show_float && kit.floating_panel(w,Id.Float as i64,"Float",Box { x:260,y:TOP+160,w:180,h:110 }) {
+        kit.button(w,Id.FloatBtn as i64,Box { x:280,y:TOP+200,w:140,h:34 },PushButton { name:"Inside" },null)
+        kit.end_float(w)
+    }
 }
 fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
     if a.kind == kit.ActionKind.Press && a.id == Id.Other { m.presses += 1 }
+    if a.kind == kit.ActionKind.Press && a.id == Id.FloatBtn { m.float_hits += 1 }
     if a.kind == kit.ActionKind.Context && a.id == Id.Bare { m.asked += 1 }
 }
 fn turns(n: i64) { for i in 0..n { kit.turn(&app,false); os_sleep_ms(1) } }
@@ -356,6 +378,87 @@ fn two(w: *kit.Window) -> bool {
     @syscall(3,page.file)
     return true
 }
+fn root_child_count() -> u32 {
+    var root: u64
+    var parent: u64
+    var children: *u64
+    var n: u32
+    if XQueryTree(other,XDefaultRootWindow(other),&root,&parent,&children,&n) == 0 { return 0 }
+    if children != null { XFree(children as *void) }
+    return n
+}
+// In-window Sheet.Overlay and Sheet.Float: zero root popups, real alpha compositing over
+// Stage without a compositor, click-through overlay, interactive float, proper occlusion.
+fn in_window_sheets(w: *kit.Window) -> bool {
+    io_println("surface: in-window float and overlay")
+    let before_root = root_child_count()
+    m.show_overlay = true
+    m.show_float = true
+    m.float_hits = 0
+    kit.refresh(w)
+    // Wait for translucent red spotlight over (50, TOP+50) where page pixel is dot(50,50,90) = 0x32325a.
+    let base_spot = dot(50,50,90)
+    var spot = base_spot
+    for i in 0..300 { turns(1); spot = pixel(w,50,TOP+50); if spot != base_spot { break } }
+    if root_child_count() != before_root || w.sheets.items[panels.Sheet.Float as i64].id != 0 || w.sheets.items[panels.Sheet.Overlay as i64].id != 0 {
+        return fail("in-window sheets must not create root popup windows")
+    }
+    // 50% red (255,0,0) over (50,50,90) -> ~(152, 25, 45). Must be alpha-blended, not black or opaque red.
+    let sr = (spot >> 16) & 255
+    let sg = (spot >> 8) & 255
+    let sb = spot & 255
+    if sr < 135 || sr > 170 || sg < 15 || sg > 35 || sb < 35 || sb > 55 {
+        io_print("  spotlight pixel: "); io_print_hex(spot as u64); io_println("")
+        return fail("overlay spotlight must alpha-blend over stage without a compositor")
+    }
+    // Transparent part of overlay shows exact underlying page pixels (not black!).
+    if pixel(w,150,TOP+50) != dot(150,50,90) { return fail("transparent overlay area must show exact stage pixels") }
+    // Inside Sheet.Float shows panel background, not page pixels; drop shadow beside Float darkens page.
+    let panel_px = pixel(w,270,TOP+170)
+    if panel_px == dot(270,170,90) || panel_px == 0 { return fail("float panel must render above stage") }
+    let shadow_under = dot(255,180,90)
+    let shadow_px = pixel(w,255,TOP+180)
+    if shadow_px == shadow_under || shadow_px == 0 { return fail("float panel drop shadow must blend over stage") }
+    // Clicking the spotlight area passes through Sheet.Overlay to the Stage.
+    let clicks_before = m.clicks
+    mouse(w,50,TOP+50,1,true)
+    mouse(w,50,TOP+50,1,false)
+    if m.clicks != clicks_before+1 { return fail("click on overlay must pass through to stage") }
+    // Hovering the button inside Sheet.Float triggers a partial repaint over the veiled Stage.
+    let btn_idle = pixel(w,290,TOP+205)
+    let c = w.native.client
+    XTestFakeMotionEvent(other,-1,(c.x+350) as i32,(c.y+TOP+217) as i32,0)
+    XSync(other,0)
+    var btn_hover = btn_idle
+    for i in 0..200 { turns(1); btn_hover = pixel(w,290,TOP+205); if btn_hover != btn_idle { break } }
+    if btn_hover == btn_idle { return fail("hovering float button must partially repaint over stage") }
+    // Clicking the button inside Sheet.Float activates it without hitting the Stage.
+    mouse(w,350,TOP+217,1,true)
+    mouse(w,350,TOP+217,1,false)
+    if m.float_hits != 1 || m.clicks != clicks_before+1 { return fail("click on float button must hit float and not stage") }
+    // Another window covering (0..120, 0..120) and taking focus: Float stays visible inside w,
+    // and the covering window cleanly occludes our overlay (never floating above other apps).
+    let cover_col = 0x33aa55u32
+    let cover = XCreateSimpleWindow(other,XDefaultRootWindow(other),c.x as i32,c.y as i32,120,120,0,0,cover_col as u64)
+    XMapWindow(other,cover)
+    XSetInputFocus(other,cover,2,0)
+    XSync(other,0)
+    for i in 0..200 { turns(1); if !w.native.active { break } }
+    turns(30)
+    if w.native.active { XDestroyWindow(other,cover); return fail("focus moved to other window") }
+    if pixel(w,50,TOP+50) != cover_col { XDestroyWindow(other,cover); return fail("other window must occlude in-window overlay") }
+    if pixel(w,270,TOP+170) != panel_px { XDestroyWindow(other,cover); return fail("float panel must stay visible inside unfocused window") }
+    XDestroyWindow(other,cover)
+    XSetInputFocus(other,w.native.id as u64,2,0)
+    XSync(other,0)
+    for i in 0..200 { turns(1); if w.native.active { break } }
+    // Closing both restores direct Stage pixels.
+    m.show_overlay = false
+    m.show_float = false
+    kit.refresh(w)
+    if !shows(w,50,TOP+50,base_spot,"page restored after overlay") || !shows(w,270,TOP+170,dot(270,170,90),"page restored after float") { return false }
+    return true
+}
 // The path of graphics memory without a card: ordinary pixmaps of the software server go
 // through the same Present. Only making a pixmap of a DMA-BUF is not seen here.
 fn color(id: u32, rgb: u32) {
@@ -435,9 +538,31 @@ fn refreshed(w: *kit.Window) -> bool {
     if pixel(w,2,TOP+2) == colors[1] || pixel(w,250,180) == colors[1] { return fail("a question above it") }
     press(0xff1b)
     if !shows(w,2,TOP+2,colors[1],"without the question") { return false }
+    // In-window Overlay + Float above a PresentPixmap stage, live frame updates underneath,
+    // then back to direct Present.
+    m.show_overlay = true
+    m.show_float = true
+    kit.refresh(w)
+    for i in 0..200 { turns(1); if pixel(w,50,TOP+50) != colors[1] { break } }
+    let pspot = pixel(w,50,TOP+50)
+    let pfloat = pixel(w,270,TOP+170)
+    if pspot == colors[1] || pspot == 0 || pixel(w,150,TOP+50) != colors[1] || pfloat == colors[1] {
+        return fail("in-window overlay and float over PresentPixmap stage")
+    }
+    let before_veil = m.count
+    if !kit.stage_present(&m.stage,500,500,320,all) || !shows(w,150,TOP+50,colors[0],"live pixmap frame under overlay") { return false }
+    if !wait_for(before_veil+1) || m.released[before_veil] != 501 { return fail("old pixmap released while veiled") }
+    let pspot2 = pixel(w,50,TOP+50)
+    if pspot2 == pspot || pspot2 == colors[0] || pixel(w,270,TOP+170) != pfloat {
+        return fail("overlay spotlight updates with live pixmap frames while float stays crisp")
+    }
+    m.show_overlay = false
+    m.show_float = false
+    kit.refresh(w)
+    if !shows(w,50,TOP+50,colors[0],"Present stage restored after overlay") || !shows(w,270,TOP+170,colors[0],"Present stage restored after float") { return false }
     // One picture after the other, never more than one for each refresh.
     let from = m.shown
-    var next = 500
+    var next = 501
     let began = os_clock_ns()
     let msc = m.msc
     while os_clock_ns()-began < 500000000 {
@@ -510,7 +635,7 @@ fn kit_window() -> bool {
     app.stages.opcode = 0
     if !pages(w,20,"sent in strips") { return false }
     app.stages.opcode = shared
-    if !sizes(w) || !hands(w) || !above(w) || !lost_release(w) || !two(w) || !refreshed(w) { return false }
+    if !sizes(w) || !hands(w) || !above(w) || !in_window_sheets(w) || !lost_release(w) || !two(w) || !refreshed(w) { return false }
     measure(w)
     return m.failed == 0 && !app.failed || fail("no complaint")
 }

@@ -101,3 +101,15 @@ record a tested revision and follow the [starter Makefile](../examples/starter/M
 to extract it. Match the [runtime libraries](../manifest.toml) to the
 modules your app imports and distribute the library's [license](../LICENSE)
 and [notice](../NOTICE) with your package.
+
+## Draw a floating panel over a page
+
+Call `kit.floating_panel(w, id, name, box)` from the window's view function.
+Use a stable ID and logical window coordinates. If it returns true, place
+the controls and call `kit.end_float(w)`. Clicks outside the panel reach
+the underlying controls. The panel stays open while you keep placing it.
+
+For a highlight that lets clicks through, use `kit.overlay(w, id, box)`
+with drawing calls only. Pair a successful call with `kit.end_overlay(w)`.
+The window owns the drawing layers and releases them when the sheets
+disappear. The [panel test](../tests/panels/run.fsc) shows both together.

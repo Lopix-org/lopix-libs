@@ -38,13 +38,15 @@ import lopix.x11.shape
 import lopix.x11.windows as win
 import lopix.x11.wheels
 
-// Bounds are on the root, without the shadow. Each window retains its last picture
-// for Expose. The one at the side stays without its place while it slides away.
-// A mark is only looked at.
+// Bounds are on the root (or in window device pixels for in-window sheets), without the
+// shadow. Each popup window retains its last picture for Expose; in-window sheets (Overlay,
+// Float) retain an ARGB32 layer composited onto the window backing and any overlapped stage
+// veil so they stay physically inside the window and alpha-blend cleanly without a compositor.
+// The one at the side stays without its place while it slides away. A mark takes no input.
 struct Shown { mark: bool, id: u32, bounds: Box, composited: bool, kept: layers.Layer, side: bool, leaving: bool, end: bool }
 struct Sheets {
     items: [panels.SHEETS]Shown, lease: ActiveGrabs,
-    // Another program has the keyboard. A question then waits out of sight.
+    // Another program has the keyboard. Questions then wait out of sight.
     away: bool,
     // What the window manager put around the window, or the window itself. Zero is not known.
     frame: u32,
@@ -56,6 +58,16 @@ struct Glass { asked: bool, visual: PopupVisual, shapes: bool, on: bool, watched
 
 // ---- Pixels ----
 
+fn sheet_margin(w: *const kit.Window, s: panels.Sheet, composited: bool) -> i64 {
+    if !composited || s == panels.Sheet.Overlay { return 0 }
+    return snap_edge(style.POPUP_MARGIN,w.view.percent)
+}
+// Outer window-device footprint of an in-window sheet, including its drop shadow margin.
+fn in_window_box(w: *const kit.Window, s: panels.Sheet) -> Box {
+    let p = &w.panels.places[s as i64]
+    if !p.on || !panels.in_window(s) { return Box {} }
+    return inset(p.box.device,-sheet_margin(w,s,true))
+}
 // The surface is the window of the panel, with room for its shadow when composited.
 // Also for a picture without a display.
 fn draw(w: *kit.Window, c: *const Canvas, s: panels.Sheet, composited: bool) { draw_part(w,c,s,composited,Box {}) }
@@ -63,8 +75,7 @@ fn draw(w: *kit.Window, c: *const Canvas, s: panels.Sheet, composited: bool) { d
 fn draw_part(w: *kit.Window, c: *const Canvas, s: panels.Sheet, composited: bool, part: Box) {
     let b = w.panels.places[s as i64].box
     let t = &w.theme
-    var m: i64
-    if composited { m = snap_edge(style.POPUP_MARGIN,w.view.percent) }
+    let m = sheet_margin(w,s,composited)
     if s == panels.Sheet.Drop {
         cairo_save(c.cr)
         if composited {
@@ -75,6 +86,13 @@ fn draw_part(w: *kit.Window, c: *const Canvas, s: panels.Sheet, composited: bool
         shift(c,m-b.device.x,m-b.device.y)
         paint_drop_ground(c,t,b.logical,composited)
         cairo_restore(c.cr)
+    } else if s == panels.Sheet.Overlay {
+        cairo_save(c.cr)
+        style.cairo_set_operator(c.cr,0)
+        cairo_paint(c.cr)
+        style.cairo_set_operator(c.cr,2)
+        cairo_restore(c.cr)
+        shift(c,m-b.device.x,m-b.device.y)
     } else if s == panels.Sheet.Carry || s == panels.Sheet.Mark {
         cairo_save(c.cr)
         style.cairo_set_operator(c.cr,0)
@@ -100,6 +118,77 @@ fn draw_part(w: *kit.Window, c: *const Canvas, s: panels.Sheet, composited: bool
     shift(c,0,0)
 }
 fn shift(c: *const Canvas, dx: i64, dy: i64) { style.cairo_surface_set_device_offset(c.surface,dx as f64,dy as f64) }
+fn composite_layer(c: *const Canvas, from: *const Canvas, x: i64, y: i64) {
+    if from.surface == null { return }
+    cairo_save(c.cr)
+    path.cairo_identity_matrix(c.cr)
+    images.cairo_set_source_surface(c.cr,from.surface,x as f64,y as f64)
+    cairo_paint(c.cr)
+    cairo_restore(c.cr)
+}
+// Renders in-window sheets (Overlay, Float) into cached ARGB32 layers and composites them
+// onto the window backing `c`. Runs after clock.watch so hover/press animations are fresh.
+fn paint_in_window(w: *kit.Window, c: *const Canvas) {
+    for s in [panels.Sheet.Overlay,panels.Sheet.Float] {
+        let p = &w.panels.places[s as i64]
+        let q = &w.sheets.items[s as i64]
+        if !p.on {
+            if q.kept.canvas.cr != null { layers.close(&q.kept) }
+            q.bounds = Box {}
+            continue
+        }
+        let b = p.box.device
+        let m = sheet_margin(w,s,true)
+        let outer = inset(b,-m)
+        if outer.w <= 0 || outer.h <= 0 { continue }
+        let k = &q.kept
+        let same = same_box(q.bounds,b)
+        var all = !same || w.repaint || w.touched.w <= 0 || k.canvas.cr == null || k.width != outer.w || k.height != outer.h || k.scale != w.theme.scale
+        if k.canvas.cr == null || k.width != outer.w || k.height != outer.h || k.scale != w.theme.scale {
+            if !layers.prepare(k,c,outer.w,outer.h,w.theme.scale,false) { continue }
+            all = true
+        }
+        q.bounds = b
+        if all {
+            draw(w,&k.canvas,s,true)
+            let _ = flush(&k.canvas)
+        } else if intersect_device(b,w.touched).w > 0 {
+            let on = intersect_device(Box { x:w.touched.x-outer.x,y:w.touched.y-outer.y,w:w.touched.w,h:w.touched.h },
+                Box { w:outer.w,h:outer.h })
+            if on.w > 0 {
+                device_clip(&k.canvas,on,w.view.percent)
+                draw_part(w,&k.canvas,s,true,w.touched)
+                restore(&k.canvas)
+                let _ = flush(&k.canvas)
+            }
+        }
+        if w.touched.w <= 0 || intersect_device(outer,w.touched).w > 0 {
+            composite_layer(c,&k.canvas,outer.x,outer.y)
+        }
+    }
+}
+// Composites cached in-window sheets over a Stage veil canvas `c` (whose device offset maps
+// window device pixels to veil pixels). `dirty` is in window device pixels, empty for all.
+fn composite_in_window(w: *kit.Window, c: *const Canvas, dirty: Box) {
+    for s in [panels.Sheet.Overlay,panels.Sheet.Float] {
+        let p = &w.panels.places[s as i64]
+        let q = &w.sheets.items[s as i64]
+        if !p.on { continue }
+        let b = p.box.device
+        let m = sheet_margin(w,s,true)
+        let outer = inset(b,-m)
+        if outer.w <= 0 || outer.h <= 0 { continue }
+        if dirty.w > 0 && intersect_device(outer,dirty).w == 0 { continue }
+        let k = &q.kept
+        if k.canvas.cr == null || k.width != outer.w || k.height != outer.h || k.scale != w.theme.scale || !same_box(q.bounds,b) {
+            if !layers.prepare(k,c,outer.w,outer.h,w.theme.scale,false) { continue }
+            q.bounds = b
+            draw(w,&k.canvas,s,true)
+            let _ = flush(&k.canvas)
+        }
+        composite_layer(c,&k.canvas,outer.x,outer.y)
+    }
+}
 
 // ---- Windows ----
 
@@ -110,6 +199,13 @@ fn show(w: *kit.Window, whole: bool, ink: Box) -> Submission {
     hold(w)
     var out = Submission.Idle
     var fresh = false
+    // Release cached ARGB32 layers for in-window sheets when closed or unmapped.
+    for s in [panels.Sheet.Overlay,panels.Sheet.Float] {
+        if !w.panels.places[s as i64].on || !w.native.mapped {
+            let q = &w.sheets.items[s as i64]
+            if q.kept.canvas.cr != null { layers.close(&q.kept); q.bounds = Box {} }
+        }
+    }
     // The later ones lie above.
     for s in [panels.Sheet.Side,panels.Sheet.Ask,panels.Sheet.Panel,panels.Sheet.Drop,panels.Sheet.Mark,panels.Sheet.Carry] {
         let p = &w.panels.places[s as i64]
@@ -345,7 +441,11 @@ fn lift(w: *kit.Window) {
     if sent { let _ = x.flush_display(&w.app.native.display) }
 }
 fn close(w: *kit.Window) {
-    if !w.app.native.open { return }
+    if !w.app.native.open {
+        for &q in w.sheets.items { layers.close(&q.kept); *q = Shown {} }
+        w.clock.slid = false
+        return
+    }
     for &q in w.sheets.items { drop(w,q) }
     w.clock.slid = false
     let _ = release_grabs(&w.app.native.display,&w.sheets.lease)
