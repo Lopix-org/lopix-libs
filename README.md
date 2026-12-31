@@ -4,6 +4,17 @@ Build native X11 applications in FicshScript on x86-64 Linux. Lopix ships
 as source modules. Import the application kit for a complete window, or
 use individual modules for drawing, text, input and desktop services.
 
+## Install
+
+On Arch Linux and CachyOS:
+
+```sh
+curl -fsSL https://lopix.org/install.sh | sh -s -- libs
+```
+
+The library is then in `/usr/share/lopix-libs`. The
+[application guide](docs/guide.md#use-the-installed-package) shows how to build with it.
+
 ## Render the gallery
 
 Use GNU Make, FicshScript 26.3.4.1 with its matching standard library, and
