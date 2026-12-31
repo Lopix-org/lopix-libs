@@ -86,6 +86,23 @@ check(!trial.submit(w,false) && m.count == 1,"twice the same name")
 Run `make quick` again after each change. If you add a saved setting,
 also check it after reopening the window, as the starter does for sort order.
 
+## Use the installed package
+
+On Arch Linux and CachyOS, the `lopix-libs` package holds this library.
+
+```sh
+curl -fsSL https://lopix.org/install.sh | sh -s -- libs
+cp -R /usr/share/doc/lopix-libs/examples/starter my-list
+cd my-list
+make LIBS=/usr/share/lopix-libs
+```
+
+In your own build, add `-I /usr/share/lopix-libs/src`. The library is source
+that becomes part of your program, so in a package it is a build dependency
+(`makedepends=(lopix-libs)`). Users of your app don't need it. The library is
+still changing: before 1.0, a new minor version can need changes in your app.
+To stay on one revision instead, keep a copy as described below.
+
 ## Use the library in an existing project
 
 Add the library's `src` and the FicshScript standard library root to
