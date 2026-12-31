@@ -1,6 +1,6 @@
 # Lopix Libraries changes
 
-## Unreleased
+## 0.2.0
 
 The library is available as a package, `lopix-libs`. See [Use the installed package](docs/guide.md#use-the-installed-package).
 
