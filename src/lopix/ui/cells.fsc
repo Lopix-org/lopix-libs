@@ -50,6 +50,9 @@ struct Cells {
     past: *Line, limit: i64, first: i64, kept: i64, pushed: i64,
     // Lines that the view is scrolled back.
     offset: i64,
+    // A taller screen can temporarily reach the end while looking back.
+    // Keep the requested top line for the next resize, or -1 at the live end.
+    held_top: i64,
     // Col is cols after a letter in the last column. The next one wraps.
     row: i64, col: i64, shape: Shape, hidden: bool, saved_row: i64, saved_col: i64,
     mark: Mark,
@@ -185,7 +188,7 @@ fn new_screen(cols: i64, rows: i64) -> *Line {
 // Limit is how many lines stay after they went out at the top, up to 100000.
 // 10000 of them with 80 letters take 13 MB.
 fn open_cells(c: *Cells, cols: i64, rows: i64, limit: i64) -> bool {
-    *c = Cells { cols:clamp(cols,2,SIDE_LIMIT),rows:clamp(rows,1,SIDE_LIMIT),limit:clamp(limit,0,PAST_LIMIT) }
+    *c = Cells { cols:clamp(cols,2,SIDE_LIMIT),rows:clamp(rows,1,SIDE_LIMIT),limit:clamp(limit,0,PAST_LIMIT),held_top:-1 }
     c.screen = new_screen(c.cols,c.rows)
     c.other = new_screen(c.cols,c.rows)
     c.past = new_lines(max_i64(1,c.limit))
@@ -292,13 +295,17 @@ fn keep_line(c: *Cells, l: *const Line) {
         if copy.cells == null { copy.room = 0 }
         else { mem_copy_bytes(copy.cells as *u8,l.cells as *const u8,n*sizeof(Cell)) }
     }
+    add_past(c,copy)
+}
+// Takes the line and its cells. The ring must have room for at least one.
+fn add_past(c: *Cells, l: Line) {
     if c.kept == c.limit {
         let old = &c.past[c.first]
         if old.cells != null { heap_free(old.cells as *u8) }
-        *old = copy
+        *old = l
         c.first = (c.first+1)%c.limit
     } else {
-        c.past[(c.first+c.kept)%c.limit] = copy
+        c.past[(c.first+c.kept)%c.limit] = l
         c.kept += 1
     }
 }
@@ -425,6 +432,7 @@ fn scroll(c: *Cells, top: i64, bottom: i64, count: i64, s: Style) {
     c.revision += 1
     let keep = n > 0 && a == 0 && !c.alternate && c.limit > 0
     if keep {
+        c.held_top = -1
         if b < c.rows { unselect(c) }
         for i in 0..n { keep_line(c,&c.screen[i]) }
         c.pushed += n
@@ -474,6 +482,7 @@ fn forget_past(c: *Cells) {
     }
     c.kept = 0
     c.first = 0
+    c.held_top = -1
     c.revision += 1
     if !c.alternate { c.offset = 0 }
     if c.mark.on && c.mark.low.line < c.pushed { unselect(c) }
@@ -489,6 +498,7 @@ fn use_alternate(c: *Cells, on: bool) {
     c.other = t
     c.alternate = on
     c.offset = 0
+    c.held_top = -1
     if on {
         c.saved_row = c.row
         c.saved_col = c.col
@@ -500,6 +510,7 @@ fn use_alternate(c: *Cells, on: bool) {
 // ---- Looking back ----
 
 fn look_back(c: *Cells, offset: i64) -> bool {
+    c.held_top = -1
     var most = c.kept
     if c.alternate { most = 0 }
     let n = clamp(offset,0,most)
@@ -567,18 +578,163 @@ fn fit_row(l: *Line, cols: i64) -> bool {
     if n > 0 && (cells[n-1].look & WIDE) != 0 { cells[n-1] = Cell { back:cells[n-1].back } }
     return true
 }
+// A line returning from the past can be edited again. Move its matches
+// and those that could reach it back into the mutable part of the search.
+// The other counts and the current match still refer to the same lines.
+fn resize_found(c: *Cells, shift: i64) {
+    let f = &c.find
+    if f.count == 0 { return }
+    // Even at the same top line a different number of rows have marks.
+    f.drawn = -1
+    if c.alternate && f.known && f.lo.line >= c.pushed {
+        f.lo.line += shift
+        f.hi.line += shift
+    }
+    if !f.begun || shift >= 0 { return }
+    let first = c.pushed+shift
+    if first < f.low {
+        // Even the beginning of the part searched so far is on screen.
+        f.begun = false
+        f.older = false
+        f.settled = 0
+        f.fresh = false
+        f.revision = -1
+        return
+    }
+    let from = max_i64(f.low,first+1-f.count)
+    if from >= f.high { return }
+    // A match from an earlier row may cover the start of this one, even
+    // several whole rows. Keep the first column free for another match.
+    var tail = Spot { line:from }
+    while tail.line < f.high {
+        tail.col = finds.row_of(f,tail.line).skip as i64
+        if tail.col < c.cols { break }
+        tail.line += 1
+    }
+    if tail.line == f.high { tail = f.tail }
+    for line in from..f.high {
+        let n = finds.row_of(f,line).count as i64
+        f.settled -= n
+        f.live += n
+    }
+    f.tail = tail
+    f.high = from
+    f.live_from = from
+}
+// Keep the settled selection without walking a wrapped word or line again.
+fn resize_mark(c: *Cells, shift: i64) {
+    let m = &c.mark
+    if !m.on { return }
+    if c.alternate {
+        m.anchor.line += shift
+        m.head.line += shift
+        m.low.line += shift
+        m.high.line += shift
+    }
+    if m.high.line < oldest(c) || m.low.line >= c.pushed+c.rows { *m = Mark {}; return }
+    m.low = real_line(c,m.low)
+    m.high = real_line(c,m.high)
+    if m.pick == Pick.Block {
+        m.anchor.line = clamp(m.anchor.line,m.low.line,m.high.line)
+        m.head.line = clamp(m.head.line,m.low.line,m.high.line)
+    } else {
+        m.anchor = real_line(c,m.anchor)
+        m.head = real_line(c,m.head)
+    }
+}
+// At the same width only the boundary between screen and past moves. Use up
+// empty space below the cursor first. A full screen grows into the past.
+fn resize_rows(c: *Cells, nr: i64, main: *Line, alt: *Line, row: i64) -> bool {
+    var push = 0
+    var pull = 0
+    if nr > c.rows {
+        let last = &main[c.rows-1]
+        if row == c.rows-1 || last.wrapped || used(last) > 0 { pull = min_i64(nr-c.rows,c.kept) }
+    } else {
+        var end = c.rows
+        while end > nr && end > row+1 && !main[end-1].wrapped && used(&main[end-1]) == 0 { end -= 1 }
+        push = end-nr
+    }
+    let next = new_lines(nr)
+    if next == null { return false }
+    let second = new_lines(nr)
+    if second == null { heap_free(next as *u8); return false }
+    // Get all new storage before taking ownership of any existing row. Only
+    // short rows of the past need expanding to be writable on the screen.
+    let start = c.first+c.kept-pull
+    for i in 0..nr-c.rows {
+        if !fit_row(&second[c.rows+i],c.cols) { free_lines(next,nr); free_lines(second,nr); return false }
+        var to = c.rows+i
+        if i < pull {
+            if c.past[(start+i)%c.limit].room == c.cols { continue }
+            to = i
+        }
+        if !fit_row(&next[to],c.cols) { free_lines(next,nr); free_lines(second,nr); return false }
+    }
+    let shift = push-pull
+    resize_found(c,shift)
+    if c.offset > 0 { c.held_top = view_line(c,0) }
+    // Moving the boundary alone leaves all the text and its line numbers intact.
+    if c.alternate || c.kept+push > c.limit || nr+shift != c.rows { c.revision += 1 }
+    for i in 0..pull {
+        let l = &c.past[(start+i)%c.limit]
+        if l.room == c.cols { next[i] = *l }
+        else {
+            next[i].wrapped = l.wrapped
+            if l.room > 0 { mem_copy_bytes(next[i].cells as *u8,l.cells as *const u8,min_i64(l.room,c.cols)*sizeof(Cell)) }
+            if l.cells != null { heap_free(l.cells as *u8) }
+        }
+        *l = Line {}
+    }
+    c.kept -= pull
+    for i in max_i64(0,push-c.limit)..push {
+        add_past(c,main[i])
+        main[i] = Line {}
+    }
+    for i in 0..min_i64(nr,c.rows) {
+        next[pull+i] = main[push+i]
+        main[push+i] = Line {}
+        second[i] = alt[i]
+        alt[i] = Line {}
+    }
+    free_lines(main,c.rows)
+    free_lines(alt,c.rows)
+    c.pushed += shift
+    c.rows = nr
+    let cursor = clamp(row-shift,0,nr-1)
+    if c.alternate {
+        // The alternate screen stays at the top, with no past of its own.
+        c.screen = second
+        c.other = next
+        c.saved_row = cursor
+        c.row = min_i64(c.row,nr-1)
+    } else {
+        c.screen = next
+        c.other = second
+        c.row = cursor
+        if c.held_top >= 0 {
+            c.offset = clamp(c.pushed-c.held_top,0,c.kept)
+            if c.offset > 0 { c.held_top = -1 }
+        }
+    }
+    resize_mark(c,shift)
+    c.changed = Area {}
+    touch_all(c)
+    return true
+}
 // Lines that were one text wrap again at the new width, also in the past. The
 // second screen is only cut or gets room, its program draws it again anyway.
 fn resize_cells(c: *Cells, cols: i64, rows: i64) -> bool {
     let nc = clamp(cols,2,SIDE_LIMIT)
     let nr = clamp(rows,1,SIDE_LIMIT)
     if nc == c.cols && nr == c.rows { return true }
-    finds.before_resize(c)
     var main = c.screen
     var alt = c.other
     var row = c.row
     var col = c.col
     if c.alternate { main = c.other; alt = c.screen; row = c.saved_row; col = c.saved_col }
+    if nc == c.cols { return resize_rows(c,nr,main,alt,row) }
+    finds.before_resize(c)
     let next = new_screen(nc,nr)
     if next == null { return false }
     let second = new_lines(nr)
@@ -651,7 +807,10 @@ fn resize_cells(c: *Cells, cols: i64, rows: i64) -> bool {
     free_lines(main,c.rows)
     free_lines(alt,c.rows)
     c.mark = Mark {}
-    c.pushed += total
+    c.held_top = -1
+    // Narrowing can produce more history rows than there were input rows.
+    // Their numbers must stay nonnegative when a taller screen pulls them in.
+    c.pushed += max_i64(total,top)
     c.revision += 1
     c.cols = nc
     c.rows = nr
