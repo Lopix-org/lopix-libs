@@ -1,4 +1,4 @@
-# Lopix Libraries 0.2.0
+# Lopix Libraries 0.2.1
 
 Build native X11 applications in FicshScript on x86-64 Linux. Lopix ships
 as source modules. Import the application kit for a complete window, or
