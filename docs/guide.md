@@ -52,6 +52,12 @@ When using `lopix.draw.backing` directly, a rejected size or failed pixmap
 allocation leaves the previous backing owned by the caller. Keep using it
 at its original size or release it with `backing_close`.
 
+Questions opened with `kit.ask` stay centered in the drawable area as the
+window moves or changes size. If the window becomes too small for the full
+question, Escape still cancels it. Lower-level dialogs in separate windows
+keep their supplied trigger and work area on `reflow_dialog`. Use
+`reflow_dialog_at` with `inside` set to true for a dialog drawn in its owner.
+
 ## Reject duplicate names
 
 The [Plants example](../tests/app/guide.fsc) demonstrates a stricter
