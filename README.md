@@ -18,7 +18,7 @@ The library is then in `/usr/share/lopix-libs`. The
 
 ## Render the gallery
 
-Use GNU Make, FicshScript 26.3.4.1 with its matching standard library, and
+Use GNU Make, FicshScript 26.3.4.2 with its matching standard library, and
 Bubblewrap. Set `FICSH_ROOT` to the directory containing `std`. The Makefile
 looks for `build/ficshc` there, then tries `ficshc` on your path. You can
 also set `FICSHC` to the full executable path.
