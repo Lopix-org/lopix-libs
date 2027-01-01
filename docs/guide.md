@@ -88,7 +88,8 @@ also check it after reopening the window, as the starter does for sort order.
 
 ## Use the installed package
 
-On Arch Linux and CachyOS, the `lopix-libs` package holds this library.
+The `lopix-libs` package holds this library on Arch Linux, CachyOS, Debian 13, Ubuntu 24.04 and 26.04,
+Fedora 44 and 45, and OpenMandriva Rock and ROME.
 
 ```sh
 curl -fsSL https://lopix.org/install.sh | sh -s -- libs
@@ -98,8 +99,8 @@ make LIBS=/usr/share/lopix-libs
 ```
 
 In your own build, add `-I /usr/share/lopix-libs/src`. The library is source
-that becomes part of your program, so in a package it is a build dependency
-(`makedepends=(lopix-libs)`). Users of your app don't need it. The library is
+that becomes part of your program, so in a package it is a build dependency,
+such as `makedepends=(lopix-libs)` or `BuildRequires: lopix-libs`. Users of your app don't need it. The library is
 still changing: before 1.0, a new minor version can need changes in your app.
 To stay on one revision instead, keep a copy as described below.
 
