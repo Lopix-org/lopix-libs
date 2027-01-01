@@ -29,6 +29,10 @@ extern "libxcb-res.so.0" fn xcb_res_query_client_resources(c: *void, id: u32) ->
 extern "libxcb-res.so.0" fn xcb_res_query_client_resources_reply(c: *void, seq: u32, err: **u8) -> *u32
 
 fn resources(d: *const x.Display, o: *void, id: u32) -> i64 {
+    // backing_close queues its releases. Fence that connection before a
+    // different client asks XRes what is still owned.
+    var geometry: win.Geometry
+    if win.geometry(d,id,&geometry) != 0 { return -1 }
     let c = XGetXCBConnection(o)
     var err: *u8
     let r = xcb_res_query_client_resources_reply(c,xcb_res_query_client_resources(c,id),&err)
@@ -267,6 +271,27 @@ fn reuse(d: *const x.Display, b: *Backing) -> bool {
     return b.storage.id != id && win.geometry(d,b.storage.id,&g) == 0 && g.width == 120 && g.height == 40
 }
 
+fn rejected(d: *const x.Display, o: *void, b: *Backing) -> bool {
+    let id = b.storage.id
+    let gc = b.storage.gc
+    let window = b.window
+    let context = b.canvas.cr
+    let stale = x.xcb_generate_id(d.conn)
+    backing_expose(b,Box { x:10,y:10,w:2,h:2 })
+    if backing_configure(b,d,window,4097,4096,100) != -2 ||
+        backing_configure(b,d,window,120,40,0) != -2 ||
+        backing_configure(b,d,stale,360,88,125) != 9 ||
+        b.window != window || b.width != 120 || b.height != 40 || b.percent != 100 ||
+        b.storage.id != id || b.storage.gc != gc || b.canvas.cr != context ||
+        b.repairs.count != 1 || b.ink.count != 1 || backing_begin(b) == null { return false }
+    clear(&b.canvas,0x173456)
+    if backing_submit(b) != Submission.Copied || !drain(d,b) { return false }
+    let sample = read_image(o,window,10,10,1,1)
+    if sample == null { return false }
+    defer XDestroyImage(sample)
+    return (XGetPixel(sample,0,0) & 0xffffff) == 0x173456
+}
+
 fn main() -> i64 {
     cue_key(0xff09)
     if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("LOPIX_GALLERY_MODE") || !env_has("XAUTHORITY") { return 1 }
@@ -305,6 +330,7 @@ fn main() -> i64 {
         staged:"/output/silver-100-staged.png",final:"/output/silver-100-final.png",repaired:"/output/silver-100-repaired.png"
     }),"Silver scale-only invalidation")
     test_expect(reuse(&d,&b),"reuse with no X requests, replace pending damage and release excess storage")
+    test_expect(rejected(&d,o,&b),"invalid sizes, scale and BadDrawable preserve pending damage, repairs and usable storage")
     test_expect(drain(&d,&b) && backing_close(&b) == 0,"no asynchronous X errors and release")
     let baseline = resources(&d,o,id)
     let stale = x.xcb_generate_id(d.conn)

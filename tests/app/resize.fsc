@@ -51,10 +51,13 @@ fn size(w: *kit.Window, width: i64, height: i64) -> bool {
     return win.configure(&driver,w.native.id,win.SIZE,b) == 0
 }
 fn settled(w: *kit.Window, width: i64, height: i64) -> bool {
+    return reported(w,width,height) && w.native.client.w == width && w.native.client.h == height
+}
+fn reported(w: *kit.Window, width: i64, height: i64) -> bool {
     let until = os_clock_ns()+2000000000
     while os_clock_ns() < until {
         if !kit.turn(&app,false) { return false }
-        if w.native.mapped && w.native.client.w == width && w.native.client.h == height &&
+        if w.native.mapped && w.native.requested_w == width && w.native.requested_h == height &&
            !w.rebuild && !w.repaint && !app.native.sent && pace_idle(&app.native.pace,&app.native.display) { return true }
     }
     return false
@@ -91,9 +94,38 @@ fn steps(w: *kit.Window) -> bool {
         pixel(w,639,479,w.theme.ink) && pixel(w,2,2,w.theme.action)
 }
 
+fn oversized(w: *kit.Window) -> bool {
+    kit.unsaved(w,true)
+    if !size(w,4096,4096) || !settled(w,4096,4096) || w.area.w != 4096 || w.area.h != 4096 { return false }
+    let b = &w.native.backing
+    let id = b.storage.id
+    if !size(w,4097,4096) || !reported(w,4097,4096) || b.storage.id != id || b.canvas.cr == null ||
+        w.area.w != 4096 || w.area.h != 4096 || !pixel(w,2,2,w.theme.action) { return false }
+    if !size(w,7680,4320) || !reported(w,7680,4320) || b.storage.id != id || w.area.w != 4096 ||
+        w.normal.w != 4096 || w.normal.h != 4096 || !kit.is_unsaved(w) { return false }
+    var p = w.program
+    p.width = 320
+    p.height = 240
+    let second = kit.open_window(&app,&p,null)
+    if second == null { return false }
+    if !settled(second,320,240) || !size(second,360,250) || !settled(second,360,250) ||
+        !pixel(second,359,249,second.theme.ink) || app.failed || w.done { return false }
+    surface.close(second,true)
+    if !size(w,640,480) || !settled(w,640,480) || b.storage.id == id || b.width != 640 || b.height != 480 ||
+        !kit.is_unsaved(w) || !pixel(w,639,479,w.theme.ink) { return false }
+    kit.unsaved(w,false)
+    return true
+}
+
+// A checked send synchronizes only the driver. Before assuming that one
+// nonblocking pump will see the event, also order the app's connection.
+fn received(id: u32) -> bool {
+    var g: win.Geometry
+    return win.geometry(&app.native.display,id,&g) == 0
+}
 fn request(id: u32, protocols: u32, atom: u32, serial: i64) -> bool {
     let m = ev.Message { window:id,atom:protocols,data:[atom,0,serial as u32,(serial >> 32) as u32,0] }
-    return ev.send_message(&driver,id,0,&m) == 0
+    return ev.send_message(&driver,id,0,&m) == 0 && received(id)
 }
 fn counter_is(counter: u32, expected: i64) -> bool {
     var actual: i64
@@ -118,20 +150,22 @@ fn synchronized(w: *kit.Window) -> bool {
     // alone nor handling the new geometry completes the frame.
     if !request(id,protocols,atom,first) || !settled(w,640,480) || !counter_is(counter,0) { return false }
     var busy = false
-    if !size(w,660,490) || !surface.pump(&app,&busy) || !w.repaint || !counter_is(counter,0) { return false }
+    if !size(w,660,490) || !received(id) || !surface.pump(&app,&busy) || !w.repaint || !counter_is(counter,0) { return false }
     // A later, unpaired request must wait for its own configure.
     if !request(id,protocols,atom,first+1) || !settled(w,660,490) || !counter_is(counter,first) ||
         !pixel(w,659,489,w.theme.ink) { return false }
     let before = paints
     if ev.notify_configure(&driver,id,win.Geometry { width:660,height:490 },0,false) != 0 ||
-        !settled(w,660,490) || paints != before || !counter_is(counter,first+1) { return false }
+        !received(id) || !settled(w,660,490) || paints != before || !counter_is(counter,first+1) { return false }
     // Last complete pair wins.
     if !request(id,protocols,atom,first+2) || !size(w,700,510) ||
         !request(id,protocols,atom,first+3) || !size(w,620,450) || !settled(w,620,450) ||
         !counter_is(counter,first+3) || !pixel(w,619,449,w.theme.ink) { return false }
     surface.close(w,true)
     var value: i64
-    return sync.query_counter(&driver,counter,&value) > 0
+    // DestroyCounter is queued. Ask on that connection so the query cannot
+    // race the release on a busy display.
+    return sync.query_counter(&app.native.display,counter,&value) > 0
 }
 fn main(argc: i64, argv: **u8) -> i64 {
     if !env_has("LOPIX_PRIVATE_FIXTURE") || !env_has("LOPIX_GALLERY_MODE") || !x.connect(null,&driver) { return 1 }
@@ -149,6 +183,7 @@ fn main(argc: i64, argv: **u8) -> i64 {
     if !settled(w,640,480) || !pixel(w,2,2,w.theme.action) || !pixel(w,639,479,w.theme.ink) { return 2 }
     test_expect(burst(w),"latest size repainted to the very last pixel")
     test_expect(steps(w),"grow and shrink")
+    test_expect(oversized(w),"4096 square, one pixel over, 8K, another live window and recovery on shrink")
     test_expect(synchronized(w),"counter follows the last complete resize and retires with its window")
     return test_finish()
 }

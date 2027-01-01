@@ -1,0 +1,115 @@
+// Exercise allocation failures and large sizes on the private X11 socket.
+// The fixture counts the pixmaps without reserving their pixels.
+import std.sync
+import std.testing
+import x11.pretend as pt
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.rules as rules
+import lopix.app.single as single
+import lopix.app.surface as surface
+import lopix.app.trial as trial
+import lopix.draw.backing
+import lopix.draw.canvas
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.events as ev
+
+var srv: pt.Pretend
+var cache: x.AtomCache
+var app: kit.App
+var layouts: i64
+
+fn view(data: *void, w: *kit.Window) {
+    layouts += 1
+    test_expect(w.canvas != null && w.canvas.cr != null && w.canvas.surface != null,"layout has a canvas")
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {}
+
+fn configure(w: *kit.Window, width: i64, height: i64) {
+    let e = ev.Event { kind:22,synthetic:true,window:w.native.id,width:width as u16,height:height as u16 }
+    surface.window_event(w,&e,ControlKey {})
+    input.follow(w)
+}
+
+fn growth(d: *const x.Display, horizontal: bool) -> bool {
+    var b: Backing
+    defer backing_close(&b)
+    let id = 0x00400020u32
+    if backing_configure(&b,d,id,5120,2880,100) != 0 { return false }
+    pt.reset_counts(&srv)
+    for i in 1..97 {
+        var w = 5120
+        var h = 2880
+        if horizontal { w += i } else { h += i }
+        if backing_configure(&b,d,id,w,h,100) != 0 || b.capacity_w*b.capacity_h > BACKING_PIXELS ||
+            b.capacity_w < w || b.capacity_h < h || b.ink.bounds.w != w || b.ink.bounds.h != h { return false }
+    }
+    pt.sync_barrier(d)
+    return pt.count_of(&srv,53) == 1
+}
+
+fn main() -> i64 {
+    var d: x.Display
+    var th: Thread
+    if !pt.open(&d,&cache,&srv,&th) { return 1 }
+    defer pt.close(&d,&srv,&th)
+    test_expect(growth(&d,true),"96 one-pixel width steps at 5K allocate one bounded pixmap")
+    test_expect(growth(&d,false),"96 one-pixel height steps at 5K allocate one bounded pixmap")
+    let initial = surface.initial_size(7680,4320)
+    test_expect(initial.w*initial.h <= BACKING_PIXELS && initial.w > 3840 && initial.h > 2160 &&
+        surface.initial_size(4096,4096).w == 4096 && surface.initial_size(65535,1).w == BACKING_EDGE,
+        "first window fits the backing budget, including a saved 8K size")
+
+    let p = kit.Program { id:"org.example.Oversize",name:"Oversize",view:view,act:act }
+    let w = trial.open(&app,&p,null,640,480)
+    if w == null { return 1 }
+    defer trial.close(w)
+    app.native.display = d
+    app.native.open = true
+    defer { app.native.open = false; app.native.display = x.Display {} }
+    w.native.id = 0x00400021u32
+    let b = &w.native.backing
+    if backing_configure(b,&app.native.display,w.native.id,640,480,100) != 0 { return 1 }
+    defer backing_close(b)
+    configure(w,650,490)
+    if !surface.paint(w) { return 1 }
+    kit.unsaved(w,true)
+    let id = b.storage.id
+    let gc = b.storage.gc
+    let cr = b.canvas.cr
+    pt.reset_counts(&srv)
+    pt.fail(&srv,53,11)
+    configure(w,840,620)
+    test_expect(!app.failed && pt.count_of(&srv,53) == 2 && b.storage.id == id && b.storage.gc == gc &&
+        b.canvas.cr == cr && w.area.w == 650 && w.area.h == 490 && surface.paint(w),
+        "BadAlloc with and without spare space retains a working layout and picture")
+    let before = layouts
+    configure(w,840,620)
+    test_expect(pt.count_of(&srv,53) == 2 && layouts == before,"repeated report of the rejected size does not retry")
+    configure(w,840,220)
+    test_expect(w.native.requested_w == 840 && w.native.requested_h == 220 && b.width == 650 && b.height == 220 &&
+        w.native.client.w == 650 && w.native.client.h == 220 && w.area.h == 220 && surface.paint(w),
+        "when one side shrinks the retained view clips to the actual window")
+    configure(w,280,180)
+    test_expect(!app.failed && b.storage.id == id && w.area.w == 280 && w.area.h == 180 && surface.paint(w),
+        "shrinking can reuse excess storage if replacing it fails")
+    pt.fail(&srv,0,0)
+    configure(w,700,510)
+    test_expect(!app.failed && w.area.w == 700 && w.area.h == 510 && surface.paint(w) && kit.is_unsaved(w),
+        "recover after allocation failure without losing the document")
+    pt.reset_counts(&srv)
+    configure(w,7680,4320)
+    configure(w,65535,65535)
+    test_expect(w.native.requested_w == 65535 && w.native.client.w == 700 && b.width == 700 &&
+        w.view.clip.h == 510 && pt.count_of(&srv,53) == 0 && !app.failed && surface.paint(w),
+        "oversized requests do not allocate or publish unusable dimensions")
+    surface.remember(w)
+    var saved: rules.Place
+    test_expect(single.place_load(p.id,&saved) && saved.w == 700 && saved.h == 510,
+        "restart uses the last accepted size")
+    configure(w,700,510)
+    test_expect(!app.failed && w.native.requested_w == 700 && kit.is_unsaved(w) && surface.paint(w),
+        "shrink back to exactly the retained size")
+    return test_finish()
+}
