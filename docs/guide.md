@@ -42,6 +42,22 @@ working tree leaves the extracted copy unchanged.
    state. The `act` function receives actions, changes the model and saves
    edits. Keep each control's ID stable across redraws.
 
+Use `w.area` for layout. The kit limits each backing pixmap to 16,777,216
+pixels and each edge to 32,767 pixels. If a resize exceeds those limits or
+the server cannot allocate a replacement, the window keeps drawing into
+the part of its previous picture that still fits at the upper left. The next
+size that fits restores the full view. Only accepted sizes are remembered.
+
+When using `lopix.draw.backing` directly, a rejected size or failed pixmap
+allocation leaves the previous backing owned by the caller. Keep using it
+at its original size or release it with `backing_close`.
+
+Questions opened with `kit.ask` stay centered in the drawable area as the
+window moves or changes size. If the window becomes too small for the full
+question, Escape still cancels it. Lower-level dialogs in separate windows
+keep their supplied trigger and work area on `reflow_dialog`. Use
+`reflow_dialog_at` with `inside` set to true for a dialog drawn in its owner.
+
 ## Reject duplicate names
 
 The [Plants example](../tests/app/guide.fsc) demonstrates a stricter

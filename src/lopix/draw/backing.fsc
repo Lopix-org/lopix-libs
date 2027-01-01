@@ -13,6 +13,7 @@ struct Backing {
     storage: px.Pixmap, canvas: Canvas, ink: Damage, repairs: Damage, painting: bool,
 }
 const BACKING_PIXELS = 16777216
+const BACKING_EDGE = 32767
 
 fn backing_close(b: *Backing) -> i32 {
     finish(&b.canvas)
@@ -32,34 +33,44 @@ fn backing_expose(b: *Backing, area: Box) {
     damage_add(&b.repairs,b.width,b.height,area)
 }
 
-// Allocate exactly on open. On growth leave room for the next few steps
-// of a diagonal drag. Never let the extra space disqualify a valid size.
+// Allocate exactly on open. On growth leave room for a diagonal drag.
+// Near the pixel limit give the edge that ran out of room first choice.
 fn backing_allocate(b: *Backing, d: *const Display, window: u32, w: i64, h: i64, percent: i64, grow: bool) -> i32 {
-    let retired = backing_close(b)
-    if retired != 0 { return retired }
     var wide = w
     var high = h
     if grow {
-        wide = min_i64(32767,w+min_i64(256,(w+7)/8))
-        high = min_i64(32767,h+min_i64(256,(h+7)/8))
-        if wide*high > BACKING_PIXELS { wide = w; high = h }
+        wide = min_i64(BACKING_EDGE,w+min_i64(256,(w+7)/8))
+        high = min_i64(BACKING_EDGE,h+min_i64(256,(h+7)/8))
+        if w > b.capacity_w {
+            wide = min_i64(wide,BACKING_PIXELS/h)
+            high = min_i64(high,BACKING_PIXELS/wide)
+        } else {
+            high = min_i64(high,BACKING_PIXELS/w)
+            wide = min_i64(wide,BACKING_PIXELS/high)
+        }
     }
-    var result = px.create_pixmap(d,window,wide as u16,high as u16,&b.storage)
+    // Keep the live picture, its repairs and its context until both replacements exist.
+    var storage: px.Pixmap
+    var canvas: Canvas
+    var result = px.create_pixmap(d,window,wide as u16,high as u16,&storage)
     // BadAlloc on the larger pixmap.
     if result == 11 && (wide != w || high != h) {
         wide = w
         high = h
-        result = px.create_pixmap(d,window,w as u16,h as u16,&b.storage)
+        result = px.create_pixmap(d,window,w as u16,h as u16,&storage)
     }
     if result != 0 { return result }
-    b.display = d
-    if !target(d,b.storage.id,w as i32,h as i32,percent as f64/100.0,&b.canvas) {
-        backing_close(b)
+    if !target(d,storage.id,w as i32,h as i32,percent as f64/100.0,&canvas) {
+        px.queue_release_pixmap(d,&storage)
         return -1
     }
-    b.window = window
-    b.capacity_w = wide
-    b.capacity_h = high
+    let retired = backing_close(b)
+    if retired != 0 {
+        finish(&canvas)
+        px.queue_release_pixmap(d,&storage)
+        return retired
+    }
+    *b = Backing { display:d,window:window,capacity_w:wide,capacity_h:high,storage:storage,canvas:canvas }
     return 0
 }
 
@@ -67,16 +78,24 @@ fn backing_allocate(b: *Backing, d: *const Display, window: u32, w: i64, h: i64,
 // Origin is deliberately absent so moving alone does not invalidate pixels.
 fn backing_configure(b: *Backing, d: *const Display, window: u32, w: i64, h: i64, percent: i64) -> i32 {
     if b.painting { return -2 }
-    if d == null || d.conn == null || window == 0 || w <= 0 || h <= 0 || w > 32767 || h > 32767 ||
-        w*h > BACKING_PIXELS || percent < 75 || percent > 400 {
-        let retired = backing_close(b)
-        if retired != 0 { return retired }
-        return -2
-    }
+    if d == null || d.conn == null || window == 0 || w <= 0 || h <= 0 || w > BACKING_EDGE || h > BACKING_EDGE ||
+        w*h > BACKING_PIXELS || percent < 75 || percent > 400 { return -2 }
     let same = b.display == d && b.window == window
     if same && b.width == w && b.height == h && b.percent == percent { return 0 }
     let fits = w <= b.capacity_w && h <= b.capacity_h
-    if same && fits && b.capacity_w*b.capacity_h <= 2*w*h {
+    if !same || !fits || b.capacity_w*b.capacity_h > 2*w*h {
+        let result = backing_allocate(b,d,window,w,h,percent,same && !fits)
+        if result != 0 { return result }
+    }
+    return backing_view(b,w,h,percent)
+}
+
+// Also used to clip to the old pixmap if growing or releasing excess storage failed.
+fn backing_view(b: *Backing, w: i64, h: i64, percent: i64) -> i32 {
+    if b.painting || b.window == 0 || w <= 0 || h <= 0 || w > b.capacity_w || h > b.capacity_h ||
+        percent < 75 || percent > 400 { return -2 }
+    if b.width == w && b.height == h && b.percent == percent { return 0 }
+    if b.width != 0 {
         // Keep the drawable and GC, but expose only the current viewport to Cairo.
         cairo_xcb_surface_set_size(b.canvas.surface,w as i32,h as i32)
         if percent != b.percent {
@@ -87,9 +106,6 @@ fn backing_configure(b: *Backing, d: *const Display, window: u32, w: i64, h: i64
         if !flush(&b.canvas) { backing_close(b); return -1 }
         b.ink = Damage {}
         b.repairs = Damage {}
-    } else {
-        let result = backing_allocate(b,d,window,w,h,percent,same && !fits)
-        if result != 0 { return result }
     }
     b.width = w
     b.height = h

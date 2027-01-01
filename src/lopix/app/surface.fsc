@@ -104,6 +104,9 @@ struct Connection {
     monitors: monitors.Watch,
 }
 struct Native {
+    // The server can ask for more than we can draw. Client starts at the same
+    // root corner but only covers the usable part of the backing.
+    requested_w: i64, requested_h: i64,
     id: u32, client: Box, work: Box, backing: Backing, active: bool, mapped: bool, full: bool,
     resizing: resizing.Resize,
     // Taken off the screen after it was there. Before the first time it is painted all the same.
@@ -274,6 +277,18 @@ fn open(a: *kit.App, p: *const kit.Program, data: *void) -> *kit.Window {
     if !x.flush_display(&a.native.display) || !paint(w) { close(w,true); return null }
     return w
 }
+// A saved size or a new desktop scale can exceed the limit even on first open,
+// when there is no previous picture to fall back on.
+fn initial_size(width: i64, height: i64) -> Box {
+    var w = min_i64(width,BACKING_EDGE)
+    var h = min_i64(height,BACKING_EDGE)
+    if w*h > BACKING_PIXELS {
+        let factor = @sqrt(BACKING_PIXELS as f64/(w*h) as f64)
+        w = (w as f64*factor) as i64
+        h = min_i64((h as f64*factor) as i64,BACKING_PIXELS/w)
+    }
+    return Box { w:w,h:h }
+}
 fn create(w: *kit.Window) -> bool {
     let c = &w.app.native
     let d = &c.display
@@ -282,10 +297,17 @@ fn create(w: *kit.Window) -> bool {
     let wanted = (w.app.style.theme.scale*100.0+0.5) as i64
     var place = rules.Place { w:p.width,h:p.height }
     let known = !p.forget && single.place_load(p.id,&place)
-    w.normal = place
     let layout = &c.monitors.current
-    let width = min_i64(d.screen.width as i64,scaled(place.w,wanted))
-    let height = min_i64(d.screen.height as i64,scaled(place.h,wanted))
+    let sw = min_i64(d.screen.width as i64,scaled(place.w,wanted))
+    let sh = min_i64(d.screen.height as i64,scaled(place.h,wanted))
+    let size = initial_size(sw,sh)
+    let width = size.w
+    let height = size.h
+    if width != sw || height != sh {
+        place.w = width*100/wanted
+        place.h = height*100/wanted
+    }
+    w.normal = place
     var px = 0
     var py = 0
     var hints: [18]u32
@@ -537,10 +559,29 @@ fn supports(d: *const x.Display, atom: u32) -> bool {
 
 // ---- Size, scale and theme ----
 
-fn fit(w: *kit.Window) -> bool {
+fn fit(w: *kit.Window) -> bool { return fit_size(w,w.native.client.w,w.native.client.h) }
+fn fit_size(w: *kit.Window, width: i64, height: i64) -> bool {
     let s = &w.app.style
     let n = &w.native
-    let p = rules.fit_percent((s.theme.scale*100.0+0.5) as i64,n.client.w,n.client.h,w.program.least_width,w.program.least_height)
+    let wanted = (s.theme.scale*100.0+0.5) as i64
+    var wide = width
+    var high = height
+    var p = rules.fit_percent(wanted,wide,high,w.program.least_width,w.program.least_height)
+    if w.app.native.open {
+        let d = &w.app.native.display
+        let b = &n.backing
+        if backing_configure(b,d,n.id,wide,high,p) != 0 {
+            // NorthWest gravity keeps the overlap. Limit layout, input and repairs
+            // to that same area, including when one edge shrank as the other grew.
+            if b.window != n.id || b.display != d || d.conn == null || x.xcb_connection_has_error(d.conn) != 0 { return false }
+            wide = min_i64(width,b.width)
+            high = min_i64(height,b.height)
+            p = rules.fit_percent(wanted,wide,high,w.program.least_width,w.program.least_height)
+            if backing_view(b,wide,high,p) != 0 { return false }
+        }
+    }
+    n.client.w = wide
+    n.client.h = high
     w.view.percent = p
     w.view.rtl = s.rtl
     w.view.clip = Box { w:(100*n.client.w+p/2)/p,h:(100*n.client.h+p/2)/p }
@@ -551,15 +592,14 @@ fn fit(w: *kit.Window) -> bool {
     window_theme(&w.theme,w.look,w.private)
     w.theme.scale = p as f64/100.0
     w.rebuild = true
-    if !w.app.native.open { return true }
-    return backing_configure(&n.backing,&w.app.native.display,n.id,n.client.w,n.client.h,p) == 0
+    return true
 }
 fn restyle(w: *kit.Window) {
     let before = w.view
     let text = w.theme.text_size
     let dense = w.compact
     let font = w.theme.font
-    if !fit(w) { w.app.failed = true }
+    if !fit(w) { w.app.failed = true; return }
     if w.native.id != 0 {
         // The server fills new room with it before the window is painted.
         x.queue_window_background(&w.app.native.display,w.native.id,w.theme.base)
@@ -578,11 +618,10 @@ fn unsettle(w: *kit.Window) {
     w.native.resized = true
 }
 fn resize(w: *kit.Window, width: i64, height: i64) -> bool {
-    let first = w.native.client.w == 0
-    if !first { unsettle(w) }
-    w.native.client.w = width
-    w.native.client.h = height
-    return fit(w)
+    if w.native.client.w != 0 { unsettle(w) }
+    w.native.requested_w = width
+    w.native.requested_h = height
+    return fit_size(w,width,height)
 }
 fn paper(w: *kit.Window) -> *const Canvas { return &w.native.backing.canvas }
 // The monitor of the window without panels.
@@ -818,6 +857,8 @@ fn note_place(w: *kit.Window, state: u32) {
     if state != 0 { take_state(w,state) }
     if w.native.full || w.native.whole || w.native.whole_wanted { return }
     let c = w.native.client
+    // Keep the last normal size through a rejected resize and subsequent moves.
+    if c.w != w.native.requested_w || c.h != w.native.requested_h { return }
     let p = (w.app.style.theme.scale*100.0+0.5) as i64
     let now = rules.Place { w:(100*c.w+p/2)/p,h:(100*c.h+p/2)/p,x:c.x,y:c.y,placed:true }
     if now.w == w.normal.w && now.h == w.normal.h && now.x == w.normal.x && now.y == w.normal.y { return }
@@ -1202,6 +1243,7 @@ fn pump(a: *kit.App, busy: *bool) -> bool {
             }
         }
         if !methods.holds(a,e,pair,repeated) { one(a,e,next,pair,repeated) }
+        if a.failed { return false }
         repeated = pair
     }
     return !a.failed
@@ -1220,6 +1262,7 @@ fn monitors_event(a: *kit.App, e: *const ev.Event) -> bool {
         if w.done || w.native.id == 0 { continue }
         if w.popup.kind != input.PopupKind.Question { input.dismiss(w) }
         locate(w)
+        input.move_question(w)
         panels.moved(w)
         w.repaint = true
     }
@@ -1285,7 +1328,7 @@ fn one(a: *kit.App, given: *const ev.Event, next: *const ev.Event, pair: bool, r
     if w == null && a.count > 0 { w = a.windows[0] }
     if w != null && !w.done {
         event(w,e,pair || repeated)
-        if !w.done { input.follow(w); shape(w); sheets.hold(w) }
+        if !w.done && !a.failed { input.follow(w); shape(w); sheets.hold(w) }
     }
 }
 // Each says the whole way since the fingers came down, so the last one is enough.
@@ -1341,16 +1384,19 @@ fn window_event(w: *kit.Window, e: *const ev.Event, old: ControlKey) {
             } else { locate(w) }
             // Another place alone changes no pixel. What was covered comes back with Expose.
             if e.kind == 21 { w.repaint = true }
-            if e.kind == 22 && (e.width as i64 != n.client.w || e.height as i64 != n.client.h) {
-                if !resize(w,e.width as i64,e.height as i64) { w.app.failed = true }
+            if e.kind == 22 && e.width != 0 && e.height != 0 &&
+                (e.width as i64 != n.requested_w || e.height as i64 != n.requested_h) {
+                if !resize(w,e.width as i64,e.height as i64) { w.app.failed = true; return }
+                choose_monitor(w)
+                input.replace_question(w)
                 w.repaint = true
             } else if before.x != n.client.x || before.y != n.client.y {
-                if w.popup.kind != input.PopupKind.Question { input.dismiss(w) }
+                if w.popup.kind == input.PopupKind.Question { input.move_question(w) }
+                else { input.dismiss(w) }
                 panels.moved(w)
                 // The place is among what an application remembers.
                 again.touch(w)
             }
-            input.replace_question(w)
             note_place(w,state)
         }
         33 => {
@@ -1380,6 +1426,7 @@ fn window_event(w: *kit.Window, e: *const ev.Event, old: ControlKey) {
             let state = ask_state(w)
             n.map_reported = true
             locate(w)
+            input.move_question(w)
             // Publish once, after both halves of the state are known.
             take_state(w,state)
         }
