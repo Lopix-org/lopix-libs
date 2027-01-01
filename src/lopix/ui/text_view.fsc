@@ -1,7 +1,7 @@
 // What is visible of a long text: rows, cursor, scrollbars, pixels. Only lines
 // that can be seen are shaped, and they are kept for the next picture. Every row
-// has the same height. The place of the window over the text is the first byte of
-// its first row, so nothing above it is ever measured.
+// has the same height. A byte in the text locates the first row, so nothing
+// above its segment has to be measured.
 // A line of more than SEGMENT bytes is shaped in parts. Each begins a new row.
 import std.mem
 import std.math
@@ -59,7 +59,9 @@ struct TextView {
     row: i64, up: i64, digit: i64,
     // Logical boxes: everything, line numbers, letters. Body.h may end in half a row.
     outer: Placement, gutter: Box, body: Box, view: Viewport, metrics: NativeMetrics,
-    top: i64, x: i64, wide: i64, fit: i64, rows: [ROW_LIMIT]Row, count: i64,
+    // Source is the byte to keep in sight. Top is the actual first row start,
+    // which can be earlier after wrapping or fitting the last page.
+    source: i64, top: i64, x: i64, wide: i64, fit: i64, rows: [ROW_LIMIT]Row, count: i64,
     down: scrolls.ScrollView, side: scrolls.ScrollView,
     // The first row when the text is scrolled to its end, and for which text.
     limit: i64, limit_of: i64, limit_fit: i64,
@@ -203,7 +205,12 @@ fn view_changed(v: *TextView, at: i64, removed: i64, added: i64, lines: i64) {
         g_object_unref(h.layout)
         *h = Shape {}
     }
-    if v.top > end { v.top += move } else if v.top > at { v.top = at }
+    v.top = moved_byte(v.top,at,end,move)
+    v.source = moved_byte(v.source,at,end,move)
+}
+fn moved_byte(pos: i64, at: i64, end: i64, move: i64) -> i64 {
+    if pos > end { return pos+move }
+    return min_i64(pos,at)
 }
 
 // ---- Rows ----
@@ -371,7 +378,8 @@ fn view_arrange(s: *TextState, c: *const Canvas, t: *const Theme, view: Viewport
         // Never drawn before: the cursor's end of the line.
         if old.size == 0 { v.goal = -1; v.follow = v.follow || s.caret != 0 || look.rtl }
     }
-    if v.still { v.still = false; v.follow = false }
+    // text_show supplies a byte even before the first layout.
+    if v.still { v.source = v.top; v.still = false; v.follow = false }
     v.look = look
     for pass in 0..2 {
         var side = Box {}
@@ -400,7 +408,9 @@ fn view_arrange(s: *TextState, c: *const Canvas, t: *const Theme, view: Viewport
     }
     v.follow = false
 }
-// Top becomes the start of a row and not behind the last page.
+// Scrolling and following the cursor choose a new place. Arranging alone
+// never feeds a rounded row start back into the next layout.
+fn set_top(v: *TextView, at: i64) { v.source = at; v.top = at }
 fn view_scrolled(s: *TextState) {
     let v = &s.view
     if v.limit_of != s.revision || v.limit_fit != v.fit {
@@ -410,7 +420,7 @@ fn view_scrolled(s: *TextState) {
         v.limit_of = s.revision
         v.limit_fit = v.fit
     }
-    v.top = min_i64(v.limit,row_at(s,Place { at:max_i64(0,min_i64(v.top,s.store.len)) }).start)
+    v.top = min_i64(v.limit,row_at(s,Place { at:max_i64(0,min_i64(v.source,s.store.len)) }).start)
 }
 fn view_rows(s: *TextState) {
     let v = &s.view
@@ -434,7 +444,7 @@ fn reveal(s: *TextState) {
         row_step(s,&r,v.fit)
         var up = want
         if r.start < v.top { row_step(s,&up,-(v.fit/2)) }
-        v.top = up.start
+        set_top(v,up.start)
         return
     }
     for i in 0..v.fit {
@@ -446,7 +456,7 @@ fn reveal(s: *TextState) {
     r = up
     row_step(s,&r,-v.fit)
     if r.start > v.top { up = want; row_step(s,&up,-(v.fit/2)) }
-    v.top = min_i64(up.start,v.limit)
+    set_top(v,min_i64(up.start,v.limit))
 }
 fn reveal_side(s: *TextState) {
     let v = &s.view
@@ -609,7 +619,8 @@ fn view_scroll(s: *TextState, rows: i64) {
     let v = &s.view
     var r = row_at(s,Place { at:v.top })
     row_step(s,&r,rows)
-    v.top = min_i64(v.limit,r.start)
+    let top = min_i64(v.limit,r.start)
+    if top != v.top { set_top(v,top) }
     v.follow = false
 }
 fn view_scroll_side(s: *TextState, by: i64) {
@@ -620,8 +631,8 @@ fn view_scroll_side(s: *TextState, by: i64) {
 fn view_scroll_to(s: *TextState, bar: *const scrolls.ScrollView, offset: i64) {
     let v = &s.view
     v.follow = false
-    if offset >= bar.limit { v.top = v.limit; return }
-    if bar.limit > 0 { v.top = measured_place(s,measure_to(s,v.limit)*offset as f64/bar.limit as f64+0.0001) }
+    if offset >= bar.limit { set_top(v,v.limit); return }
+    if bar.limit > 0 { set_top(v,measured_place(s,measure_to(s,v.limit)*offset as f64/bar.limit as f64+0.0001)) }
 }
 
 // ---- Pixels ----
