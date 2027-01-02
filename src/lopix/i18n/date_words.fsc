@@ -1,0 +1,206 @@
+// The names of days and months, the order of a date, the first day of the week and the
+// clock with 12 or 24 hours, as the language of the system has them. The names come from
+// its locales. Without one they are English.
+import std.env
+import std.mem
+import lopix.i18n.dates
+import lopix.i18n.locale
+
+extern "libc.so.6" fn newlocale(mask: i32, name: *const u8, base: *void) -> *void
+extern "libc.so.6" fn freelocale(l: *void)
+extern "libc.so.6" fn nl_langinfo_l(item: i32, l: *void) -> *const u8
+
+// langinfo.h. The first weekday counts from one, from a date which is a Sunday or a
+// Monday. That date is the pointer itself.
+const LC_TIME_MASK = 4
+const SHORT_DAYS = 131072
+const LONG_DAYS = 131079
+const MONTHS_IN_DATE = 131098
+const MORNING = 131110
+const AFTERNOON = 131111
+const WEEK_BEGINS = 131174
+const WEEKDAY_FIRST = 131176
+const MONTHS_ALONE = 131183
+const A_MONDAY = 19971201
+
+const TAG = 64
+const NAME = 48
+// Some languages have another form of a month within a date than alone. Days begin with
+// Sunday, and so does First, which is zero to six.
+struct DateWords {
+    days: [7][NAME]u8, short: [7][NAME]u8, months: [12][NAME]u8, in_date: [12][NAME]u8,
+    am: [NAME]u8, pm: [NAME]u8,
+    first: i64, hours24: bool,
+    // %A is the day of the week, %d the day, %B the month, %m its number, %Y the year.
+    date: *const u8, month: *const u8,
+}
+
+// A locale has no order for a date in words, so the order is here, from Unicode CLDR.
+struct DateForm { languages: *const u8, date: *const u8, month: *const u8 }
+fn date_forms() -> [14]DateForm {
+    return [
+        DateForm { languages:"fr it nl sv el ga fa bn af",date:"%A %d %B %Y",month:"%B %Y" },
+        DateForm { languages:"de is sr hr sl bs et lv",date:"%A, %d. %B %Y",month:"%B %Y" },
+        DateForm { languages:"es pt gl",date:"%A, %d de %B de %Y",month:"%B de %Y" },
+        DateForm { languages:"da nb nn no fi cs sk",date:"%A %d. %B %Y",month:"%B %Y" },
+        DateForm { languages:"hu",date:"%Y. %B %d., %A",month:"%Y. %B" },
+        DateForm { languages:"lt",date:"%Y m. %B %d d., %A",month:"%Y m. %B" },
+        DateForm { languages:"tr",date:"%d %B %Y %A",month:"%B %Y" },
+        DateForm { languages:"az kk",date:"%d %B %Y, %A",month:"%B %Y" },
+        DateForm { languages:"ja",date:"%Y年%m月%d日%A",month:"%Y年%m月" },
+        DateForm { languages:"zh",date:"%Y年%m月%d日%A",month:"%Y年%m月" },
+        DateForm { languages:"ko",date:"%Y년 %m월 %d일 %A",month:"%Y년 %m월" },
+        DateForm { languages:"he",date:"%A, %d ב%B %Y",month:"%B %Y" },
+        DateForm { languages:"ar",date:"%A، %d %B %Y",month:"%B %Y" },
+        DateForm { languages:"th",date:"%Aที่ %d %B %Y",month:"%B %Y" },
+    ]
+}
+fn among(tag: *const u8, languages: *const u8) -> bool {
+    var at: i64
+    while languages[at] != 0 {
+        var n: i64
+        while languages[at+n] != 0 && languages[at+n] != ' ' { n += 1 }
+        var word: [8]u8
+        mem_copy_bytes(&word,languages+at,n)
+        if loc_prefix(tag,&word) { return true }
+        at += n
+        if languages[at] == ' ' { at += 1 }
+    }
+    return false
+}
+
+// The end of a name that has room for so many bytes, without half a letter.
+fn letters_end(s: *const u8, room: i64) -> i64 {
+    let size = str_len(s)
+    if size <= room { return size }
+    var n = room
+    while n > 0 && (s[n] & 0xc0) == 0x80 { n -= 1 }
+    return n
+}
+fn keep(out: *u8, s: *const u8) {
+    if s == null || s[0] == 0 { return }
+    let n = letters_end(s,NAME-1)
+    mem_copy_bytes(&out[0],s,n)
+    out[n] = 0
+}
+// Two letters are enough above a column, where no two days then look the same. Other
+// scripts have short names of their own.
+fn shorten(w: *DateWords) {
+    var ends: [7]i64
+    for i in 0..7 {
+        let s = &w.short[i]
+        var n: i64
+        for k in 0..2 {
+            if s[n] == 0 || s[n] >= 0xd4 { return }
+            n += 1
+            while (s[n] & 0xc0) == 0x80 { n += 1 }
+        }
+        ends[i] = n
+        for j in 0..i { if ends[j] == n && mem_cmp_bytes(&w.short[j],s,n) == 0 { return } }
+    }
+    for i in 0..7 { w.short[i][ends[i]] = 0 }
+}
+
+fn english() -> DateWords {
+    var w = DateWords { first:1,hours24:true,date:"%A, %d %B %Y",month:"%B %Y" }
+    let days = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"]
+    let months = ["January","February","March","April","May","June","July","August","September","October","November","December"]
+    for i, s in days { keep(&w.days[i],s); keep(&w.short[i],s) }
+    for i, s in months { keep(&w.months[i],s); keep(&w.in_date[i],s) }
+    keep(&w.am,"AM")
+    keep(&w.pm,"PM")
+    return w
+}
+// "de_DE@euro" names an old character set. The one with UTF-8 has the same words.
+fn utf8_tag(tag: *const u8, out: *u8) {
+    var n: i64
+    while tag[n] != 0 && tag[n] != '.' && tag[n] != '@' { out[n] = tag[n]; n += 1 }
+    mem_copy_bytes(&out[n],".UTF-8",6)
+    var m = n
+    while tag[m] != 0 && tag[m] != '@' { m += 1 }
+    mem_copy_bytes(&out[n+6],tag+m,str_len(tag+m)+1)
+}
+// For the locale of this name, such as "de_DE.UTF-8".
+fn words_of_locale(tag: *const u8, out: *DateWords) {
+    *out = english()
+    if tag == null || tag[0] == 0 || str_len(tag) >= TAG || among(tag,"c posix") { shorten(out); return }
+    let style = locale_style_for(tag)
+    out.hours24 = style.use_24h
+    if style.date_order == DateOrder.MDY { out.date = "%A, %B %d, %Y" }
+    var name: [TAG+8]u8
+    utf8_tag(tag,&name)
+    let l = newlocale(LC_TIME_MASK,&name,null)
+    if l != null {
+        defer freelocale(l)
+        for i in 0..7 {
+            keep(&out.days[i],nl_langinfo_l((LONG_DAYS+i) as i32,l))
+            keep(&out.short[i],nl_langinfo_l((SHORT_DAYS+i) as i32,l))
+        }
+        for i in 0..12 {
+            keep(&out.in_date[i],nl_langinfo_l((MONTHS_IN_DATE+i) as i32,l))
+            keep(&out.months[i],nl_langinfo_l((MONTHS_ALONE+i) as i32,l))
+        }
+        keep(&out.am,nl_langinfo_l(MORNING,l))
+        keep(&out.pm,nl_langinfo_l(AFTERNOON,l))
+        let first = nl_langinfo_l(WEEKDAY_FIRST,l)
+        if first != null && first[0] >= 1 && first[0] <= 7 {
+            var start = first[0] as i64-1
+            if (nl_langinfo_l(WEEK_BEGINS,l) as i64 & 0xffffffff) == A_MONDAY { start += 1 }
+            out.first = start%7
+        }
+        for f in date_forms() { if among(tag,f.languages) { out.date = f.date; out.month = f.month } }
+    }
+    shorten(out)
+}
+
+// Read again only when this process got another language.
+struct KnownWords { on: bool, tag: [TAG]u8, clock: [8]u8, words: DateWords }
+var known: KnownWords
+fn system_words() -> *const DateWords {
+    var tag: [TAG]u8
+    for name in ["LC_ALL" as *const u8,"LC_TIME" as *const u8,"LANG" as *const u8] {
+        let n = env_get(name,tag[..])
+        if n > 0 && n < TAG { break }
+        tag[0] = 0
+    }
+    // A login of Lopix says "24h" or "12h" when a person chose it apart from the language.
+    var clock: [8]u8
+    let n = env_get("LOPIX_CLOCK",clock[..])
+    if n <= 0 || n >= 8 { clock[0] = 0 }
+    if known.on && str_equal(&known.tag,&tag) && str_equal(&known.clock,&clock) { return &known.words }
+    words_of_locale(&tag,&known.words)
+    if str_equal(&clock,"24h") { known.words.hours24 = true }
+    if str_equal(&clock,"12h") { known.words.hours24 = false }
+    known.tag = tag
+    known.clock = clock
+    known.on = true
+    return &known.words
+}
+
+// ---- Writing ----
+
+fn put_date(w: *const DateWords, form: *const u8, number: i64, out: []u8) -> i64 {
+    var at: i64
+    let m = day_moment(number)
+    var i: i64
+    while form[i] != 0 {
+        if form[i] != '%' { append_byte(out,&at,form[i]); i += 1; continue }
+        match form[i+1] {
+            'A' => { append_str(out,&at,&w.days[weekday_of(number)]) }
+            'B' => {
+                // Alone when no day stands beside it.
+                if form == w.date { append_str(out,&at,&w.in_date[m.month-1]) } else { append_str(out,&at,&w.months[m.month-1]) }
+            }
+            'd' => { put_count(out,&at,m.day) }
+            'm' => { put_count(out,&at,m.month) }
+            _ => { put_count(out,&at,m.year) }
+        }
+        i += 2
+    }
+    out[at] = 0
+    return at
+}
+fn put_count(out: []u8, at: *i64, n: i64) { let _ = append_grouped_u64(null,n as u64,out,at) }
+// "Friday, 18 June 2027" and "June 2027".
+fn date_in_words(w: *const DateWords, number: i64, out: []u8) -> i64 { return put_date(w,w.date,number,out) }
+fn month_in_words(w: *const DateWords, number: i64, out: []u8) -> i64 { return put_date(w,w.month,number,out) }
