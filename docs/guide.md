@@ -136,6 +136,34 @@ to extract it. Match the [runtime libraries](../manifest.toml) to the
 modules your app imports and distribute the library's [license](../LICENSE)
 and [notice](../NOTICE) with your package.
 
+## Show a card that goes by itself
+
+A card tells something without asking for anything: it takes neither the
+keyboard nor the pointer. In an action, call `kit.open_card(w, id, 6000)`.
+The last number is its time in milliseconds. In the view function, after
+the control it hangs from, place its contents.
+
+```ficsh
+fn watered(w: *kit.Window) {
+    let at = panels.PanelAt { id:Tend.Watered,name:"The fern has water",at:Tend.Open,width:220,height:64 }
+    var room: Box
+    if !kit.hanging_card(w,&at,&room) { return }
+    kit.button(w,Tend.Undo,Box { x:room.x+14,y:room.y+15,w:90,h:34 },PushButton { name:"Undo" },null)
+    kit.end_card(w)
+}
+```
+
+A screen reader says the name of the card once. The card stays while the
+pointer or the keyboard is on it, and at least two seconds after they left.
+Tab reaches it right after its control, and Escape on it closes it. A
+window has one card: opening another replaces it and begins the time anew.
+A panel, menu or question at the same control takes its place.
+
+A button in the card does not close it. Call `kit.close_card(w)` for that.
+`kit.card_open(w, id)` says whether the card is still there. With `guard`
+in `PanelAt` it takes no press in its first half second.
+The [browser example](../examples/browse.fsc) has one below its downloads.
+
 ## Draw a floating panel over a page
 
 Call `kit.floating_panel(w, id, name, box)` from the window's view function.

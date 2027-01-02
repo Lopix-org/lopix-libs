@@ -3,6 +3,8 @@
 // Their controls are controls of this window, at places counted from its corner. Here
 // is what needs no display: places, who gets the pointer, and when they go.
 import std.math
+import lopix.app.card as cards
+import lopix.app.clock as clock
 import lopix.app.drops as drops
 import lopix.app.input as input
 import lopix.app.kit as kit
@@ -21,8 +23,9 @@ import lopix.ui.state
 // Side is the one of side.fsc, Carry what hangs at the pointer in a list of tabs, and Mark
 // where it would land beside the list. Float is a persistent floating panel that does not
 // grab the pointer; Overlay is a transparent click-through layer over child surfaces.
-enum Sheet { None, Panel, Ask, Drop, Side, Carry, Mark, Float, Overlay }
-const SHEETS = 9
+// Card tells something and goes by itself, see card.fsc.
+enum Sheet { None, Panel, Ask, Drop, Side, Carry, Mark, Float, Overlay, Card }
+const SHEETS = 10
 // Rendered inside the window itself (on its backing and over stage veils), never as a root popup.
 fn in_window(s: Sheet) -> bool { return s == Sheet.Float || s == Sheet.Overlay }
 const GAP = 6
@@ -37,14 +40,17 @@ const GUARD_MS = 500
 // Part is only this much of the control, in units of the window: one card of a drawn area.
 struct PanelAt { id: i64, name: *const u8, at: i64, row: i64, width: i64, height: i64, end: bool, guard: bool, part: Box }
 
-// End: it stands at the end of the window, and comes from there.
-struct Place { on: bool, id: i64, box: Placement, guard: bool, since: i64, end: bool }
+// End: it stands at the end of the window, and comes from there. At is the control that a
+// panel, question or card hangs from.
+struct Place { on: bool, id: i64, box: Placement, guard: bool, since: i64, end: bool, at: ControlKey }
 struct Panels {
     now: Sheet, clip: Box, places: [SHEETS]Place, before: [SHEETS]Place,
-    // The keyboard outside of the question, and where it goes after a button there.
+    // The keyboard outside of question and card, and where it goes after a button there.
     last: ControlKey, back: ControlKey,
     // The control of the open panel has gone.
     lost: bool,
+    // The card, whether its control has gone, and its controls among those of the picture.
+    card: cards.Stay, gone: bool, first: i64, count: i64,
 }
 
 // ---- Places ----
@@ -73,6 +79,7 @@ fn begin(w: *kit.Window) {
     let q = &w.panels
     q.now = Sheet.None
     q.lost = false
+    q.gone = false
     w.on_face = false
     for &p in q.places { p.on = false }
 }
@@ -86,6 +93,7 @@ fn end(w: *kit.Window) {
         else { p.since = old.since }
         q.before[i] = *p
     }
+    after_control(w)
 }
 // What follows lies on this sheet, and its room is the only limit.
 fn enter(w: *kit.Window, s: Sheet, id: i64, box: Placement, guard: bool) {
@@ -100,12 +108,14 @@ fn leave(w: *kit.Window) {
     let q = &w.panels
     if q.now == Sheet.None { return }
     w.view.clip = q.clip
+    if q.now == Sheet.Card { q.count = kit.picture(w).node_count-q.first }
     q.now = Sheet.None
 }
 
-fn open(w: *kit.Window, s: *const PanelAt, asks: bool, out: *Box) -> bool {
+// Sheet is Panel, Ask or Card.
+fn open(w: *kit.Window, s: *const PanelAt, sheet: Sheet, out: *Box) -> bool {
     let q = &w.panels
-    if s.id == 0 || q.now != Sheet.None || (!asks && w.panel.id != s.id) { return false }
+    if s.id == 0 || q.now != Sheet.None || (sheet == Sheet.Panel && w.panel.id != s.id) || (sheet == Sheet.Card && q.card.id != s.id) { return false }
     let k = kit.key(s.at,max_i64(1,s.row))
     var p = parts.of(w,k)
     var anchor = Box { w:w.native.client.w,h:1 }
@@ -120,20 +130,21 @@ fn open(w: *kit.Window, s: *const PanelAt, asks: bool, out: *Box) -> bool {
     }
     // A question must be seen, also without its control.
     if anchor.w <= 0 || p == null {
-        if !asks { q.lost = true; return false }
+        if sheet == Sheet.Panel { q.lost = true; return false }
+        if sheet == Sheet.Card { q.gone = true; return false }
         anchor = Box { w:w.native.client.w,h:1 }
     }
     let box = hang(w,anchor,s.width,s.height,s.end,edge)
     if box.device.w <= 0 { return false }
-    var sheet = Sheet.Ask
-    var role = at.NativeRole.Alert
-    if !asks {
-        sheet = Sheet.Panel
-        role = at.NativeRole.Group
+    var role = at.NativeRole.Group
+    if sheet == Sheet.Ask { role = at.NativeRole.Alert }
+    if sheet == Sheet.Panel {
         w.scope = w.panel.token
         w.panel.box = box
     }
     enter(w,sheet,s.id,box,s.guard)
+    q.places[sheet as i64].at = k
+    if sheet == Sheet.Card { q.first = kit.picture(w).node_count; q.count = 0 }
     if s.name != null { kit.describe(w,at.Publication { key:part_key(s.id),role:role,name:s.name,device:box.device }) }
     *out = box.logical
     return true
@@ -159,6 +170,86 @@ fn open_overlay(w: *kit.Window, id: i64, box: Box) -> bool {
     enter(w,Sheet.Overlay,id,placed,false)
     return true
 }
+
+// ---- The card ----
+
+fn open_card(w: *kit.Window, id: i64, ms: i64) {
+    if id == 0 { return }
+    cards.begin(&w.panels.card,id,ms,clock.time(w.app))
+    // What is new has its guard again.
+    w.panels.before[Sheet.Card as i64] = Place {}
+    w.rebuild = true
+}
+fn close_card(w: *kit.Window) {
+    if w.panels.card.id == 0 { return }
+    w.panels.card = cards.Stay {}
+    w.rebuild = true
+}
+// Tab reaches it right after the control it hangs from, wherever view placed it.
+fn after_control(w: *kit.Window) {
+    let q = &w.panels
+    let k = kit.picture(w)
+    let p = parts.of(w,q.places[Sheet.Card as i64].at)
+    if !on(w,Sheet.Card) || p == null || q.count <= 0 { return }
+    let to = p.node+p.nodes
+    let from = q.first
+    let n = q.count
+    if to >= from { return }
+    turn_around(k.nodes[to..from])
+    turn_around(k.nodes[from..from+n])
+    turn_around(k.nodes[to..from+n])
+    for &r in k.parts[..k.count] {
+        if r.node >= from && r.node < from+n { r.node -= from-to }
+        else if r.node >= to && r.node < from { r.node += n }
+    }
+}
+fn turn_around(s: []InputNode) {
+    for i in 0..s.len/2 { let a = s[i]; s[i] = s[s.len-1-i]; s[s.len-1-i] = a }
+}
+// Something else opened at its control and takes its place.
+fn taken(w: *kit.Window) -> bool {
+    let k = w.panels.places[Sheet.Card as i64].at
+    if !on(w,Sheet.Card) { return false }
+    if menu.open_at(w,k) || (w.panel.id != 0 && same_key(w.panel.anchor,k)) { return true }
+    for s in [Sheet.Panel,Sheet.Ask] { if on(w,s) && same_key(w.panels.places[s as i64].at,k) { return true } }
+    return false
+}
+fn on_card(w: *kit.Window) -> bool {
+    if w.drag.known && under(w,w.drag.rx-w.native.client.x,w.drag.ry-w.native.client.y) == Sheet.Card { return true }
+    let p = parts.of(w,w.state.focus)
+    return p != null && p.sheet == Sheet.Card && w.native.active
+}
+fn follow_card(w: *kit.Window) {
+    let q = &w.panels
+    if q.card.id == 0 { return }
+    if q.gone || taken(w) { close_card(w); return }
+    cards.hold(&q.card,on_card(w),clock.time(w.app))
+}
+// Once per turn. True when one went.
+fn turn(a: *kit.App) -> bool {
+    var busy = false
+    let now = clock.time(a)
+    for w in a.windows[..a.count] { if !w.done && cards.over(&w.panels.card,now) { close_card(w); busy = true } }
+    return busy
+}
+fn deadline(a: *const kit.App) -> i64 {
+    var due: i64
+    for w in a.windows[..a.count] {
+        let n = cards.deadline(&w.panels.card)
+        if !w.done && n != 0 && (due == 0 || n < due) { due = n }
+    }
+    return due
+}
+// The screen reader says its name once, when it has said everything else.
+fn tell(w: *kit.Window) -> bool {
+    let s = &w.panels.card
+    let b = &w.voice.bridge
+    if s.id == 0 || s.said || !b.ready || !on(w,Sheet.Card) { return true }
+    let node = at.access_find_key(b,part_key(s.id))
+    if node == null { return true }
+    s.said = true
+    return at.access_signal(b,node,at.EVENT,"Announcement","",1,0,null,node.native.name)
+}
 const PART = 120
 fn part_key(id: i64) -> ControlKey { var k = kit.key(id,1); k.part = PART; return k }
 
@@ -167,7 +258,7 @@ fn part_key(id: i64) -> ControlKey { var k = kit.key(id,1); k.part = PART; retur
 fn on(w: *const kit.Window, s: Sheet) -> bool { return w.panels.places[s as i64].on }
 // The topmost sheet at these pixels of the window.
 fn under(w: *const kit.Window, x: i64, y: i64) -> Sheet {
-    for s in [Sheet.Drop,Sheet.Panel,Sheet.Ask,Sheet.Float,Sheet.Side] {
+    for s in [Sheet.Drop,Sheet.Panel,Sheet.Ask,Sheet.Card,Sheet.Float,Sheet.Side] {
         let p = &w.panels.places[s as i64]
         if p.on && seen(w,s) && contains(p.box.device,x,y) { return s }
     }
@@ -190,6 +281,7 @@ fn holds(w: *kit.Window, e: *const input.Event) -> bool {
     if w.popup.kind != input.PopupKind.None { return false }
     if e.kind == InputKind.KeyDown {
         let p = parts.of(w,w.state.focus)
+        if p != null && p.sheet == Sheet.Card && e.sym == 0xff1b && !valid_key(w.state.capture) { close_card(w); return true }
         return p != null && guarded(w,p.sheet) && (e.sym == 0x20 || e.sym == 0xff0d || e.sym == 0xff8d)
     }
     if e.kind > InputKind.Up { return false }
@@ -197,15 +289,23 @@ fn holds(w: *kit.Window, e: *const input.Event) -> bool {
     if !valid_key(w.state.capture) && drops.pointer(w,e,s == Sheet.Drop) { return true }
     return e.kind == InputKind.Down && guarded(w,s)
 }
-// After it. A button of a question leaves the keyboard where it was.
-fn heard(w: *kit.Window, e: *const input.Event) {
+// After it. A button of a question leaves the keyboard where it was. That of a card does
+// not even have it while it is pressed. Old is where the keyboard was before.
+fn heard(w: *kit.Window, e: *const input.Event, old: ControlKey) {
     let q = &w.panels
+    if e.kind == InputKind.Down && !same_key(old,w.state.focus) {
+        let p = parts.of(w,w.state.focus)
+        if p != null && p.sheet == Sheet.Card && !needs_keys(p.kind) { w.state.focus = old }
+    }
     if e.kind != InputKind.Up || !valid_key(q.back) || valid_key(w.refocus) || valid_key(w.state.capture) { return }
     let p = parts.of(w,w.state.focus)
     if p == null || p.sheet != Sheet.Ask { return }
-    match p.kind {
-        parts.Kind.Field,parts.Kind.Spin,parts.Kind.Area,parts.Kind.Combo,parts.Kind.List => {}
-        _ => { w.refocus = q.back }
+    if !needs_keys(p.kind) { w.refocus = q.back }
+}
+fn needs_keys(k: parts.Kind) -> bool {
+    match k {
+        parts.Kind.Field,parts.Kind.Spin,parts.Kind.Area,parts.Kind.Combo,parts.Kind.List => { return true }
+        _ => { return false }
     }
 }
 // Once after each event, when the picture is up to date.
@@ -220,14 +320,18 @@ fn follow(w: *kit.Window) {
         }
     }
     let p = parts.of(w,w.state.focus)
-    if p != null && p.sheet == Sheet.Ask { q.back = q.last }
+    if p != null && (p.sheet == Sheet.Ask || p.sheet == Sheet.Card) {
+        q.back = q.last
+        if !valid_key(q.back) { q.back = q.places[p.sheet as i64].at }
+    }
     else if p != null && w.state.scope == 0 { q.last = w.state.focus; q.back = ControlKey {} }
+    follow_card(w)
     drops.follow(w)
 }
 // The window is somewhere else, so they are, too.
 fn moved(w: *kit.Window) {
     drops.shut(w,true)
-    for s in [Sheet.Panel,Sheet.Ask,Sheet.Drop,Sheet.Side,Sheet.Carry,Sheet.Mark] { if on(w,s) { w.rebuild = true } }
+    for s in [Sheet.Panel,Sheet.Ask,Sheet.Card,Sheet.Drop,Sheet.Side,Sheet.Carry,Sheet.Mark] { if on(w,s) { w.rebuild = true } }
 }
 // While one of these is open, a press anywhere on the screen is heard here.
 fn wants_pointer(w: *kit.Window) -> bool {
