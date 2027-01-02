@@ -1,0 +1,346 @@
+// The small window on two monitors, with our window manager and without one: who has the
+// keyboard, and what pulling it does. The application is in this program, the
+// hands are XTEST. Pictures of examples/player.fsc go to /output.
+import std.env
+import std.fs
+import std.io
+import std.math
+import std.mem
+import std.os
+import std.process
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.small as small
+import lopix.app.rules as rules
+import lopix.app.stage as stages
+import lopix.app.surface as surface
+import lopix.draw.canvas
+import lopix.ui.push_button
+import lopix.x11.core as x
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+import lopix.x11.windows as win
+
+extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
+extern "libX11.so.6" fn XSync(d: *void, discard: i32) -> i32
+extern "libX11.so.6" fn XIconifyWindow(d: *void, id: u64, screen: i32) -> i32
+extern "libX11.so.6" fn XMapWindow(d: *void, id: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libc.so.6" fn alarm(seconds: u32) -> u32
+
+enum Id { Page = 1, Other }
+struct Model {
+    page: stages.Stage, film: stages.Stage,
+    // Of the film.
+    downs: i64, ups: i64, moves: i64, cancels: i64, wheel: i64, focus: i64, x: i64, y: i64, keep: bool,
+    drags: i64, places: i64, closes: i64, place: Box,
+}
+var m: Model
+var app: kit.App
+var hand: *void
+var d: x.Display
+
+fn fail(name: *const u8) -> bool { io_eprint("FAIL small window: "); io_eprintln(name); return false }
+fn of_page(data: *void, w: *kit.Window, e: *const stages.StageEvent) -> bool { return true }
+fn of_film(data: *void, w: *kit.Window, e: *const stages.StageEvent) -> bool {
+    match e.kind {
+        stages.StageKind.Down => { m.downs += 1; m.x = e.x; m.y = e.y; if m.keep { kit.small_press(w,true) } }
+        stages.StageKind.Up => { m.ups += 1 }
+        stages.StageKind.Move => { m.moves += 1 }
+        stages.StageKind.Cancel => { m.cancels += 1 }
+        stages.StageKind.Wheel => { m.wheel += e.wheel_y }
+        stages.StageKind.FocusIn => { m.focus += 1 }
+        _ => {}
+    }
+    return true
+}
+fn news(data: *void, w: *kit.Window, e: *const small.SmallEvent) {
+    match e.news {
+        small.SmallNews.Drag => { m.drags += 1 }
+        small.SmallNews.Place => { m.places += 1; m.place = e.place }
+        small.SmallNews.Close => { m.closes += 1 }
+    }
+}
+fn view(data: *void, w: *kit.Window) {
+    var room = w.area
+    kit.button(w,Id.Other,kit.cut_top(w,&room,40),PushButton { name:"Other" },null)
+    kit.stage(w,Id.Page,room,&m.page)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    if a.kind == kit.ActionKind.Start {
+        let spec = stages.StageSpec { name:"Page",background:0x103050,hear:of_page }
+        let _ = kit.open_stage(w,&m.page,&spec)
+    }
+}
+fn turns(n: i64) { for i in 0..n { if app.count > 0 { kit.turn(&app,false) }; os_sleep_ms(1) } }
+// What was sent is known everywhere after this, also to the window manager.
+fn calm() { XSync(hand,0); turns(40) }
+fn at(px: i64, py: i64) { XTestFakeMotionEvent(hand,-1,px as i32,py as i32,0); XSync(hand,0); turns(4) }
+fn button(n: u32, down: bool) { XTestFakeButtonEvent(hand,n,down as i32,0); XSync(hand,0); turns(4) }
+fn read(id: u32, name: []const u8, kind: u32, out: []u32) -> i64 { return prop.get32(&d,id,prop.atom(&d,name),kind,out) }
+fn active() -> u32 {
+    var now: [1]u32
+    if read(d.screen.root,"_NET_ACTIVE_WINDOW"[..],33,now[..]) != 1 { return 0 }
+    return now[0]
+}
+fn has_state(id: u32, name: []const u8) -> bool {
+    var all: [16]u32
+    let want = prop.atom(&d,name)
+    let n = read(id,"_NET_WM_STATE"[..],4,all[..])
+    for i in 0..n { if all[i] == want { return true } }
+    return false
+}
+fn rests(w: *kit.Window, b: Box) -> bool {
+    for i in 0..500 {
+        let c = kit.small_place(w)
+        if c.x == b.x && c.y == b.y && c.w == b.w && c.h == b.h && m.place.x == b.x && m.place.w == b.w { return true }
+        turns(1)
+    }
+    let c = kit.small_place(w)
+    for n in [c.x,c.y,c.w,c.h,b.x,b.y,b.w,b.h] { io_print(" "); io_print_i64(n) }
+    io_println(" is and should be")
+    return false
+}
+fn middle(w: *kit.Window, px: *i64, py: *i64) { let c = kit.small_place(w); *px = c.x+c.w/2; *py = c.y+c.h/2 }
+// From here so far, in steps as of a hand.
+fn pull(px: i64, py: i64, dx: i64, dy: i64) {
+    at(px,py)
+    button(1,true)
+    for i in 1..9 { at(px+dx*i/8,py+dy*i/8) }
+    calm()
+    button(1,false)
+}
+fn start_manager() -> *Process {
+    let args = ["/wm"]
+    let p = proc_spawn(args[..],null)
+    for i in 0..500 {
+        if p == null { break }
+        var check: [1]u32
+        if read(d.screen.root,"_NET_SUPPORTING_WM_CHECK"[..],33,check[..]) == 1 { return p }
+        os_sleep_ms(10)
+    }
+    if p != null { proc_kill(p); proc_close(p) }
+    return null
+}
+fn open_film(w: *kit.Window, spec: small.SmallSpec) -> *kit.Window {
+    let about = stages.StageSpec { name:"Film",background:0x406080,hear:of_film }
+    var own = spec
+    own.name = "Film"
+    own.stage = &m.film
+    own.about = &about
+    own.hear = news
+    let q = kit.open_small(w,&own)
+    if q == null { return null }
+    for i in 0..500 { turns(1); if q.native.mapped { calm(); return q } }
+    return null
+}
+// Pulls it in both ways. With a window manager or alone.
+fn pulls(q: *kit.Window) -> bool {
+    var px: i64
+    var py: i64
+    middle(q,&px,&py)
+    let from = kit.small_place(q)
+    m = Model { page:m.page,film:m.film }
+    at(px,py)
+    button(1,true); at(px+2,py+1); button(1,false)
+    calm()
+    if m.downs != 1 || m.ups != 1 || m.drags != 0 || m.x != from.w/2 || m.y != from.h/2 { return fail("a press") }
+    button(5,true); button(5,false)
+    calm()
+    if m.wheel != 1 { return fail("the wheel") }
+    pull(px,py,-200,-100)
+    if !rests(q,Box { x:from.x-200,y:from.y-100,w:from.w,h:from.h }) { return fail("moved") }
+    if m.cancels != 1 || m.ups != 1 || m.drags != 1 { return fail("the press became a pull") }
+    // Out of the corner of the monitor, and back.
+    middle(q,&px,&py)
+    pull(px,py,400,300)
+    if !rests(q,Box { x:1920-from.w,y:1080-from.h,w:from.w,h:from.h }) { return fail("stays in sight") }
+    let b = kit.small_place(q)
+    pull(b.x+2,b.y+2,-160,-90)
+    if !rests(q,Box { x:b.x-160,y:b.y-90,w:b.w+160,h:b.h+90 }) { return fail("the corner at the top left") }
+    // Far less than it can be.
+    let big = kit.small_place(q)
+    pull(big.x+2,big.y+big.h/2,900,0)
+    for i in 0..500 { if m.drags == 4 && kit.small_place(q).w == 284 { break }; turns(1) }
+    let least = kit.small_place(q)
+    if least.w != 284 || least.h != 160 { return fail("the least size") }
+    if !rests(q,least) { return fail("and it rests") }
+    m.keep = true
+    middle(q,&px,&py)
+    let drags = m.drags
+    let ups = m.ups
+    pull(px,py,-60,-60)
+    m.keep = false
+    calm()
+    if m.drags != drags || m.ups != ups+1 || !rests(q,least) { return fail("the surface kept its press") }
+    return true
+}
+fn small_window() -> bool {
+    let p = kit.Program { id:"org.example.Hands",name:"Hands",width:600,height:400,view:view,act:act,forget:true,many:true }
+    if kit.start(&app,&p,&m,(null as **const u8)[0..0]) != 0 { return fail("start") }
+    defer kit.stop(&app)
+    let manager = start_manager()
+    if manager == null { return fail("window manager") }
+    var runs = true
+    defer { if runs { proc_kill(manager) }; proc_close(manager) }
+    let w = app.windows[0]
+    for i in 0..1000 { turns(1); if w.native.active && active() == w.native.id { break } }
+    if active() != w.native.id { return fail("keyboard") }
+    let home = Box { x:1920-16-480,y:1080-16-270,w:480,h:270 }
+    let q = open_film(w,small.SmallSpec { wide:1920,high:1080 })
+    if q == null { return fail("open") }
+    let c = kit.small_place(q)
+    if c.x != home.x || c.y != home.y || c.w != home.w || c.h != home.h { return fail("at the bottom right") }
+    let id = q.native.id
+    if active() != w.native.id || !w.native.active || q.native.active { return fail("opened without the keyboard") }
+    if !has_state(id,"_NET_WM_STATE_ABOVE"[..]) || !has_state(id,"_NET_WM_STATE_SKIP_TASKBAR"[..]) { return fail("above, and in no list") }
+    var desk: [1]u32
+    if !has_state(id,"_NET_WM_STATE_STICKY"[..]) && (read(id,"_NET_WM_DESKTOP"[..],6,desk[..]) != 1 || desk[0] != 0xffffffff) { return fail("on all workspaces") }
+    var frame: [4]u32
+    let sides = read(id,"_NET_FRAME_EXTENTS"[..],6,frame[..])
+    if sides == 4 && frame[0]+frame[1]+frame[2]+frame[3] != 0 { return fail("no frame") }
+    if !pulls(q) { return false }
+    if active() != w.native.id || q.native.active || m.focus != 0 { return fail("pressed without the keyboard") }
+
+    // Another shape, with about the area that the person chose last.
+    let b = kit.small_place(q)
+    kit.small_shape(q,1,1)
+    for i in 0..500 { turns(1); if kit.small_place(q).w != b.w { break } }
+    calm()
+    let square = kit.small_place(q)
+    if square.w != square.h || abs_i64(square.w*square.w-b.w*b.h) > 600 { return fail("another shape") }
+    // Nonsense from a website is the usual shape.
+    kit.small_shape(q,0,-7)
+    calm()
+    if kit.small_place(q).w != b.w || kit.small_place(q).h != b.h { return fail("a shape of nothing") }
+
+    XIconifyWindow(hand,w.native.id as u64,0)
+    for i in 0..500 { turns(1); if !w.native.mapped { break } }
+    calm()
+    if w.native.mapped || !q.native.mapped { return fail("stays when the other one is minimized") }
+    // Our window manager has one workspace until somebody plans two: number, name.
+    let plan = [1u32,1,2,2,1,1,'1' as u32,2,1,'2' as u32]
+    if !prop.put32(&d,d.screen.root,prop.atom(&d,"_LOPIX_WORKSPACE_PLAN_V1"[..]),6,plan[..]) { return fail("two workspaces") }
+    for i in 0..500 { turns(1); if read(d.screen.root,"_NET_NUMBER_OF_DESKTOPS"[..],6,desk[..]) == 1 && desk[0] == 2 { break } }
+    let to = ev.Message { window:d.screen.root,atom:prop.atom(&d,"_NET_CURRENT_DESKTOP"[..]),data:[1,0,0,0,0] }
+    ev.queue_message(&d,d.screen.root,ev.REDIRECT|ev.SUBSTRUCTURE,&to)
+    let _ = x.flush_display(&d)
+    for i in 0..500 { turns(1); if read(d.screen.root,"_NET_CURRENT_DESKTOP"[..],6,desk[..]) == 1 && desk[0] == 1 { break } }
+    calm()
+    if desk[0] != 1 || !q.native.mapped { return fail("stays on another workspace") }
+
+    // It goes and comes back where it was, larger than the monitor allows.
+    kit.close_now(q)
+    calm()
+    if m.closes != 1 || app.count != 1 { return fail("close") }
+    // On the other monitor, which is smaller.
+    let again = open_film(w,small.SmallSpec { wide:1920,high:1080,place:Box { x:2500,y:2000,w:5000,h:3000 } })
+    if again == null { return fail("open again") }
+    let most = kit.small_place(again)
+    if most.w != 640 || most.h != 360 || most.x != 2500 || most.y != 720 { return fail("the largest size on the other monitor") }
+    let off = ["/usr/bin/xrandr","--output","eDP-1","--off"]
+    if proc_run(off[..],null,null) != 0 { return fail("xrandr") }
+    if !rests(again,Box { x:1280,y:720,w:640,h:360 }) { return fail("the monitor went away") }
+    kit.close_now(again)
+    calm()
+
+    proc_kill(manager)
+    runs = false
+    for i in 0..500 { var check: [1]u32; if proc_try_wait(manager,null) != 0 { break }; turns(1) }
+    calm()
+    let alone = open_film(w,small.SmallSpec { wide:1920,high:1080,place:home })
+    if alone == null || !pulls(alone) { return fail("without a window manager") }
+    // The program ends with its last other window.
+    kit.close_now(w)
+    for i in 0..200 { if app.count == 0 { break }; turns(1) }
+    return app.count == 0 && m.closes >= 1 && !app.failed || fail("the small one does not keep the program")
+}
+
+// ---- The example ----
+
+fn window_named(name: []const u8, not: u32) -> u32 {
+    for i in 0..500 {
+        var ids: [32]u32
+        let n = read(d.screen.root,"_NET_CLIENT_LIST"[..],33,ids[..])
+        for j in 0..n {
+            var bytes: [80]u8
+            if ids[j] != not && prop.get8(&d,ids[j],prop.atom(&d,"_NET_WM_NAME"[..]),prop.atom(&d,"UTF8_STRING"[..]),bytes[..]) == name.len &&
+                mem_cmp_bytes(&bytes,name.ptr,name.len) == 0 { return ids[j] }
+        }
+        os_sleep_ms(10)
+    }
+    return 0
+}
+fn listed(count: i64) -> bool {
+    for i in 0..500 {
+        var ids: [32]u32
+        if max_i64(0,read(d.screen.root,"_NET_CLIENT_LIST"[..],33,ids[..])) == count { return true }
+        os_sleep_ms(10)
+    }
+    return false
+}
+fn place_of(id: u32, out: *rules.Corner, g: *win.Geometry) -> bool {
+    return win.geometry(&d,id,g) == 0 && surface.root_corner(&d,id,out)
+}
+fn touch(px: i64, py: i64) {
+    XTestFakeMotionEvent(hand,-1,px as i32,py as i32,0)
+    XTestFakeButtonEvent(hand,1,1,0)
+    XTestFakeButtonEvent(hand,1,0,0)
+    XSync(hand,0)
+}
+fn player(words: []const *const u8, big: i64, picture: *const u8) -> bool {
+    var args: [3]*const u8
+    args[0] = "/suite/examples/player"
+    // That of the last one may still be there.
+    if !listed(0) { return fail("no window before") }
+    for i, q in words { args[1+i] = q }
+    let p = proc_spawn(args[..1+words.len],null)
+    if p == null { return fail("the example") }
+    defer { proc_kill(p); proc_close(p) }
+    let id = window_named("Player"[..],0)
+    var c: rules.Corner
+    var g: win.Geometry
+    for i in 0..500 { if active() == id { break }; os_sleep_ms(10) }
+    if id == 0 || active() != id || !place_of(id,&c,&g) { return fail("the window of the example") }
+    touch(c.x+50*big,c.y+20*big)
+    let film = window_named("Film"[..],0)
+    if film == 0 || !place_of(film,&c,&g) { return fail("its small window") }
+    XTestFakeMotionEvent(hand,-1,(c.x+150) as i32,(c.y+100) as i32,0)
+    XSync(hand,0)
+    os_sleep_ms(400)
+    let shot = ["/usr/bin/magick","import","-window","root",picture]
+    if proc_run(shot[..],null,null) != 0 { return fail("picture") }
+    if active() != id { return fail("the example keeps the keyboard") }
+    // The cross that the surface draws itself.
+    touch(c.x+g.width as i64-20*big,c.y+20*big)
+    return listed(1) || fail("the cross of the example")
+}
+fn pictures() -> bool {
+    let args = ["/compositor"]
+    var painter: *Process
+    if fs_exists("/compositor") { painter = proc_spawn(args[..],null) }
+    defer { if painter != null { proc_kill(painter); proc_close(painter) } }
+    let manager = start_manager()
+    if manager == null { return fail("the desktop of the example") }
+    defer { proc_kill(manager); proc_close(manager) }
+    return player(["dark"][..],1,"/output/player-dark.png") && player(["light"][..],1,"/output/player-light.png") &&
+        player(["200"][..],2,"/output/player-dark-200.png") && player(["light","200"][..],2,"/output/player-light-200.png")
+}
+fn main() -> i64 {
+    alarm(45)
+    if !env_has("LOPIX_ISOLATED") || env_has("DISPLAY") { return 1 }
+    let args = ["/server",":77","--headless","--software","--no-reset","--auth-out","/tmp/home/auth",
+        "--output","HDMI-1,1920x1080+0+0,597x336","--output","eDP-1,1280x800+1920+280,302x189"]
+    let server = proc_spawn(args[..],null)
+    if server == null { return 2 }
+    defer { proc_kill(server); proc_close(server) }
+    let _ = env_set("DISPLAY",":77")
+    let _ = env_set("XAUTHORITY","/tmp/home/auth")
+    for i in 0..500 { if fs_exists("/tmp/home/auth") && x.connect(null,&d) { break }; os_sleep_ms(10) }
+    if d.conn == null { return 2 }
+    hand = XOpenDisplay(null)
+    if hand == null || !small_window() || !pictures() { return 3 }
+    io_println("PASS hands")
+    return 0
+}

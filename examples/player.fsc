@@ -1,0 +1,168 @@
+// A film in the window and, with the button, in a small window above all others. What
+// shows on the surfaces, also the buttons on the film, is drawn into shared
+// memory, as a web engine does it. Words on the command line: light, 200.
+import std.math
+import std.mem
+import lopix.app.kit as kit
+import lopix.app.small as small_part
+import lopix.app.stage as stages
+import lopix.draw.argb as memory
+import lopix.draw.canvas
+import lopix.draw.paths
+import lopix.theme.index
+import lopix.ui.push_button
+
+enum Id { Film = 1, Small }
+const BUFFERS = 2
+const WIDE = 1920
+const HIGH = 1200
+// A surface with its buffers, and what its picture says.
+struct Scene { stage: stages.Stage, files: [BUFFERS]i64, dots: [BUFFERS]*u8, free: [BUFFERS]bool, width: i64, height: i64, percent: i64, over: bool, late: bool }
+struct Model { main: Scene, film: Scene, small: *kit.Window, place: Box, paused: bool, played: f64, sliding: bool }
+var model: Model
+
+// ---- Pictures ----
+
+fn open_scene(w: *kit.Window, s: *Scene) -> bool {
+    for i in 0..BUFFERS {
+        if s.files[i] == 0 {
+            s.files[i] = @syscall(319,"film",1)
+            if s.files[i] < 0 || @syscall(77,s.files[i],WIDE*HIGH*4) != 0 { return false }
+            let p = @syscall(9,0,WIDE*HIGH*4,3,1,s.files[i],0)
+            if p < 0 { return false }
+            s.dots[i] = p as *u8
+        }
+        let b = stages.StageBuffer { number:i,file:s.files[i],width:WIDE,height:HIGH,stride:WIDE*4 }
+        if !kit.stage_buffer(&s.stage,&b) { return false }
+        s.free[i] = true
+    }
+    return true
+}
+fn hill(cr: *void, w: f64, h: f64, from: f64, top: f64, to: f64) {
+    cairo_move_to(cr,0.0,h)
+    cairo_line_to(cr,0.0,h*from)
+    cairo_line_to(cr,w*0.3,h*top)
+    cairo_line_to(cr,w*0.55,h*(from+top)/2.0)
+    cairo_line_to(cr,w*0.72,h*top*1.2)
+    cairo_line_to(cr,w,h*to)
+    cairo_line_to(cr,w,h)
+    cairo_fill(cr)
+}
+fn draw(m: *Model, s: *Scene) {
+    if s.stage.window == null || s.width < 1 { return }
+    var i = 0
+    while i < BUFFERS && !s.free[i] { i += 1 }
+    s.late = i == BUFFERS
+    if s.late { return }
+    let wide = min_i64(WIDE,s.width)
+    let high = min_i64(HIGH,s.height)
+    let surface = memory.cairo_image_surface_create_for_data(s.dots[i],1,wide as i32,high as i32,(WIDE*4) as i32)
+    let cr = cairo_create(surface)
+    let w = wide as f64
+    let h = high as f64
+    let p = s.percent as f64/100.0
+    cairo_set_source_rgb(cr,0.60,0.78,0.88); cairo_paint(cr)
+    cairo_set_source_rgb(cr,0.96,0.93,0.82); cairo_arc(cr,w*0.86,h*0.3,h*0.1,0.0,6.3); cairo_fill(cr)
+    cairo_set_source_rgb(cr,0.36,0.54,0.62); hill(cr,w,h,0.45,0.25,0.62)
+    cairo_set_source_rgb(cr,0.18,0.36,0.32); hill(cr,w,h,0.68,0.76,0.56)
+    if s.over || s == &m.main {
+        // What is said about the film: how far it is, and pause.
+        cairo_set_line_cap(cr,1)
+        cairo_set_line_width(cr,4.0*p)
+        cairo_set_source_rgba(cr,1.0,1.0,1.0,0.4); cairo_move_to(cr,16.0*p,h-16.0*p); cairo_line_to(cr,w-16.0*p,h-16.0*p); cairo_stroke(cr)
+        cairo_set_source_rgb(cr,1.0,1.0,1.0); cairo_move_to(cr,16.0*p,h-16.0*p); cairo_line_to(cr,16.0*p+(w-32.0*p)*m.played,h-16.0*p); cairo_stroke(cr)
+        cairo_set_source_rgba(cr,0.0,0.0,0.0,0.5); cairo_arc(cr,w/2.0,h/2.0,28.0*p,0.0,6.3); cairo_fill(cr)
+        cairo_set_source_rgb(cr,1.0,1.0,1.0)
+        if m.paused { cairo_move_to(cr,w/2.0-7.0*p,h/2.0-10.0*p); cairo_line_to(cr,w/2.0+11.0*p,h/2.0); cairo_line_to(cr,w/2.0-7.0*p,h/2.0+10.0*p); cairo_fill(cr) }
+        else { for side in [-5.0,5.0] { cairo_move_to(cr,w/2.0+side*p,h/2.0-8.0*p); cairo_line_to(cr,w/2.0+side*p,h/2.0+8.0*p); cairo_stroke(cr) } }
+    }
+    if s.over && s == &m.film {
+        cairo_set_line_width(cr,1.6*p)
+        for side in [-5.0,5.0] { cairo_move_to(cr,w-(20.0+side)*p,15.0*p); cairo_line_to(cr,w-(20.0-side)*p,25.0*p); cairo_stroke(cr) }
+    }
+    cairo_destroy(cr)
+    cairo_surface_destroy(surface)
+    if kit.stage_present(&s.stage,i,wide,high,(null as *const Box)[0..0]) { s.free[i] = false }
+}
+fn draw_all(m: *Model) { draw(m,&m.main); draw(m,&m.film) }
+
+// ---- What a person does ----
+
+fn slide(m: *Model, s: *Scene, x: i64) {
+    let edge = 16*s.percent/100
+    m.played = max_i64(0,min_i64(s.width-2*edge,x-edge)) as f64/max_i64(1,s.width-2*edge) as f64
+    draw_all(m)
+}
+fn hear(data: *void, w: *kit.Window, e: *const stages.StageEvent) -> bool {
+    let m = &model
+    let s = e.data as *Scene
+    match e.kind {
+        stages.StageKind.Size => { s.width = e.width; s.height = e.height; s.percent = e.percent; draw(m,s) }
+        stages.StageKind.Released => { s.free[e.number] = true; if s.late { draw(m,s) } }
+        stages.StageKind.Enter => { s.over = true; draw(m,s) }
+        stages.StageKind.Leave => { s.over = false; draw(m,s) }
+        stages.StageKind.Down => {
+            // The line is pulled itself, so the window stays where it is.
+            m.sliding = e.button == 1 && e.y >= s.height-32*s.percent/100
+            if m.sliding { if s == &m.film { kit.small_press(w,true) }; slide(m,s,e.x) }
+        }
+        stages.StageKind.Move => { if m.sliding { slide(m,s,e.x) } }
+        stages.StageKind.Cancel => { m.sliding = false }
+        stages.StageKind.Up => {
+            let edge = 40*s.percent/100
+            if m.sliding { m.sliding = false }
+            else if e.button == 1 && s == &m.film && e.y < edge && e.x >= s.width-edge { kit.close_now(w) }
+            else if e.button == 1 { m.paused = !m.paused; draw_all(m) }
+        }
+        // All keys are for the controls of the window.
+        stages.StageKind.KeyDown => { return false }
+        _ => {}
+    }
+    return true
+}
+fn news(data: *void, w: *kit.Window, e: *const small_part.SmallEvent) {
+    let m = e.data as *Model
+    if e.news == small_part.SmallNews.Place { m.place = e.place }
+    if e.news == small_part.SmallNews.Close { m.small = null; m.film.width = 0 }
+}
+fn open_film(m: *Model, w: *kit.Window) {
+    if m.small != null { kit.close_now(m.small); return }
+    let about = stages.StageSpec { name:"Film",background:0x1c2a30,hear:hear,data:&m.film }
+    let spec = small_part.SmallSpec { name:"Film",stage:&m.film.stage,about:&about,wide:1920,high:1080,place:m.place,hear:news,data:m }
+    m.small = kit.open_small(w,&spec)
+    if m.small != null && !open_scene(m.small,&m.film) { kit.close_now(m.small) }
+    draw(m,&m.film)
+}
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    var room = w.area
+    let gap = kit.gap(w)
+    kit.cut_top(w,&room,gap)
+    var bar = kit.cut_top(w,&room,kit.line(w))
+    kit.cut_top(w,&room,gap)
+    kit.cut_start(w,&bar,gap)
+    let open = PushButton { name:"Small window" }
+    kit.button(w,Id.Small,kit.cut_start(w,&bar,kit.button_width(w,open)),open,null)
+    kit.stage(w,Id.Film,room,&m.main.stage)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Model
+    if a.kind == kit.ActionKind.Start {
+        m.played = 0.38
+        let spec = stages.StageSpec { name:"Film",background:0x1c2a30,hear:hear,data:&m.main }
+        if !kit.open_stage(w,&m.main.stage,&spec) || !open_scene(w,&m.main) { kit.close_now(w) }
+    }
+    if a.kind == kit.ActionKind.Press && a.id == Id.Small { open_film(m,w) }
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    let names = kit.files(argc,argv)
+    var look = Appearance { scale:100 }
+    for name in names {
+        if str_equal(name,"light") { look.light = true }
+        if str_equal(name,"200") { look.scale = 200 }
+    }
+    var style: kit.Style
+    var p = kit.Program { id:"org.example.Player",name:"Player",width:720,height:480,view:view,act:act,many:true }
+    if names.len > 0 && resolve(look,&style.theme) { p.style = &style }
+    return kit.run(&p,&model,names[0..0])
+}

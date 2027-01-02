@@ -1,0 +1,198 @@
+// The numbers of a small window that stays above all others, such as a video: how
+// large it is in its shape, where it opens, and what an edge that is pulled makes of it.
+// Everything is in pixels of the root. The shape comes from a website in the end.
+import std.math
+import lopix.draw.canvas
+import lopix.ui.layout
+
+// In logical units.
+const LEAST_SIDE = 160
+const FIRST_LEAST = 320
+const FIRST_MOST = 640
+const EDGE_ROOM = 16
+const GRIP = 6
+const GRIP_CORNER = 20
+// Of a shape: more than this to one is cut. And of the numbers for the window manager.
+const RATIO_LIMIT = 8
+const SHAPE_LIMIT = 16384
+
+// Width to height.
+struct SmallShape { w: i64, h: i64 }
+
+fn small_scaled(n: i64, percent: i64) -> i64 { return (n*max_i64(75,min_i64(400,percent))+50)/100 }
+// A shape that can be calculated with. Nonsense is that of a usual video.
+fn small_shape(w: i64, h: i64) -> SmallShape {
+    if w <= 0 || h <= 0 { return SmallShape { w:16,h:9 } }
+    var a = w
+    var b = h
+    while a > SHAPE_LIMIT || b > SHAPE_LIMIT { a = max_i64(1,a/2); b = max_i64(1,b/2) }
+    return SmallShape { w:min_i64(a,b*RATIO_LIMIT),h:min_i64(b,a*RATIO_LIMIT) }
+}
+fn small_high(s: SmallShape, w: i64) -> i64 { return max_i64(1,(w*s.h+s.w/2)/s.w) }
+fn small_wide(s: SmallShape, h: i64) -> i64 { return max_i64(1,(h*s.w+s.h/2)/s.h) }
+// The largest and the least width in this work area. On a small monitor the largest counts.
+fn small_most(s: SmallShape, work: Box) -> i64 { return max_i64(1,min_i64(work.w/2,(work.h/2)*s.w/s.h)) }
+fn small_least(s: SmallShape, work: Box, percent: i64) -> i64 {
+    var side = small_scaled(LEAST_SIDE,percent)
+    if s.w > s.h { side = small_wide(s,side) }
+    return min_i64(side,small_most(s,work))
+}
+fn small_width(s: SmallShape, work: Box, percent: i64, wanted: i64) -> i64 {
+    return max_i64(small_least(s,work,percent),min_i64(small_most(s,work),wanted))
+}
+fn small_inside(b: Box, work: Box) -> Box {
+    var r = b
+    r.x = max_i64(work.x,min_i64(work.x+work.w-b.w,b.x))
+    r.y = max_i64(work.y,min_i64(work.y+work.h-b.h,b.y))
+    return r
+}
+// At the bottom right, a quarter as wide as the work area.
+fn small_first(s: SmallShape, work: Box, percent: i64) -> Box {
+    let wanted = max_i64(small_scaled(FIRST_LEAST,percent),min_i64(small_scaled(FIRST_MOST,percent),work.w/4))
+    let w = small_width(s,work,percent,wanted)
+    let h = small_high(s,w)
+    let room = small_scaled(EDGE_ROOM,percent)
+    return small_inside(Box { x:work.x+work.w-room-w,y:work.y+work.h-room-h,w:w,h:h },work)
+}
+// A place from last time, or after the window manager or the monitors changed it. The
+// width counts, or what the height makes of it when that is less.
+fn small_fitted(b: Box, s: SmallShape, work: Box, percent: i64) -> Box {
+    var r = b
+    // One dot more or less is rounding.
+    if abs_i64(b.h-small_high(s,b.w)) > 1 { r.w = min_i64(b.w,small_wide(s,max_i64(1,min_i64(b.h,work.h)))) }
+    r.w = small_width(s,work,percent,r.w)
+    r.h = small_high(s,r.w)
+    return small_inside(r,work)
+}
+// Another shape with about this area. It stays at the corner of the work area that is
+// nearest.
+fn small_reshaped(b: Box, area: i64, s: SmallShape, work: Box, percent: i64) -> Box {
+    let wanted = (@sqrt(max_i64(1,area) as f64*s.w as f64/s.h as f64)+0.5) as i64
+    let w = small_width(s,work,percent,wanted)
+    var r = Box { x:b.x,y:b.y,w:w,h:small_high(s,w) }
+    if b.x-work.x > work.x+work.w-b.x-b.w { r.x = b.x+b.w-r.w }
+    if b.y-work.y > work.y+work.h-b.y-b.h { r.y = b.y+b.h-r.h }
+    return small_inside(r,work)
+}
+
+// ---- Edges ----
+
+// Clockwise from the corner at the top left, as in _NET_WM_MOVERESIZE. Move is the whole.
+enum SmallEdge { TopLeft, Top, TopRight, Right, BottomRight, Bottom, BottomLeft, Left, Move, None }
+fn small_edge(x: i64, y: i64, w: i64, h: i64, percent: i64) -> SmallEdge {
+    if x < 0 || y < 0 || x >= w || y >= h { return SmallEdge.None }
+    let near = small_scaled(GRIP,percent)
+    let far = small_scaled(GRIP_CORNER,percent)
+    let left = x < near
+    let right = x >= w-near
+    let top = y < near
+    let bottom = y >= h-near
+    if !left && !right && !top && !bottom { return SmallEdge.None }
+    if x < far && y < far { return SmallEdge.TopLeft }
+    if x >= w-far && y < far { return SmallEdge.TopRight }
+    if x >= w-far && y >= h-far { return SmallEdge.BottomRight }
+    if x < far && y >= h-far { return SmallEdge.BottomLeft }
+    if top { return SmallEdge.Top }
+    if right { return SmallEdge.Right }
+    if bottom { return SmallEdge.Bottom }
+    return SmallEdge.Left
+}
+// The pointer above an edge, as CSS calls it. Null where no edge is.
+fn small_pointer(e: SmallEdge) -> *const u8 {
+    match e {
+        SmallEdge.TopLeft => { return "nw-resize" }
+        SmallEdge.Top => { return "n-resize" }
+        SmallEdge.TopRight => { return "ne-resize" }
+        SmallEdge.Right => { return "e-resize" }
+        SmallEdge.BottomRight => { return "se-resize" }
+        SmallEdge.Bottom => { return "s-resize" }
+        SmallEdge.BottomLeft => { return "sw-resize" }
+        SmallEdge.Left => { return "w-resize" }
+        _ => { return null }
+    }
+}
+// Where the window is after the pointer went this far. The other side stays where it is,
+// and the window ends at the edge of the work area.
+fn small_pulled(from: Box, e: SmallEdge, dx: i64, dy: i64, s: SmallShape, work: Box, percent: i64) -> Box {
+    if e == SmallEdge.None { return from }
+    if e == SmallEdge.Move { return small_inside(Box { x:from.x+dx,y:from.y+dy,w:from.w,h:from.h },work) }
+    let left = e == SmallEdge.TopLeft || e == SmallEdge.Left || e == SmallEdge.BottomLeft
+    let right = e == SmallEdge.TopRight || e == SmallEdge.Right || e == SmallEdge.BottomRight
+    let top = e == SmallEdge.TopLeft || e == SmallEdge.Top || e == SmallEdge.TopRight
+    let bottom = e == SmallEdge.BottomLeft || e == SmallEdge.Bottom || e == SmallEdge.BottomRight
+    var w = from.w
+    if left { w = from.w-dx }
+    if right { w = from.w+dx }
+    var h = from.h
+    if top { h = from.h-dy }
+    if bottom { h = from.h+dy }
+    if !left && !right { w = small_wide(s,max_i64(1,h)) }
+    // A corner follows the way that is longer.
+    else if (top || bottom) && abs_i64(dy)*s.w > abs_i64(dx)*s.h { w = small_wide(s,max_i64(1,h)) }
+    w = small_width(s,work,percent,w)
+    // Up to the edge of the work area, if that leaves enough.
+    var room_w = work.x+work.w-from.x
+    if left { room_w = from.x+from.w-work.x }
+    var room_h = work.y+work.h-from.y
+    if top { room_h = from.y+from.h-work.y }
+    let room = min_i64(room_w,room_h*s.w/s.h)
+    if w > room { w = max_i64(small_least(s,work,percent),room) }
+    var r = Box { x:from.x,y:from.y,w:w,h:small_high(s,w) }
+    if left { r.x = from.x+from.w-r.w }
+    if top { r.y = from.y+from.h-r.h }
+    return small_inside(r,work)
+}
+
+// ---- For the window manager ----
+
+// The hints of ICCCM for a window with static gravity at this place. Fixed: it may not change its
+// size now, so that moving it to an edge does not offer it half of the screen.
+fn small_hints(b: Box, s: SmallShape, work: Box, percent: i64, fixed: bool) -> [18]u32 {
+    var out: [18]u32
+    // Place and size of the program, least and largest size, gravity.
+    out[0] = 4u32|8|16|32|512
+    out[1] = b.x as i32 as u32
+    out[2] = b.y as i32 as u32
+    out[3] = b.w as u32
+    out[4] = b.h as u32
+    var least = small_least(s,work,percent)
+    var most = small_most(s,work)
+    if fixed { least = b.w; most = b.w }
+    out[5] = least as u32
+    out[6] = small_high(s,least) as u32
+    out[7] = most as u32
+    out[8] = small_high(s,most) as u32
+    out[17] = 10
+    if fixed { out[6] = b.h as u32; out[8] = b.h as u32; return out }
+    // Exactly one shape would only allow sizes that are whole multiples of it. Half a dot
+    // at the least size to either side is enough to name every width.
+    out[0] |= 128
+    let high = max_i64(1,small_high(s,least))
+    let grow = SHAPE_LIMIT/max_i64(s.w,s.h)
+    let w = s.w*max_i64(1,grow)
+    let h = s.h*max_i64(1,grow)
+    let spare = w/high+1
+    out[11] = max_i64(1,w-spare) as u32
+    out[12] = h as u32
+    out[13] = (w+spare) as u32
+    out[14] = h as u32
+    return out
+}
+
+// ---- Monitors ----
+
+// The monitor that shows most of it, else the nearest one. -1 without any.
+fn small_monitor(all: []const Box, b: Box) -> i64 {
+    var best = -1
+    var most: i64
+    var near: i64
+    for i, m in all {
+        let part = intersect_device(m,b)
+        let size = part.w*part.h
+        let dx = max_i64(0,max_i64(m.x-b.x-b.w,b.x-m.x-m.w))
+        let dy = max_i64(0,max_i64(m.y-b.y-b.h,b.y-m.y-m.h))
+        let far = dx*dx+dy*dy
+        if best < 0 || size > most || (most == 0 && size == 0 && far < near) { best = i; most = size; near = far }
+    }
+    return best
+}

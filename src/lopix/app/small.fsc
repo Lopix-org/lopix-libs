@@ -1,0 +1,345 @@
+// A small window above all others that only shows a surface, such as a video that goes
+// on beside other work. It has no frame, is on all workspaces and never takes the
+// keyboard. Pulling it anywhere moves it, an edge makes it larger, always in its shape.
+//
+// All of it is said with the hints that window managers know. One that does not know a
+// hint leaves that out. Round corners and the edge around it are also the window manager's.
+// The numbers are in small_rules.fsc.
+import std.math
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.small_rules as rules
+import lopix.app.stage as stages
+import lopix.app.surface as surface
+import lopix.draw.canvas
+import lopix.ui.layout
+import lopix.ui.state
+import lopix.x11.events as ev
+import lopix.x11.properties as prop
+import lopix.x11.raw as raw
+import lopix.x11.wire as wire
+import lopix.x11.core as x
+import lopix.x11.windows as win
+
+enum SmallNews {
+    // The person began to move or to size it. The surface heard Cancel for its press.
+    Drag,
+    // It rests at another place or has another size, for the next time.
+    Place,
+    // It goes, whoever closed it. Its surface is closed already.
+    Close }
+struct SmallEvent { news: SmallNews, data: *void, window: *kit.Window, place: Box }
+struct SmallSpec {
+    // For the screen reader and for lists of windows. It stays the application's.
+    name: *const u8,
+    // The surface that fills it, and its spec. It hears the pointer but never gets the keyboard.
+    stage: *stages.Stage, about: *const stages.StageSpec,
+    // Width to height of what it shows.
+    wide: i64, high: i64,
+    // Of small_place, or empty for the bottom right.
+    place: Box,
+    // True: a press moves the window only after small_press said that it may.
+    asks: bool,
+    // Optional.
+    hear: fn(*void, *kit.Window, *const SmallEvent), data: *void,
+}
+enum Press { None, Waits, Free, Kept }
+// In each window, and only used in a small one.
+struct Small {
+    on: bool, spec: SmallSpec, shape: rules.SmallShape,
+    // What the person chose, for another shape.
+    area: i64,
+    // The edge below the pointer, and where the button went down.
+    over: rules.SmallEdge, press: Press, rx: i64, ry: i64,
+    // What is pulled now. Theirs: the window manager does it.
+    pull: rules.SmallEdge, theirs: bool, listens: bool, from: Box,
+    // What was asked of the window manager last, how often it may be asked again, and
+    // what the application knows.
+    asked: Box, tries: i64, told: Box,
+}
+const TRIES = 4
+// As for everything else that is pulled.
+const APART = 4
+const PLACE_LIMIT = 30000
+
+// ---- What an application calls ----
+
+// Null when there is no display, too many windows, or the surface is in use.
+fn open(w: *kit.Window, spec: *const SmallSpec) -> *kit.Window {
+    let a = w.app
+    if !a.native.open || spec.stage == null || spec.about == null || spec.name == null || spec.stage.window != null { return null }
+    var s = Small { on:true,spec:*spec,shape:rules.small_shape(spec.wide,spec.high),
+        over:rules.SmallEdge.None,pull:rules.SmallEdge.None,tries:TRIES }
+    let percent = percent_of(a)
+    let from = spec.place
+    if from.w > 0 && from.h > 0 {
+        let b = Box { x:max_i64(-PLACE_LIMIT,min_i64(PLACE_LIMIT,from.x)),y:max_i64(-PLACE_LIMIT,min_i64(PLACE_LIMIT,from.y)),
+            w:min_i64(PLACE_LIMIT,from.w),h:min_i64(PLACE_LIMIT,from.h) }
+        s.from = rules.small_fitted(b,s.shape,work_of(w,b),percent)
+    } else { s.from = rules.small_first(s.shape,surface.workarea_at(w,w.native.client),percent) }
+    s.area = s.from.w*s.from.h
+    s.told = s.from
+    let p = kit.Program { id:w.program.id,class:w.program.class,name:spec.name,view:view,act:act,many:true,forget:true }
+    let out = surface.open_as(a,&p,w.data,&s)
+    if out != null && spec.stage.window != out { surface.close(out,false); return null }
+    return out
+}
+// Another shape, such as that of the next video. It stays about as large.
+fn shape(w: *kit.Window, wide: i64, high: i64) {
+    let s = &w.small
+    let to = rules.small_shape(wide,high)
+    if !s.on || (to.w*s.shape.h == to.h*s.shape.w) { return }
+    s.shape = to
+    s.tries = TRIES
+    let b = w.native.client
+    dress(w,b,s.pull == rules.SmallEdge.Move)
+    // Whoever holds it has it first. The end of the pull looks at the shape.
+    if s.pull == rules.SmallEdge.None { ask(w,rules.small_reshaped(b,s.area,to,work_of(w,b),percent_of(w.app))) }
+}
+// Pixels of the root.
+fn place(w: *const kit.Window) -> Box {
+    if !w.small.on { return Box {} }
+    return w.native.client
+}
+// The answer to a press, for a window that asks, or any other one before the pointer
+// went far. Kept: the surface uses it itself, as for a slider, so the window stays.
+fn press(w: *kit.Window, kept: bool) {
+    let s = &w.small
+    if !s.on || s.press == Press.None { return }
+    if kept { s.press = Press.Kept } else { s.press = Press.Free }
+}
+
+// ---- The window ----
+
+fn view(data: *void, w: *kit.Window) { kit.stage(w,1,w.area,w.small.spec.stage) }
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let s = &w.small
+    if a.kind == kit.ActionKind.Start {
+        let _ = stages.open(w,s.spec.stage,s.spec.about)
+        // Only valid while it opens.
+        s.spec.about = null
+    }
+    if a.kind == kit.ActionKind.Stop { tell(w,SmallNews.Close) }
+}
+fn tell(w: *kit.Window, news: SmallNews) {
+    let s = &w.small
+    if s.spec.hear == null { return }
+    let e = SmallEvent { news:news,data:s.spec.data,window:w,place:w.native.client }
+    s.spec.hear(w.data,w,&e)
+}
+fn percent_of(a: *const kit.App) -> i64 { return (a.style.theme.scale*100.0+0.5) as i64 }
+// The work area of the monitor that it is on, or of the nearest one.
+fn work_of(w: *kit.Window, b: Box) -> Box {
+    let layout = &w.app.native.monitors.current
+    var all: [32]Box
+    var n = 0
+    for &m in layout.items[..layout.count] {
+        if n == 32 { break }
+        all[n] = Box { x:m.x as i64,y:m.y as i64,w:m.width as i64,h:m.height as i64 }
+        n += 1
+    }
+    let i = rules.small_monitor(all[..n],b)
+    if i < 0 { return surface.usable(w,w.native.work) }
+    return surface.usable(w,all[i])
+}
+fn dress(w: *kit.Window, b: Box, fixed: bool) {
+    let c = &w.app.native
+    if !c.open || w.native.id == 0 { return }
+    let hints = rules.small_hints(b,w.small.shape,work_of(w,b),percent_of(w.app),fixed)
+    let _ = prop.queue_put32(&c.display,w.native.id,40,41,hints[..])
+}
+// Everything that the window manager reads before the window is there.
+fn prepare(w: *kit.Window) -> bool {
+    let c = &w.app.native
+    let d = &c.display
+    let id = w.native.id
+    var above: u32
+    var sticky: u32
+    var no_bar: u32
+    var no_pager: u32
+    var desktop: u32
+    var time: u32
+    var motif: u32
+    var kind: u32
+    var normal: u32
+    let batch = [prop.ask_atom(d,"_NET_WM_STATE_ABOVE"[..],&above),prop.ask_atom(d,"_NET_WM_STATE_STICKY"[..],&sticky),
+        prop.ask_atom(d,"_NET_WM_STATE_SKIP_TASKBAR"[..],&no_bar),prop.ask_atom(d,"_NET_WM_STATE_SKIP_PAGER"[..],&no_pager),
+        prop.ask_atom(d,"_NET_WM_DESKTOP"[..],&desktop),prop.ask_atom(d,"_NET_WM_USER_TIME"[..],&time),
+        prop.ask_atom(d,"_MOTIF_WM_HINTS"[..],&motif),prop.ask_atom(d,"_NET_WM_WINDOW_TYPE"[..],&kind),
+        prop.ask_atom(d,"_NET_WM_WINDOW_TYPE_NORMAL"[..],&normal)]
+    if !prop.take_atoms(d,batch[..]) { return false }
+    let state = [above,sticky,no_bar,no_pager]
+    let everywhere = [0xffffffffu32]
+    // Never the keyboard, also not because it is new.
+    let never = [0u32]
+    let calm = [1u32,0,0,0,0,0,0,0,0]
+    // No title and no frame.
+    let bare = [2u32,0,0,0,0]
+    let usual = [normal]
+    dress(w,w.small.from,false)
+    return prop.queue_put32(d,id,c.state,4,state[..]) && prop.queue_put32(d,id,desktop,6,everywhere[..]) &&
+        prop.queue_put32(d,id,time,6,never[..]) && prop.queue_put32(d,id,35,35,calm[..]) &&
+        prop.queue_put32(d,id,motif,motif,bare[..]) && prop.queue_put32(d,id,kind,4,usual[..])
+}
+fn ask(w: *kit.Window, b: Box) {
+    let s = &w.small
+    let c = &w.app.native
+    if same(b,w.native.client) { return }
+    s.asked = b
+    if !c.open { return }
+    let _ = win.queue_configure(&c.display,w.native.id,win.POSITION|win.SIZE,
+        win.Changes { x:b.x as i16,y:b.y as i16,width:b.w as u16,height:b.h as u16 })
+    let _ = x.flush_display(&c.display)
+}
+fn same(a: Box, b: Box) -> bool { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h }
+
+// ---- After a change ----
+
+// Back into sight and into its shape, whoever changed that. Not without end, because a
+// window manager may have another opinion.
+fn settle(w: *kit.Window) {
+    let s = &w.small
+    if !s.on || s.pull != rules.SmallEdge.None || w.native.id == 0 || w.done { return }
+    let b = w.native.client
+    let to = rules.small_fitted(b,s.shape,work_of(w,b),percent_of(w.app))
+    if !same(to,b) && s.tries > 0 {
+        s.tries -= 1
+        ask(w,to)
+        return
+    }
+    if same(b,s.told) { return }
+    s.told = b
+    tell(w,SmallNews.Place)
+}
+// Other monitors, panels or another scale.
+fn look(a: *kit.App) {
+    for w in a.windows[..a.count] {
+        if !w.small.on || w.done { continue }
+        w.small.tries = TRIES
+        if w.small.pull == rules.SmallEdge.None { dress(w,w.native.client,false) }
+        settle(w)
+    }
+}
+// The first window that is not a small one. Null when only those are left.
+fn main_window(a: *kit.App) -> *kit.Window {
+    for w in a.windows[..a.count] { if !w.done && !w.small.on { return w } }
+    return null
+}
+// A small window does not keep the program.
+fn end_alone(a: *kit.App) {
+    if main_window(a) != null { return }
+    for w in a.windows[..a.count] { w.done = true }
+}
+fn forget(w: *kit.Window) { if w.small.listens { listen(w,false) } }
+
+// ---- The pointer ----
+
+fn listen(w: *kit.Window, on: bool) {
+    let c = &w.app.native
+    w.small.listens = on
+    if !c.open { return }
+    var kinds: u32
+    if on { kinds = 1u32 << raw.RAW_RELEASE }
+    let _ = raw.raw_listen(&c.pinch,&c.display,kinds)
+}
+// One that was killed leaves its list of what it knows, but not its window.
+fn managed(d: *const x.Display) -> bool {
+    let key = prop.atom(d,"_NET_SUPPORTING_WM_CHECK"[..])
+    var named: [1]u32
+    var own: [1]u32
+    return prop.get32(d,d.screen.root,key,33,named[..]) == 1 && prop.get32(d,named[0],key,33,own[..]) == 1 && own[0] == named[0]
+}
+fn begin(w: *kit.Window, e: *const input.Event, edge: rules.SmallEdge) {
+    let s = &w.small
+    let c = &w.app.native
+    s.pull = edge
+    s.press = Press.None
+    s.from = w.native.client
+    s.tries = TRIES
+    stages.cancel(w)
+    cancel_input(&w.state)
+    w.drag.clicked = 0
+    tell(w,SmallNews.Drag)
+    if w.done || !c.open { return }
+    let d = &c.display
+    let key = prop.atom(d,"_NET_WM_MOVERESIZE"[..])
+    s.theirs = key != 0 && managed(d) && surface.supports(d,key)
+    if !s.theirs { return }
+    if edge == rules.SmallEdge.Move { dress(w,s.from,true) }
+    // The end of it is the release of the button, which goes to the window manager.
+    listen(w,true)
+    // It can only take the pointer when the button here no longer holds it.
+    let _ = wire.xcb_ungrab_pointer(d.conn,0)
+    let m = ev.Message { window:w.native.id,atom:key,data:[s.rx as i32 as u32,s.ry as i32 as u32,edge as i64 as u32,1,1] }
+    ev.queue_message(d,d.screen.root,ev.REDIRECT|ev.SUBSTRUCTURE,&m)
+    let _ = x.flush_display(d)
+}
+fn finish(w: *kit.Window) {
+    let s = &w.small
+    if s.pull == rules.SmallEdge.None { return }
+    let moved = s.pull == rules.SmallEdge.Move
+    s.pull = rules.SmallEdge.None
+    s.theirs = false
+    s.tries = TRIES
+    if s.listens { listen(w,false) }
+    if moved { dress(w,w.native.client,false) }
+    settle(w)
+    if !moved { s.area = w.native.client.w*w.native.client.h }
+}
+// Before the kit looks at it. True when it ends here.
+fn feed(w: *kit.Window, e: *const input.Event) -> bool {
+    let s = &w.small
+    if !s.on || e.kind > InputKind.Up { return false }
+    let none = rules.SmallEdge.None
+    let held = (e.state & 0x100) != 0
+    let up = e.kind == InputKind.Up && e.button == 1
+    if s.pull != none {
+        // The release may have gone to somebody else.
+        if up || (e.kind == InputKind.Move && !held) { finish(w); return up }
+        if s.theirs { return true }
+        if e.kind == InputKind.Move {
+            let work = surface.workarea_at(w,Box { x:e.rx,y:e.ry,w:1,h:1 })
+            ask(w,rules.small_pulled(s.from,s.pull,e.rx-s.rx,e.ry-s.ry,s.shape,work,percent_of(w.app)))
+        }
+        return true
+    }
+    if e.kind == InputKind.Down && e.button == 1 && (e.state & 0x1f00) == 0 {
+        s.rx = e.rx
+        s.ry = e.ry
+        let edge = edge_of(w,e)
+        if edge != none { begin(w,e,edge); return true }
+        s.press = Press.Free
+        if s.spec.asks { s.press = Press.Waits }
+        return false
+    }
+    if up { s.press = Press.None; return false }
+    if e.kind != InputKind.Move { return false }
+    if !held {
+        s.press = Press.None
+        let edge = edge_of(w,e)
+        let was = s.over
+        s.over = edge
+        // There the surface is not below the pointer.
+        if edge != none { stages.away(w) }
+        return edge != none && (e.state & 0x1f00) == 0
+    }
+    if s.press != Press.Free || max_i64(abs_i64(e.rx-s.rx),abs_i64(e.ry-s.ry)) < APART*w.view.percent/100 { return false }
+    begin(w,e,rules.SmallEdge.Move)
+    return true
+}
+fn edge_of(w: *const kit.Window, e: *const input.Event) -> rules.SmallEdge {
+    return rules.small_edge(e.x,e.y,w.native.client.w,w.native.client.h,w.view.percent)
+}
+// True when the event was only for this.
+fn event(a: *kit.App, e: *const ev.Event) -> bool {
+    let released = raw.raw_kind(&a.native.pinch,e) == raw.RAW_RELEASE && raw.raw_button(e) == 1
+    for w in a.windows[..a.count] {
+        let s = &w.small
+        if !s.on || w.done { continue }
+        if released && s.theirs { finish(w); return true }
+        if e.kind == 7 && e.window == w.native.id && s.theirs && (e.state & 0x100) == 0 { finish(w) }
+        if e.kind == 8 && e.window == w.native.id { s.over = rules.SmallEdge.None }
+    }
+    return released
+}

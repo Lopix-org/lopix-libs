@@ -1,5 +1,9 @@
 # Lopix Libraries changes
 
+## Unreleased
+
+`kit.open_small` opens a small window above all others for a surface, such as a video that goes on beside other work. [examples/player.fsc](examples/player.fsc) shows it.
+
 ## 0.2.1
 
 There are now packages for Debian 13, Ubuntu 24.04 and 26.04, Fedora 44 and 45, and OpenMandriva Rock and ROME, next to Arch Linux and CachyOS.
