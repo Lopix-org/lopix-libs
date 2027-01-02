@@ -164,6 +164,23 @@ A button in the card does not close it. Call `kit.close_card(w)` for that.
 in `PanelAt` it takes no press in its first half second.
 The [browser example](../examples/browse.fsc) has one below its downloads.
 
+## Ask for a day or a time
+
+`kit.date_picker(w, id, box, &spec, &state)` places a calendar, usually in
+a hanging panel. `DateSpec` in [calendar.fsc](../src/lopix/ui/calendar.fsc)
+has the kind: a day, a day with a time, a time, a month or a week. It also
+has the least and the most value, and the day and time of now, since the
+control never looks at a clock. `kit.date_picker_size(w, &spec)` is the
+room it needs.
+
+Keep a `DateState` in your model. `state.at` holds the year, month, day,
+hour, minute and second, and `state.set` says whether anything is chosen.
+`Change` comes with every change and `Submit` when the person is done, so
+close the panel on `Submit`. A typed time may lie outside of the limits:
+ask `kit.date_fits(&spec, &state)` before you use it. Give the keyboard to
+the calendar by its ID. See `arrival_panel` in the
+[browser example](../examples/browse.fsc).
+
 ## Draw a floating panel over a page
 
 Call `kit.floating_panel(w, id, name, box)` from the window's view function.
