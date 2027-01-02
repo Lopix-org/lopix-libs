@@ -1,0 +1,250 @@
+// The sign of a tab that shows the screen to others, or uses the camera or the microphone:
+// where it stands in every layout, what a press there does, and its words. Without a display.
+// With a folder it writes pictures there, for a person to look at.
+import std.io
+import std.mem
+import lopix.access.bridge as at
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.tab_list as tabs
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.theme.index
+import lopix.theme.roles
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.state
+import lopix.ui.tab_rows
+
+extern "libcairo.so.2" fn cairo_image_surface_get_data(s: *void) -> *const u32
+extern "libcairo.so.2" fn cairo_image_surface_get_stride(s: *void) -> i32
+
+struct Look { name: *const u8, icons: bool, end: bool, rtl: bool, height: TabHeight, scale: i64, text: i64, light: bool, contrast: bool, wide: i64 }
+struct Bench { rows: [16]SideRow, count: i64, look: Look, chosen: i64, state: tabs.TabState, last: kit.Action }
+var failures: i64
+var app: kit.App
+var bench: Bench
+var about: *const u8
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprint(about); io_eprint(": "); io_eprintln(name)
+    failures += 1
+}
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Bench
+    let s = tabs.TabSpec { name:"Tabs",rows:m.rows[..m.count],chosen:m.chosen,icons:m.look.icons,end:m.look.end,height:m.look.height }
+    kit.tab_list(w,1,w.area,&s,&m.state)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let m = data as *Bench
+    if a.kind == kit.ActionKind.Start || a.kind == kit.ActionKind.Stop { return }
+    m.last = *a
+}
+fn open(k: Look, rows: []const SideRow, chosen: i64) -> *kit.Window {
+    about = k.name
+    bench = Bench { look:k,chosen:chosen,count:rows.len }
+    for i, &r in rows { bench.rows[i] = *r }
+    var scale = k.scale
+    if scale == 0 { scale = 100 }
+    var style = kit.Style { rtl:k.rtl }
+    check(resolve(Appearance { light:k.light,scale:scale,high_contrast:k.contrast,reduced_motion:true },&style.theme),"a look")
+    if k.text > 0 { style.theme.text_size = k.text }
+    var wide = k.wide
+    if wide == 0 { wide = 268 }
+    if k.icons { wide = tab_narrow(&style.theme,k.height) }
+    let p = kit.Program { id:"org.example.Uses",name:"Uses",width:wide,height:560,view:view,act:act,style:&style }
+    let w = trial.open(&app,&p,&bench,wide*scale/100,560*scale/100)
+    if w != null { event(w,InputKind.Move,1,w.native.client.h-2,0) }
+    return w
+}
+fn event(w: *kit.Window, kind: InputKind, x: i64, y: i64, button: u8) {
+    var e = input.Event { kind:kind,time:1000,x:x,y:y,button:button }
+    e.rx = x+w.native.client.x
+    e.ry = y+w.native.client.y
+    input.event(w,&e)
+    trial.settle(w)
+}
+fn redraw(w: *kit.Window) { kit.refresh(w); trial.settle(w) }
+
+// ---- What is in a place ----
+
+// The place of a button counted from the end of a row, in dots of the screen.
+fn place(w: *kit.Window, row: i64, slot: i64) -> Box {
+    return snapped(tab_end(&bench.state.view,tab_index(bench.rows[..bench.count],row),slot),w.view.percent)
+}
+// How many dots of a strong accent are in it, and how many that are not the ground.
+struct Ink { key: i64, any: i64 }
+// The ground is taken from the corner of a place without a picture.
+fn ink_in(w: *kit.Window, b: Box) -> Ink { return ink_on(w,b,b) }
+fn ink_on(w: *kit.Window, b: Box, corner: Box) -> Ink {
+    let s = w.native.backing.canvas.surface
+    cairo_surface_flush(s)
+    let dots = cairo_image_surface_get_data(s)
+    let line = cairo_image_surface_get_stride(s) as i64/4
+    let ground = dots[(corner.y+1)*line+corner.x+1] & 0xffffff
+    let key = indicator_ink(ground,w.theme.key)
+    var n: Ink
+    for y in b.y..b.y+b.h { for x in b.x..b.x+b.w {
+        let q = dots[y*line+x] & 0xffffff
+        if q != ground { n.any += 1 }
+        if q == key { n.key += 1 }
+    } }
+    return n
+}
+fn sign_at(w: *kit.Window, row: i64, slot: i64) -> bool { return ink_in(w,place(w,row,slot)).key > 4 }
+fn empty_at(w: *kit.Window, row: i64, slot: i64) -> bool { return ink_in(w,place(w,row,slot)).any == 0 }
+fn over(w: *kit.Window, row: i64, slot: i64) {
+    let b = place(w,row,slot)
+    event(w,InputKind.Move,b.x+b.w/2,b.y+b.h/2,0)
+}
+fn press(w: *kit.Window, row: i64, slot: i64) -> kit.ActionKind {
+    let b = place(w,row,slot)
+    bench.last = kit.Action {}
+    over(w,row,slot)
+    event(w,InputKind.Down,b.x+b.w/2,b.y+b.h/2,1)
+    event(w,InputKind.Up,b.x+b.w/2,b.y+b.h/2,1)
+    check(bench.last.row == row,"the press is for this row")
+    return bench.last.kind
+}
+
+// ---- Rules ----
+
+fn places(k: Look) {
+    let rows = [SideRow { row:1,name:"Top",uses:TabUse.Screen },
+        SideRow { row:2,name:"A call",uses:TabUse.Camera },
+        SideRow { row:3,name:"A call with sound",uses:TabUse.Microphone,sound:TabSound.Playing },
+        SideRow { row:4,kind:TabKind.Folder,name:"Folder",open:true },
+        SideRow { row:5,name:"Inside",inside:true,uses:TabUse.Screen },
+        SideRow { row:6,name:"Left",split:true,uses:TabUse.Screen },
+        SideRow { row:7,name:"Right",shown:true,uses:TabUse.Camera },
+        SideRow { row:8,name:"Plain" }]
+    let w = open(k,rows[..],1)
+    if w == null { check(false,"a window"); return }
+    for n in [1,2,5,6,7] { check(sign_at(w,n,0),"at the very end, where no cross is") }
+    check(sign_at(w,3,0) && sign_at(w,3,1),"beside the sound")
+    check(empty_at(w,8,0) && empty_at(w,8,1),"nothing in a row without it")
+    for n in [1,2,3,5,6,7] {
+        over(w,n,0)
+        check(sign_at(w,n,2),"before the cross and the sound")
+        check(!sign_at(w,n,0) && !empty_at(w,n,0),"the cross has its place")
+        check(press(w,n,2) == kit.ActionKind.Press,"a press on the sign chooses the tab")
+        check(press(w,n,0) == kit.ActionKind.Close,"the cross still closes")
+    }
+    check(press(w,3,1) == kit.ActionKind.Toggle,"the sound still mutes")
+    // The sound ends while the pointer is on it.
+    over(w,3,1)
+    bench.rows[2].sound = TabSound.None
+    redraw(w)
+    check(empty_at(w,3,1) && sign_at(w,3,2),"the sign does not come below the pointer")
+    // No longer used: the chosen row has its cross again.
+    event(w,InputKind.Move,1,w.native.client.h-2,0)
+    bench.rows[0].uses = TabUse.None
+    redraw(w)
+    check(!sign_at(w,1,0) && !empty_at(w,1,0),"without a sign the cross is there")
+    trial.close(w)
+}
+// A narrow half has no room for three, so the sign goes to the picture.
+fn narrow() {
+    let rows = [SideRow { row:1,kind:TabKind.Folder,name:"Folder",open:true },
+        SideRow { row:2,name:"Left",inside:true,split:true,uses:TabUse.Screen },SideRow { row:3,name:"Right",inside:true,shown:true }]
+    let w = open(Look { name:"narrow",wide:200 },rows[..],3)
+    if w == null { check(false,"a window"); return }
+    let b = tabs.row_box(w,1,2)
+    let mark = Box { x:b.x+TAB_SPLIT_INSIDE+8,y:b.y+b.h/2,w:12,h:12 }
+    check(sign_at(w,2,0) && ink_on(w,mark,place(w,2,0)).key == 0,"at the end")
+    over(w,2,0)
+    check(ink_on(w,mark,place(w,2,0)).key > 4,"at the picture")
+    trial.close(w)
+}
+// Only icons: the crash, then the use, then the sound.
+fn alone() {
+    for end in [false,true] {
+        var rows = [SideRow { row:1,name:"One",uses:TabUse.Screen },SideRow { row:2,name:"Two" },
+            SideRow { row:3,name:"Left",split:true,uses:TabUse.Camera },SideRow { row:4,name:"Right" }]
+        let w = open(Look { name:"alone",icons:true,end:end },rows[..],0)
+        if w == null { check(false,"a window"); return }
+        let screen = ink_of_row(w,1)
+        check(screen > 4 && ink_of_row(w,2) == 0,"a badge at the picture")
+        check(ink_of_row(w,3) > 4 && ink_of_row(w,4) == 0,"also in half a row")
+        bench.rows[0].sound = TabSound.Playing
+        bench.rows[2].sound = TabSound.Playing
+        let half = ink_of_row(w,3)
+        redraw(w)
+        check(ink_of_row(w,1) == screen && ink_of_row(w,3) == half,"before the sound")
+        bench.rows[0].crashed = true
+        bench.rows[2].crashed = true
+        redraw(w)
+        check(ink_of_row(w,1) == 0 && ink_of_row(w,3) == 0,"a crash before both")
+        trial.close(w)
+    }
+}
+fn ink_of_row(w: *kit.Window, row: i64) -> i64 {
+    let b = tabs.row_box(w,1,row)
+    return ink_in(w,Box { x:b.x+1,y:b.y+1,w:b.w-2,h:b.h-2 }).key
+}
+fn words() {
+    about = "words"
+    let uses = [TabUse.Screen,TabUse.Camera,TabUse.Microphone]
+    let alone_ = ["Shares your screen","Uses the camera","Uses the microphone"]
+    let playing = ["Shares your screen, plays sound","Uses the camera, plays sound","Uses the microphone, plays sound"]
+    let muted = ["Shares your screen, sound muted","Uses the camera, sound muted","Uses the microphone, sound muted"]
+    let silent = ["Shares your screen, plays without sound","Uses the camera, plays without sound","Uses the microphone, plays without sound"]
+    for i in 0..3 {
+        var r = SideRow { uses:uses[i],busy:true,calls:true }
+        check(str_equal(tabs.said(&r),alone_[i]),"alone, and before what matters less")
+        r.sound = TabSound.Playing
+        check(str_equal(tabs.said(&r),playing[i]),"with sound")
+        r.sound = TabSound.Muted
+        check(str_equal(tabs.said(&r),muted[i]),"with the sound off")
+        r.sound = TabSound.Silent
+        check(str_equal(tabs.said(&r),silent[i]),"with a silent film")
+        r.crashed = true
+        check(str_equal(tabs.said(&r),"Stopped working"),"a crash first")
+    }
+}
+
+// ---- Pictures ----
+
+fn pictures(folder: *const u8) {
+    let rows = [SideRow { row:1,name:"Harbour Chat",icon:icons.Icon.User as i64,uses:TabUse.Screen },
+        SideRow { row:2,name:"A call with the whole team about the trail",icon:icons.Icon.Chat as i64,uses:TabUse.Camera },
+        SideRow { row:3,name:"Voice notes of a long evening",icon:icons.Icon.Music as i64,uses:TabUse.Microphone,sound:TabSound.Playing },
+        SideRow { row:4,name:"Radio",icon:icons.Icon.Music as i64,sound:TabSound.Playing },
+        SideRow { row:5,kind:TabKind.Folder,name:"Planning",open:true },
+        SideRow { row:6,name:"Planning call",inside:true,icon:icons.Icon.User as i64,uses:TabUse.Screen,sound:TabSound.Muted },
+        SideRow { row:7,kind:TabKind.Line,tail:"Clear" },
+        SideRow { row:8,kind:TabKind.New,name:"New tab" },
+        SideRow { row:9,name:"Shared map",split:true,icon:icons.Icon.Mountain as i64,uses:TabUse.Screen },
+        SideRow { row:10,name:"Chat",shown:true,icon:icons.Icon.Chat as i64,uses:TabUse.Camera,sound:TabSound.Playing },
+        SideRow { row:11,name:"Stopped",icon:icons.Icon.Cart as i64,uses:TabUse.Screen,crashed:true },
+        SideRow { row:12,name:"Boots and packs",icon:icons.Icon.Cart as i64,asleep:true }]
+    let looks = [Look { name:"dark" },Look { name:"light",light:true },Look { name:"dark-200",scale:200 },Look { name:"light-200",scale:200,light:true },
+        Look { name:"rtl",rtl:true },Look { name:"compact",height:TabHeight.Compact },Look { name:"large",height:TabHeight.Large },
+        Look { name:"text-24",text:24 },Look { name:"text-10",text:10 },Look { name:"contrast",contrast:true },Look { name:"narrow",wide:200 },
+        Look { name:"icons",icons:true },Look { name:"icons-light",icons:true,light:true },Look { name:"icons-200",icons:true,scale:200 },
+        Look { name:"icons-end",icons:true,end:true },Look { name:"icons-compact",icons:true,height:TabHeight.Compact }]
+    for k in looks { for hand in [0,1,2,9,10] {
+        let w = open(k,rows[..],1)
+        if w == null { check(false,"a window"); return }
+        // Beside the buttons, so that none of them is lit.
+        if hand > 0 { let b = tabs.row_box(w,1,hand); event(w,InputKind.Move,b.x+b.w/3,b.y+b.h/2,0) }
+        var path: [512]u8
+        var n: i64
+        let digit = [('0' as i64+hand/10) as u8,('0' as i64+hand%10) as u8,0]
+        for s in [folder,"/",k.name,"-",&digit[0],".png"] { for i in 0..str_len(s) { path[n] = s[i]; n += 1 } }
+        path[n] = 0
+        check(trial.picture(w,&path),"a picture")
+        trial.close(w)
+    } }
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc > 1 { pictures(argv[1]); return failures }
+    for k in [Look { name:"normal" },Look { name:"light, double size",light:true,scale:200 },Look { name:"right to left",rtl:true },
+        Look { name:"compact",height:TabHeight.Compact },Look { name:"large",height:TabHeight.Large },Look { name:"large text",text:24 },Look { name:"small text",text:10 },
+        Look { name:"contrast",contrast:true }] { places(k) }
+    narrow()
+    alone()
+    words()
+    return (failures > 0) as i64
+}

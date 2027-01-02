@@ -1,5 +1,9 @@
 # Lopix Libraries changes
 
+## Unreleased
+
+`SideRow.uses` shows at a tab that its page shares the screen, or uses the camera or the microphone. A new icon, `ShareScreen`, goes with it.
+
 ## 0.3.0
 
 `kit.open_card` and `kit.hanging_card` hang a card from a control. It tells something, never takes the keyboard and goes by itself. `kit.date_picker` asks for a day, a time, a month or a week. The [guide](docs/guide.md#show-a-card-that-goes-by-itself) explains both.
