@@ -4,6 +4,7 @@
 import lopix.x11.core
 import lopix.x11.events
 import lopix.x11.pinch
+import lopix.x11.wheels
 
 const RAW_PRESS = 15u32
 const RAW_RELEASE = 16u32
@@ -26,3 +27,70 @@ fn raw_kind(p: *const PinchWatch, e: *const Event) -> u32 {
     return kind
 }
 fn raw_button(e: *const Event) -> u32 { return e.raw.words[4] }
+
+// ---- Movement ----
+
+const SOURCES = 16
+// An axis of a tablet or of a virtual machine says where it is, not how far it went.
+struct RawAxis { places: bool, least: f64, most: f64, at: f64, known: bool }
+struct RawSource { id: i64, axes: [2]RawAxis }
+struct RawSources { items: [SOURCES]RawSource, next: i64 }
+struct RawWay { x: f64, y: f64, raw_x: f64, raw_y: f64 }
+
+// The axes across and down in the answer to XIQueryDevice for one device.
+fn raw_read(b: []const u8, id: i64) -> RawSource {
+    var out = RawSource { id:id }
+    if b.len < 44 || half(b,8) < 1 { return out }
+    var at = 32+12+(half(b,40)+3)/4*4
+    for i in 0..half(b,38) {
+        if at+8 > b.len { break }
+        let size = half(b,at+2)*4
+        if size < 8 || at+size > b.len { break }
+        let number = half(b,at+6)
+        if half(b,at) == 2 && size >= 44 && number < 2 {
+            out.axes[number] = RawAxis { places:b[at+40] == 1,least:fixed(whole(b,at+12),whole(b,at+16)),most:fixed(whole(b,at+20),whole(b,at+24)) }
+        }
+        at += size
+    }
+    return out
+}
+fn raw_source(s: *RawSources, d: *const Display, id: i64) -> *RawSource {
+    for &q in s.items { if id != 0 && q.id == id { return q } }
+    let to = &s.items[s.next]
+    s.next = (s.next+1)%SOURCES
+    *to = RawSource { id:id }
+    let r = xcb_input_xi_query_device_reply(d.conn,xcb_input_xi_query_device(d.conn,id as u16),null)
+    if r != null {
+        *to = raw_read(r[..32+whole(r[..32],4) as i64*4],id)
+        d.release(r as *void)
+    }
+    return to
+}
+// How far this axis went. Across is how many dots the whole of it is.
+fn raw_step(a: *RawAxis, v: f64, raw: f64, across: f64, way: *f64, raw_way: *f64) {
+    if !a.places { *way = v; *raw_way = raw; return }
+    let size = a.most-a.least
+    if a.known && size > 0.0 { *way = (v-a.at)*across/size; *raw_way = *way }
+    a.at = v
+    a.known = true
+}
+// Of an event of RAW_MOTION. The wheel has axes of its own, which are not in here.
+fn raw_way(s: *RawSource, e: *const Event, wide: i64, high: i64) -> RawWay {
+    var out: RawWay
+    let words = e.raw.shorts[11] as i64
+    if words < 1 || words >= e.more_count { return out }
+    var count = 0
+    for i in 0..words { for b in 0..32 { if (e.more[i] >> b & 1) != 0 { count += 1 } } }
+    if words+4*count > e.more_count { return out }
+    var at = words
+    for i in 0..2 {
+        if (e.more[0] >> i & 1) == 0 { continue }
+        let v = fixed(e.more[at],e.more[at+1])
+        let raw = fixed(e.more[at+2*count],e.more[at+2*count+1])
+        at += 2
+        if i == 0 { raw_step(&s.axes[0],v,raw,wide as f64,&out.x,&out.raw_x) }
+        else { raw_step(&s.axes[1],v,raw,high as f64,&out.y,&out.raw_y) }
+    }
+    return out
+}
+fn raw_device(e: *const Event) -> i64 { return e.raw.shorts[10] as i64 }

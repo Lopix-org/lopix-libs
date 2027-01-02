@@ -11,10 +11,12 @@ import std.fs
 import std.math
 import std.mem
 import lopix.app.dragging as dragging
+import lopix.app.hold as holds
 import lopix.app.input as input
 import lopix.app.kit as kit
 import lopix.app.panels as panels
 import lopix.app.parts as parts
+import lopix.app.pointer_pictures as pointers
 import lopix.app.reel as reels
 import lopix.app.scrolling as scrolling
 import lopix.app.sheets as sheets
@@ -38,6 +40,7 @@ import lopix.x11.cursors as cursors
 import lopix.x11.events as ev
 import lopix.x11.graphics as graphics
 import lopix.x11.pace as pace
+import lopix.x11.picture_cursor as drawn
 import lopix.x11.pixmap as pixmap
 import lopix.x11.rounding as rounding
 import lopix.x11.shm as shm
@@ -53,8 +56,6 @@ extern "libxcb.so.1" fn xcb_map_window(c: *void, id: u32) -> u32
 extern "libxcb.so.1" fn xcb_destroy_window(c: *void, id: u32) -> u32
 extern "libxcb.so.1" fn xcb_create_pixmap(c: *void, depth: u8, id: u32, drawable: u32, w: u16, h: u16) -> u32
 extern "libxcb.so.1" fn xcb_free_pixmap(c: *void, id: u32) -> u32
-extern "libxcb.so.1" fn xcb_create_cursor(c: *void, id: u32, source: u32, mask: u32, r: u16, g: u16, b: u16,
-    r2: u16, g2: u16, b2: u16, x: u16, y: u16) -> u32
 
 enum StageKind {
     // Width and height are the room in pixels, percent the scale of the window. First of all.
@@ -68,6 +69,10 @@ enum StageKind {
     // that came without a key.
     Compose, Commit,
     FocusIn, FocusOut,
+    // The pointer is held, see hold_pointer in kit.fsc. Movements come as sums, not more
+    // often than pictures, in move_x to raw_y. X and y stay where the pointer was. Buttons
+    // and the wheel come as always. HoldEnd says the reason.
+    HoldBegin, HoldMove, HoldEnd,
     // Neither the kit nor the server reads the buffer with this number any more.
     Released,
     // Pictures cannot be shown here. Once, with the reason in text.
@@ -97,6 +102,8 @@ struct StageEvent {
     // Valid during the call.
     text: []const u8, caret: i64,
     way: StageWay, number: i64, time: u32,
+    // Of HoldMove: pixels in the pointer's usual speed, and the numbers of the device.
+    move_x: f64, move_y: f64, raw_x: f64, raw_y: f64, reason: holds.HoldReason,
     // Microseconds on the clock of the server.
     ust: u64, msc: u64,
 }
@@ -126,6 +133,8 @@ struct Stage {
     width: i64, height: i64, percent: i64,
     inside: bool, focused: bool, composing: bool, buttons: u32, last: u8, keys: [4]u64,
     shape: [SHAPE_BYTES]u8, caret: Box, told: bool,
+    // Of the server, in place of the name.
+    picture: u32,
     // Graphics memory was asked for, and why it does not work.
     graphics: bool, lost: *const u8, lost_told: bool,
 }
@@ -153,7 +162,7 @@ const CURSOR_LIMIT = 40
 struct Shape { name: [SHAPE_BYTES]u8, id: u32 }
 struct Stages {
     first: *Stage, hosts: [HOST_LIMIT]Host, gc: u32, asked: bool, opcode: u8, strip: *u8,
-    shapes: [CURSOR_LIMIT]Shape, shape_count: i64,
+    shapes: [CURSOR_LIMIT]Shape, shape_count: i64, pictures: pointers.Pictures,
     // The last key or button, for the way the keyboard came.
     pressed: bool, sym: u32, mods: u32,
     // Graphics memory: the application wants it, the opcode of Present, what the server
@@ -174,6 +183,9 @@ fn open(w: *kit.Window, s: *Stage, spec: *const StageSpec) -> bool {
 fn close(s: *Stage) {
     let w = s.window
     if w == null { return }
+    holds.forget(s)
+    // Whoever heard of its end may have closed it.
+    if s.window == null { return }
     let l = &w.app.stages
     if l.first == s { l.first = s.next }
     else {
@@ -207,10 +219,12 @@ fn stop(a: *kit.App) {
         let d = &a.native.display
         for &h in l.hosts { if h.busy { pace.pace_forget(&h.pace,d) } }
         for s in l.shapes[..l.shape_count] { if s.id != 0 { cursors.free_cursor(d,s.id) } }
+        for &q in l.pictures.items { if q.id != 0 { cursors.queue_free_cursor(d,q.id) } }
         if l.gc != 0 { shm.xcb_free_gc(d.conn,l.gc) }
         free_mask(d,l)
         rounding.rounding_free(d,&l.rounding)
     }
+    for &q in l.pictures.items { pointers.picture_drop(q) }
     if l.strip != null { heap_free(l.strip) }
     *l = Stages {}
 }
@@ -328,6 +342,7 @@ fn shape_name(s: *Stage, name: *const u8) {
     var n = 0
     if name != null { n = min_i64(SHAPE_BYTES-1,str_len(name)) }
     mem_set_bytes(&s.shape,0,SHAPE_BYTES)
+    s.picture = 0
     if n > 0 { mem_copy_bytes(&s.shape,name,n) }
     if s.window != null { point(s) }
 }
@@ -667,18 +682,8 @@ fn cursor(a: *kit.App, name: *const u8) -> u32 {
     // The names come from an untrusted program in the end.
     if l.shape_count == CURSOR_LIMIT { return 0 }
     var id: u32
-    if str_equal(name,"none") {
-        let bare = x.xcb_generate_id(d.conn)
-        id = x.xcb_generate_id(d.conn)
-        xcb_create_pixmap(d.conn,1,bare,d.screen.root,1,1)
-        let gc = x.xcb_generate_id(d.conn)
-        let zero = 0u32
-        shm.xcb_create_gc(d.conn,gc,bare,4,&zero)
-        shm.fill_box(d,bare,gc,0,0,0,1,1)
-        xcb_create_cursor(d.conn,id,bare,bare,0,0,0,0,0,0,0,0)
-        shm.xcb_free_gc(d.conn,gc)
-        xcb_free_pixmap(d.conn,bare)
-    } else {
+    if str_equal(name,"none") { id = drawn.empty_cursor(d) }
+    else {
         let names = [name,old_name(name)]
         var ids: [2]u32
         if cursors.load_cursors(d,names[..],ids[..]) == 0 {
@@ -692,6 +697,37 @@ fn cursor(a: *kit.App, name: *const u8) -> u32 {
     l.shape_count += 1
     return id
 }
+// The server keeps one that still shows, so only the surfaces have to forget it.
+fn let_go(a: *kit.App, q: *pointers.Kept) {
+    if q.id != 0 {
+        cursors.queue_free_cursor(&a.native.display,q.id)
+        for &h in a.stages.hosts { if h.cursor == q.id { h.cursor = 0xffffffff } }
+        var s = a.stages.first
+        while s != null { if s.picture == q.id { s.picture = 0 }; s = s.next }
+    }
+    pointers.picture_drop(q)
+}
+fn shape_picture(s: *Stage, p: *const pointers.PointerPicture) -> bool {
+    let w = s.window
+    if w == null || !pointers.picture_fits(p) { return false }
+    let a = w.app
+    let l = &a.stages.pictures
+    if !a.native.open { return true }
+    let d = &a.native.display
+    if !l.asked { l.asked = true; l.format = drawn.picture_format(d) }
+    if l.format == 0 { return false }
+    var q = pointers.picture_find(l,p)
+    if q == null {
+        q = pointers.picture_room(l)
+        let_go(a,q)
+        if !pointers.picture_keep(l,q,p) { return false }
+        q.id = drawn.picture_cursor(d,l.format,q.dots[..q.width*q.height],q.width,q.height,q.hot_x,q.hot_y)
+        if q.id == 0 { pointers.picture_drop(q); return false }
+    }
+    s.picture = q.id
+    point(s)
+    return true
+}
 fn point(s: *Stage) {
     let h = host_of(s)
     if h == null { return }
@@ -699,7 +735,8 @@ fn point(s: *Stage) {
     // Beside the surface, as on a divider that reaches over it, the window decides.
     var want: u32
     if s.inside {
-        if s.shape[0] != 0 { want = cursor(a,&s.shape) }
+        if s.picture != 0 { want = s.picture }
+        else if s.shape[0] != 0 { want = cursor(a,&s.shape) }
         // Zero would be that of the window around it, which is the same but for dividers.
     }
     let edge = edges.small_pointer(s.window.small.over)

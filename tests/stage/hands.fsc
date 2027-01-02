@@ -8,17 +8,23 @@ import std.math
 import std.mem
 import std.os
 import std.process
-import lopix.app.input as input
+import lopix.app.hold as holds
+import lopix.app.pointer_pictures as pointers
 import lopix.app.kit as kit
 import lopix.app.small as small
 import lopix.app.rules as rules
+import lopix.app.clock as clock
+import lopix.app.input as input
+import lopix.app.menu as menus
 import lopix.app.stage as stages
 import lopix.app.surface as surface
 import lopix.draw.canvas
+import lopix.ui.menu
 import lopix.ui.push_button
 import lopix.x11.core as x
 import lopix.x11.events as ev
 import lopix.x11.properties as prop
+import lopix.x11.spot as spots
 import lopix.x11.windows as win
 
 extern "libX11.so.6" fn XOpenDisplay(name: *const u8) -> *void
@@ -27,6 +33,18 @@ extern "libX11.so.6" fn XIconifyWindow(d: *void, id: u64, screen: i32) -> i32
 extern "libX11.so.6" fn XMapWindow(d: *void, id: u64) -> i32
 extern "libXtst.so.6" fn XTestFakeButtonEvent(d: *void, button: u32, pressed: i32, delay: u64) -> i32
 extern "libXtst.so.6" fn XTestFakeMotionEvent(d: *void, screen: i32, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeRelativeMotionEvent(d: *void, x: i32, y: i32, delay: u64) -> i32
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d: *void, code: u32, pressed: i32, delay: u64) -> i32
+extern "libX11.so.6" fn XKeysymToKeycode(d: *void, sym: u64) -> u8
+extern "libX11.so.6" fn XGrabPointer(d: *void, id: u64, owner: i32, mask: u32, pointer: i32, keyboard: i32, confine: u64, cursor: u64, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabPointer(d: *void, time: u64) -> i32
+extern "libX11.so.6" fn XGrabKeyboard(d: *void, id: u64, owner: i32, pointer: i32, keyboard: i32, time: u64) -> i32
+extern "libX11.so.6" fn XUngrabKeyboard(d: *void, time: u64) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d: *void, id: u64, revert: i32, time: u64) -> i32
+extern "libX11.so.6" fn XFree(p: *void) -> i32
+struct CursorImage { x: i16, y: i16, width: u16, height: u16, hot_x: u16, hot_y: u16, serial: u64, dots: *u64, atom: u64, name: *u8 }
+extern "libXfixes.so.3" fn XFixesGetCursorImage(d: *void) -> *CursorImage
+extern "libc.so.6" fn kill(pid: i32, sig: i32) -> i32
 extern "libc.so.6" fn alarm(seconds: u32) -> u32
 
 enum Id { Page = 1, Other }
@@ -35,6 +53,9 @@ struct Model {
     // Of the film.
     downs: i64, ups: i64, moves: i64, cancels: i64, wheel: i64, focus: i64, x: i64, y: i64, keep: bool,
     drags: i64, places: i64, closes: i64, place: Box,
+    // Of the page, for a pointer that is held.
+    begins: i64, ends: i64, why: holds.HoldReason, messages: i64, way: [4]f64, px: i64, py: i64, before: f64,
+    page_downs: i64, page_ups: i64, page_wheel: i64, page_keys: i64, page_leaves: i64, menu: bool,
 }
 var m: Model
 var app: kit.App
@@ -42,7 +63,25 @@ var hand: *void
 var d: x.Display
 
 fn fail(name: *const u8) -> bool { io_eprint("FAIL small window: "); io_eprintln(name); return false }
-fn of_page(data: *void, w: *kit.Window, e: *const stages.StageEvent) -> bool { return true }
+fn of_page(data: *void, w: *kit.Window, e: *const stages.StageEvent) -> bool {
+    match e.kind {
+        stages.StageKind.HoldBegin => { m.begins += 1; m.px = e.x; m.py = e.y }
+        stages.StageKind.HoldMove => {
+            m.messages += 1
+            m.way[0] += e.move_x; m.way[1] += e.move_y; m.way[2] += e.raw_x; m.way[3] += e.raw_y
+            if e.x != m.px || e.y != m.py { m.px = -1 }
+        }
+        stages.StageKind.HoldEnd => { m.ends += 1; m.why = e.reason }
+        // What moved before the press is told before it.
+        stages.StageKind.Down => { m.page_downs += 1; m.before = m.way[0]; m.x = e.x; m.y = e.y }
+        stages.StageKind.Up => { m.page_ups += 1 }
+        stages.StageKind.Wheel => { m.page_wheel += e.wheel_y }
+        stages.StageKind.KeyDown => { m.page_keys += 1 }
+        stages.StageKind.Leave => { m.page_leaves += 1 }
+        _ => {}
+    }
+    return true
+}
 fn of_film(data: *void, w: *kit.Window, e: *const stages.StageEvent) -> bool {
     match e.kind {
         stages.StageKind.Down => { m.downs += 1; m.x = e.x; m.y = e.y; if m.keep { kit.small_press(w,true) } }
@@ -65,7 +104,7 @@ fn news(data: *void, w: *kit.Window, e: *const small.SmallEvent) {
 fn view(data: *void, w: *kit.Window) {
     var room = w.area
     kit.button(w,Id.Other,kit.cut_top(w,&room,40),PushButton { name:"Other" },null)
-    kit.stage(w,Id.Page,room,&m.page)
+    if !m.menu { kit.stage(w,Id.Page,room,&m.page) }
 }
 fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
     if a.kind == kit.ActionKind.Start {
@@ -206,7 +245,7 @@ fn small_window() -> bool {
     // Another shape, with about the area that the person chose last.
     let b = kit.small_place(q)
     kit.small_shape(q,1,1)
-    for i in 0..500 { turns(1); if kit.small_place(q).w != b.w { break } }
+    for i in 0..500 { turns(1); if m.place.w == m.place.h { break } }
     calm()
     let square = kit.small_place(q)
     if square.w != square.h || abs_i64(square.w*square.w-b.w*b.h) > 600 { return fail("another shape") }
@@ -255,6 +294,192 @@ fn small_window() -> bool {
     kit.close_now(w)
     for i in 0..200 { if app.count == 0 { break }; turns(1) }
     return app.count == 0 && m.closes >= 1 && !app.failed || fail("the small one does not keep the program")
+}
+
+// ---- The held pointer ----
+
+fn spot() -> spots.Spot { var q: spots.Spot; let _ = spots.pointer_spot(&d,d.screen.root,&q); return q }
+fn glide(x: i32, y: i32, times: i64) { for i in 0..times { XTestFakeRelativeMotionEvent(hand,x,y,0) }; XSync(hand,0) }
+// Another program could take the pointer now.
+fn pointer_free() -> bool {
+    let rc = XGrabPointer(hand,d.screen.root as u64,0,4,1,1,0,0,0)
+    if rc == 0 { XUngrabPointer(hand,0) }
+    XSync(hand,0)
+    return rc == 0
+}
+fn looks(wide: i64, dot: u32) -> bool {
+    for i in 0..300 {
+        let q = XFixesGetCursorImage(hand)
+        if q != null {
+            let same = q.width as i64 == wide && q.dots[0] as u32 == dot
+            XFree(q as *void)
+            if same { return true }
+        }
+        turns(1)
+    }
+    return false
+}
+fn hold_it(w: *kit.Window) -> bool {
+    m.begins = 0; m.ends = 0; m.way = Model {}.way; m.messages = 0
+    let why = kit.hold_pointer(&m.page)
+    if why != holds.HoldReason.None || m.begins != 1 || !kit.holds_pointer(&m.page) { io_print_i64(why as i64); io_println(" is why not"); return false }
+    for i in 0..3000 { if app.hold.guarded { return !pointer_free() }; turns(1) }
+    io_print_i64(m.why as i64); io_println(" is why it ended")
+    return false
+}
+fn ended(why: holds.HoldReason, other: holds.HoldReason, name: *const u8) -> bool {
+    for i in 0..1000 { if m.ends > 0 { break }; turns(1) }
+    if m.ends != 1 || (m.why != why && m.why != other) { io_print_i64(m.why as i64); return fail(name) }
+    return !kit.holds_pointer(&m.page) && pointer_free() || fail(name)
+}
+fn bring(w: *kit.Window) -> bool {
+    surface.activate(w,app.native.time)
+    for i in 0..1000 { turns(1); if w.native.active && w.native.mapped && active() == w.native.id { calm(); return true } }
+    return fail("the window comes back")
+}
+fn click_page(w: *kit.Window) { let c = w.native.client; at(c.x+200,c.y+200); button(1,true); button(1,false); calm() }
+fn desktop(n: u32) {
+    let to = ev.Message { window:d.screen.root,atom:prop.atom(&d,"_NET_CURRENT_DESKTOP"[..]),data:[n,0,0,0,0] }
+    ev.queue_message(&d,d.screen.root,ev.REDIRECT|ev.SUBSTRUCTURE,&to)
+    let _ = x.flush_display(&d)
+}
+fn held_pointer() -> bool {
+    m = Model {}
+    let p = kit.Program { id:"org.example.Held",name:"Held",width:600,height:400,view:view,act:act,forget:true,many:true }
+    let manager = start_manager()
+    if manager == null { return fail("window manager") }
+    defer { proc_kill(manager); proc_close(manager) }
+    if kit.start(&app,&p,&m,(null as **const u8)[0..0]) != 0 { return fail("start") }
+    defer kit.stop(&app)
+    let w = app.windows[0]
+    if !bring(w) { return false }
+    let none = holds.HoldReason.None
+    kit.focus(w,Id.Other)
+    calm()
+    if kit.hold_pointer(&m.page) != holds.HoldReason.Keyboard || m.begins != 0 { return fail("refused without a press") }
+    click_page(w)
+
+    // Pictures as pointers. The same one is made once.
+    var dots: [1024]u32
+    for i in 0..1024 { dots[i] = 0xff3060c0 }
+    var picture = pointers.PointerPicture { dots:dots[..],width:32,height:32,hot_x:16,hot_y:16 }
+    if !kit.stage_pointer_picture(&m.page,&picture) || !looks(32,0xff3060c0) { return fail("a picture as pointer") }
+    let same = m.page.picture
+    for i in 0..40 { dots[0] = 0xff000000+i as u32; if !kit.stage_pointer_picture(&m.page,&picture) { return fail("many pictures") } }
+    dots[0] = 0xff3060c0
+    if !kit.stage_pointer_picture(&m.page,&picture) || !looks(32,0xff3060c0) { return fail("the first one again") }
+    let now = m.page.picture
+    if now == same || !kit.stage_pointer_picture(&m.page,&picture) || m.page.picture != now { return fail("not made twice") }
+    picture.width = 4000
+    if kit.stage_pointer_picture(&m.page,&picture) || m.page.picture != now { return fail("a wrong number changes nothing") }
+
+    // Far beyond every edge, and nothing else moves.
+    let from = spot()
+    m.page_leaves = 0
+    if !hold_it(w) { return fail("hold") }
+    if !looks(1,0) { return fail("no pointer to see") }
+    let began = kit.now()
+    for i in 0..50 { glide(100,-60,4); turns(1) }
+    calm()
+    let most = (kit.now()-began)/clock.frame(&app)+2
+    if m.way[0] != 20000.0 || m.way[1] != -12000.0 || m.way[2] != 20000.0 || m.way[3] != -12000.0 { return fail("the sum of the way") }
+    if m.messages > most || m.px != 200 || m.py != 200-40 { return fail("one message for each picture") }
+    if holds.deadline(&app) != 0 { return fail("nothing wakes without a movement") }
+    var there = spot()
+    if there.root_x != from.root_x || there.root_y != from.root_y { return fail("stays where it is") }
+    let downs = m.page_downs
+    let ups = m.page_ups
+    glide(7,0,1)
+    button(1,true); button(1,false); button(5,true); button(5,false)
+    calm()
+    if m.page_downs != downs+1 || m.page_ups != ups+1 || m.page_wheel != 1 || m.before != 20007.0 || m.x != 200 || m.y != 160 { return fail("buttons and the wheel") }
+    let code = XKeysymToKeycode(hand,'a') as u32
+    let keys = m.page_keys
+    XTestFakeKeyEvent(hand,code,1,0); XTestFakeKeyEvent(hand,code,0,0)
+    calm()
+    if m.page_keys != keys+1 || m.page_leaves != 0 { return fail("keys") }
+
+    // Another program has the keyboard for a moment, and may have the pointer meanwhile.
+    if XGrabKeyboard(hand,d.screen.root as u64,0,1,1,0) != 0 { return fail("the keyboard is free for others") }
+    for i in 0..500 { turns(1); if app.hold.paused { break } }
+    if m.ends != 0 || !pointer_free() { return fail("free for others") }
+    at(from.root_x+50,from.root_y)
+    XUngrabKeyboard(hand,0)
+    XSync(hand,0)
+    for i in 0..500 { turns(1); if !app.hold.paused { break } }
+    there = spot()
+    if m.ends != 0 || there.root_x != from.root_x || pointer_free() { return fail("goes on afterwards") }
+    // It keeps the pointer this time.
+    XGrabKeyboard(hand,d.screen.root as u64,0,1,1,0)
+    for i in 0..500 { turns(1); if app.hold.paused { break } }
+    if XGrabPointer(hand,d.screen.root as u64,0,4,1,1,0,0,0) != 0 { return fail("somebody else takes it") }
+    XUngrabKeyboard(hand,0)
+    XSync(hand,0)
+    for i in 0..500 { turns(1); if m.ends > 0 { break } }
+    XUngrabPointer(hand,0)
+    XSync(hand,0)
+    if !ended(holds.HoldReason.Taken,none,"taken by another program") { return false }
+
+    if !hold_it(w) { return fail("hold again") }
+    kit.release_pointer(&m.page)
+    there = spot()
+    if !ended(holds.HoldReason.Asked,none,"the application lets go") { return false }
+    if there.root_x != from.root_x || there.root_y != from.root_y { return fail("where it was before") }
+    // The test took the pointer for a moment, so the surface sees it with the next movement.
+    at(from.root_x+1,from.root_y)
+    if !looks(32,0xff3060c0) { return fail("looks as before") }
+    if !hold_it(w) { return fail("hold before a menu") }
+    let rows = [MenuItem { target:kit.key(77,1),name:"One row" }]
+    kit.menu(w,0,rows[..])
+    if !ended(holds.HoldReason.Covered,none,"a menu opens") { return false }
+    if kit.hold_pointer(&m.page) != holds.HoldReason.Covered { return fail("refused below a menu") }
+    for i in 0..500 { if menus.shown(w) { break }; turns(1) }
+    let escape = XKeysymToKeycode(hand,0xff1b) as u32
+    XTestFakeKeyEvent(hand,escape,1,0); XTestFakeKeyEvent(hand,escape,0,0)
+    for i in 0..500 { turns(1); if !menus.shown(w) { break } }
+    calm()
+    if !hold_it(w) { return fail("hold before the focus goes") }
+    XSetInputFocus(hand,d.screen.root as u64,1,0)
+    XSync(hand,0)
+    if !ended(holds.HoldReason.Keyboard,none,"the keyboard goes") { return false }
+    if kit.hold_pointer(&m.page) != holds.HoldReason.Keyboard { return fail("refused without the keyboard") }
+    XSetInputFocus(hand,w.native.id as u64,1,0)
+    XSync(hand,0)
+    for i in 0..500 { turns(1); if w.native.active { break } }
+    if !hold_it(w) { return fail("hold before it is minimized") }
+    XIconifyWindow(hand,w.native.id as u64,0)
+    XSync(hand,0)
+    if !ended(holds.HoldReason.Hidden,holds.HoldReason.Keyboard,"minimized") { return false }
+    XMapWindow(hand,w.native.id as u64)
+    XSync(hand,0)
+    if !bring(w) { return false }
+    let plan = [1u32,2,2,2,1,1,'1' as u32,2,1,'2' as u32]
+    if !prop.put32(&d,d.screen.root,prop.atom(&d,"_LOPIX_WORKSPACE_PLAN_V1"[..]),6,plan[..]) { return fail("two workspaces") }
+    var count: [1]u32
+    for i in 0..500 { turns(1); if read(d.screen.root,"_NET_NUMBER_OF_DESKTOPS"[..],6,count[..]) == 1 && count[0] == 2 { break } }
+    if !hold_it(w) { return fail("hold before the workspace changes") }
+    var here: [1]u32
+    if read(d.screen.root,"_NET_CURRENT_DESKTOP"[..],6,here[..]) != 1 { return fail("the workspace") }
+    desktop(1-here[0])
+    if !ended(holds.HoldReason.Hidden,holds.HoldReason.Keyboard,"another workspace") { return false }
+    desktop(here[0])
+    if !bring(w) || !hold_it(w) { return fail("hold before the surface goes") }
+    m.menu = true
+    kit.refresh(w)
+    if !ended(holds.HoldReason.Hidden,none,"the surface goes") { return false }
+    m.menu = false
+    kit.refresh(w)
+    calm()
+    click_page(w)
+    // The guard alone: when it goes, so does the hold.
+    if !hold_it(w) { return fail("hold before the guard goes") }
+    proc_kill(app.hold.guard.child)
+    if !ended(holds.HoldReason.Stopped,none,"the guard goes") { return false }
+    if !hold_it(w) { return fail("hold before the window closes") }
+    kit.close_now(w)
+    for i in 0..500 { if app.count == 0 { break }; turns(1) }
+    if m.ends != 1 || m.why != holds.HoldReason.Closed || !pointer_free() { return fail("the window closes") }
+    return !app.failed || fail("no complaint")
 }
 
 // ---- The example ----
@@ -316,6 +541,61 @@ fn player(words: []const *const u8, big: i64, picture: *const u8) -> bool {
     touch(c.x+g.width as i64-20*big,c.y+20*big)
     return listed(1) || fail("the cross of the example")
 }
+// The film in its window, pressed with the right button. Then the program is gone or hangs.
+fn lost(signal: i32, name: *const u8, picture: *const u8) -> bool {
+    if !listed(0) { return fail("no window before") }
+    let args = ["/suite/examples/player","dark"]
+    let p = proc_spawn(args[..],null)
+    if p == null { return fail("the example") }
+    defer { kill(proc_pid(p) as i32,18); proc_kill(p); proc_close(p) }
+    let id = window_named("Player"[..],0)
+    var c: rules.Corner
+    var g: win.Geometry
+    for i in 0..500 { if active() == id { break }; os_sleep_ms(10) }
+    if id == 0 || !place_of(id,&c,&g) { return fail("the window of the example") }
+    XTestFakeMotionEvent(hand,-1,(c.x+300) as i32,(c.y+200) as i32,0)
+    XTestFakeButtonEvent(hand,3,1,0)
+    XTestFakeButtonEvent(hand,3,0,0)
+    XSync(hand,0)
+    for i in 0..500 { if !pointer_free() { break }; os_sleep_ms(10) }
+    if pointer_free() { return fail("the example holds the pointer") }
+    // Its guard is there when the dot has another owner than the program.
+    var guarded = false
+    for i in 0..500 { if dots_in(id) == 1 && !ours(id) { guarded = true; break }; os_sleep_ms(10) }
+    if !guarded { return fail("the guard of the example") }
+    glide(13,-9,30)
+    os_sleep_ms(200)
+    if picture != null {
+        let shot = ["/usr/bin/magick","import","-window","root",picture]
+        if proc_run(shot[..],null,null) != 0 { return fail("picture") }
+    }
+    let from = spot()
+    kill(proc_pid(p) as i32,signal)
+    for i in 0..800 {
+        glide(1,0,1)
+        if pointer_free() && spot().root_x > from.root_x { return true }
+        os_sleep_ms(10)
+    }
+    return fail(name)
+}
+// The inner windows of one dot, and whether one is of the same program as the window.
+fn dots_in(id: u32) -> i64 {
+    var t: win.Tree
+    var all: [64]u32
+    if win.query_tree(&d,id,all[..],&t) != 0 { return 0 }
+    var count = 0
+    for i in 0..t.count {
+        var g: win.Geometry
+        if win.geometry(&d,all[i],&g) == 0 && g.width == 1 && g.height == 1 { count += 1; dot = all[i] }
+    }
+    return count
+}
+var dot: u32
+// A program has one range of numbers for all that it makes.
+fn ours(id: u32) -> bool {
+    let mask = (win.xcb_get_setup(d.conn) as *const u32)[4]
+    return (dot & ~mask) == (id & ~mask)
+}
 fn pictures() -> bool {
     let args = ["/compositor"]
     var painter: *Process
@@ -325,10 +605,13 @@ fn pictures() -> bool {
     if manager == null { return fail("the desktop of the example") }
     defer { proc_kill(manager); proc_close(manager) }
     return player(["dark"][..],1,"/output/player-dark.png") && player(["light"][..],1,"/output/player-light.png") &&
-        player(["200"][..],2,"/output/player-dark-200.png") && player(["light","200"][..],2,"/output/player-light-200.png")
+        player(["200"][..],2,"/output/player-dark-200.png") && player(["light","200"][..],2,"/output/player-light-200.png") &&
+        lost(9,"killed while it holds the pointer","/output/player-held.png") && lost(19,"stopped while it holds the pointer",null)
 }
-fn main() -> i64 {
-    alarm(45)
+fn main(argc: i64, argv: **u8) -> i64 {
+    // It runs once more to watch over the held pointer.
+    kit.picture_helper()
+    alarm(55)
     if !env_has("LOPIX_ISOLATED") || env_has("DISPLAY") { return 1 }
     let args = ["/server",":77","--headless","--software","--no-reset","--auth-out","/tmp/home/auth",
         "--output","HDMI-1,1920x1080+0+0,597x336","--output","eDP-1,1280x800+1920+280,302x189"]
@@ -340,7 +623,12 @@ fn main() -> i64 {
     for i in 0..500 { if fs_exists("/tmp/home/auth") && x.connect(null,&d) { break }; os_sleep_ms(10) }
     if d.conn == null { return 2 }
     hand = XOpenDisplay(null)
-    if hand == null || !small_window() || !pictures() { return 3 }
+    if hand == null { return 2 }
+    // All, or one of them while working on it: small, hold, pictures.
+    let all = argc < 2
+    if (all || str_equal(argv[1],"small")) && !small_window() { return 3 }
+    if (all || str_equal(argv[1],"hold")) && !held_pointer() { return 3 }
+    if (all || str_equal(argv[1],"pictures")) && !pictures() { return 3 }
     io_println("PASS hands")
     return 0
 }

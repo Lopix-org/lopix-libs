@@ -1,0 +1,123 @@
+// The pointer may never be lost, also not when the program that holds it hangs or was
+// stopped and can do nothing any more. So the dot that the pointer is kept in belongs to a
+// second process, this program once more. When that one ends, its window is gone, and
+// with it the server ends the hold.
+//
+// It sleeps until the mouse moves. Then it asks the program for a sign of life, at most once
+// in a second, and without one it ends.
+import lopix.pictures.decoder as decoder
+import lopix.pictures.helper as helper
+import lopix.x11.core
+import lopix.x11.events
+import lopix.x11.pinch as fingers
+import lopix.x11.raw
+import lopix.x11.spot
+import std.process
+
+const OPTION = "--lopix-pointer-guard"
+const ANSWER_MS = 1500
+const REST_MS = 1000
+struct PollFd { fd: i32, events: i16, returned: i16 }
+struct Order { window: u32, x: i32, y: i32 }
+// Window is zero for the question whether the program is still there.
+struct Word { window: u32 }
+struct Guard { child: *Process, talk: i64 }
+
+// ---- In the program ----
+
+fn start(g: *Guard, window: u32, x: i64, y: i64) -> bool {
+    var pair: [2]i32
+    // Messages stay whole, and it closes with the last end.
+    if @syscall(53,1,0x80005,0,&pair) != 0 { return false }
+    let talk = pair[0] as i64
+    @syscall(72,talk,4,2048)
+    var name = decoder.decoder_program
+    if name == null { name = "/proc/self/exe" }
+    let argv = [name,OPTION as *const u8]
+    let how = ProcOpts { stdin_mode:PROC_STDIO_FD,stdin_fd:pair[1] as i64,stdout_mode:PROC_STDIO_FD,stdout_fd:pair[1] as i64 }
+    let spawn = decoder.decoder_spawn
+    if spawn != null { g.child = spawn(argv[..],&how) } else { g.child = proc_spawn(argv[..],&how) }
+    @syscall(3,pair[1] as i64)
+    if g.child == null { @syscall(3,talk); return false }
+    g.talk = talk+1
+    let o = Order { window:window,x:x as i32,y:y as i32 }
+    if @syscall(44,talk,&o,sizeof(Order),0x4000,0,0) != sizeof(Order) { stop(g); return false }
+    return true
+}
+fn stop(g: *Guard) {
+    if g.talk != 0 { @syscall(3,g.talk-1) }
+    if g.child != null {
+        proc_kill(g.child)
+        decoder.leave(g.child)
+    }
+    *g = Guard {}
+}
+fn descriptor(g: *const Guard) -> i64 { return g.talk-1 }
+// Answers, and gives the window once it is there. False when the guard is gone.
+fn heard(g: *Guard, window: *u32) -> bool {
+    loop {
+        var q: Word
+        let n = @syscall(45,g.talk-1,&q,sizeof(Word),0x40,0,0)
+        if n == -11 || n == -4 { return true }
+        if n != sizeof(Word) { return false }
+        if q.window != 0 { *window = q.window; continue }
+        let yes = 1u8
+        @syscall(44,g.talk-1,&yes,1,0x4040,0,0)
+    }
+    return true
+}
+
+// ---- The second process ----
+
+fn asked() -> bool { return helper.first_word(OPTION) }
+// One message of the program. 0 is silence for that long, -1 the end.
+fn listen(out: *void, size: i64, ms: i64) -> i64 {
+    var p = PollFd { fd:0,events:1 }
+    let rc = @syscall(7,&p,1,ms)
+    if rc == 0 { return 0 }
+    if rc < 0 { return -1 }
+    let n = @syscall(0,0,out,size)
+    if n <= 0 { return -1 }
+    return n
+}
+fn serve() -> i64 {
+    var o: Order
+    if listen(&o,sizeof(Order),ANSWER_MS) != sizeof(Order) { return 1 }
+    var d: Display
+    var watch: fingers.PinchWatch
+    if !connect(null,&d) { return 1 }
+    let _ = fingers.pinch_open(&watch,&d)
+    let own = Word { window:dot_window(&d,o.window,o.x as i64,o.y as i64) }
+    let motion = 1u32 << RAW_MOTION
+    if !raw_listen(&watch,&d,motion) || !flush_display(&d) { return 1 }
+    // It has to be there before the program names it to the server.
+    var spot: Spot
+    if !pointer_spot(&d,d.screen.root,&spot) { return 1 }
+    if @syscall(1,1,&own,sizeof(Word)) != sizeof(Word) { return 1 }
+    loop {
+        var moved = false
+        var e: Event
+        loop {
+            let n = next(&d,false,&e)
+            if n < 0 { return 1 }
+            if n == 0 { break }
+            if raw_kind(&watch,&e) == RAW_MOTION { moved = true }
+        }
+        var answer: u8
+        if !moved {
+            var p = [PollFd { fd:0,events:1 },PollFd { fd:xcb_get_file_descriptor(d.conn),events:1 }]
+            let rc = @syscall(7,&p,2,-1)
+            if rc < 0 && rc != -4 { return 1 }
+            if p[0].returned != 0 { return 0 }
+            continue
+        }
+        // The next thousand movements are nothing new.
+        if !raw_listen(&watch,&d,0) || !flush_display(&d) { return 1 }
+        let question = Word {}
+        if @syscall(1,1,&question,sizeof(Word)) != sizeof(Word) || listen(&answer,1,ANSWER_MS) != 1 { return 0 }
+        // Only its end comes unasked.
+        if listen(&answer,1,REST_MS) != 0 { return 0 }
+        if !raw_listen(&watch,&d,motion) || !flush_display(&d) { return 1 }
+    }
+    return 0
+}

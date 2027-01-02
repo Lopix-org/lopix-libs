@@ -1,0 +1,250 @@
+// The pointer held by a surface, as games and maps want it: it disappears and stays
+// where it is, and the surface hears only how the mouse moves, without an end at the edge of the
+// screen. Buttons and the wheel arrive as always, and so do keys, which nobody takes here.
+//
+// The pointer must never be lost. What ends the hold is looked at after every event, and
+// hold_guard.fsc ends it when this program hangs. While somebody else has the keyboard for a
+// moment, such as the window manager for one of its keys, the pointer is free and comes
+// back afterwards.
+import std.math
+import lopix.app.clock as clock
+import lopix.app.hold_guard as guards
+import lopix.app.hold_rules as rules
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.menu as menu
+import lopix.app.stage as stages
+import lopix.app.surface as surface
+import lopix.draw.canvas
+import lopix.ui.layout
+import lopix.ui.state
+import lopix.x11.core as x
+import lopix.x11.cursors as cursors
+import lopix.x11.events as ev
+import lopix.x11.grabs as grabs
+import lopix.x11.picture_cursor as drawn
+import lopix.x11.properties as prop
+import lopix.x11.raw as raw
+import lopix.x11.spot as spots
+
+// Why it ended, or did not begin. None: it began.
+enum HoldReason { None,
+    // The application wanted it.
+    Asked,
+    // The window has no keyboard, or the surface does not have it.
+    Keyboard,
+    // Minimized, on another workspace, or the surface is no longer placed.
+    Hidden,
+    Closed,
+    // A menu, a panel or a question is open.
+    Covered,
+    // Somebody else has the pointer, or this server cannot do it.
+    Taken,
+    // This program did not answer for a while.
+    Stopped }
+struct Hold {
+    stage: *stages.Stage, paused: bool, grabs: grabs.ActiveGrabs,
+    // The dot it is kept in: our own until the guard has one.
+    dot: u32, own: bool, guard: guards.Guard, guarded: bool, heard: bool,
+    // Where the pointer was, on the root and in the surface.
+    from: spots.Spot, x: i64, y: i64, desktop: u32,
+    sum: rules.HoldSum, sources: raw.RawSources, empty: u32,
+}
+
+// ---- What an application calls ----
+
+fn begin(s: *stages.Stage) -> HoldReason {
+    let w = s.window
+    if w == null { return HoldReason.Closed }
+    let h = &w.app.hold
+    let d = &w.app.native.display
+    if h.stage == s { return HoldReason.None }
+    let why = trouble(s)
+    if why != HoldReason.None { return why }
+    if !w.app.native.open { return HoldReason.Taken }
+    if h.stage != null { end(w.app,HoldReason.Asked) }
+    let p = stages.part_of(s)
+    let seen = stages.seen_box(w,p)
+    var at: spots.Spot
+    if seen.w < 1 || seen.h < 1 || !spots.pointer_spot(d,w.native.id,&at) { return HoldReason.Hidden }
+    // A page may ask while the pointer is beside it. It goes back there.
+    let px = max_i64(seen.x,min_i64(seen.x+seen.w-1,at.x))
+    let py = max_i64(seen.y,min_i64(seen.y+seen.h-1,at.y))
+    if !raw.raw_listen(&w.app.native.pinch,d,1u32 << raw.RAW_MOTION) { return HoldReason.Taken }
+    // So that the root says when the workspace is another one.
+    let _ = surface.workarea(w)
+    if h.empty == 0 { h.empty = drawn.empty_cursor(d) }
+    h.dot = spots.dot_window(d,w.native.id,px,py)
+    h.own = true
+    if !grabs.confine_pointer(d,&h.grabs,w.native.id,h.dot,h.empty) {
+        x.queue_destroy(d,h.dot)
+        h.dot = 0
+        let _ = raw.raw_listen(&w.app.native.pinch,d,0)
+        let _ = x.flush_display(d)
+        return HoldReason.Taken
+    }
+    h.stage = s
+    h.paused = false
+    h.from = at
+    h.desktop = desktop(w.app)
+    h.sum = rules.HoldSum {}
+    h.sources = raw.RawSources {}
+    let all = stages.whole_box(w,p)
+    h.x = px-all.x
+    h.y = py-all.y
+    h.guarded = false
+    let _ = guards.start(&h.guard,w.native.id,px,py)
+    tell(h,stages.StageKind.HoldBegin,rules.HoldWay {},HoldReason.None)
+    return HoldReason.None
+}
+fn stop(s: *stages.Stage) { if s.window != null && s.window.app.hold.stage == s { end(s.window.app,HoldReason.Asked) } }
+fn held(s: *const stages.Stage) -> bool { return s.window != null && s.window.app.hold.stage == s }
+
+// ---- The hold ----
+
+fn tell(h: *Hold, kind: stages.StageKind, way: rules.HoldWay, why: HoldReason) {
+    let s = h.stage
+    let _ = stages.tell(s,stages.StageEvent { kind:kind,x:h.x,y:h.y,move_x:way.x,move_y:way.y,raw_x:way.raw_x,raw_y:way.raw_y,reason:why })
+}
+fn desktop(a: *const kit.App) -> u32 {
+    var now: [1]u32
+    let c = &a.native
+    if prop.get32(&c.display,c.display.screen.root,c.desktop_atom,6,now[..]) != 1 { return 0 }
+    return now[0]
+}
+// What is in the way of it now.
+fn trouble(s: *const stages.Stage) -> HoldReason {
+    let w = s.window
+    if w.done { return HoldReason.Closed }
+    if !w.native.mapped || stages.part_of(s) == null { return HoldReason.Hidden }
+    if w.popup.kind != input.PopupKind.None || w.want.kind != input.PopupKind.None || w.stack.count > 0 || w.panel.id != 0 ||
+        menu.shown(w) || w.app.dragging.window == w { return HoldReason.Covered }
+    if !w.native.active || !s.focused { return HoldReason.Keyboard }
+    return HoldReason.None
+}
+// Free at once, before anybody hears of it.
+fn end(a: *kit.App, why: HoldReason) {
+    let h = &a.hold
+    let s = h.stage
+    if s == null { return }
+    let d = &a.native.display
+    let _ = raw.raw_listen(&a.native.pinch,d,0)
+    let free = h.paused
+    let _ = grabs.queue_release_grabs(d,&h.grabs)
+    if h.own && h.dot != 0 { x.queue_destroy(d,h.dot) }
+    // Only when it was beside the surface, or the window moved meanwhile.
+    var at: spots.Spot
+    if !free && spots.pointer_spot(d,d.screen.root,&at) && (at.root_x != h.from.root_x || at.root_y != h.from.root_y) {
+        spots.move_pointer(d,h.from.root_x,h.from.root_y)
+    }
+    let _ = x.flush_display(d)
+    guards.stop(&h.guard)
+    let sum = h.sum
+    let last = Hold { stage:s,x:h.x,y:h.y }
+    *h = Hold { empty:h.empty }
+    var own = last
+    // The last movements are not lost.
+    if sum.any { tell(&own,stages.StageKind.HoldMove,sum.way,HoldReason.None) }
+    if s.window != null { tell(&own,stages.StageKind.HoldEnd,rules.HoldWay {},why) }
+}
+// After everything that may have changed something.
+fn check(a: *kit.App) {
+    let s = a.hold.stage
+    if s == null { return }
+    let why = trouble(s)
+    if why != HoldReason.None { end(a,why) }
+}
+// Before the surface or its window goes.
+fn forget(s: *stages.Stage) { if held(s) { end(s.window.app,HoldReason.Closed) } }
+fn finish(a: *kit.App) {
+    end(a,HoldReason.Closed)
+    if a.hold.empty != 0 && a.native.open { cursors.queue_free_cursor(&a.native.display,a.hold.empty) }
+    a.hold = Hold {}
+}
+fn flush(a: *kit.App) {
+    let h = &a.hold
+    if !h.sum.any { return }
+    let way = rules.hold_take(&h.sum,kit.now())
+    tell(h,stages.StageKind.HoldMove,way,HoldReason.None)
+}
+fn pause(a: *kit.App) {
+    let h = &a.hold
+    if h.paused { return }
+    h.paused = true
+    let _ = grabs.queue_release_grabs(&a.native.display,&h.grabs)
+}
+fn go_on(a: *kit.App) {
+    let h = &a.hold
+    if !h.paused { return }
+    if !grabs.confine_pointer(&a.native.display,&h.grabs,h.stage.window.native.id,h.dot,h.empty) { end(a,HoldReason.Taken); return }
+    h.paused = false
+    // Where a tablet is now is no movement.
+    h.sources = raw.RawSources {}
+}
+
+// ---- Events ----
+
+// True when the event was only for this.
+fn event(a: *kit.App, e: *const ev.Event) -> bool {
+    let h = &a.hold
+    let moved = raw.raw_kind(&a.native.pinch,e) == raw.RAW_MOTION
+    if h.stage == null { return moved }
+    if moved {
+        if h.paused { return true }
+        let d = &a.native.display
+        let way = raw.raw_way(raw.raw_source(&h.sources,d,raw.raw_device(e)),e,d.screen.width as i64,d.screen.height as i64)
+        rules.hold_add(&h.sum,rules.HoldWay { x:way.x,y:way.y,raw_x:way.raw_x,raw_y:way.raw_y })
+        return true
+    }
+    if e.kind == 28 && e.window == a.native.display.screen.root && e.atom == a.native.desktop_atom {
+        // It is also written anew when nothing changed.
+        if desktop(a) != h.desktop { end(a,HoldReason.Hidden) }
+        return false
+    }
+    if e.window != h.stage.window.native.id { return false }
+    // Of a grab of the keyboard, and of its end.
+    if e.kind == 10 && e.state == 1 { pause(a) }
+    if e.kind == 9 && e.state == 2 { go_on(a) }
+    return false
+}
+// Before the kit looks at it. Buttons go on, after the movements before them.
+fn feed(w: *kit.Window, e: *const input.Event) -> bool {
+    let h = &w.app.hold
+    if h.stage == null || h.stage.window != w || h.paused { return false }
+    if e.kind == InputKind.Move { return true }
+    flush(w.app)
+    return false
+}
+
+// ---- The loop ----
+
+fn watches(a: *const kit.App) -> i64 { return guards.descriptor(&a.hold.guard) }
+fn deadline(a: *kit.App) -> i64 { return rules.hold_due(&a.hold.sum,clock.frame(a)) }
+fn turn(a: *kit.App) -> bool {
+    let h = &a.hold
+    if h.stage == null { return false }
+    check(a)
+    if h.stage == null { return true }
+    if h.heard {
+        h.heard = false
+        var dot: u32
+        if !guards.heard(&h.guard,&dot) {
+            guards.stop(&h.guard)
+            // One that never began leaves the hold as it is.
+            if h.guarded { end(a,HoldReason.Stopped); return true }
+        }
+        if dot != 0 {
+            let old = h.dot
+            h.guarded = true
+            h.dot = dot
+            if !h.paused && !grabs.confine_pointer(&a.native.display,&h.grabs,h.stage.window.native.id,dot,h.empty) { h.dot = old; end(a,HoldReason.Taken); return true }
+            if h.own { x.queue_destroy(&a.native.display,old) }
+            h.own = false
+            let _ = x.flush_display(&a.native.display)
+        }
+    }
+    let due = deadline(a)
+    if due == 0 || kit.now() < due { return false }
+    flush(a)
+    return true
+}

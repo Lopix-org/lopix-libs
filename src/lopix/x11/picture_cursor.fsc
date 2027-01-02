@@ -1,0 +1,69 @@
+// A pointer made of a picture: 32 bits for each dot, blue first, multiplied with their
+// alpha. xcb/render.h, version 0.5. And the one that shows nothing.
+import std.mem
+import lopix.x11.core
+import lopix.x11.rounding
+import lopix.x11.shm as shm
+import lopix.x11.windows
+import lopix.x11.wire as wire
+
+extern "libxcb-render.so.0" fn xcb_render_create_cursor(c: *void, id: u32, source: u32, x: u16, y: u16) -> u32
+extern "libxcb-render.so.0" fn xcb_render_query_version(c: *void, major: u32, minor: u32) -> u32
+extern "libxcb-render.so.0" fn xcb_render_query_version_reply(c: *void, seq: u32, err: **u8) -> *Reply
+extern "libxcb.so.1" fn xcb_create_cursor(c: *void, id: u32, source: u32, mask: u32, r: u16, g: u16, b: u16,
+    r2: u16, g2: u16, b2: u16, x: u16, y: u16) -> u32
+
+// Nothing at all: one dot that the mask leaves out.
+fn empty_cursor(d: *const Display) -> u32 {
+    let bare = xcb_generate_id(d.conn)
+    let id = xcb_generate_id(d.conn)
+    let gc = xcb_generate_id(d.conn)
+    let zero = 0u32
+    xcb_create_pixmap(d.conn,1,bare,d.screen.root,1,1)
+    shm.xcb_create_gc(d.conn,gc,bare,4,&zero)
+    shm.fill_box(d,bare,gc,0,0,0,1,1)
+    xcb_create_cursor(d.conn,id,bare,bare,0,0,0,0,0,0,0,0)
+    let _ = wire.xcb_free_gc(d.conn,gc)
+    let _ = wire.xcb_free_pixmap(d.conn,bare)
+    return id
+}
+
+const PICTURE_SIDE = 128
+// The format with alpha, or zero: the server cannot do it.
+fn picture_format(d: *const Display) -> u32 {
+    let e = xcb_query_extension_reply(d.conn,xcb_query_extension(d.conn,6,"RENDER"),null)
+    if e == null { return 0 }
+    let there = e.bytes[8] != 0
+    d.release(e as *void)
+    if !there { return 0 }
+    let v = xcb_render_query_version_reply(d.conn,xcb_render_query_version(d.conn,0,11),null)
+    if v == null { return 0 }
+    let new = v.words[2] > 0 || v.words[3] >= 5
+    d.release(v as *void)
+    if !new { return 0 }
+    let f = xcb_render_query_pict_formats_reply(d.conn,xcb_render_query_pict_formats(d.conn),null)
+    if f == null { return 0 }
+    defer d.release(f as *void)
+    let all = ((f as *const u8)+sizeof(RenderFormats)) as *const RenderFormat
+    for &q in all[..f.count as i64] {
+        if q.kind == 1 && q.depth == 32 && q.alpha == 24 && q.alpha_mask == 255 && q.red == 16 && q.red_mask == 255 &&
+            q.green == 8 && q.green_mask == 255 && q.blue == 0 && q.blue_mask == 255 { return q.id }
+    }
+    return 0
+}
+// The numbers are checked before. Dots are wide*high without gaps.
+fn picture_cursor(d: *const Display, format: u32, dots: []const u32, wide: i64, high: i64, hot_x: i64, hot_y: i64) -> u32 {
+    if format == 0 || wide < 1 || high < 1 || wide > PICTURE_SIDE || high > PICTURE_SIDE || dots.len < wide*high { return 0 }
+    let store = xcb_generate_id(d.conn)
+    let picture = xcb_generate_id(d.conn)
+    let id = xcb_generate_id(d.conn)
+    xcb_create_pixmap(d.conn,32,store,d.screen.root,wide as u16,high as u16)
+    let gc = shm.shm_gc(d,store)
+    shm.xcb_put_image(d.conn,2,store,gc,wide as u16,high as u16,0,0,0,32,(wide*high*4) as u32,dots.ptr as *const u8)
+    shm.xcb_free_gc(d.conn,gc)
+    xcb_render_create_picture(d.conn,picture,store,format,0,null)
+    xcb_render_create_cursor(d.conn,id,picture,hot_x as u16,hot_y as u16)
+    xcb_render_free_picture(d.conn,picture)
+    let _ = wire.xcb_free_pixmap(d.conn,store)
+    return id
+}

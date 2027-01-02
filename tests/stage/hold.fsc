@@ -1,0 +1,100 @@
+// The sum of movements between two pictures, what a device says about its axes, and the
+// pictures that a pointer is made of.
+import std.io
+import lopix.app.hold_rules
+import lopix.app.pointer_pictures
+import lopix.x11.raw
+import lopix.x11.events
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+fn put(b: []u8, at: i64, v: u32, size: i64) { for i in 0..size { b[at+i] = (v >> (8*i) as u32) as u8 } }
+fn main() -> i64 {
+    var s: HoldSum
+    check(hold_due(&s,16) == 0,"nothing wakes without a movement")
+    hold_add(&s,HoldWay { x:1.5,y:-2.0,raw_x:1.0,raw_y:-1.0 })
+    check(hold_due(&s,16) <= 16,"the first one at once")
+    hold_add(&s,HoldWay { x:2.5,y:-3.0,raw_x:2.0,raw_y:-4.0 })
+    var w = hold_take(&s,1000)
+    check(w.x == 4.0 && w.y == -5.0 && w.raw_x == 3.0 && w.raw_y == -5.0,"the sum of all")
+    check(!s.any && hold_due(&s,16) == 0,"told once")
+    hold_add(&s,HoldWay { x:1.0 })
+    check(hold_due(&s,16) == 1016,"one message for each picture")
+    let none = 0.0
+    hold_add(&s,HoldWay { x:none/none,y:5.0 })
+    hold_add(&s,HoldWay { x:1.0/none })
+    hold_add(&s,HoldWay { raw_y:-1.0e9 })
+    w = hold_take(&s,1016)
+    check(w.x == 1.0 && w.y == 0.0 && w.raw_y == 0.0,"no nonsense")
+    hold_add(&s,HoldWay {})
+    check(!s.any,"no movement at all")
+    for i in 0..100000 { hold_add(&s,HoldWay { x:900.0 }) }
+    check(hold_take(&s,0).x == 90000000.0,"no end")
+
+    // A device of two axes, 0 to 1000 and 0 to 500, that says places.
+    var b: [32+12+2*44]u8
+    put(b[..],8,1,2); put(b[..],38,2,2)
+    for i in 0..2 {
+        let at = 44+44*i
+        put(b[..],at,2,2); put(b[..],at+2,11,2); put(b[..],at+6,i as u32,2)
+        put(b[..],at+20,(1000-500*i) as u32,4)
+        b[at+40] = 1
+    }
+    var q = raw_read(b[..],7)
+    check(q.id == 7 && q.axes[0].places && q.axes[1].places && q.axes[0].most == 1000.0 && q.axes[1].most == 500.0,"axes")
+    check(!raw_read(b[..60],7).axes[0].places,"cut off")
+    var e = Event { kind:35,more_count:9 }
+    e.raw.shorts[11] = 1
+    e.more[0] = 3; e.more[1] = 100; e.more[3] = 100; e.more[5] = 100; e.more[7] = 100
+    var r = raw_way(&q,&e,2000,1000)
+    check(r.x == 0.0 && r.y == 0.0,"the first place is no movement")
+    e.more[1] = 150; e.more[3] = 90
+    r = raw_way(&q,&e,2000,1000)
+    check(r.x == 100.0 && r.y == -20.0,"places become ways")
+    var mouse: RawSource
+    e.more[1] = 0xfffffffe; e.more[2] = 0x80000000; e.more[5] = 0xfffffffd
+    r = raw_way(&mouse,&e,2000,1000)
+    check(r.x == -1.5 && r.raw_x == -3.0 && r.y == 90.0 && r.raw_y == 100.0,"both speeds")
+    // Only down, and the wheel beside it.
+    e.more[0] = 10
+    r = raw_way(&mouse,&e,2000,1000)
+    check(r.x == 0.0 && r.y == -1.5,"one axis")
+    e.more_count = 6
+    r = raw_way(&mouse,&e,2000,1000)
+    check(r.y == 0.0,"a short event")
+    e.raw.shorts[11] = 0xffff
+    r = raw_way(&mouse,&e,2000,1000)
+    check(r.y == 0.0,"a mask without end")
+
+    var dots: [64]u32
+    for i in 0..64 { dots[i] = 0x80808080+i as u32 }
+    let p = PointerPicture { dots:dots[..],width:8,height:8,hot_x:7,hot_y:0 }
+    check(picture_fits(&p),"a picture")
+    for bad in [PointerPicture { dots:dots[..],width:9,height:8 },PointerPicture { dots:dots[..],width:0,height:8 },PointerPicture { dots:dots[..],width:8,height:-8 },
+        PointerPicture { dots:dots[..],width:0x4000000000000000,height:4 },PointerPicture { dots:dots[..],width:129,height:0 },
+        PointerPicture { dots:dots[..],width:8,height:8,hot_x:8 },PointerPicture { dots:dots[..],width:8,height:8,hot_y:-1 }] { check(!picture_fits(&bad),"a wrong number") }
+    check(picture_dot(0x40ff2040) == 0x40402040 && picture_dot(0x00ffffff) == 0 && picture_dot(0xff123456) == 0xff123456,"no color above its alpha")
+    var l: Pictures
+    check(picture_find(&l,&p) == null,"none yet")
+    for i in 0..KEPT+4 {
+        dots[0] = 0xff000000+i as u32
+        let to = picture_room(&l)
+        picture_drop(to)
+        check(picture_keep(&l,to,&p),"memory")
+        to.id = (i+1) as u32
+        check(picture_find(&l,&p) == to,"the same again")
+        // The second one is always in use.
+        dots[0] = 0xff000001
+        if i >= 1 { let found = picture_find(&l,&p); check(found != null && found.id == 2,"what is used stays") }
+    }
+    dots[0] = 0xff000000
+    check(picture_find(&l,&p) == null,"the oldest one went")
+    for &k in l.items { picture_drop(k) }
+    if failures != 0 { return 1 }
+    io_println("PASS hold")
+    return 0
+}

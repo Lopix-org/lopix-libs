@@ -43,7 +43,7 @@ editor, testing a field and using the libraries in your own project.
 | --- | --- |
 | [Starter project](examples/starter/) | A working app with persistent settings, keyboard shortcuts and Undo |
 | [Note](examples/note.fsc) | A single window with editable state and a placeholder for saving |
-| [Player](examples/player.fsc) | Pictures in shared memory, and a small window above all others |
+| [Player](examples/player.fsc) | Pictures in shared memory, a small window above all others, and a pointer that is held |
 | [Gallery](examples/scene.fsc) | Drawing controls onto a Cairo canvas |
 | [Application kit](src/lopix/app/kit.fsc) | Window, control and action APIs |
 
