@@ -10,7 +10,7 @@
 
 `kit.hold_pointer` holds the pointer for a surface, as games and maps want it, and `kit.stage_pointer_picture` gives it a picture as pointer. A program that does anything before `kit.run` calls `kit.picture_helper` first of all, also for the held pointer.
 
-`SideRow.uses` shows at a tab that its page shares the screen, or uses the camera or the microphone. A new icon, `ShareScreen`, goes with it.
+`SideRow.uses` shows at a tab that its page shares the screen, or uses the camera or the microphone, and at a closed folder that a tab in it shares the screen. A new icon, `ShareScreen`, goes with it.
 
 ## 0.2.1
 
