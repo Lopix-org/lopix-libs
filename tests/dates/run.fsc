@@ -1,0 +1,425 @@
+// The calendar without a display: the rules of days and weeks with known dates, and the
+// control by keyboard and pointer for all five kinds.
+import std.io
+import std.mem
+import lopix.app.dates as wiring
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.i18n.date_words
+import lopix.i18n.dates
+import lopix.i18n.locale
+import lopix.theme.index
+import lopix.ui.calendar
+import lopix.ui.commands
+import lopix.ui.control
+import lopix.ui.layout
+import lopix.ui.push_button
+import lopix.ui.state
+
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+fn same(a: *const u8, b: *const u8) -> bool { return str_equal(a,b) }
+
+// ---- Rules ----
+
+struct Known { y: i64, m: i64, d: i64, weekday: i64, year: i64, week: i64 }
+fn rules() {
+    check(date_ok(2024,2,29) && !date_ok(2023,2,29) && !date_ok(1900,2,29) && date_ok(2000,2,29),"leap years")
+    check(!date_ok(0,1,1) && !date_ok(10000,1,1) && !date_ok(2027,13,1) && !date_ok(2027,0,1) && !date_ok(2027,4,31) && !date_ok(2027,4,0),"days that do not exist")
+    check(!time_ok(24,0,0) && !time_ok(0,60,0) && !time_ok(0,0,60) && !time_ok(-1,0,0) && time_ok(23,59,59),"times that do not exist")
+    let all = [Known { y:1,m:1,d:1,weekday:1,year:1,week:1 },Known { y:1970,m:1,d:1,weekday:4,year:1970,week:1 },
+        Known { y:2000,m:2,d:29,weekday:2,year:2000,week:9 },Known { y:2005,m:1,d:1,weekday:6,year:2004,week:53 },
+        Known { y:2008,m:12,d:29,weekday:1,year:2009,week:1 },Known { y:2010,m:1,d:3,weekday:0,year:2009,week:53 },
+        Known { y:2020,m:12,d:31,weekday:4,year:2020,week:53 },Known { y:2021,m:1,d:3,weekday:0,year:2020,week:53 },
+        Known { y:2024,m:12,d:30,weekday:1,year:2025,week:1 },Known { y:2027,m:6,d:18,weekday:5,year:2027,week:24 },
+        Known { y:9999,m:12,d:31,weekday:5,year:9999,week:52 }]
+    for &k in all {
+        let n = day_number(k.y,k.m,k.d)
+        let w = week_of_day(n)
+        check(weekday_of(n) == k.weekday && w.year == k.year && w.week == k.week,"weekday and week of a known day")
+        check(week_monday(w.year,w.week) == monday_of(n),"the week leads back to its Monday")
+    }
+    check(day_number(1,1,1) == 1 && day_number(1970,1,1) == 719163 && day_number(9999,12,31) == DAY_MOST,"numbers of days")
+    check(week_monday(2021,53) == 0 && week_monday(2020,53) != 0 && week_monday(2020,0) == 0,"years with 52 and 53 weeks")
+    var whole = true
+    var last = Moment {}
+    for n in 1..DAY_MOST+1 {
+        // Every day would take a second. All days around the ends of months and years do not.
+        if n > 800 && n < DAY_MOST-800 && n%97 != 0 && n%146097 > 800 { continue }
+        let m = day_moment(n)
+        if day_number(m.year,m.month,m.day) != n || (m.year == last.year && m.month == last.month && m.day == last.day) { whole = false }
+        last = m
+    }
+    check(whole,"a number is a day and the other way round")
+    let jan = day_number(2027,1,31)
+    check(add_months(jan,1) == day_number(2027,2,28) && add_months(jan,13) == day_number(2028,2,29) && add_months(jan,-2) == day_number(2026,11,30),"a shorter month")
+    check(add_months(1,-1) == 1 && add_months(DAY_MOST,1) == DAY_MOST,"the ends of the calendar")
+}
+fn words() {
+    let w = english()
+    var out: [128]u8
+    date_in_words(&w,day_number(2027,6,18),out[..])
+    check(same(&out,"Friday, 18 June 2027"),"a day in words")
+    month_in_words(&w,day_number(2027,6,18),out[..])
+    check(same(&out,"June 2027"),"a month in words")
+    var us: DateWords
+    words_of_locale("en_US.UTF-8",&us)
+    date_in_words(&us,day_number(2027,6,18),out[..])
+    check(us.first == 0 && !us.hours24 && same(&out,"Friday, June 18, 2027"),"the order of another language")
+}
+fn limits() {
+    let time = DateSpec { kind:DateKind.Time,has_least:true,least:Moment { hour:22 },has_most:true,most:Moment { hour:6 } }
+    check(moment_fits(&time,Moment { hour:23 }) && moment_fits(&time,Moment { hour:3 }) && !moment_fits(&time,Moment { hour:12 }),"a time over midnight")
+    let week = DateSpec { kind:DateKind.Week,has_least:true,least:on(2027,6,16),has_most:true,most:on(2027,6,22) }
+    check(moment_fits(&week,on(2027,6,14)) && moment_fits(&week,on(2027,6,27)) && !moment_fits(&week,on(2027,6,13)) && !moment_fits(&week,on(2027,6,28)),"whole weeks")
+    let both = DateSpec { kind:DateKind.DayTime,has_least:true,least:Moment { year:2027,month:6,day:18,hour:12 } }
+    check(moment_fits(&both,Moment { year:2027,month:6,day:18,hour:12 }) && !moment_fits(&both,Moment { year:2027,month:6,day:18,hour:11,minute:59 }),"a day with a time")
+    let odd = DateSpec { kind:DateKind.Day,has_least:true,least:on(2027,2,30),has_most:true,most:on(-5,99,1) }
+    check(moment_fits(&odd,on(1,1,1)) && moment_fits(&odd,on(9999,12,31)) && !moment_fits(&odd,on(2027,2,30)),"limits that do not exist")
+}
+fn on(y: i64, m: i64, d: i64) -> Moment { return Moment { year:y,month:m,day:d } }
+
+// ---- The control ----
+
+const LEFT = 0xff51u32
+const UP = 0xff52u32
+const RIGHT = 0xff53u32
+const DOWN = 0xff54u32
+const PAGE_UP = 0xff55u32
+const PAGE_DOWN = 0xff56u32
+const HOME = 0xff50u32
+const END = 0xff57u32
+const ENTER = 0xff0du32
+const TAB = 0xff09u32
+const PICK = 5
+struct Model { spec: DateSpec, state: DateState, words: DateWords, changes: i64, dones: i64, value: i64, box: Box }
+var model: Model
+var app: kit.App
+fn view(data: *void, w: *kit.Window) {
+    let s = data as *Model
+    let z = kit.date_picker_size(w,&s.spec)
+    s.box = Box { x:10,y:10,w:z.w,h:z.h }
+    kit.date_picker(w,PICK,s.box,&s.spec,&s.state)
+    kit.button(w,1,Box { x:10,y:500,w:120,h:34 },PushButton { name:"After" },null)
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    let s = data as *Model
+    if a.id != PICK { return }
+    if a.kind == kit.ActionKind.Change { s.changes += 1; s.value = a.value }
+    if a.kind == kit.ActionKind.Submit { s.dones += 1 }
+}
+fn start(kind: DateKind) {
+    model = Model {}
+    words_of_locale(null,&model.words)
+    model.spec = DateSpec { name:"Arrival",kind:kind,today:Moment { year:2027,month:6,day:15,hour:9,minute:41,second:7 },words:&model.words }
+}
+fn open(rtl: bool) -> *kit.Window {
+    var style = kit.Style { rtl:rtl }
+    resolve(Appearance { scale:100,reduced_motion:true },&style.theme)
+    let p = kit.Program { id:"org.example.Dates",name:"Dates",width:600,height:560,least_width:200,least_height:200,view:view,act:act,style:&style }
+    let w = trial.open(&app,&p,&model as *void,600,560)
+    kit.focus(w,PICK)
+    w.rebuild = true
+    trial.settle(w)
+    return w
+}
+fn at(y: i64, m: i64, d: i64) -> bool {
+    let q = &model.state
+    return q.set && q.at.year == y && q.at.month == m && q.at.day == d
+}
+fn clock_is(h: i64, m: i64, s: i64) -> bool { let q = &model.state; return q.set && q.at.hour == h && q.at.minute == m && q.at.second == s }
+// Where the keyboard is.
+fn cursor(w: *kit.Window, part: DatePart, y: i64, m: i64, d: i64) -> bool {
+    return w.state.focus.name == PICK && w.state.focus.part == part as i64 && w.state.focus.object == day_number(y,m,d)
+}
+fn in_part(w: *kit.Window, part: DatePart) -> bool { return w.state.focus.name == PICK && w.state.focus.part == part as i64 }
+fn frame(w: *kit.Window) -> *DateFrame { return wiring.frame_of(parts.of(w,kit.key(PICK,1))) }
+fn press(w: *kit.Window, part: DatePart, object: i64) {
+    var k = part_of_date(kit.key(PICK,1),part as i64)
+    if object != 0 { k.object = object }
+    let b = date_place(frame(w),k).device
+    spot(w,b.x+b.w/2,b.y+b.h/2,1)
+}
+fn spot(w: *kit.Window, x: i64, y: i64, button: u8) {
+    var e = input.Event { kind:InputKind.Move,time:1000,x:x,y:y }
+    input.event(w,&e); trial.settle(w)
+    e.kind = InputKind.Down; e.button = button
+    input.event(w,&e); trial.settle(w)
+    e.kind = InputKind.Up
+    input.event(w,&e); trial.settle(w)
+}
+fn keys(w: *kit.Window, s: *const u8) { for c in s[..str_len(s)] { trial.key(w,c as u32,0) } }
+
+fn day() {
+    start(DateKind.Day)
+    model.state.at = on(2027,6,18)
+    model.state.set = true
+    let w = open(false)
+    check(cursor(w,DatePart.Day,2027,6,18),"the keyboard begins on the chosen day")
+    trial.key(w,RIGHT,0); check(cursor(w,DatePart.Day,2027,6,19),"Right is a day")
+    trial.key(w,LEFT,0); trial.key(w,LEFT,0); check(cursor(w,DatePart.Day,2027,6,17),"Left is a day")
+    trial.key(w,DOWN,0); check(cursor(w,DatePart.Day,2027,6,24),"Down is a week")
+    trial.key(w,UP,0); trial.key(w,UP,0); check(cursor(w,DatePart.Day,2027,6,10),"Up is a week")
+    trial.key(w,HOME,0); check(cursor(w,DatePart.Day,2027,6,7),"Home is the first day of the week")
+    trial.key(w,END,0); check(cursor(w,DatePart.Day,2027,6,13),"End is the last one")
+    trial.key(w,PAGE_DOWN,0); check(cursor(w,DatePart.Day,2027,7,13) && same(&frame(w).heading,"July 2027"),"Page Down is a month")
+    trial.key(w,PAGE_UP,0); trial.key(w,PAGE_UP,0); check(cursor(w,DatePart.Day,2027,5,13),"Page Up is a month")
+    trial.key(w,PAGE_DOWN,COMMAND_SHIFT); check(cursor(w,DatePart.Day,2028,5,13),"with Shift it is a year")
+    trial.key(w,PAGE_UP,COMMAND_SHIFT); check(cursor(w,DatePart.Day,2027,5,13),"and back")
+    check(model.changes == 0 && at(2027,6,18),"going around chooses nothing")
+    trial.key(w,ENTER,0); check(at(2027,5,13) && model.changes == 1 && model.dones == 1 && model.value == 1,"Enter chooses")
+    trial.key(w,ENTER,0); check(model.changes == 1 && model.dones == 2,"the same day again is no change, but done")
+    trial.key(w,RIGHT,0); trial.key(w,' ',0); check(at(2027,5,14),"Space chooses, too")
+    trial.key(w,TAB,0); check(in_part(w,DatePart.Today),"the days are one stop")
+    trial.key(w,TAB,0); check(in_part(w,DatePart.Clear),"then Clear")
+    trial.key(w,TAB,0); check(w.state.focus.name == 1,"then what comes after")
+    trial.key(w,TAB,COMMAND_SHIFT); trial.key(w,ENTER,0)
+    check(!model.state.set && model.value == 0 && valid_key(w.state.focus),"Clear leaves nothing, and the keyboard somewhere")
+    // The pointer.
+    press(w,DatePart.Onward,0); check(same(&frame(w).heading,"June 2027") && in_part(w,DatePart.Onward),"a press on the arrow")
+    press(w,DatePart.Back,0); press(w,DatePart.Back,0); check(same(&frame(w).heading,"April 2027"),"and back")
+    press(w,DatePart.Day,day_number(2027,5,1)); check(at(2027,5,1) && same(&frame(w).heading,"May 2027"),"a day of the month beside it")
+    press(w,DatePart.Today,0); check(at(2027,6,15) && same(&frame(w).heading,"June 2027"),"Today")
+    press(w,DatePart.Title,0); check(frame(w).level == DateLevel.Months && same(&frame(w).heading,"2027") && in_part(w,DatePart.Title),"the head leads to the months")
+    press(w,DatePart.Title,0); check(frame(w).level == DateLevel.Years && same(&frame(w).heading,"2017 – 2028") && in_part(w,DatePart.Year),"and to the years")
+    press(w,DatePart.Year,day_number(2024,1,1)); check(frame(w).level == DateLevel.Months && cursor(w,DatePart.Month,2024,6,1),"a year leads to its months")
+    trial.key(w,DOWN,0); check(cursor(w,DatePart.Month,2024,9,1),"Down is a row of months")
+    trial.key(w,HOME,0); check(cursor(w,DatePart.Month,2024,1,1),"Home is January")
+    trial.key(w,RIGHT,0); trial.key(w,ENTER,0); check(cursor(w,DatePart.Day,2024,2,15) && frame(w).level == DateLevel.Days,"a month leads to its days")
+    check(at(2027,6,15) && model.state.set,"and none of it chose anything")
+    // The application writes another day.
+    model.state.at = on(2000,2,29)
+    w.rebuild = true
+    trial.settle(w)
+    check(same(&frame(w).heading,"February 2000"),"a new day of the application is in sight")
+    trial.close(w)
+}
+fn edges() {
+    start(DateKind.Day)
+    model.spec.has_least = true; model.spec.least = on(2027,6,10)
+    model.spec.has_most = true; model.spec.most = on(2027,7,5)
+    model.spec.required = true
+    var w = open(false)
+    check(cursor(w,DatePart.Day,2027,6,15),"without a day it begins today")
+    press(w,DatePart.Day,day_number(2027,6,9)); check(!model.state.set && model.changes == 0,"a day before the least one takes no press")
+    trial.key(w,UP,0); check(cursor(w,DatePart.Day,2027,6,10),"the keyboard stops at the least one")
+    trial.key(w,PAGE_DOWN,0); trial.key(w,PAGE_DOWN,0); check(cursor(w,DatePart.Day,2027,7,5),"and at the most one")
+    check(frame(w).clear.logical.w == 0,"no Clear when something must be chosen")
+    press(w,DatePart.Onward,0); check(same(&frame(w).heading,"July 2027"),"no month after it")
+    press(w,DatePart.Back,0); check(same(&frame(w).heading,"June 2027") && in_part(w,DatePart.Day),"the keyboard leaves an arrow that ends")
+    trial.close(w)
+    // Least above most, and today is no day: nothing to choose, and nothing falls over.
+    model.spec.least = on(2028,1,1)
+    model.spec.today = on(2027,2,31)
+    model.state = DateState { at:on(-4,77,0),set:true }
+    w = open(false)
+    check(!model.state.set && !moment_fits(&model.spec,on(2027,12,1)),"numbers of no day")
+    for &a in frame(w).cells[..frame(w).count] { check(a.off,"no day can be chosen") }
+    for sym in [LEFT,DOWN,PAGE_UP,PAGE_DOWN,HOME,END,ENTER] { trial.key(w,sym,0) }
+    check(model.changes == 0,"and no key chooses one")
+    trial.close(w)
+    // The first and the last day of all.
+    start(DateKind.Day)
+    model.state = DateState { at:on(1,1,1),set:true }
+    w = open(false)
+    for sym in [LEFT,UP,PAGE_UP,HOME] { trial.key(w,sym,0) }
+    check(cursor(w,DatePart.Day,1,1,1),"nothing is before the first day")
+    model.state = DateState { at:on(9999,12,31),set:true }
+    w.rebuild = true
+    trial.settle(w)
+    kit.focus(w,PICK)
+    trial.settle(w)
+    for sym in [RIGHT,DOWN,PAGE_DOWN] { trial.key(w,sym,0) }
+    check(cursor(w,DatePart.Day,9999,12,31),"and nothing after the last one")
+    trial.close(w)
+}
+// Nothing below the days moves, whatever the month. February 2027 has four weeks, August six.
+fn heights() {
+    start(DateKind.Day)
+    model.spec.today = on(2027,2,1)
+    let w = open(false)
+    let four = date_place(frame(w),part_of_date(kit.key(PICK,1),DatePart.Today as i64)).device
+    let all = model.box
+    check(frame(w).count == 35,"always five weeks")
+    for i in 0..6 { trial.key(w,PAGE_DOWN,0) }
+    let six = date_place(frame(w),part_of_date(kit.key(PICK,1),DatePart.Today as i64)).device
+    check(frame(w).count == 42 && four.y == six.y && all.h == model.box.h,"six weeks in the same room")
+    for &a in frame(w).cells[..42] {
+        let b = a.box.device
+        check(contains(frame(w).outer.device,b.x+b.w-1,b.y+b.h-1),"a day lies inside")
+    }
+    for i in 0..35 {
+        let b = frame(w).cells[i].box.device
+        check(frame(w).cells[i+7].box.device.y >= b.y+b.h,"weeks lie below each other")
+    }
+    trial.close(w)
+}
+fn mirrored() {
+    start(DateKind.DayTime)
+    model.state = DateState { at:Moment { year:2027,month:6,day:18,hour:14,minute:30 },set:true }
+    let w = open(true)
+    trial.key(w,LEFT,0); check(cursor(w,DatePart.Day,2027,6,19),"Left goes on from right to left")
+    let f = frame(w)
+    check(f.cells[0].box.device.x > f.cells[6].box.device.x && f.back.device.x > f.onward.device.x,"the week begins at the right")
+    check(f.units[0].device.x < f.units[1].device.x,"a time stays as it is")
+    trial.close(w)
+}
+fn day_time() {
+    start(DateKind.DayTime)
+    let w = open(false)
+    trial.key(w,RIGHT,0)
+    trial.key(w,ENTER,0); check(at(2027,6,16) && clock_is(9,41,0) && model.changes == 1 && model.dones == 0,"a day takes the time of now and waits for another")
+    trial.key(w,TAB,0); check(in_part(w,DatePart.Hour),"then the hour")
+    keys(w,"1"); check(clock_is(1,41,0) && in_part(w,DatePart.Hour),"one digit")
+    keys(w,"8"); check(clock_is(18,41,0) && in_part(w,DatePart.Minute),"two digits go on")
+    keys(w,"7"); check(clock_is(18,7,0) && in_part(w,DatePart.Minute),"a digit that no other can follow")
+    trial.key(w,DOWN,0); check(clock_is(18,6,0),"Down")
+    trial.key(w,PAGE_UP,0); check(clock_is(18,16,0),"Page Up is ten")
+    trial.key(w,LEFT,0); trial.key(w,UP,0); check(clock_is(19,16,0),"Left, and Up")
+    trial.key(w,END,0); check(clock_is(23,16,0),"End")
+    trial.key(w,UP,0); check(clock_is(0,16,0) && at(2027,6,16),"around at midnight, and the day stays")
+    let b = frame(w).units[0].device
+    spot(w,b.x+b.w/2,b.y+b.h/2,4); check(clock_is(1,16,0),"the wheel over the hour")
+    let m = frame(w).units[1].device
+    spot(w,m.x+m.w/2,m.y+m.h/2,4); check(clock_is(1,16,0),"not over a number without the keyboard")
+    press(w,DatePart.Onward,0); press(w,DatePart.Hour,0); trial.key(w,UP,0)
+    check(clock_is(2,16,0) && same(&frame(w).heading,"July 2027"),"a new time leaves the month in sight")
+    trial.key(w,ENTER,0); check(model.dones == 1,"Enter is done")
+    trial.close(w)
+}
+fn time() {
+    start(DateKind.Time)
+    model.spec.seconds = true
+    var w = open(false)
+    check(in_part(w,DatePart.Hour),"a time begins with the hour")
+    trial.key(w,ENTER,0); check(model.dones == 0,"nothing is not done")
+    keys(w,"5"); check(clock_is(5,0,0) && in_part(w,DatePart.Minute),"an hour is a whole hour")
+    keys(w,"30"); keys(w,"15"); check(clock_is(5,30,15),"hour, minute and second")
+    press(w,DatePart.Today,0); check(clock_is(9,41,7) && model.dones == 1,"Now")
+    trial.close(w)
+    // Twelve hours.
+    start(DateKind.Time)
+    model.words.hours24 = false
+    model.state = DateState { at:Moment { hour:0,minute:5 },set:true }
+    w = open(false)
+    check(unit_value(&model.spec,model.state.at,DatePart.Hour as i64) == 12,"midnight is twelve")
+    keys(w,"12"); check(clock_is(0,5,0),"and stays that")
+    keys(w,"p"); check(clock_is(12,5,0),"p is the afternoon")
+    trial.key(w,RIGHT,0); check(in_part(w,DatePart.Half),"the half of the day")
+    trial.key(w,' ',0); check(clock_is(0,5,0),"Space turns it")
+    trial.close(w)
+    // Typing may leave the limits and is marked. The arrows come back.
+    start(DateKind.Time)
+    model.spec.has_least = true; model.spec.least = Moment { hour:8 }
+    model.spec.has_most = true; model.spec.most = Moment { hour:18 }
+    w = open(false)
+    keys(w,"20"); check(clock_is(20,0,0) && frame(w).wrong && !kit.date_fits(&model.spec,&model.state),"a time outside is marked")
+    trial.key(w,LEFT,0); trial.key(w,UP,0); check(clock_is(18,0,0) && !frame(w).wrong,"an arrow goes to the nearest one")
+    trial.close(w)
+}
+fn month() {
+    start(DateKind.Month)
+    let w = open(false)
+    check(cursor(w,DatePart.Month,2027,6,1) && same(&frame(w).heading,"2027"),"only months")
+    trial.key(w,RIGHT,0); trial.key(w,ENTER,0); check(at(2027,7,1) && model.dones == 1,"a month is its first day")
+    trial.key(w,PAGE_DOWN,0); check(cursor(w,DatePart.Month,2028,7,1),"Page Down is a year")
+    press(w,DatePart.Title,0); check(frame(w).level == DateLevel.Years,"the years")
+    press(w,DatePart.Year,day_number(2020,1,1)); check(frame(w).level == DateLevel.Months && at(2027,7,1),"a year leads to its months")
+    press(w,DatePart.Today,0); check(at(2027,6,1),"this month")
+    trial.close(w)
+}
+fn week() {
+    start(DateKind.Week)
+    // Weeks begin on Monday in every language.
+    model.words.first = 0
+    let w = open(false)
+    check(cursor(w,DatePart.Week,2027,6,14),"a week is its Monday")
+    trial.key(w,DOWN,0); trial.key(w,ENTER,0); check(at(2027,6,21) && model.dones == 1,"Down and Enter")
+    let box = frame(w).days[7*1+5].box.device
+    spot(w,box.x+5,box.y+5,1); check(at(2027,6,7),"a press anywhere in the row")
+    trial.key(w,RIGHT,0); check(cursor(w,DatePart.Week,2027,6,14),"Right is a week, too")
+    var said: [256]u8
+    cell_words(frame(w),&frame(w).cells[2],said[..])
+    check(same(&said,"Week 24, Monday, 14 June 2027 – Sunday, 20 June 2027"),"what a reader says")
+    trial.close(w)
+}
+
+// ---- Pictures ----
+
+var folder: *const u8
+fn picture(name: *const u8, a: Appearance, rtl: bool, tag: *const u8) {
+    var t: kit.Style
+    t.rtl = rtl
+    var look = a
+    look.reduced_motion = true
+    resolve(look,&t.theme)
+    var p = kit.Program { id:"org.example.Dates",name:"Dates",width:600,height:560,least_width:200,least_height:200,view:show,act:act,style:&t }
+    if tag != null { words_of_locale(tag,&model.words); model.spec.words = &model.words }
+    let w = trial.open(&app,&p,&model as *void,350*look.scale/100,360*look.scale/100)
+    trial.settle(w)
+    var path: [512]u8
+    var n: i64
+    append_str(path[..],&n,folder); append_str(path[..],&n,"/"); append_str(path[..],&n,name); append_str(path[..],&n,".png")
+    path[n] = 0
+    check(trial.picture(w,&path),name)
+    trial.close(w)
+}
+fn show(data: *void, w: *kit.Window) {
+    let s = data as *Model
+    let z = kit.date_picker_size(w,&s.spec)
+    kit.date_picker(w,PICK,Box { x:10,y:10,w:z.w,h:z.h },&s.spec,&s.state)
+}
+fn pictures() {
+    let dark = Appearance { scale:100 }
+    let light = Appearance { scale:100,light:true }
+    let chosen = DateState { at:Moment { year:2027,month:6,day:18,hour:14,minute:30 },set:true }
+    start(DateKind.DayTime); model.state = chosen
+    picture("both-dark",dark,false,null)
+    picture("both-light",light,false,null)
+    picture("both-large",Appearance { scale:200 },false,null)
+    picture("both-contrast",Appearance { scale:100,high_contrast:true },false,null)
+    model.spec.seconds = true
+    picture("both-us",dark,false,"en_US.UTF-8")
+    start(DateKind.DayTime); model.state = chosen
+    picture("both-arabic",light,true,"ar_EG.UTF-8")
+    picture("both-german",dark,false,"de_DE.UTF-8")
+    start(DateKind.Day); model.state.at = on(2027,8,18); model.state.set = true
+    model.spec.has_least = true; model.spec.least = on(2027,8,9); model.spec.has_most = true; model.spec.most = on(2027,8,29)
+    picture("six-dark",dark,false,null)
+    picture("six-contrast",Appearance { scale:100,high_contrast:true,light:true },false,null)
+    model.state.level = DateLevel.Years; model.state.seen = model.state.at; model.state.seen_set = true; model.state.cursor = day_number(2027,8,18)
+    picture("years-dark",dark,false,null)
+    start(DateKind.Week); model.state = chosen
+    picture("week-dark",dark,false,null)
+    picture("week-light",light,false,null)
+    start(DateKind.Month); model.state = chosen
+    picture("month-dark",dark,false,null)
+    start(DateKind.Time); model.state = chosen
+    picture("time-dark",dark,false,null)
+    model.spec.has_most = true; model.spec.most = Moment { hour:12 }
+    picture("time-wrong",light,false,null)
+    model.state = DateState {}
+    picture("time-empty",dark,false,null)
+}
+fn main(argc: i64, argv: **u8) -> i64 {
+    if argc > 1 { folder = argv[1]; pictures(); return failures }
+    rules()
+    words()
+    limits()
+    day()
+    edges()
+    heights()
+    mirrored()
+    day_time()
+    time()
+    month()
+    week()
+    return failures
+}

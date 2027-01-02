@@ -1,0 +1,881 @@
+// A day, a day with a time, a time, a month or a week, to choose with pointer and keyboard.
+// Head with the month and two arrows, the days below it, and at the bottom the time and two
+// buttons. A press on the head goes to the months of a year and then to the years. The
+// caller owns the state. Rules of the calendar are in lopix.i18n.dates.
+import std.math
+import std.mem
+import lopix.draw.canvas
+import lopix.draw.icons as icons
+import lopix.draw.text
+import lopix.i18n.date_words
+import lopix.i18n.dates
+import lopix.i18n.locale
+import lopix.theme.index
+import lopix.theme.metrics
+import lopix.theme.roles
+import lopix.ui.control
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.paint
+import lopix.ui.push_button
+import lopix.ui.state
+
+enum DateKind { Day, DayTime, Time, Month, Week }
+struct DateSpec {
+    // For the screen reader. The key and compact are the kit's.
+    key: ControlKey, name: *const u8, kind: DateKind, compact: bool,
+    // What can be chosen, both ends included, each only with its switch. Of a month or a week
+    // any day in it will do. For a time alone, a least one after the most one goes over midnight.
+    has_least: bool, least: Moment, has_most: bool, most: Moment,
+    // Day and time of now. The control never looks at a clock.
+    today: Moment,
+    seconds: bool,
+    // Something must be chosen, so there is no Clear.
+    required: bool,
+    // Null for the language of the system.
+    words: *const DateWords,
+}
+enum DateLevel { Days, Months, Years }
+struct DateState {
+    // What is chosen, and whether anything is. Of a month it is the first day, of a week the
+    // Monday. The application may write both at any time. What the kind does not have is as it was.
+    at: Moment, set: bool,
+    // The control's own, all zero at first: the day with the keyboard, which is also the
+    // month in sight, and the first digit of a number on its way.
+    cursor: i64, level: DateLevel, typing: i64, typed: i64, seen: Moment, seen_set: bool, turned: bool,
+}
+// Parts of the key. Own is the whole control: who gives it the keyboard means the chosen day.
+enum DatePart { Own = 0, Title = 200, Back, Onward, Table, Hour, Minute, Second, Half, Today, Clear, Day, Week, Month, Year }
+// One place to choose. Number is its day, or the first day of its week, month or year.
+struct DateCell { key: ControlKey, box: Placement, number: i64, row: i64, column: i64, outside: bool, off: bool, today: bool, chosen: bool }
+const CELLS = 42
+const WEEKS = 6
+const UNITS = 4
+struct DateFrame {
+    spec: DateSpec, state: *DateState, view: Viewport, metrics: NativeMetrics, words: *const DateWords,
+    // The first and the last day that can be chosen.
+    low: i64, high: i64, level: DateLevel,
+    outer: Placement, title: Placement, back: Placement, onward: Placement, table: Box, names: Box, line: Box,
+    cells: [CELLS]DateCell, count: i64, columns: i64, rows: i64,
+    // Of weeks, which are chosen as a whole: the days in them, only to look at.
+    days: [CELLS]DateCell, day_count: i64, numbers: i64,
+    units: [UNITS]Placement, unit_parts: [UNITS]DatePart, unit_count: i64, clock: Box, wrong: bool,
+    today: Placement, today_off: bool, clear: Placement,
+    heading: [80]u8,
+}
+// Changed: the state has another value. Done: a person has finished with it. Focus is where
+// the keyboard goes, or empty.
+struct DateResult { used: bool, changed: bool, done: bool, focus: ControlKey }
+
+const EDGE = 1
+const SIDE = 12
+const WITHIN = 2
+const WIDE = 330
+const USUAL_WEEKS = 5
+const WEEK_COLUMN = 36
+const UNIT = 38
+const COLON = 16
+const UNIT_ICON = 16
+
+// ---- What can be chosen ----
+
+fn date_ok_for(kind: DateKind, m: Moment) -> bool {
+    return (kind == DateKind.Time || date_ok(m.year,m.month,m.day)) &&
+        ((kind != DateKind.Time && kind != DateKind.DayTime) || time_ok(m.hour,m.minute,m.second))
+}
+fn number_of(m: Moment) -> i64 { return day_number(m.year,m.month,m.day) }
+fn month_last(number: i64) -> i64 { let m = day_moment(number); return number-m.day+days_in_month(m.year,m.month) }
+// Limits that do not exist count as none, for they may come from anywhere.
+fn low_day(s: *const DateSpec) -> i64 {
+    if !s.has_least || s.kind == DateKind.Time || !date_ok_for(s.kind,s.least) { return 1 }
+    let n = number_of(s.least)
+    if s.kind == DateKind.Month { return month_first(n) }
+    if s.kind == DateKind.Week { return monday_of(n) }
+    return n
+}
+fn high_day(s: *const DateSpec) -> i64 {
+    if !s.has_most || s.kind == DateKind.Time || !date_ok_for(s.kind,s.most) { return DAY_MOST }
+    let n = number_of(s.most)
+    if s.kind == DateKind.Month { return month_last(n) }
+    if s.kind == DateKind.Week { return min_i64(DAY_MOST,monday_of(n)+6) }
+    return n
+}
+struct Span { low: i64, high: i64 }
+// In seconds of a day, or of all days for a day with a time.
+fn span_of(s: *const DateSpec) -> Span {
+    var r = Span { high:DAY_SECONDS-1 }
+    let least = s.has_least && date_ok_for(s.kind,s.least)
+    let most = s.has_most && date_ok_for(s.kind,s.most)
+    if s.kind == DateKind.DayTime { r = Span { low:low_day(s)*DAY_SECONDS,high:high_day(s)*DAY_SECONDS+DAY_SECONDS-1 } }
+    if least { r.low = seconds_in(s,s.least) }
+    if most { r.high = seconds_in(s,s.most) }
+    return r
+}
+fn seconds_in(s: *const DateSpec, m: Moment) -> i64 {
+    if s.kind == DateKind.DayTime { return number_of(m)*DAY_SECONDS+time_seconds(m) }
+    return time_seconds(m)
+}
+fn moment_fits(s: *const DateSpec, m: Moment) -> bool {
+    if !date_ok_for(s.kind,m) { return false }
+    if s.kind == DateKind.Time || s.kind == DateKind.DayTime {
+        let r = span_of(s)
+        let n = seconds_in(s,m)
+        if s.kind == DateKind.Time && r.low > r.high { return n >= r.low || n <= r.high }
+        return n >= r.low && n <= r.high
+    }
+    let n = number_of(m)
+    return n >= low_day(s) && n <= high_day(s)
+}
+// The nearest time that fits, on the way up or down.
+fn into_span(s: *const DateSpec, m: Moment, up: bool) -> Moment {
+    if moment_fits(s,m) || (s.kind != DateKind.Time && s.kind != DateKind.DayTime) { return m }
+    let r = span_of(s)
+    if r.low > r.high && s.kind == DateKind.DayTime { return m }
+    var n = layout_clamp(seconds_in(s,m),r.low,r.high)
+    if r.low > r.high { n = r.high; if up { n = r.low } }
+    if s.kind == DateKind.Time { return with_time(m,n) }
+    return with_time(with_day(m,n/DAY_SECONDS),n%DAY_SECONDS)
+}
+
+// ---- The state ----
+
+fn base_level(k: DateKind) -> DateLevel { if k == DateKind.Month { return DateLevel.Months }; return DateLevel.Days }
+fn into_days(s: *const DateSpec, n: i64) -> i64 {
+    let low = low_day(s)
+    let high = high_day(s)
+    if low > high { return layout_clamp(n,1,DAY_MOST) }
+    return layout_clamp(n,low,high)
+}
+fn has_today(s: *const DateSpec) -> bool { return date_ok_for(s.kind,s.today) }
+// Before each picture. The application may have written something else meanwhile.
+fn date_begin(s: *const DateSpec, q: *DateState, focus: ControlKey) {
+    if q.set && !date_ok_for(s.kind,q.at) { q.set = false }
+    if q.cursor == 0 || q.seen_set != q.set || (q.set && !same_moment(q.seen,q.at)) {
+        q.level = base_level(s.kind)
+        q.cursor = 0
+        if q.set { q.cursor = number_of(q.at) }
+        else { q.cursor = number_of(s.today) }
+        q.typing = 0
+        q.seen = q.at
+        q.seen_set = q.set
+    }
+    if q.level as i64 < base_level(s.kind) as i64 { q.level = base_level(s.kind) }
+    q.cursor = into_days(s,q.cursor)
+    if q.typing != 0 && (focus.name != s.key.name || focus.part != q.typing) { q.typing = 0 }
+}
+fn take(s: *const DateSpec, q: *DateState, m: Moment) -> DateResult {
+    let same = q.set && same_moment(q.at,m)
+    // A new time alone leaves the month in sight.
+    if s.kind != DateKind.Time && (!q.set || number_of(q.at) != number_of(m)) { q.cursor = number_of(m) }
+    q.at = m
+    q.set = true
+    q.seen = m
+    q.seen_set = true
+    return DateResult { used:true,changed:!same }
+}
+fn take_day(s: *const DateSpec, q: *DateState, number: i64) -> DateResult {
+    var n = number
+    if s.kind == DateKind.Month { n = month_first(n) }
+    if s.kind == DateKind.Week { n = monday_of(n) }
+    var r = take(s,q,into_span(s,with_day(start(s,q),n),true))
+    q.cursor = number_of(q.at)
+    // A day with a time is not finished with the day.
+    r.done = s.kind != DateKind.DayTime
+    return r
+}
+// What a first change begins with: now, with whole minutes where nobody sees the seconds.
+fn start(s: *const DateSpec, q: *const DateState) -> Moment {
+    if q.set { return q.at }
+    var m = q.at
+    if s.kind == DateKind.Time || s.kind == DateKind.DayTime {
+        m = with_time(m,0)
+        if time_ok(s.today.hour,s.today.minute,s.today.second) { m = with_time(m,time_seconds(s.today)) }
+        if !s.seconds { m.second = 0 }
+    }
+    if s.kind == DateKind.DayTime {
+        var n = q.cursor
+        if has_today(s) { n = into_days(s,number_of(s.today)) }
+        m = with_day(m,n)
+    }
+    return m
+}
+
+// ---- Hours, minutes, seconds ----
+
+fn hours24(s: *const DateSpec) -> bool { return words_of(s).hours24 }
+fn words_of(s: *const DateSpec) -> *const DateWords { if s.words != null { return s.words }; return system_words() }
+fn has_time(k: DateKind) -> bool { return k == DateKind.Time || k == DateKind.DayTime }
+fn unit_low(s: *const DateSpec, part: i64) -> i64 { return (part == DatePart.Hour && !hours24(s)) as i64 }
+fn unit_high(s: *const DateSpec, part: i64) -> i64 {
+    if part == DatePart.Half { return 1 }
+    if part != DatePart.Hour { return 59 }
+    if hours24(s) { return 23 }
+    return 12
+}
+fn unit_value(s: *const DateSpec, m: Moment, part: i64) -> i64 {
+    match part {
+        DatePart.Hour => { if hours24(s) { return m.hour }; return (m.hour+11)%12+1 }
+        DatePart.Minute => { return m.minute }
+        DatePart.Second => { return m.second }
+        _ => { return m.hour/12 }
+    }
+}
+fn unit_put(s: *const DateSpec, q: *DateState, part: i64, n: i64) -> DateResult {
+    if n < unit_low(s,part) || n > unit_high(s,part) { return DateResult {} }
+    var m = start(s,q)
+    // Who types an hour into nothing means the whole hour.
+    if !q.set && part == DatePart.Hour { m.minute = 0; m.second = 0 }
+    match part {
+        DatePart.Hour => { if hours24(s) { m.hour = n } else { m.hour = n%12+m.hour/12*12 } }
+        DatePart.Minute => { m.minute = n }
+        DatePart.Second => { m.second = n }
+        _ => { m.hour = m.hour%12+12*n }
+    }
+    return take(s,q,m)
+}
+// Around at the end, but not out of what can be chosen.
+fn unit_step(s: *const DateSpec, q: *DateState, part: i64, by: i64) -> DateResult {
+    q.typing = 0
+    var m = start(s,q)
+    if q.set {
+        match part {
+            DatePart.Hour => { m.hour = (m.hour+by+24)%24 }
+            DatePart.Minute => { m.minute = (m.minute+by+60)%60 }
+            DatePart.Second => { m.second = (m.second+by+60)%60 }
+            _ => { m.hour = (m.hour+12)%24 }
+        }
+    }
+    return take(s,q,into_span(s,m,by > 0))
+}
+fn unit_key(f: *const DateFrame, part: i64, by: i64) -> ControlKey {
+    for i in 0..f.unit_count {
+        if f.unit_parts[i] as i64 != part { continue }
+        return part_of_date(f.spec.key,f.unit_parts[layout_clamp(i+by,0,f.unit_count-1)] as i64)
+    }
+    return ControlKey {}
+}
+// The first digit counts at once, and the second one goes on to the next number.
+fn unit_type(f: *const DateFrame, part: i64, digit: i64) -> DateResult {
+    let s = &f.spec
+    let q = f.state
+    let high = unit_high(s,part)
+    if q.typing == part {
+        let n = 10*q.typed+digit
+        q.typing = 0
+        if n >= unit_low(s,part) && n <= high {
+            var r = unit_put(s,q,part,n)
+            r.focus = unit_key(f,part,1)
+            return r
+        }
+    }
+    var r = unit_put(s,q,part,digit)
+    r.used = true
+    if 10*digit > high { r.focus = unit_key(f,part,1) } else { q.typing = part; q.typed = digit }
+    return r
+}
+
+// ---- Keys and presses ----
+
+fn part_of_date(k: ControlKey, part: i64) -> ControlKey {
+    var r = k
+    r.part = part
+    return r
+}
+fn cell_part(f: *const DateFrame) -> DatePart {
+    if f.level == DateLevel.Years { return DatePart.Year }
+    if f.level == DateLevel.Months { return DatePart.Month }
+    if f.spec.kind == DateKind.Week { return DatePart.Week }
+    return DatePart.Day
+}
+// The place with the keyboard, also in a month that is not in sight yet.
+fn cursor_key(s: *const DateSpec, q: *const DateState) -> ControlKey {
+    if s.kind == DateKind.Time { return part_of_date(s.key,DatePart.Hour) }
+    let m = day_moment(q.cursor)
+    var n = q.cursor
+    var part = DatePart.Day
+    if s.kind == DateKind.Week { part = DatePart.Week; n = monday_of(n) }
+    if q.level == DateLevel.Months { part = DatePart.Month; n = month_first(n) }
+    if q.level == DateLevel.Years { part = DatePart.Year; n = day_number(m.year,1,1) }
+    var k = part_of_date(s.key,part as i64)
+    k.object = n
+    return k
+}
+fn is_cell(part: i64) -> bool { return part >= DatePart.Day && part <= DatePart.Year }
+fn is_unit(part: i64) -> bool { return part >= DatePart.Hour && part <= DatePart.Half }
+fn page_months(l: DateLevel) -> i64 {
+    if l == DateLevel.Years { return 144 }
+    if l == DateLevel.Months { return 12 }
+    return 1
+}
+fn date_press(f: *const DateFrame, k: ControlKey) -> DateResult {
+    let s = &f.spec
+    let q = f.state
+    var r = DateResult { used:true }
+    match k.part {
+        DatePart.Title => {
+            if q.level == DateLevel.Years { return r }
+            q.level = (q.level as i64+1) as DateLevel
+            // The years have nothing above them.
+            if q.level == DateLevel.Years { r.focus = cursor_key(s,q) }
+            q.turned = true
+        }
+        DatePart.Back,DatePart.Onward => {
+            var by = page_months(f.level)
+            if k.part == DatePart.Back { by = -by }
+            q.cursor = into_days(s,add_months(q.cursor,by))
+            q.turned = true
+            // The arrow is no longer there for the keyboard.
+            if !more(f,k.part == DatePart.Onward) { r.focus = cursor_key(s,q) }
+        }
+        DatePart.Day,DatePart.Week => { r = take_day(s,q,k.object); r.focus = cursor_key(s,q) }
+        DatePart.Month,DatePart.Year => {
+            if k.part == DatePart.Month && s.kind == DateKind.Month { r = take_day(s,q,k.object) }
+            else {
+                let from = day_moment(q.cursor)
+                let to = day_moment(k.object)
+                var by = 12*(to.year-from.year)
+                if k.part == DatePart.Month { by += to.month-from.month }
+                q.cursor = into_days(s,add_months(q.cursor,by))
+                q.level = (q.level as i64-1) as DateLevel
+            }
+            r.focus = cursor_key(s,q)
+        }
+        DatePart.Today => {
+            if s.kind == DateKind.Time {
+                let empty = DateState { at:q.at }
+                r = take(s,q,start(s,&empty))
+                r.done = true
+            }
+            else { r = take_day(s,q,number_of(s.today)) }
+            q.level = base_level(s.kind)
+        }
+        DatePart.Clear => {
+            r.changed = q.set
+            r.done = true
+            q.set = false
+            q.seen_set = false
+            q.typing = 0
+            r.focus = cursor_key(s,q)
+        }
+        DatePart.Half => { r = unit_step(s,q,DatePart.Half,1) }
+        _ => {}
+    }
+    return r
+}
+fn date_key(f: *const DateFrame, focus: ControlKey, sym: u32, shift: bool, typed: []const u8) -> DateResult {
+    if focus.name != f.spec.key.name { return DateResult {} }
+    if is_unit(focus.part) { return unit_event(f,focus.part,sym,shift,typed) }
+    if !is_cell(focus.part) { return DateResult {} }
+    let q = f.state
+    let s = &f.spec
+    let page = page_months(f.level)
+    let month = day_moment(q.cursor).month
+    var days: i64
+    var months: i64
+    var side = 1
+    if f.view.rtl { side = -1 }
+    match sym {
+        0xff51,0xff53 => {
+            if sym == 0xff51 { side = -side }
+            if f.level == DateLevel.Years { months = 12*side } else if f.level == DateLevel.Months { months = side }
+            else if s.kind == DateKind.Week { days = 7*side } else { days = side }
+        }
+        0xff52,0xff54 => {
+            side = 1
+            if sym == 0xff52 { side = -1 }
+            if f.level == DateLevel.Years { months = 12*f.columns*side } else if f.level == DateLevel.Months { months = f.columns*side }
+            else { days = 7*side }
+        }
+        0xff55,0xff56 => {
+            months = page
+            if shift && f.level == DateLevel.Days { months = 12 } else if shift && f.level == DateLevel.Months { months = 120 }
+            if sym == 0xff55 { months = -months }
+        }
+        0xff50,0xff57 => {
+            let end = sym == 0xff57
+            let year = day_moment(q.cursor).year
+            if f.level == DateLevel.Years { months = -12*((year-1)%12); if end { months += 132 } }
+            else if f.level == DateLevel.Months { months = 1-month; if end { months += 11 } }
+            else if s.kind != DateKind.Week { days = -((weekday_of(q.cursor)+7-first_day(s))%7); if end { days += 6 } }
+        }
+        _ => { return DateResult {} }
+    }
+    // Only a whole year has Shift.
+    if shift && sym != 0xff55 && sym != 0xff56 { return DateResult {} }
+    if months != 0 { q.cursor = add_months(q.cursor,months) }
+    q.cursor = into_days(s,q.cursor+days)
+    return DateResult { used:true,focus:cursor_key(s,q) }
+}
+fn unit_event(f: *const DateFrame, part: i64, sym: u32, shift: bool, typed: []const u8) -> DateResult {
+    let s = &f.spec
+    let q = f.state
+    if typed.len == 1 && typed[0] >= '0' && typed[0] <= '9' {
+        if part == DatePart.Half { return DateResult { used:true } }
+        return unit_type(f,part,(typed[0]-'0') as i64)
+    }
+    if typed.len == 1 && !hours24(s) {
+        let c = typed[0] | 32
+        if c == 'a' || c == 'p' { return unit_put(s,q,DatePart.Half,(c == 'p') as i64) }
+    }
+    if typed.len == 1 && (typed[0] == ':' || typed[0] == '.') { q.typing = 0; return DateResult { used:true,focus:unit_key(f,part,1) } }
+    if shift { return DateResult {} }
+    var page = 10
+    if part == DatePart.Hour { page = 6 }
+    match sym {
+        // A time is written from left to right everywhere.
+        0xff51 => { q.typing = 0; return DateResult { used:true,focus:unit_key(f,part,-1) } }
+        0xff53 => { q.typing = 0; return DateResult { used:true,focus:unit_key(f,part,1) } }
+        0xff52 => { return unit_step(s,q,part,1) }
+        0xff54 => { return unit_step(s,q,part,-1) }
+        0xff55 => { return unit_step(s,q,part,page) }
+        0xff56 => { return unit_step(s,q,part,-page) }
+        0xff50,0xff57 => {
+            q.typing = 0
+            if sym == 0xff50 { return unit_put(s,q,part,unit_low(s,part)) }
+            return unit_put(s,q,part,unit_high(s,part))
+        }
+        0xff0d,0xff8d => { q.typing = 0; return DateResult { used:true,done:q.set } }
+        _ => { return DateResult {} }
+    }
+}
+// Over the number with the keyboard, as in a field for a number.
+fn date_wheel(f: *const DateFrame, focus: ControlKey, x: i64, y: i64, up: bool) -> DateResult {
+    for i in 0..f.unit_count {
+        if !same_key(focus,part_of_date(f.spec.key,f.unit_parts[i] as i64)) || !contains(f.units[i].device,x,y) { continue }
+        if up { return unit_step(&f.spec,f.state,focus.part,1) }
+        return unit_step(&f.spec,f.state,focus.part,-1)
+    }
+    return DateResult {}
+}
+
+// ---- Places ----
+
+// Weeks begin with Monday, by their definition.
+fn first_day(s: *const DateSpec) -> i64 { if s.kind == DateKind.Week { return 1 }; return words_of(s).first }
+struct DateSizes { line: i64, arrow: i64, names: i64, cell: i64, control: i64, unit: i64, least: i64 }
+fn date_sizes(c: *const Canvas, t: *const Theme, compact: bool) -> DateSizes {
+    let line = measure_text(c,"Ag",text_style(t,TypeRole.Body),TextOptions {}).logical.h
+    var r = DateSizes { line:line,arrow:36,names:28,cell:36,control:34,unit:32,least:line+2 }
+    if compact { r = DateSizes { line:line,arrow:28,names:22,cell:28,control:28,unit:26,least:line+2 } }
+    r.arrow = max_i64(r.arrow,line+8)
+    r.names = max_i64(r.names,line+4)
+    r.cell = max_i64(r.cell,line+10)
+    r.control = max_i64(r.control,line+10)
+    r.unit = max_i64(r.unit,line+8)
+    return r
+}
+fn name_style(t: *const Theme) -> TextStyle {
+    var s = text_style(t,TypeRole.Body)
+    s.size = max_i64(10,s.size-2)
+    return s
+}
+fn today_name(k: DateKind) -> *const u8 {
+    match k {
+        DateKind.Time => { return "Now" }
+        DateKind.Month => { return "This month" }
+        DateKind.Week => { return "This week" }
+        _ => { return "Today" }
+    }
+}
+fn text_width(c: *const Canvas, s: *const u8, style: TextStyle) -> i64 { return measure_text(c,s,style,TextOptions {}).logical.w }
+fn half_width(c: *const Canvas, t: *const Theme, w: *const DateWords) -> i64 {
+    let style = text_style(t,TypeRole.Numeric)
+    return max_i64(UNIT,max_i64(text_width(c,&w.am,style),text_width(c,&w.pm,style))+14)
+}
+fn unit_width(c: *const Canvas, t: *const Theme) -> i64 { return max_i64(UNIT,text_width(c,"00",text_style(t,TypeRole.Numeric))+14) }
+fn times_width(c: *const Canvas, t: *const Theme, s: *const DateSpec) -> i64 {
+    if !has_time(s.kind) { return 0 }
+    var n = UNIT_ICON+6+2*unit_width(c,t)+COLON
+    if s.seconds { n += unit_width(c,t)+COLON }
+    if !hours24(s) { n += 6+half_width(c,t,words_of(s)) }
+    return n
+}
+// How much room it needs, with its edges. It is the same for every month.
+fn date_size(c: *const Canvas, t: *const Theme, s: *const DateSpec) -> Box {
+    let z = date_sizes(c,t,s.compact)
+    var foot = 2*(EDGE+SIDE)+times_width(c,t,s)
+    if foot > 2*(EDGE+SIDE) { foot += 12 }
+    if has_today(s) { foot += push_button_width(c,t,false,PushButton { name:today_name(s.kind) })+8 }
+    if !s.required { foot += push_button_width(c,t,false,PushButton { name:"Clear" }) }
+    var wide = max_i64(WIDE,foot)
+    let bottom = 10+z.control+10+EDGE
+    if s.kind == DateKind.Time { return Box { w:foot,h:EDGE+bottom } }
+    let w = words_of(s)
+    var column: i64
+    for i in 0..7 { column = max_i64(column,text_width(c,&w.short[i],name_style(t))+6) }
+    var days = 2*(EDGE+SIDE)+7*(column+WITHIN)
+    if s.kind == DateKind.Week { days += WEEK_COLUMN }
+    return Box { w:max_i64(wide,days),h:EDGE+10+z.arrow+8+z.names+USUAL_WEEKS*(z.cell+WITHIN)+10+1+bottom }
+}
+// A part of a length without gaps left over.
+fn share(whole: i64, i: i64, n: i64) -> i64 { return (whole+WITHIN)*i/n }
+fn arrange_dates(c: *const Canvas, t: *const Theme, v: Viewport, box: Box, spec: DateSpec, q: *DateState, focus: ControlKey, f: *DateFrame) -> bool {
+    if !valid_view(v) || !layout_box(box) || !valid_key(spec.key) || spec.name == null || spec.name[0] == 0 || box.w < 120 { return false }
+    date_begin(&spec,q,focus)
+    *f = DateFrame { spec:spec,state:q,view:v,metrics:native_metrics(t,0,spec.compact),words:words_of(&spec),level:q.level,
+        outer:place_box(v,box),low:low_day(&spec),high:high_day(&spec) }
+    if f.low > f.high { f.low = 1; f.high = 0 }
+    let z = date_sizes(c,t,spec.compact)
+    let foot = box.y+box.h-EDGE-10-z.control
+    arrange_foot(c,t,box,foot,&z,f)
+    if spec.kind == DateKind.Time { return true }
+    f.line = Box { x:box.x+EDGE,y:foot-11,w:box.w-2*EDGE,h:1 }
+    heading(f)
+    let top = box.y+EDGE+10
+    f.onward = leading_part(v,box,box.w-EDGE-10-z.arrow,top,z.arrow,z.arrow)
+    f.back = leading_part(v,box,box.w-EDGE-10-2*z.arrow,top,z.arrow,z.arrow)
+    let room = box.w-2*EDGE-SIDE-10-2*z.arrow
+    let high = z.line+10
+    f.title = leading_part(v,box,EDGE+SIDE,top+(z.arrow-high)/2,min_i64(room,text_width(c,&f.heading,text_style(t,TypeRole.Title))+18),high)
+    f.table = Box { x:box.x+EDGE+SIDE,y:top+z.arrow+8,w:box.w-2*(EDGE+SIDE) }
+    f.table.h = max_i64(USUAL_WEEKS*(z.least+WITHIN),f.line.y-10-f.table.y)
+    if f.level == DateLevel.Days { arrange_days(f,z.names) } else { arrange_twelve(f) }
+    return true
+}
+fn arrange_foot(c: *const Canvas, t: *const Theme, box: Box, y: i64, z: *const DateSizes, f: *DateFrame) {
+    let s = &f.spec
+    let v = f.view
+    var end = box.w-EDGE-SIDE
+    let times = times_width(c,t,s)
+    if !s.required {
+        let w = push_button_width(c,t,v.rtl,PushButton { name:"Clear" })
+        end -= w
+        if end >= EDGE+SIDE+times { f.clear = leading_part(v,box,end,y,w,z.control) }
+        end -= 8
+    }
+    if has_today(s) {
+        let w = push_button_width(c,t,v.rtl,PushButton { name:today_name(s.kind) })
+        end -= w
+        if end >= EDGE+SIDE+times { f.today = leading_part(v,box,end,y,w,z.control) }
+        f.today_off = f.low > f.high || (s.kind == DateKind.Time && !moment_fits(s,s.today)) ||
+            (s.kind != DateKind.Time && (number_of(s.today) < f.low || number_of(s.today) > f.high))
+    }
+    if times == 0 { return }
+    // The group stands at the start, and within it a time goes from left to right.
+    let group = leading_part(v,box,EDGE+SIDE,y+(z.control-z.unit)/2,times,z.unit).logical
+    f.clock = leading_part(v,group,0,group.y+(group.h-UNIT_ICON)/2,UNIT_ICON,UNIT_ICON).logical
+    var x = group.x+UNIT_ICON+6
+    if v.rtl { x = group.x }
+    let wide = unit_width(c,t)
+    let parts = [DatePart.Hour,DatePart.Minute,DatePart.Second,DatePart.Half]
+    for part in parts {
+        if (part == DatePart.Second && !s.seconds) || (part == DatePart.Half && hours24(s)) { continue }
+        var w = wide
+        if part == DatePart.Half { w = half_width(c,t,f.words); x -= COLON-6 }
+        f.units[f.unit_count] = place_box(v,Box { x:x,y:group.y,w:w,h:group.h })
+        f.unit_parts[f.unit_count] = part
+        f.unit_count += 1
+        x += w+COLON
+    }
+    f.wrong = f.state.set && !moment_fits(s,f.state.at)
+}
+fn heading(f: *DateFrame) {
+    let m = day_moment(f.state.cursor)
+    if f.level == DateLevel.Days { month_in_words(f.words,f.state.cursor,f.heading[..]); return }
+    var at: i64
+    if f.level == DateLevel.Months { put_count(f.heading[..],&at,m.year) }
+    else {
+        let first = m.year-(m.year-1)%12
+        put_count(f.heading[..],&at,first)
+        append_str(f.heading[..],&at," – ")
+        put_count(f.heading[..],&at,min_i64(YEAR_MOST,first+11))
+    }
+    f.heading[at] = 0
+}
+fn arrange_days(f: *DateFrame, names: i64) {
+    let s = &f.spec
+    let weeks = s.kind == DateKind.Week
+    let first = month_first(f.state.cursor)
+    let last = month_last(first)
+    let from = first-(weekday_of(first)+7-first_day(s))%7
+    // Six weeks stand closer together, so that nothing below them moves.
+    f.rows = max_i64(USUAL_WEEKS,(last-from+7)/7)
+    if weeks { f.numbers = WEEK_COLUMN }
+    f.names = Box { x:f.table.x,y:f.table.y,w:f.table.w,h:names }
+    let top = f.table.y+names+WITHIN
+    let high = f.table.y+f.table.h-top
+    let wide = f.table.w-f.numbers
+    var chosen: i64
+    if f.state.set { chosen = number_of(f.state.at) }
+    let today = number_of(s.today)
+    for row in 0..f.rows {
+        let y = share(high,row,f.rows)
+        let h = share(high,row+1,f.rows)-y-WITHIN
+        let monday = from+7*row
+        if weeks && monday >= 1 && monday <= DAY_MOST {
+            var k = part_of_date(s.key,DatePart.Week as i64)
+            k.object = monday
+            f.cells[f.count] = DateCell { key:k,box:place_box(f.view,Box { x:f.table.x,y:top+y,w:f.table.w,h:h }),number:monday,row:row,
+                off:monday < f.low || monday > f.high,chosen:chosen != 0 && monday_of(chosen) == monday,
+                today:today != 0 && monday_of(today) == monday,outside:monday+6 < first || monday > last }
+            f.count += 1
+        }
+        for i in 0..7 {
+            let n = monday+i
+            if n < 1 || n > DAY_MOST { continue }
+            let x = share(wide,i,7)
+            var k = part_of_date(s.key,DatePart.Day as i64)
+            k.object = n
+            let one = DateCell { key:k,box:leading_part(f.view,f.table,f.numbers+x,top+y,share(wide,i+1,7)-x-WITHIN,h),number:n,row:row,column:i,
+                outside:n < first || n > last,off:n < f.low || n > f.high,today:n == today,chosen:n == chosen }
+            if weeks { f.days[f.day_count] = one; f.day_count += 1 } else { f.cells[f.count] = one; f.count += 1 }
+        }
+    }
+    f.columns = 7
+    if weeks { f.columns = 1 }
+}
+// The months of a year, or twelve years.
+fn arrange_twelve(f: *DateFrame) {
+    f.columns = 3
+    f.rows = 4
+    let years = f.level == DateLevel.Years
+    let m = day_moment(f.state.cursor)
+    let today = f.spec.today
+    for i in 0..12 {
+        var year = m.year
+        var month = i+1
+        if years { year = m.year-(m.year-1)%12+i; month = 1 }
+        if year > YEAR_MOST { break }
+        let n = day_number(year,month,1)
+        var end = month_last(n)
+        if years { end = day_number(year,12,31) }
+        var k = part_of_date(f.spec.key,cell_part(f) as i64)
+        k.object = n
+        let x = share(f.table.w,i%3,3)
+        let y = share(f.table.h,i/3,4)
+        let box = leading_part(f.view,f.table,x,f.table.y+y,share(f.table.w,i%3+1,3)-x-WITHIN,share(f.table.h,i/3+1,4)-y-WITHIN)
+        f.cells[f.count] = DateCell { key:k,box:box,number:n,row:i/3,column:i%3,off:end < f.low || n > f.high,
+            today:today.year == year && (years || today.month == month),
+            chosen:f.state.set && f.state.at.year == year && (years || f.state.at.month == month) }
+        f.count += 1
+    }
+}
+
+// ---- Nodes ----
+
+fn date_node_count(f: *const DateFrame) -> i64 { return 6+f.count+f.unit_count }
+// Whether there is anything to choose before or after this page.
+fn more(f: *const DateFrame, onward: bool) -> bool {
+    if f.count == 0 { return false }
+    let m = day_moment(f.state.cursor)
+    var first = month_first(f.state.cursor)
+    var last = month_last(first)
+    if f.level == DateLevel.Months { first = day_number(m.year,1,1); last = day_number(m.year,12,31) }
+    if f.level == DateLevel.Years { let y = m.year-(m.year-1)%12; first = day_number(y,1,1); last = day_number(min_i64(YEAR_MOST,y+11),12,31) }
+    if f.low > f.high { if onward { return last < DAY_MOST }; return first > 1 }
+    if onward { return last < f.high }
+    return first > f.low
+}
+// The days are one stop for Tab.
+fn date_nodes(f: *const DateFrame, scope: i64, out: []InputNode) {
+    let k = f.spec.key
+    let none = f.spec.kind == DateKind.Time
+    out[0] = InputNode { key:k,scope:scope,skip_tab:true }
+    out[1] = InputNode { key:part_of_date(k,DatePart.Title as i64),scope:scope,space:true,enter:true,hidden:none,disabled:f.level == DateLevel.Years }
+    out[2] = InputNode { key:part_of_date(k,DatePart.Back as i64),scope:scope,space:true,enter:true,hidden:none,disabled:!more(f,false) }
+    out[3] = InputNode { key:part_of_date(k,DatePart.Onward as i64),scope:scope,space:true,enter:true,hidden:none,disabled:!more(f,true) }
+    var n = 4
+    let stop = cursor_key(&f.spec,f.state)
+    for &a in f.cells[..f.count] {
+        out[n] = InputNode { key:a.key,scope:scope,space:true,enter:true,disabled:a.off,selected:a.chosen,skip_tab:!same_key(a.key,stop) }
+        n += 1
+    }
+    for i in 0..f.unit_count {
+        out[n] = InputNode { key:part_of_date(k,f.unit_parts[i] as i64),scope:scope,space:f.unit_parts[i] == DatePart.Half }
+        n += 1
+    }
+    out[n] = InputNode { key:part_of_date(k,DatePart.Today as i64),scope:scope,space:true,enter:true,hidden:f.today.logical.w == 0,disabled:f.today_off }
+    out[n+1] = InputNode { key:part_of_date(k,DatePart.Clear as i64),scope:scope,space:true,enter:true,hidden:f.clear.logical.w == 0,disabled:!f.state.set }
+}
+fn date_place(f: *const DateFrame, k: ControlKey) -> Placement {
+    match k.part {
+        DatePart.Title => { return f.title }
+        DatePart.Back => { return f.back }
+        DatePart.Onward => { return f.onward }
+        DatePart.Today => { return f.today }
+        DatePart.Clear => { return f.clear }
+        _ => {}
+    }
+    for i in 0..f.unit_count { if f.unit_parts[i] as i64 == k.part { return f.units[i] } }
+    for &a in f.cells[..f.count] { if same_key(a.key,k) { return a.box } }
+    return f.outer
+}
+fn date_hit(f: *const DateFrame, x: i64, y: i64) -> ControlKey {
+    for part in [DatePart.Title,DatePart.Back,DatePart.Onward,DatePart.Today,DatePart.Clear] {
+        let k = part_of_date(f.spec.key,part as i64)
+        if contains(date_place(f,k).device,x,y) { return k }
+    }
+    for i in 0..f.unit_count { if contains(f.units[i].device,x,y) { return part_of_date(f.spec.key,f.unit_parts[i] as i64) } }
+    for &a in f.cells[..f.count] { if contains(a.box.device,x,y) { return a.key } }
+    return ControlKey {}
+}
+
+// ---- Words for the screen reader ----
+
+fn cell_words(f: *const DateFrame, a: *const DateCell, out: []u8) {
+    var at: i64
+    match a.key.part {
+        DatePart.Day => { at = date_in_words(f.words,a.number,out) }
+        DatePart.Month => { at = month_in_words(f.words,a.number,out) }
+        DatePart.Year => { put_count(out,&at,day_moment(a.number).year) }
+        _ => {
+            append_str(out,&at,"Week ")
+            put_count(out,&at,week_of_day(a.number).week)
+            append_str(out,&at,", ")
+            at += date_in_words(f.words,a.number,out[at..])
+            append_str(out,&at," – ")
+            at += date_in_words(f.words,min_i64(DAY_MOST,a.number+6),out[at..])
+        }
+    }
+    if a.today && a.key.part == DatePart.Day { append_str(out,&at,", today") }
+    out[at] = 0
+}
+const WRONG_TIME = "This time cannot be chosen"
+fn step_name(f: *const DateFrame, onward: bool) -> *const u8 {
+    let names = ["Month before","Month after","Year before","Year after","Years before","Years after"]
+    return names[2*f.level as i64+onward as i64]
+}
+fn unit_name(part: i64) -> *const u8 {
+    match part {
+        DatePart.Hour => { return "Hour" }
+        DatePart.Minute => { return "Minute" }
+        DatePart.Second => { return "Second" }
+        _ => { return "Half of the day" }
+    }
+}
+
+// ---- Painting ----
+
+fn paint_dates(c: *const Canvas, t: *const Theme, f: *const DateFrame, s: *const InputState, nodes: []const InputNode) {
+    let v = f.view
+    if f.spec.kind != DateKind.Time {
+        paint_head(c,t,f,s,nodes)
+        if f.level == DateLevel.Days {
+            for i in 0..7 {
+                let x = share(f.names.w-f.numbers,i,7)
+                let b = leading_part(v,f.names,f.numbers+x,f.names.y,share(f.names.w-f.numbers,i+1,7)-x-WITHIN,f.names.h).logical
+                middle(c,v,b,&f.words.short[(first_day(&f.spec)+i)%7],name_style(t),readable_ink(t.base,t.sub))
+            }
+        }
+        for &a in f.cells[..f.count] { paint_cell(c,t,f,a,describe_input(s,nodes,a.key)) }
+        var line = snapped(f.line,v.percent)
+        line.h = max_i64(1,line.h)
+        device_fill(c,line,v.percent,wash(t,t.base,Wash.Line))
+    }
+    if f.unit_count > 0 {
+        icons.paint_icon(c,icons.Icon.Clock,icons.measure_icon(f.clock.x,f.clock.y,UNIT_ICON,v.percent),indicator_ink(t.base,t.sub),v.rtl)
+        for i in 0..f.unit_count { paint_unit(c,t,f,i,describe_input(s,nodes,part_of_date(f.spec.key,f.unit_parts[i] as i64))) }
+    }
+    if f.today.logical.w > 0 { paint_push_button(c,t,v,f.today,PushButton { name:today_name(f.spec.kind) },describe_input(s,nodes,part_of_date(f.spec.key,DatePart.Today as i64)),t.base) }
+    if f.clear.logical.w > 0 { paint_push_button(c,t,v,f.clear,PushButton { name:"Clear" },describe_input(s,nodes,part_of_date(f.spec.key,DatePart.Clear as i64)),t.base) }
+}
+fn middle(c: *const Canvas, v: Viewport, b: Box, s: *const u8, style: TextStyle, ink: u32) {
+    paint_text_centered(c,b,b.x,s,style,TextOptions { width:b.w,align:TextAlign.Center,rtl:v.rtl },ink)
+}
+fn paint_head(c: *const Canvas, t: *const Theme, f: *const DateFrame, s: *const InputState, nodes: []const InputNode) {
+    let v = f.view
+    let look = describe_input(s,nodes,part_of_date(f.spec.key,DatePart.Title as i64))
+    let bg = state_fill(t,t.base,look.hovered,look.pressed)
+    if bg != t.base { device_round(c,f.title.device,v.percent,t.radius,bg) }
+    paint_row_text(c,v,text_style(t,TypeRole.Title),f.title.logical,8,f.title.logical.w-9,&f.heading,TextAlign.Leading,readable_ink(bg,t.ink))
+    if look.ring { focus_outline(c,t,f.title.logical,t.radius,t.base) }
+    for part in [DatePart.Back,DatePart.Onward] {
+        let k = part_of_date(f.spec.key,part as i64)
+        var b = PushButton { name:step_name(f,false),icon:icons.Icon.Back as i64,symbol:true,plain:true }
+        if part == DatePart.Onward { b.name = step_name(f,true); b.icon = icons.Icon.Forward as i64 }
+        paint_push_button(c,t,v,date_place(f,k),b,describe_input(s,nodes,k),t.base)
+    }
+}
+fn paint_cell(c: *const Canvas, t: *const Theme, f: *const DateFrame, a: *const DateCell, look: InputSemantics) {
+    let v = f.view
+    let strong = t.frame == t.ink
+    var bg = state_fill(t,t.base,look.hovered,look.pressed)
+    var ink = t.ink
+    if a.chosen {
+        bg = t.action
+        ink = t.on_action
+        if look.pressed { bg = tint(bg,ink,46) } else if look.hovered { bg = tint(bg,ink,18) }
+    } else if a.off { ink = off_ink(t,bg) }
+    if a.chosen || bg != t.base { device_round(c,a.box.device,v.percent,t.radius,bg) }
+    // A week shows today on the day itself.
+    if a.today && a.key.part != DatePart.Week { mark_today(c,t,v,a.box,a.chosen,bg) }
+    if a.key.part == DatePart.Week {
+        for &d in f.days[..f.day_count] {
+            if d.number < a.number || d.number > a.number+6 { continue }
+            if d.today { mark_today(c,t,v,d.box,a.chosen,bg) }
+            paint_day(c,t,v,d,a.chosen,bg,ink)
+        }
+        var number: [8]u8
+        digits(number[..],week_of_day(a.number).week,1)
+        var quiet = readable_ink(bg,t.sub)
+        if a.chosen { quiet = ink }
+        middle(c,v,leading_part(v,a.box.logical,0,a.box.logical.y,f.numbers-WITHIN,a.box.logical.h).logical,&number,name_style(t),quiet)
+    } else if a.key.part == DatePart.Day { paint_day(c,t,v,a,a.chosen,bg,ink) }
+    else {
+        var year: [8]u8
+        var words = &f.words.months[day_moment(a.number).month-1] as *const u8
+        if a.key.part == DatePart.Year { digits(year[..],day_moment(a.number).year,1); words = &year }
+        var style = text_style(t,TypeRole.Numeric)
+        if a.chosen { style.weight = 700 }
+        middle(c,v,inset_side(a.box.logical,4),words,style,ink)
+        if a.off && strong { strike(c,v,a.box,ink) }
+    }
+    if look.ring { focus_outline(c,t,a.box.logical,t.radius,t.base) }
+}
+fn off_ink(t: *const Theme, bg: u32) -> u32 {
+    if t.frame == t.ink { return t.disabled_ink }
+    return tint(bg,t.sub,90)
+}
+fn inset_side(b: Box, n: i64) -> Box { return Box { x:b.x+n,y:b.y,w:max_i64(1,b.w-2*n),h:b.h } }
+fn mark_today(c: *const Canvas, t: *const Theme, v: Viewport, b: Placement, chosen: bool, bg: u32) {
+    if chosen {
+        // The ground has the color of the mark already.
+        let q = inset(b.logical,2)
+        edge_fill(c,q,v.percent,max_i64(0,t.radius-2),1,indicator_ink(bg,t.on_action),bg)
+        return
+    }
+    edge_fill(c,b.logical,v.percent,t.radius,max_i64(1,t.border),indicator_ink(bg,t.key),bg)
+}
+fn paint_day(c: *const Canvas, t: *const Theme, v: Viewport, d: *const DateCell, chosen: bool, bg: u32, ink: u32) {
+    let strong = t.frame == t.ink
+    var own = ink
+    // Days of the other months are quiet, and days that cannot be chosen are fainter.
+    if !chosen && !strong { if d.off { own = off_ink(t,bg) } else if d.outside { own = tint(bg,t.sub,176) } }
+    var style = text_style(t,TypeRole.Numeric)
+    if chosen { style.weight = 700 }
+    // Without paler colors they are smaller.
+    if d.outside && strong { style.size = max_i64(10,style.size-3) }
+    var number: [8]u8
+    digits(number[..],day_moment(d.number).day,1)
+    middle(c,v,d.box.logical,&number,style,own)
+    if d.off && strong { strike(c,v,d.box,own) }
+}
+// High contrast has no gray for what cannot be chosen.
+fn strike(c: *const Canvas, v: Viewport, b: Placement, ink: u32) {
+    let d = b.device
+    let w = min_i64(d.w,snap_edge(24,v.percent))
+    device_fill(c,Box { x:d.x+(d.w-w)/2,y:d.y+d.h/2,w:w,h:max_i64(1,snap_edge(1,v.percent)) },v.percent,ink)
+}
+fn digits(out: []u8, n: i64, least: i64) {
+    var at: i64
+    if least == 2 && n < 10 { append_byte(out,&at,'0') }
+    put_count(out,&at,n)
+    out[at] = 0
+}
+fn paint_unit(c: *const Canvas, t: *const Theme, f: *const DateFrame, i: i64, look: InputSemantics) {
+    let b = f.units[i].logical
+    let part = f.unit_parts[i] as i64
+    let ink = field_well(c,t,f.view,&f.metrics,b,FieldLook { focused:look.focused,hovered:look.hovered,error:f.wrong,alarm:f.wrong })
+    var number: [8]u8
+    var words = "––"
+    if f.state.typing == part { digits(number[..],f.state.typed,1); words = &number }
+    else if f.state.set {
+        digits(number[..],unit_value(&f.spec,f.state.at,part),2)
+        words = &number
+        if part == DatePart.Half { words = &f.words.am; if f.state.at.hour >= 12 { words = &f.words.pm } }
+    }
+    middle(c,f.view,b,words,text_style(t,TypeRole.Numeric),readable_ink(ink.bg,ink.fg))
+    if part == DatePart.Minute || part == DatePart.Second {
+        middle(c,f.view,Box { x:b.x-COLON,y:b.y,w:COLON,h:b.h },":",text_style(t,TypeRole.Body),readable_ink(t.base,t.sub))
+    }
+}

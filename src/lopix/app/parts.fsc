@@ -4,6 +4,7 @@ import std.math
 import lopix.app.again as again
 import lopix.app.kit as kit
 import lopix.app.leaving as leaving
+import lopix.app.dates as dates
 import lopix.app.dragging as dragging
 import lopix.app.drops as drops
 import lopix.app.cells as cells
@@ -31,6 +32,7 @@ import lopix.files.looks as looks
 import lopix.theme.metrics
 import lopix.theme.roles
 import lopix.ui.bars as bars
+import lopix.ui.calendar
 import lopix.ui.choice
 import lopix.ui.collection
 import lopix.ui.combo
@@ -53,7 +55,7 @@ import lopix.ui.state
 extern "libcairo.so.2" fn cairo_push_group(cr: *void)
 extern "libcairo.so.2" fn cairo_pop_group_to_source(cr: *void)
 
-enum Kind { Drawing, Words, Spoken, Shortcut, Opens, Drags, Takes, Icon, Panel, Commands, Button, Field, Spin, Combo, Choices, List, Split, Scroll, Area, Bar, Wrong, Slider, Switch }
+enum Kind { Drawing, Words, Spoken, Shortcut, Opens, Drags, Takes, Icon, Panel, Commands, Button, Field, Spin, Combo, Choices, List, Split, Scroll, Area, Bar, Wrong, Slider, Switch, Dates }
 struct Part {
     kind: Kind, key: ControlKey, scope: i64, group: i64,
     // One more than the index of the scroll part around it.
@@ -132,6 +134,7 @@ fn node_count(p: *const Part) -> i64 {
         Kind.Choices => { return choices_of(p).count }
         Kind.List => { return list_of(p).nodes.len+1 }
         Kind.Bar => { return cells_of(p).cells.len }
+        Kind.Dates => { return date_node_count(dates.frame_of(p)) }
         Kind.Button,Kind.Combo,Kind.Split,Kind.Scroll,Kind.Area,Kind.Slider,Kind.Switch => { return 1 }
         _ => { return 0 }
     }
@@ -184,6 +187,7 @@ fn write_nodes(w: *kit.Window, p: *const Part) {
             out[p.nodes-1] = InputNode { key:track_key(p),scope:p.scope,skip_tab:true,hidden:!a.scroll.enabled }
         }
         Kind.Bar => { bars.bar_nodes(cells_of(p),w.state.focus,p.scope,out) }
+        Kind.Dates => { date_nodes(dates.frame_of(p),p.scope,out) }
         Kind.Split => { out[0] = InputNode { key:p.key,scope:p.scope,disabled:!split_of(p).enabled } }
         Kind.Scroll => { out[0] = InputNode { key:p.key,scope:p.scope,skip_tab:true,hidden:!scroll_of(p).enabled } }
         Kind.Area => { out[0] = InputNode { key:p.key,scope:p.scope,disabled:p.reason != null,skip_tab:p.area.keys == kit.Keys.None } }
@@ -191,7 +195,7 @@ fn write_nodes(w: *kit.Window, p: *const Part) {
     }
     // Scrolling a control out of sight does not take it out of the Tab order.
     // Focus brings it back into view.
-    if p.scroll > 0 && p.kind != Kind.Commands && p.kind != Kind.Field && p.kind != Kind.Bar {
+    if p.scroll > 0 && p.kind != Kind.Commands && p.kind != Kind.Field && p.kind != Kind.Bar && p.kind != Kind.Dates {
         for i in 0..p.nodes { if p.kind != Kind.List { out[i].hidden = false } }
     }
     if p.scroll > 0 && p.kind == Kind.Field { out[0].hidden = false }
@@ -244,6 +248,7 @@ fn hint(w: *kit.Window, k: ControlKey) -> Hint {
             bare = c.kind == bars.CellKind.New || c.kind == bars.CellKind.Side || c.kind == bars.CellKind.More
             h = Hint { name:c.name,reason:c.reason }
         }
+        Kind.Dates => { bare = true; h = dates.hint(p,k) }
         _ => { return Hint {} }
     }
     if !bare { h.name = null; h.shortcut = null }
@@ -338,6 +343,7 @@ fn hit_part(p: *const Part, x: i64, y: i64) -> ControlKey {
         Kind.Slider => { return sliders.slider_hit(slider_of(p),x,y) }
         Kind.Switch => { return switches.switch_hit(switch_of(p),x,y) }
         Kind.Bar => { return bars.bar_hit(cells_of(p),x,y) }
+        Kind.Dates => { return date_hit(dates.frame_of(p),x,y) }
         Kind.Choices => { return choice_hit(choices_of(p),x,y) }
         Kind.List => {
             let a = list_of(p)
@@ -424,6 +430,7 @@ fn reveal(w: *kit.Window, key: ControlKey) {
         }
     }
     if p.kind == Kind.Bar { b = cells.place_of(p,key).logical }
+    if p.kind == Kind.Dates { b = date_place(dates.frame_of(p),key).logical }
     let margin = 4
     let move = scrolls.scroll_reveal(*v,b.y-outer.box.logical.y+v.offset-margin,b.h+2*margin)
     if move.consumed { scroll_to(w,outer,move.preferred) }
@@ -505,6 +512,7 @@ fn paint_part(w: *kit.Window, c: *const Canvas, p: *const Part) {
             }
         }
         Kind.Bar => { bars.paint_bar(c,t,cells_of(p),s,nodes,open_key(w),cells.lifted(w,p)) }
+        Kind.Dates => { paint_dates(c,t,dates.frame_of(p),s,nodes) }
         Kind.Button => {
             if p.line != null { rows.paint_row(w,c,p); return }
             if p.link != null { links.paint_link(w,c,t,p,same_key(open_key(w),p.key)); return }
@@ -790,6 +798,7 @@ fn reduce(w: *kit.Window, r: InputIntent) -> bool {
         }
         Kind.Button => { press(w,r.target) }
         Kind.Bar => { cells.invoke(w,p,r.target) }
+        Kind.Dates => { dates.invoke(w,p,r.target) }
         Kind.Combo => { input.open_combo(w,p) }
         Kind.Switch => {
             let i = switches.switch_intent(switch_of(p),&w.state,nodes,r)
@@ -899,7 +908,7 @@ fn find_shortcut(w: *kit.Window, sym: u32, mods: u32, typing: bool) -> Found {
     return Found {}
 }
 fn holds_text(p: *const Part) -> bool { return typing_in(p) || (p != null && p.text != null) }
-fn typing_in(p: *const Part) -> bool { return p != null && (p.kind == Kind.Field || p.kind == Kind.Spin) }
+fn typing_in(p: *const Part) -> bool { return p != null && (p.kind == Kind.Field || p.kind == Kind.Spin || p.kind == Kind.Dates) }
 
 // The first Tab stop of the group before or after the one with the focus.
 fn next_group(w: *kit.Window, back: bool) -> bool {

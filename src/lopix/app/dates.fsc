@@ -1,0 +1,148 @@
+// The calendar of lopix.ui.calendar in a window: what the pointer, the keys, the wheel and
+// the screen reader do with it, and what the application hears.
+import lopix.access.bridge as at
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.layouts as layouts
+import lopix.app.parts as parts
+import lopix.app.voice as voice
+import lopix.draw.canvas
+import lopix.ui.calendar
+import lopix.ui.commands
+import lopix.ui.control
+import lopix.ui.cue
+import lopix.ui.layout
+import lopix.ui.state
+
+fn frame_of(p: *const parts.Part) -> *DateFrame { return p.view as *DateFrame }
+fn place(w: *kit.Window, id: i64, box: Box, spec: *const DateSpec, s: *DateState) {
+    let f = kit.take[DateFrame](w)
+    var own = *spec
+    own.key = kit.key(id,1)
+    own.compact = w.compact
+    if !arrange_dates(w.canvas,&w.theme,w.view,box,own,s,w.state.focus,f) { return }
+    let p = parts.add(w,parts.Kind.Dates,own.key)
+    if p == null { return }
+    p.view = f as *void
+    p.name = spec.name
+    p.box = f.outer
+    parts.ready(w,p)
+}
+fn size(w: *kit.Window, spec: *const DateSpec) -> Box {
+    var own = *spec
+    own.compact = w.compact
+    return date_size(w.canvas,&w.theme,&own)
+}
+// The application hears of every change, and once more when a person is done.
+fn answer(w: *kit.Window, p: *const parts.Part, r: DateResult) -> bool {
+    if !r.used && !r.changed { return false }
+    let k = p.key
+    let q = frame_of(p).state
+    w.rebuild = true
+    if valid_key(r.focus) { w.refocus = r.focus }
+    if r.changed { parts.act(w,kit.Action { kind:kit.ActionKind.Change,key:k,value:q.set as i64 }) }
+    if r.done { parts.act(w,kit.Action { kind:kit.ActionKind.Submit,key:k,value:q.set as i64 }) }
+    return true
+}
+fn invoke(w: *kit.Window, p: *const parts.Part, k: ControlKey) { answer(w,p,date_press(frame_of(p),k)) }
+fn key(w: *kit.Window, p: *const parts.Part, e: *const input.Event) -> bool {
+    if (e.mods & ~COMMAND_SHIFT) != 0 { return false }
+    if !answer(w,p,date_key(frame_of(p),w.state.focus,e.sym,(e.mods & COMMAND_SHIFT) != 0,e.text)) { return false }
+    cue_key(e.sym)
+    return true
+}
+fn wheel(w: *kit.Window, p: *const parts.Part, x: i64, y: i64, up: bool) -> bool {
+    return answer(w,p,date_wheel(frame_of(p),w.state.focus,x,y,up))
+}
+// Whether the wheel turns a number here.
+fn turns(w: *kit.Window, p: *const parts.Part, x: i64, y: i64) -> bool {
+    return p.kind == parts.Kind.Dates && is_unit(w.state.focus.part) && contains(input.part_box(w,p,w.state.focus),x,y)
+}
+// Who gives the keyboard to the whole means the chosen day, or the hour.
+fn follow(w: *kit.Window) {
+    let k = kit.picture(w)
+    for &p in k.parts[..k.count] {
+        if p.kind != parts.Kind.Dates { continue }
+        let f = frame_of(p)
+        let q = f.state
+        if same_key(w.state.focus,p.key) && focus_input(&w.state,kit.nodes(w),cursor_key(&f.spec,q)) { w.reveal = true; w.repaint = true }
+        // A number that was left is whole.
+        if q.typing != 0 && !same_key(w.state.focus,part_of_date(p.key,q.typing)) { q.typing = 0; w.rebuild = true }
+    }
+}
+// Only for what shows no words of its own.
+fn hint(p: *const parts.Part, k: ControlKey) -> parts.Hint {
+    let f = frame_of(p)
+    if k.part == DatePart.Back || k.part == DatePart.Onward { return parts.Hint { name:step_name(f,k.part == DatePart.Onward) } }
+    if is_unit(k.part) && f.wrong { return parts.Hint { reason:WRONG_TIME } }
+    return parts.Hint {}
+}
+
+// ---- Screen reader ----
+
+fn adjust(w: *kit.Window, p: *const parts.Part, k: ControlKey, n: i64) -> bool {
+    let f = frame_of(p)
+    if !is_unit(k.part) || n < unit_low(&f.spec,k.part) || n > unit_high(&f.spec,k.part) { return false }
+    var r = unit_put(&f.spec,f.state,k.part,n)
+    f.state.typing = 0
+    r.focus = ControlKey {}
+    return answer(w,p,r)
+}
+fn button(w: *kit.Window, up: i64, k: ControlKey, name: *const u8, b: Placement) {
+    if b.logical.w == 0 { return }
+    voice.push(w,up,at.Publication { key:k,role:at.NativeRole.Command,name:name,device:b.device,state:voice.state_of(w,k) })
+}
+fn describe(w: *kit.Window, p: *const parts.Part) {
+    let f = frame_of(p)
+    let s = &f.spec
+    let root = voice.push(w,-1,voice.seen(p.key,at.NativeRole.Group,s.name,p.box.device))
+    if root < 0 { return }
+    if s.kind != DateKind.Time {
+        let title = part_of_date(p.key,DatePart.Title as i64)
+        let more = [", choose a month",", choose a year",""]
+        button(w,root,title,layouts.join(w,&f.heading,more[f.level as i64]),f.title)
+        button(w,root,part_of_date(p.key,DatePart.Back as i64),step_name(f,false),f.back)
+        button(w,root,part_of_date(p.key,DatePart.Onward as i64),step_name(f,true),f.onward)
+        table(w,root,p)
+        // The keyboard is still on the arrow, so nobody would hear of the other month.
+        let known = at.access_find_key(&w.voice.bridge,title)
+        if f.state.turned && known != null {
+            let _ = at.access_signal(&w.voice.bridge,known,at.EVENT,"Announcement","",2,0,null,&f.heading)
+        }
+        f.state.turned = false
+    }
+    for i in 0..f.unit_count {
+        let part = f.unit_parts[i] as i64
+        let k = part_of_date(p.key,part)
+        var q = at.Publication { key:k,role:at.NativeRole.SpinButton,name:unit_name(part),device:f.units[i].device,state:voice.state_of(w,k) }
+        if f.wrong { q.error = WRONG_TIME }
+        if part == DatePart.Half {
+            q.role = at.NativeRole.Command
+            q.value = "Empty"
+            if f.state.set { q.value = &f.words.am; if f.state.at.hour >= 12 { q.value = &f.words.pm } }
+        } else {
+            var n = unit_low(s,part)
+            if f.state.set { n = unit_value(s,f.state.at,part) }
+            q = voice.quantity(w,q,unit_low(s,part),unit_high(s,part),n,1,null)
+            if !f.state.set { q.value = "Empty" }
+        }
+        voice.push(w,root,q)
+    }
+    button(w,root,part_of_date(p.key,DatePart.Today as i64),today_name(s.kind),f.today)
+    button(w,root,part_of_date(p.key,DatePart.Clear as i64),"Clear",f.clear)
+}
+fn table(w: *kit.Window, root: i64, p: *const parts.Part) {
+    let f = frame_of(p)
+    let k = part_of_date(p.key,DatePart.Table as i64)
+    var q = voice.seen(k,at.NativeRole.Table,&f.heading,place_box(f.view,f.table).device)
+    q.table_rows = f.rows
+    q.table_cols = f.columns
+    let up = voice.push(w,root,q)
+    if up < 0 { return }
+    for i, &a in f.cells[..f.count] {
+        var words: [256]u8
+        cell_words(f,a,words[..])
+        voice.push(w,up,at.Publication { key:a.key,role:at.NativeRole.TableCell,name:&words,device:a.box.device,state:voice.state_of(w,a.key),
+            table_key:k,cell_row:a.row,cell_col:a.column,row_span:1,col_span:1 })
+    }
+}
