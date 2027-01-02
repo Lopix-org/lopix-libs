@@ -1,7 +1,8 @@
 # The application kit on a private desktop with a real window manager.
 #   make -f app.mk app-sonic
 #   make -f app.mk app-lopix WM=/path/to/lopix-wm
-# Only the panels of examples/browse.fsc, while working on them: add PART=panels.
+# Only the panels of examples/browse.fsc, while working on them: add PART=panels. PART=fields
+# is examples/address.fsc.
 include Makefile
 
 WM ?= ../lopix-desktop/build/lopix-wm
@@ -11,11 +12,11 @@ COMPOSITOR ?= ../lopix-composite/build/lopix-composite
 STARTER := $(BUILD)/examples/starter/src/main
 $(STARTER): COMPILE += -I examples/starter/src
 $(STARTER): $(wildcard examples/starter/src/*.fsc)
-NOTE := $(BUILD)/examples/note $(BUILD)/examples/text $(BUILD)/examples/shelf $(BUILD)/examples/folder $(BUILD)/examples/layouts $(BUILD)/examples/pictures $(BUILD)/examples/browse $(BUILD)/examples/drafts $(STARTER) $(BUILD)/tests/app/gtk $(BUILD)/tests/portal_client/fixture
+NOTE := $(BUILD)/examples/note $(BUILD)/examples/text $(BUILD)/examples/shelf $(BUILD)/examples/folder $(BUILD)/examples/layouts $(BUILD)/examples/pictures $(BUILD)/examples/browse $(BUILD)/examples/address $(BUILD)/examples/drafts $(STARTER) $(BUILD)/tests/app/gtk $(BUILD)/tests/portal_client/fixture
 DESKTOP := $(BUILD)/tests/app/desktop
 HELD := $(BUILD)/tests/app/held
 $(DESKTOP): COMPILE += -I tests
-$(DESKTOP): tests/keyed_access/reader.fsc tests/app/portal_mock.fsc tests/app/shared.fsc tests/app/folder.fsc tests/app/pictures.fsc tests/app/open_again.fsc tests/app/window_parts.fsc tests/app/panels.fsc tests/app/narrow.fsc tests/app/starter.fsc
+$(DESKTOP): tests/keyed_access/reader.fsc tests/app/portal_mock.fsc tests/app/shared.fsc tests/app/folder.fsc tests/app/pictures.fsc tests/app/open_again.fsc tests/app/window_parts.fsc tests/app/panels.fsc tests/app/fields.fsc tests/app/narrow.fsc tests/app/starter.fsc
 # With examples/folder.fsc instead: a list of 100000 files, and files copied to and
 # from a program of GTK 3 and Dolphin.
 #   make -f app.mk folder-sonic

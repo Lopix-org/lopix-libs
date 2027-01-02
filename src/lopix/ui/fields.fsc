@@ -1,5 +1,6 @@
 import std.math
 import std.mem
+import lopix.draw.boundaries
 import lopix.draw.canvas
 import lopix.draw.caret
 import lopix.draw.text
@@ -10,6 +11,7 @@ import lopix.theme.roles
 import lopix.ui.control as controls
 import lopix.ui.availability
 import lopix.ui.edit
+import lopix.ui.field_words
 import lopix.ui.state
 import lopix.ui.layout
 import lopix.ui.paint
@@ -31,8 +33,26 @@ struct FieldSpec {
     dropped: bool,
     // Asks the application with Context when the field's menu is about to open, so it can add items with kit.extend_menu.
     context: bool,
+    // So many bytes at the start lie out of sight when the field appears or gets a new value, such as
+    // "https://". They come into sight when the cursor goes there by key or by dragging. Includes ltr.
+    unseen: i64,
+    // Runs from left to right also in a window from right to left, such as an address.
+    ltr: bool,
+    // The click that gives the field the keyboard selects everything. A drag keeps what it chose.
+    first_all: bool,
 }
-struct FieldState { edit: EditModel, scroll: i64, weak: bool, anchor_weak: bool }
+// The press that goes on: by letters, words or everything, and what it chose first. X is the
+// pointer, at when the text was last moved below it.
+enum FieldGrain { Letter, Word, All }
+struct FieldDrag { grain: FieldGrain, from: FieldSpan, x: i64, down: i64, far: bool, first: bool, at: i64 }
+struct FieldState {
+    edit: EditModel, scroll: i64, weak: bool, anchor_weak: bool,
+    // The bytes out of sight now, and a mark of the text as it was here last. Another mark is a new value.
+    tucked: i64, mark: u64,
+    // The view stays where it is although the cursor is elsewhere. Begin moves it to the start first.
+    still: bool, begin: bool,
+    drag: FieldDrag,
+}
 struct FieldGeometry {
     outer: Placement, content: Placement, clear_part: Placement, mark: Box,
     caret: Box, baseline: i64, origin: i64, top: i64, height: i64, note: Box,
@@ -41,6 +61,10 @@ struct FieldFrame {
     layout: *void, spec: FieldSpec, view: Viewport, metrics: NativeMetrics,
     geo: FieldGeometry, start: i64, end: i64, anchor: i64, caret: i64,
     composing: bool, empty: bool,
+    // The layout begins behind so many bytes, and start, end, anchor and caret count from there.
+    skip: i64, rtl: bool,
+    // Where the text was and how far it can go, and that the cursor is not in sight.
+    scroll: i64, limit: i64, away: bool,
 }
 struct FieldSemantics {
     spec: FieldSpec, geo: FieldGeometry, clear_key: ControlKey, clear_name: *const u8,
@@ -80,6 +104,49 @@ fn describe_field(f: *const FieldFrame, state: *const FieldState, input: *const 
         composing: m.composing, preedit: m.preedit }
 }
 
+fn field_mark(text: *const EditText) -> u64 {
+    var h = 1469598103934665603u64
+    for b in text.bytes[..text.len] { h = (h ^ b as u64) * 1099511628211u64 }
+    return h | 1
+}
+fn field_reveal(s: *FieldState) { s.tucked = 0; s.scroll = 0 }
+// The text was changed for the person and not by dispatch_field, so it is no new value.
+fn field_kept(s: *FieldState) {
+    let line = &s.edit.line
+    s.mark = field_mark(&line.text)
+    s.still = false
+    if min_i64(line.anchor,line.caret) < s.tucked { field_reveal(s) }
+}
+// Everything, with the start in sight. The view follows the cursor again with the next key or press.
+fn field_select_all(s: *FieldState) -> bool {
+    if !edit_select_all(&s.edit) { return false }
+    s.weak = false
+    s.anchor_weak = false
+    field_begin(s)
+    return true
+}
+// The view goes to the start and stays there, wherever the cursor is, until a key or press.
+fn field_begin(s: *FieldState) { s.still = true; s.begin = true }
+// Another value than the one that was here: its start goes out of sight.
+fn field_news(spec: *const FieldSpec, s: *FieldState) {
+    let line = &s.edit.line
+    let n = line.text.len
+    if spec.unseen <= 0 { s.tucked = 0 }
+    let mark = field_mark(&line.text)
+    if mark == s.mark { return }
+    s.mark = mark
+    s.tucked = 0
+    if !s.begin { s.still = false }
+    if spec.unseen <= 0 || spec.unseen >= n || s.edit.composing ||
+        line_boundaries(line.text.bytes[..n]).flags[spec.unseen] == 0 { return }
+    s.tucked = spec.unseen
+    field_begin(s)
+    if line.caret >= s.tucked { return }
+    // Nobody types out of sight.
+    if line.anchor <= s.tucked { line.caret = s.tucked; line.anchor = s.tucked }
+    else { let at = line.caret; line.caret = line.anchor; line.anchor = at }
+}
+
 // The preview replaces the selected bytes only in the shaping buffer. Even
 // an over-limit candidate remains visible until the IM cancels or corrects it.
 fn field_shape(c: *const Canvas, style: TextStyle, m: *const EditModel, f: *FieldFrame) {
@@ -87,24 +154,27 @@ fn field_shape(c: *const Canvas, style: TextStyle, m: *const EditModel, f: *Fiel
     let n = line.text.len
     let lo = min_i64(line.anchor,line.caret)
     let hi = max_i64(line.anchor,line.caret)
-    f.anchor = line.anchor
-    f.caret = line.caret
+    if m.composing && lo < f.skip { f.skip = 0 }
+    let skip = f.skip
+    f.anchor = max_i64(0,line.anchor-skip)
+    f.caret = max_i64(0,line.caret-skip)
     f.empty = n == 0 && !m.composing
     f.composing = m.composing
     if !m.composing {
-        f.layout = caret_layout(c, style, f.view.rtl, line.text.bytes[..n])
+        f.layout = caret_layout(c, style, f.rtl, line.text.bytes[skip..n])
         return
     }
     let p = &m.preedit
     var bytes: [2*EDIT_LIMIT]u8
     for i in 0..lo { bytes[i] = line.text.bytes[i] }
     for i in 0..p.text.len { bytes[lo+i] = p.text.bytes[i] }
-    f.start = lo
-    f.end = lo+p.text.len
-    f.anchor = lo+p.anchor
-    f.caret = lo+p.caret
-    for i in hi..n { bytes[f.end+i-hi] = line.text.bytes[i] }
-    f.layout = caret_layout(c, style, f.view.rtl, bytes[..f.end+n-hi])
+    let after = lo+p.text.len
+    f.start = lo-skip
+    f.end = after-skip
+    f.anchor = lo+p.anchor-skip
+    f.caret = lo+p.caret-skip
+    for i in hi..n { bytes[after+i-hi] = line.text.bytes[i] }
+    f.layout = caret_layout(c, style, f.rtl, bytes[skip..after+n-hi])
 }
 
 fn close_field(f: *FieldFrame) {
@@ -118,7 +188,8 @@ fn arrange_field(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, spec
     if !valid_view(v) || !layout_box(area) || !valid_key(spec.key) || spec.key.part != 0 ||
         spec.role < FieldRole.Text || spec.role > FieldRole.Numeric ||
         spec.name == null || t.font == null || t.scale != v.percent as f64/100.0 { return false }
-    var f = FieldFrame { spec: spec, view: v }
+    field_news(&spec,state)
+    var f = FieldFrame { spec: spec, view: v, skip: min_i64(state.tucked,state.edit.line.text.len), rtl: v.rtl && !spec.ltr && spec.unseen <= 0 }
     var style = text_style(t, TypeRole.Body)
     if spec.role == FieldRole.Numeric { style = text_style(t, TypeRole.Numeric) }
     field_shape(c, style, &state.edit, &f)
@@ -178,15 +249,25 @@ fn arrange_field(c: *const Canvas, t: *const Theme, v: Viewport, area: Box, spec
     let cursor = caret_x(f.layout,f.caret,p,state.weak && !f.composing)
     let span = max_i64(0,port.w-stroke)
     let limit = max_i64(0,max_i64(width,cursor)-span)
+    if state.begin {
+        state.scroll = 0
+        if f.rtl { state.scroll = limit }
+        state.begin = false
+    }
     state.scroll = layout_clamp(state.scroll,0,limit)
-    state.scroll = layout_clamp(state.scroll,max_i64(0,cursor-span),cursor)
+    if !state.still { state.scroll = layout_clamp(state.scroll,max_i64(0,cursor-span),cursor) }
+    f.scroll = state.scroll
+    f.limit = limit
     g.origin = port.x-state.scroll
     if v.rtl != (spec.role == FieldRole.Numeric) { g.origin += max_i64(0,span-width) }
     g.top = b.y+(b.h-height)/2-above
     g.baseline = g.top+(pango_layout_get_baseline(f.layout) as i64+512)/1024
     g.height = logical.h as i64
     let top = snap_edge(g.top,p)
-    g.caret = intersect_device(g.content.device,Box { x: g.origin+cursor, y: top,
+    // A menu or an input method still wants a place in the field.
+    let pen = layout_clamp(g.origin+cursor,port.x,port.x+span)
+    f.away = pen != g.origin+cursor
+    g.caret = intersect_device(g.content.device,Box { x: pen, y: top,
         w: stroke, h: snap_edge(g.top+g.height,p)-top })
     f.geo = g
     *out = f
@@ -299,7 +380,7 @@ fn paint_field_value(c: *const Canvas, t: *const Theme, f: *const FieldFrame, fo
         }
         restore(c)
     }
-    if focused {
+    if focused && !f.away {
         if f.anchor != f.caret { device_fill(c,inset(f.geo.caret,-1),p,bg) }
         device_fill(c,f.geo.caret,p,t.ink)
     }
@@ -359,6 +440,13 @@ enum FieldEventKind { Move, Down, Up, Context, Key, Insert, Stage, Commit, Cance
 struct FieldEvent {
     kind: FieldEventKind, x: i64, y: i64, sym: u32, shift: bool, ctrl: bool, repeat: bool,
     bytes: []const u8, anchor: i64, caret: i64,
+    // Of Down: which click of several in a row. Zero is one.
+    count: i64,
+    // Of the pointer, in milliseconds. Beyond the ends the text moves with it, see field_reach.
+    // Without it the cursor follows at once.
+    time: i64,
+    // A press that began elsewhere and counts for this field, wherever it is.
+    handed: bool,
 }
 enum FieldAction { None, Submit, Copy, Cut, Paste, Context, Invalid, Rejected }
 struct FieldResult {
@@ -366,6 +454,8 @@ struct FieldResult {
     action: FieldAction, payload: EditText, anchor: Box,
     // Submitted with Shift.
     shift: bool,
+    // The field selected everything by itself. Nobody chose it for the primary selection.
+    by_itself: bool,
 }
 
 fn field_target(f: *const FieldFrame, x: i64, y: i64) -> ControlKey {
@@ -374,38 +464,170 @@ fn field_target(f: *const FieldFrame, x: i64, y: i64) -> ControlKey {
     return f.spec.key
 }
 
-fn field_point(f: *const FieldFrame, s: *FieldState, x: i64, extend: bool) {
-    let m = &s.edit
-    let text = m.line.text.bytes[..m.line.text.len]
-    let dx = layout_clamp(x,-LAYOUT_LIMIT,LAYOUT_LIMIT)-f.geo.origin
-    let p = f.view.percent
-    let index = caret_hit(f.layout,text,dx,p)
-    if !edit_hit(m,index,extend) { return }
-    let strong = caret_x(f.layout,index,p,false)
-    let weak = caret_x(f.layout,index,p,true)
+// Within the layout of the last picture, also when the text has moved since.
+fn field_dx(f: *const FieldFrame, s: *const FieldState, x: i64) -> i64 {
+    return layout_clamp(x,-LAYOUT_LIMIT,LAYOUT_LIMIT)-f.geo.origin+s.scroll-f.scroll
+}
+// The text that the layout shows.
+fn field_rest(f: *const FieldFrame, s: *const FieldState) -> []const u8 {
+    let t = &s.edit.line.text
+    return t.bytes[min_i64(f.skip,t.len)..t.len]
+}
+fn field_x(f: *const FieldFrame, at: i64, weak: bool) -> i64 { return caret_x(f.layout,max_i64(0,at-f.skip),f.view.percent,weak) }
+// The place between two letters that is nearest to x, or -1.
+fn field_index(f: *const FieldFrame, s: *const FieldState, x: i64) -> i64 {
+    let at = caret_hit(f.layout,field_rest(f,s),field_dx(f,s,x),f.view.percent)
+    if at < 0 { return -1 }
+    return f.skip+at
+}
+
+fn field_point(f: *const FieldFrame, s: *FieldState, x: i64, extend: bool) { field_put(f,s,field_index(f,s,x),field_dx(f,s,x),extend) }
+fn field_put(f: *const FieldFrame, s: *FieldState, index: i64, dx: i64, extend: bool) {
+    if !edit_hit(&s.edit,index,extend) { return }
+    let strong = field_x(f,index,false)
+    let weak = field_x(f,index,true)
     s.weak = abs_i64(dx-weak) < abs_i64(dx-strong)
     if !extend { s.anchor_weak = s.weak }
+}
+// The word, the blanks or the signs below x. Nothing of what is out of sight.
+fn field_span(f: *const FieldFrame, s: *const FieldState, x: i64) -> FieldSpan {
+    let line = &s.edit.line
+    let at = max_i64(0,caret_under(f.layout,field_rest(f,s),field_dx(f,s,x),f.view.percent))
+    var r = span_at(line.text.bytes[..line.text.len],f.skip+at)
+    r.lo = min_i64(max_i64(r.lo,f.skip),r.hi)
+    return r
+}
+fn field_choose(s: *FieldState, anchor: i64, caret: i64) {
+    s.edit.line.anchor = anchor
+    s.edit.line.caret = caret
+    s.weak = false
+    s.anchor_weak = false
+}
+
+// ---- A press and what follows ----
+
+// So far the hand may shake, in logical units.
+const FIELD_APART = 4
+fn field_press(f: *const FieldFrame, s: *FieldState, e: FieldEvent, fresh: bool) {
+    let d = &s.drag
+    var grain = FieldGrain.Letter
+    if e.count > 1 && !e.shift { grain = ((e.count-1)%3) as FieldGrain }
+    *d = FieldDrag { grain:grain,x:e.x,down:e.x,first:f.spec.first_all && fresh && e.count <= 1 && !e.shift }
+    // What a word or everything reaches beyond the edge does not move the text.
+    s.still = grain != FieldGrain.Letter
+    match grain {
+        FieldGrain.Letter => { field_point(f,s,e.x,e.shift) }
+        FieldGrain.Word => { d.from = field_span(f,s,e.x); field_choose(s,d.from.lo,d.from.hi) }
+        FieldGrain.All => { field_choose(s,0,s.edit.line.text.len) }
+    }
+}
+// Logical units in a second beyond the edge. Faster the farther away.
+fn field_speed(f: *const FieldFrame, out: i64) -> i64 {
+    return min_i64(1600,240+10*out*100/f.view.percent)*f.view.percent/100
+}
+// How far the pointer went beyond the text's room, less than zero on the left. A press at the
+// edge alone is none.
+fn field_out(f: *const FieldFrame, s: *const FieldState) -> i64 {
+    let b = f.geo.content.device
+    if !s.drag.far { return 0 }
+    if s.drag.x < b.x { return s.drag.x-b.x }
+    return max_i64(0,s.drag.x-(b.x+b.w-1))
+}
+// Whether the text goes on moving while the pointer rests. The owner then calls field_reach.
+fn field_moving(f: *const FieldFrame, s: *const FieldState) -> bool {
+    let out = field_out(f,s)
+    if s.edit.composing || s.drag.grain == FieldGrain.All { return false }
+    return (out < 0 && (s.scroll > 0 || s.tucked > 0)) || (out > 0 && s.scroll < f.limit)
+}
+// The selection up to the pointer. Beyond the edge it goes as far as the text is in sight, and
+// the text moves by the time that has passed, however often this is called.
+fn field_reach(f: *const FieldFrame, s: *FieldState, now: i64) {
+    let d = &s.drag
+    if d.grain == FieldGrain.All || s.edit.composing { return }
+    let out = field_out(f,s)
+    // Nothing more on the left but what was out of sight.
+    if out < 0 && f.skip > 0 && s.tucked > 0 && s.scroll == 0 {
+        field_reveal(s)
+        field_pull(f,s,0,field_dx(f,s,f.geo.content.device.x))
+        return
+    }
+    if now == 0 || out == 0 { d.at = 0; field_toward(f,s,d.x,now != 0); return }
+    if d.at == 0 { d.at = now }
+    d.at = max_i64(d.at,now-50)
+    let speed = field_speed(f,abs_i64(out))
+    let step = speed*(now-d.at)/1000
+    if step > 0 {
+        // The rest of the time counts for the next step.
+        d.at += step*1000/speed
+        if out < 0 { s.scroll = max_i64(0,s.scroll-step) } else { s.scroll = max_i64(s.scroll,min_i64(f.limit,s.scroll+step)) }
+    }
+    field_toward(f,s,d.x,true)
+}
+// Inside keeps to what is wholly in sight, so that the cursor does not move the text as well.
+fn field_toward(f: *const FieldFrame, s: *FieldState, x: i64, inside: bool) {
+    let b = f.geo.content.device
+    let p = f.view.percent
+    let end = b.x+b.w-max_i64(1,snap_edge(1,p))
+    var to = x
+    if inside { to = layout_clamp(x,b.x,max_i64(b.x,end)) }
+    if s.drag.grain == FieldGrain.Word {
+        let r = span_pull(s.drag.from,field_span(f,s,to))
+        field_choose(s,r.anchor,r.caret)
+        return
+    }
+    var at = field_index(f,s,to)
+    if inside && at >= 0 && f.limit > 0 {
+        let lo = field_dx(f,s,b.x)
+        let hi = field_dx(f,s,end)
+        let here = field_x(f,at,false)
+        if here < lo || here > hi {
+            let next = caret_step(f.layout,field_rest(f,s),at-f.skip,here < lo,false)
+            if next >= 0 { at = f.skip+next }
+        }
+    }
+    field_put(f,s,at,field_dx(f,s,to),true)
+}
+fn field_pull(f: *const FieldFrame, s: *FieldState, at: i64, dx: i64) {
+    if s.drag.grain == FieldGrain.Word {
+        let line = &s.edit.line
+        let r = span_pull(s.drag.from,span_at(line.text.bytes[..line.text.len],at))
+        field_choose(s,r.anchor,r.caret)
+    } else { field_put(f,s,at,dx,true) }
+}
+// True when the field selected everything by itself.
+fn field_drag(f: *const FieldFrame, s: *FieldState, e: FieldEvent) -> bool {
+    let d = &s.drag
+    d.x = e.x
+    if abs_i64(e.x-d.down)*100 >= FIELD_APART*f.view.percent { d.far = true }
+    field_reach(f,s,e.time)
+    if e.kind != FieldEventKind.Up || !d.first || (d.far && s.edit.line.anchor != s.edit.line.caret) { return false }
+    field_choose(s,0,s.edit.line.text.len)
+    s.still = true
+    return true
 }
 
 fn field_arrow(f: *const FieldFrame, s: *FieldState, right: bool, shift: bool, word: bool) {
     let m = &s.edit
     let line = &m.line
-    let text = line.text.bytes[..line.text.len]
     if !shift && !word && line.anchor != line.caret {
-        let a = caret_x(f.layout,line.anchor,f.view.percent,s.anchor_weak)
-        let b = caret_x(f.layout,line.caret,f.view.percent,s.weak)
+        let a = field_x(f,line.anchor,s.anchor_weak)
+        let b = field_x(f,line.caret,s.weak)
         if (a > b) == right {
             s.weak = s.anchor_weak
             edit_hit(m,line.anchor,false)
         } else { edit_hit(m,line.caret,false) }
     } else if word {
         var motion = EditMotion.WordPrevious
-        if right != f.view.rtl { motion = EditMotion.WordNext }
+        if right != f.rtl { motion = EditMotion.WordNext }
         edit_move(m,motion,shift)
         s.weak = false
+    } else if f.skip > 0 && !right && line.caret <= f.skip {
+        // On into what is out of sight, where the layout has nothing.
+        edit_hit(m,edit_destination(line,EditMotion.Previous),shift)
+        s.weak = false
     } else {
-        let at = caret_step(f.layout,text,line.caret,right,s.weak)
-        if at >= 0 { edit_hit(m,at,shift) }
+        let at = caret_step(f.layout,field_rest(f,s),max_i64(0,line.caret-f.skip),right,s.weak)
+        if at >= 0 { edit_hit(m,f.skip+at,shift) }
     }
     if !shift { s.anchor_weak = s.weak }
 }
@@ -478,12 +700,14 @@ fn field_reduce(f: *const FieldFrame, s: *FieldState, input: *InputState, e: Fie
     }
     if busy && !dragging && !armed { return FieldResult {} }
     if e.kind >= FieldEventKind.Move && e.kind <= FieldEventKind.Context {
-        let target = field_target(f,e.x,e.y)
+        var target = field_target(f,e.x,e.y)
+        if e.handed { target = key }
         if valid_key(target) || same_key(input.hover,key) || same_key(input.hover,clear_key) {
             input.hover = target
         }
         if !busy && !valid_key(target) { return FieldResult {} }
         if m.composing { return used }
+        var by_itself = false
         if e.kind == FieldEventKind.Context && !busy {
             input.focus = key
             return FieldResult { handled: true, action: FieldAction.Context,
@@ -492,16 +716,16 @@ fn field_reduce(f: *const FieldFrame, s: *FieldState, input: *InputState, e: Fie
         if e.kind == FieldEventKind.Down && !busy {
             input.focus = key
             input.capture = target
-            if same_key(target,key) { field_point(f,s,e.x,e.shift) }
+            if same_key(target,key) { field_press(f,s,e,!focused || e.handed) }
         }
         if dragging && (e.kind == FieldEventKind.Move || e.kind == FieldEventKind.Up) {
-            field_point(f,s,e.x,true)
+            by_itself = field_drag(f,s,e)
         }
         if busy && e.kind == FieldEventKind.Up {
             cancel_input(input)
             if armed && focused && same_key(target,clear_key) { edit_delete(m,EditDelete.Clear) }
         }
-        return used
+        return FieldResult { handled: true, by_itself: by_itself }
     }
     if !focused { return FieldResult {} }
     if busy {
@@ -540,5 +764,11 @@ fn dispatch_field(f: *const FieldFrame, s: *FieldState, input: *InputState, e: F
         if !e.shift || r.changed { s.anchor_weak = false }
     }
     if weak != s.weak { r.selection = true }
+    if r.changed { s.mark = field_mark(&line.text) }
+    if s.tucked > 0 && (line.caret < s.tucked || (r.changed && (min_i64(before.anchor,before.caret) < s.tucked ||
+        mem_cmp_bytes(&before.text.bytes,&line.text.bytes,s.tucked) != 0)) ||
+        (s.edit.composing && line.anchor < s.tucked)) { field_reveal(s) }
+    let goes = e.kind == FieldEventKind.Key && r.handled && e.sym >= 0xff50 && e.sym <= 0xff57
+    if e.kind > FieldEventKind.Context && (r.changed || r.selection || r.composition || goes) { s.still = false }
     return r
 }

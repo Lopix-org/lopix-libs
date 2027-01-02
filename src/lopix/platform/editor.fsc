@@ -1,3 +1,4 @@
+import std.math
 import std.mem
 // One owner-thread adapter. The owner rebuilds Site after each state change.
 import lopix.platform.field_input as fi
@@ -6,6 +7,7 @@ import lopix.platform.accessible_selection as ax
 import lopix.access.bridge as at
 import lopix.access.menu_rows
 import lopix.access.text as tx
+import lopix.ui.clicks
 import lopix.ui.cue
 import lopix.ui.edit
 import lopix.ui.fields
@@ -36,6 +38,10 @@ struct Editor {
     popup: u32, saved: field.Snapshot, surface: i64, lifetime: i64, window: u32, published: ControlKey,
     // Outer is the menu window in root pixels, with room for its shadow.
     visual: PopupVisual, composited: bool, outer: canvas.Box,
+    // Which click of several in a row the next press is, for a host that counts itself. Otherwise zero.
+    count: i64,
+    // The last press, its place on the root and how many there were.
+    clicked: u32, click_x: i64, click_y: i64, clicks: i64,
 }
 
 // Turn-local borrows only. The host owns ancestor changes and other families.
@@ -51,8 +57,8 @@ fn character(t: field.Target, key: ControlKey, offset: i64, out: *canvas.Box) ->
     let f = t.frame
     let text = &t.state.edit.line.text
     if !same_key(key,f.spec.key) || t.state.edit.composing || f.composing || f.layout == null || offset < 0 ||
-        offset >= text.len || (text.bytes[offset] & 192) == 128 { return false }
-    var r = caret_cell(f.layout,offset,f.view.percent)
+        offset < f.skip || offset >= text.len || (text.bytes[offset] & 192) == 128 { return false }
+    var r = caret_cell(f.layout,offset-f.skip,f.view.percent)
     r.x += f.geo.origin
     r.y += snap_edge(f.geo.top,f.view.percent)
     *out = intersect_device(f.geo.content.device,r)
@@ -87,6 +93,7 @@ fn mutate(a: *Editor, s: fi.Site, key: ControlKey, r: *const tx.TextRequest) -> 
         !tx.apply_text(&t.state.edit,r) { return false }
     t.state.weak = false
     t.state.anchor_weak = false
+    field_kept(t.state)
     field.reconcile(a.stream.exchange,&a.transfer,t)
     return true
 }
@@ -340,6 +347,19 @@ fn menu_request(a: *Editor, o: Owner, s: fi.Site, key: ControlKey, request: at.R
     return result.handled && result.action != FieldAction.Rejected
 }
 
+fn count_press(a: *Editor, e: *const ev.Event) -> i64 {
+    let given = a.count
+    a.count = 0
+    if given > 0 { return given }
+    let px = e.root_x as i64
+    let py = e.root_y as i64
+    if click_again(a.clicked,e.time,px-a.click_x,py-a.click_y) { a.clicks += 1 } else { a.clicks = 1 }
+    a.clicked = max_i64(1,e.time as i64) as u32
+    a.click_x = px
+    a.click_y = py
+    return a.clicks
+}
+
 // Forward every event once. FocusIn and IM callbacks belong to the owner.
 // Ignore NotifyGrab / NotifyUngrab as changes of real keyboard focus.
 fn dispatch(a: *Editor, s: fi.Site, e: *const ev.Event, reserved: bool, repeat: bool, now: i64) -> fi.Turn {
@@ -366,13 +386,16 @@ fn dispatch_owned(a: *Editor, o: Owner, s: fi.Site, e: *const ev.Event, reserved
     if menu && ((e.kind >= 2 && e.kind <= 6) || e.kind == 10) {
         turn.result = route_owned(a,o,s,e,turn.key.sym,repeat,now)
     } else if pointer && !blocked {
-        var p = FieldEvent { kind:FieldEventKind.Move,x:e.x as i64,y:e.y as i64,shift:(e.state & 1) != 0 }
+        var p = FieldEvent { kind:FieldEventKind.Move,x:e.x as i64,y:e.y as i64,shift:(e.state & 1) != 0,time:now }
         if e.kind == 4 && e.detail == 2 {
             turn.result = field.middle(a.stream.exchange,&a.transfer,t,p.x,p.y,e.time,now)
             return turn
         }
         if e.kind == 4 && e.detail == 3 { p.kind = FieldEventKind.Context }
-        else if e.kind == 4 && e.detail == 1 { p.kind = FieldEventKind.Down }
+        else if e.kind == 4 && e.detail == 1 {
+            p.kind = FieldEventKind.Down
+            if same_key(field_target(t.frame,p.x,p.y),t.frame.spec.key) { p.count = count_press(a,e) } else { a.clicked = 0 }
+        }
         else if e.kind == 5 && e.detail == 1 { p.kind = FieldEventKind.Up }
         else if e.kind != 6 { return turn }
         if input_target(t.input,t.nodes,t.frame.spec.key) < 0 { return turn }

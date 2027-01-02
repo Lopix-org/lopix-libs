@@ -1,0 +1,413 @@
+// The single line with the pointer and the keys: words, dragging, a hidden beginning, and a
+// press that an area hands on. Without a display.
+import std.io
+import std.mem
+import lopix.access.bridge as at
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.menu as kit_menu
+import lopix.app.parts as parts
+import lopix.app.presses as presses
+import lopix.app.surface as surface
+import lopix.app.trial as trial
+import lopix.draw.canvas
+import lopix.theme.index
+import lopix.ui.commands
+import lopix.ui.edit
+import lopix.ui.edit_menu
+import lopix.ui.field_words
+import lopix.ui.fields
+import lopix.ui.layout
+import lopix.ui.menu
+import lopix.ui.password
+import lopix.ui.state
+
+enum Id { Field = 1, Area, Other, Extra }
+const ADDRESS = "https://example.com/path-one?q=two"
+const LEFT = 0xff51u32
+const RIGHT = 0xff53u32
+const HOME = 0xff50u32
+const END = 0xff57u32
+struct Model {
+    field: FieldState, wide: i64, unseen: i64, first_all: bool, hints: bool,
+    // The text is drawn in an area until it is pressed. Lost: no field comes.
+    resting: bool, lost: bool, heard: i64, other: i64,
+}
+var failures: i64
+fn check(ok: bool, name: *const u8) {
+    if ok { return }
+    io_eprint("FAIL "); io_eprintln(name)
+    failures += 1
+}
+fn draw(data: *void, w: *kit.Window, c: *const Canvas, v: *const kit.AreaView) {}
+fn hear(data: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    let m = data as *Model
+    m.heard += 1
+    if e.kind == kit.AreaKind.Down && m.resting {
+        m.resting = false
+        kit.hand_press(w,Id.Field as i64,e)
+        kit.focus(w,Id.Field as i64)
+    }
+    return true
+}
+fn other(data: *void, w: *kit.Window, e: *const kit.AreaEvent) -> bool {
+    if e.kind != kit.AreaKind.Move && e.kind != kit.AreaKind.Leave { (data as *Model).other += 1 }
+    return true
+}
+fn view(data: *void, w: *kit.Window) {
+    let m = data as *Model
+    let b = Box { x:40,y:40,w:m.wide,h:kit.line(w) }
+    if m.resting {
+        let a = kit.Area { name:"Address",draw:draw,input:hear,role:at.NativeRole.Group }
+        kit.area(w,Id.Area as i64,b,&a)
+    } else if m.lost {
+        let a = kit.Area { name:"Other",draw:draw,input:other,role:at.NativeRole.Group }
+        kit.area(w,Id.Other as i64,b,&a)
+    } else {
+        kit.field_as(w,b,FieldSpec { key:kit.key(Id.Field,1),name:"Address",unseen:m.unseen,first_all:m.first_all,context:m.hints },&m.field)
+    }
+}
+fn act(data: *void, w: *kit.Window, a: *const kit.Action) {
+    if a.kind != kit.ActionKind.Context { return }
+    let extra = [MenuItem { target:kit.key(Id.Extra,1),name:"Paste and go",reason:kit.paste_reason(w) }]
+    kit.extend_menu_after(w,EditCommand.Paste,extra[..])
+}
+var app: kit.App
+var model: Model
+var style: kit.Style
+var clock: u32 = 1000
+fn window(text: []const u8, wide: i64, scale: i64, rtl: bool) -> *kit.Window {
+    style = kit.Style { rtl:rtl }
+    resolve(Appearance { scale:scale,reduced_motion:true },&style.theme)
+    let unseen = model.unseen
+    let first_all = model.first_all
+    let resting = model.resting
+    let lost = model.lost
+    model = Model { wide:wide,unseen:unseen,first_all:first_all,resting:resting,lost:lost }
+    put(text)
+    let p = kit.Program { id:"org.example.Fields",name:"Fields",view:view,act:act,style:&style }
+    let w = trial.open(&app,&p,&model,600*scale/100,200*scale/100)
+    check(w != null,"window opens")
+    clock += 10000
+    return w
+}
+fn put(text: []const u8) { edit_splice(&model.field.edit,0,model.field.edit.line.text.len,text) }
+fn done(w: *kit.Window) {
+    trial.close(w)
+    model = Model {}
+}
+fn frame(w: *kit.Window) -> *const FieldFrame { return parts.field_of(parts.of(w,kit.key(Id.Field,1))) }
+// The middle of the letter that begins at this byte.
+fn letter(w: *kit.Window, i: i64) -> i64 {
+    var b: Box
+    check(surface.letter_box(w,parts.of(w,kit.key(Id.Field,1)),kit.key(Id.Field,1),i,&b),"the letter is in sight")
+    return b.x+b.w/2
+}
+fn row(w: *kit.Window) -> i64 { return 40*w.view.percent/100+10 }
+fn down(w: *kit.Window, x: i64, mods: u32) { trial.point(w,InputKind.Down,x,row(w),mods,clock) }
+fn move(w: *kit.Window, x: i64) { trial.point(w,InputKind.Move,x,row(w),0,clock) }
+fn up(w: *kit.Window, x: i64) { trial.point(w,InputKind.Up,x,row(w),0,clock) }
+fn clicks(w: *kit.Window, x: i64, n: i64) {
+    clock += 10000
+    for i in 0..n { down(w,x,0); up(w,x); clock += 50 }
+}
+fn chosen(want: *const u8) -> bool {
+    let l = &model.field.edit.line
+    let lo = min(l.anchor,l.caret)
+    let s = l.text.bytes[lo..max(l.anchor,l.caret)]
+    return s.len == str_len(want) && mem_cmp_bytes(s.ptr,want,s.len) == 0
+}
+fn min(a: i64, b: i64) -> i64 { if a < b { return a }; return b }
+fn max(a: i64, b: i64) -> i64 { if a > b { return a }; return b }
+fn at_caret(anchor: i64, caret: i64) -> bool { return model.field.edit.line.anchor == anchor && model.field.edit.line.caret == caret }
+
+fn piece(text: []const u8, i: i64, lo: i64, hi: i64) -> bool { let r = span_at(text,i); return r.lo == lo && r.hi == hi }
+fn words() {
+    let s = "one  two, .. über"[..]
+    check(piece(s,1,0,3) && piece(s,2,0,3) && piece(s,5,5,8),"words")
+    check(piece(s,3,3,5) && piece(s,4,3,5),"blanks together")
+    check(piece(s,8,8,9) && piece(s,10,10,12) && piece(s,11,10,12),"signs together")
+    check(piece(s,13,13,18) && piece(s,99,13,18) && piece(""[..],0,0,0),"letters of two bytes, the end and nothing")
+    // The same places as Ctrl with an arrow.
+    let a = ADDRESS[..str_len(ADDRESS)]
+    for i in 0..a.len {
+        let r = span_at(a,i)
+        var l: EditLine
+        l.text.len = a.len
+        for j, b in a { l.text.bytes[j] = b }
+        l.caret = r.lo
+        if a[i] == '.' || a[i] == ':' || a[i] == '/' || a[i] == '-' || a[i] == '?' || a[i] == '=' { continue }
+        check(edit_destination(&l,EditMotion.WordNext) == r.hi,"ends where the key stops")
+        l.caret = r.hi
+        check(edit_destination(&l,EditMotion.WordPrevious) == r.lo,"begins where the key stops")
+    }
+}
+fn clicking() {
+    for scale in [100,150,200] {
+        let w = window("example.com/path-one?q=two"[..],400,scale,false)
+        let x = letter(w,13)
+        clicks(w,x,1)
+        check(model.field.edit.line.anchor == model.field.edit.line.caret,"one click places the cursor")
+        clicks(w,x,2)
+        check(chosen("path"),"two take the word")
+        clicks(w,x,3)
+        check(chosen("example.com/path-one?q=two"),"three take everything")
+        clicks(w,x,4)
+        check(model.field.edit.line.anchor == model.field.edit.line.caret,"the fourth begins again")
+        clicks(w,letter(w,16),2)
+        check(chosen("-"),"a sign")
+        // Both ways, and the first word stays.
+        clicks(w,letter(w,17),1)
+        down(w,letter(w,17),0)
+        move(w,letter(w,24))
+        check(chosen("one?q=two") && at_caret(17,26),"words to the right")
+        move(w,letter(w,13))
+        check(chosen("path-one") && at_caret(20,12),"words to the left")
+        move(w,letter(w,18))
+        check(chosen("one"),"back to the first")
+        up(w,letter(w,18))
+        // Shift moves the end alone.
+        clicks(w,letter(w,2),1)
+        clock += 10000
+        let from = model.field.edit.line.anchor
+        down(w,letter(w,14),COMMAND_SHIFT); up(w,letter(w,14))
+        check(model.field.edit.line.anchor == from && model.field.edit.line.caret > 12,"Shift with a click")
+        done(w)
+    }
+}
+// Beyond the edge the way depends on time alone, not on how many events come.
+fn beyond(events: i64) -> i64 {
+    let w = window("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen"[..],160,100,false)
+    trial.key(w,HOME,0)
+    clicks(w,60,1)
+    trial.key(w,HOME,0)
+    trial.settle(w)
+    var f = *frame(w)
+    let s = &model.field
+    var i: InputState
+    i.focus = f.spec.key
+    i.capture = f.spec.key
+    s.scroll = f.scroll
+    field_press(&f,s,FieldEvent { kind:FieldEventKind.Down,x:60,count:1 },false)
+    var n: i64
+    while n <= events { dispatch_field(&f,s,&i,FieldEvent { kind:FieldEventKind.Move,x:260,y:50,time:1000+n*200/events }); n += 1 }
+    let way = s.scroll
+    check(field_moving(&f,s),"more on that side")
+    done(w)
+    return way
+}
+fn edges() {
+    let few = beyond(12)
+    let many = beyond(200)
+    check(few > 40 && few-many < 4 && many-few < 4,"as far with few events as with many")
+    let w = window("one two three four five six seven eight nine ten eleven twelve"[..],160,100,false)
+    trial.key(w,HOME,0)
+    clicks(w,60,1)
+    down(w,60,0)
+    move(w,300)
+    for i in 0..400 { if !field_moving(frame(w),&model.field) { break }; model.field.drag.at -= 40; presses.timer(w,presses.FIELD_TIMER); trial.settle(w) }
+    check(model.field.edit.line.caret == model.field.edit.line.text.len,"to the end")
+    check(!field_moving(frame(w),&model.field),"and there it rests")
+    up(w,300)
+    done(w)
+}
+fn show(w: *kit.Window, text: []const u8) { model.field = FieldState {}; put(text); kit.refresh(w); trial.settle(w) }
+fn beginnings() {
+    let all = ADDRESS[..str_len(ADDRESS)]
+    for scale in [100,125,200] {
+        let plain = window(all[8..],400,scale,false)
+        trial.click(plain,Id.Field,1)
+        let at = letter(plain,0)
+        let last = letter(plain,25)
+        done(plain)
+        model.unseen = 8
+        let w = window(all,400,scale,false)
+        trial.click(w,Id.Field,1)
+        check(model.field.tucked == 8 && letter(w,8) == at && letter(w,33) == last,"stands where it stands without them")
+        var b: Box
+        check(!surface.letter_box(w,parts.of(w,kit.key(Id.Field,1)),kit.key(Id.Field,1),3,&b),"out of sight")
+        check(describe_field(frame(w),&model.field,&w.state).value.len == all.len,"the reader hears all")
+        clicks(w,41*scale/100,1)
+        check(at_caret(8,8) && model.field.tucked == 8,"a press stays behind them")
+        // Each key that goes there.
+        for k in [LEFT,HOME,0xff08u32] {
+            show(w,all)
+            edit_hit(&model.field.edit,8,false)
+            trial.key(w,k,0)
+            check(model.field.tucked == 0 && letter(w,0) > 0,"a key brings them")
+        }
+        show(w,all)
+        edit_hit(&model.field.edit,15,false)
+        trial.key(w,LEFT,COMMAND_CTRL)
+        check(model.field.tucked == 8,"not before it has to")
+        trial.key(w,LEFT,COMMAND_CTRL)
+        check(model.field.tucked == 0 && at_caret(0,0),"a word back")
+        show(w,all)
+        trial.key(w,'a',COMMAND_CTRL)
+        var text: EditText
+        check(model.field.tucked == 8 && edit_copy(&model.field.edit,&text) && text.len == all.len,"everything is chosen, also out of sight")
+        trial.key(w,RIGHT,0)
+        check(model.field.tucked == 8,"to the right they stay")
+        trial.key(w,END,0)
+        trial.key(w,'x',0)
+        check(model.field.tucked == 8 && model.field.edit.line.text.len == all.len+1,"writing behind them")
+        trial.key(w,HOME,COMMAND_SHIFT)
+        check(model.field.tucked == 0,"Shift and Home")
+        kit.refresh(w); trial.settle(w)
+        check(model.field.tucked == 0,"the same value does not hide them again")
+        show(w,all)
+        check(model.field.tucked == 8,"a new one does")
+        trial.key(w,'a',COMMAND_CTRL)
+        trial.key(w,'x',0)
+        check(model.field.tucked == 0 && at_caret(1,1),"over everything")
+        show(w,all)
+        // Dragged over the edge.
+        clicks(w,letter(w,10),1)
+        clock += 10000
+        down(w,letter(w,10),0)
+        move(w,letter(w,8)+1)
+        check(model.field.tucked == 8,"inside they stay")
+        move(w,20*scale/100)
+        check(model.field.tucked == 0 && model.field.edit.line.caret == 0,"beyond the edge they come")
+        up(w,20*scale/100)
+        done(w)
+    }
+    // Written by hand they never go.
+    model.unseen = 8
+    var w = window(""[..],400,100,false)
+    trial.click(w,Id.Field,1)
+    for c in all[..12] { trial.key(w,c as u32,0) }
+    check(model.field.tucked == 0,"who writes them sees them")
+    done(w)
+    model.unseen = 8
+    w = window(all,400,100,true)
+    check(letter(w,8) < letter(w,12) && letter(w,12) < letter(w,33),"from left to right in every window")
+    done(w)
+}
+const LONG = "https://example.com/one/two/three/four/five/six/seven/eight/nine/ten/eleven/twelve"
+fn everything() {
+    model.unseen = 8
+    let w = window(LONG[..str_len(LONG)],200,100,false)
+    trial.click(w,Id.Field,1)
+    check(kit.select_all(&model.field),"select all")
+    kit.refresh(w); trial.settle(w)
+    check(model.field.scroll == 0 && frame(w).away && letter(w,8) > 0,"the beginning is in sight")
+    trial.key(w,'c',COMMAND_CTRL)
+    check(model.field.scroll == 0,"copying moves nothing")
+    trial.key(w,END,0)
+    check(model.field.scroll > 0 && !frame(w).away,"a key goes to the cursor")
+    done(w)
+    model.first_all = true
+    model.unseen = 8
+    let v = window(LONG[..str_len(LONG)],200,100,false)
+    clicks(v,letter(v,12),1)
+    check(chosen(LONG) && model.field.scroll == 0,"the first click takes everything")
+    clicks(v,letter(v,12),1)
+    check(at_caret(12,12) || at_caret(13,13),"the second places the cursor")
+    done(v)
+    model.first_all = true
+    model.unseen = 8
+    let u = window(LONG[..str_len(LONG)],200,100,false)
+    clock += 10000
+    down(u,letter(u,9),0)
+    move(u,letter(u,14))
+    up(u,letter(u,14))
+    check(model.field.edit.line.text.len > 0 && model.field.edit.line.anchor > 8 && model.field.edit.line.caret < 16 &&
+        model.field.edit.line.caret > model.field.edit.line.anchor,"a drag keeps what it chose")
+    done(u)
+}
+fn resting() -> *kit.Window {
+    model.resting = true
+    model.first_all = true
+    model.unseen = 8
+    return window(ADDRESS[..str_len(ADDRESS)],400,100,false)
+}
+fn handed() {
+    // Where the letters will be.
+    model.unseen = 8
+    let seen = window(ADDRESS[..str_len(ADDRESS)],400,100,false)
+    let a = letter(seen,21)
+    let b = letter(seen,26)
+    done(seen)
+    var w = resting()
+    down(w,a,0)
+    check(same_key(w.state.capture,kit.key(Id.Field,1)) && same_key(w.state.focus,kit.key(Id.Field,1)),"the field has the press")
+    let heard = model.heard
+    move(w,b)
+    check(model.field.edit.line.caret > model.field.edit.line.anchor && model.field.edit.line.anchor > 19,"and the moves")
+    up(w,b)
+    check(!valid_key(w.state.capture) && model.heard == heard && !chosen(ADDRESS),"and the release")
+    done(w)
+    // Up before the field is there.
+    w = resting()
+    trial.point_only(w,InputKind.Down,a,row(w),0,clock)
+    trial.point_only(w,InputKind.Up,a,row(w),0,clock)
+    check(model.heard == 1,"the area hears the press alone")
+    trial.settle(w)
+    check(chosen(ADDRESS) && !valid_key(w.state.capture) && w.drag.button == 0,"both are there")
+    clock += 100
+    down(w,a,0); up(w,a)
+    check(chosen("path"),"the next click is the second")
+    clock += 100
+    down(w,a,0); up(w,a)
+    check(chosen(ADDRESS),"and the third")
+    done(w)
+    // Two clicks before the field is there.
+    w = resting()
+    for i in 0..2 {
+        trial.point_only(w,InputKind.Down,a,row(w),0,clock+i as u32*50)
+        trial.point_only(w,InputKind.Up,a,row(w),0,clock+i as u32*50)
+    }
+    trial.settle(w)
+    check(chosen("path"),"two at once")
+    done(w)
+    // Nobody takes it.
+    model.lost = true
+    w = resting()
+    down(w,a,0)
+    move(w,b)
+    up(w,b)
+    check(!w.handed.on && !valid_key(w.state.capture) && model.heard == 1,"forgotten")
+    done(w)
+    model.lost = true
+    w = resting()
+    trial.point_only(w,InputKind.Down,a,row(w),0,clock)
+    trial.point_only(w,InputKind.Up,a,row(w),0,clock)
+    trial.settle(w)
+    check(!w.handed.on && !valid_key(w.state.capture) && model.other == 0,"and nobody else hears of it")
+    done(w)
+}
+fn secrets() {
+    var s: FieldState
+    var f: PasswordFrame
+    f.spec = PasswordSpec { key:kit.key(Id.Field,1),name:"Password" }
+    f.outer.device = Box { w:100,h:30 }
+    edit_splice(&s.edit,0,0,"two words"[..])
+    var i: InputState
+    i.focus = f.spec.key
+    let nodes = password_nodes(&f,0)
+    dispatch_password(&f,&s,&i,nodes[..],FieldEvent { kind:FieldEventKind.Down,count:1 })
+    check(s.edit.line.anchor == 9 && s.edit.line.caret == 9,"one click")
+    dispatch_password(&f,&s,&i,nodes[..],FieldEvent { kind:FieldEventKind.Down,count:2 })
+    check(s.edit.line.anchor == 0 && s.edit.line.caret == 9,"two take the whole secret")
+}
+fn menus() {
+    let w = window("words"[..],300,100,false)
+    model.hints = true
+    kit.refresh(w); trial.settle(w)
+    trial.right_click(w,Id.Field,1)
+    check(kit_menu.shown(w),"the menu")
+    let v = &app.menu.popup.views[0]
+    var paste = -1
+    for i in 0..v.count { if v.rows[i].item.name != null && str_equal(v.rows[i].item.name,"Paste") { paste = i; break } }
+    check(paste >= 0 && str_equal(v.rows[paste+1].item.name,"Paste and go") && v.rows[paste+2].item.role == MenuRole.Separator,"directly below Paste")
+    check(v.nodes[paste+1].key.name == Id.Extra as i64 && v.nodes[paste].key.part == 2+EditCommand.Paste as i64,"also for the keyboard and the reader")
+    check(str_equal(v.rows[paste+1].item.reason,v.rows[paste].item.reason),"grey for the same reason")
+    done(w)
+}
+fn main() -> i64 {
+    words(); clicking(); edges(); beginnings(); everything(); handed(); secrets(); menus()
+    if failures > 0 { return 1 }
+    io_println("fields: passed")
+    return 0
+}

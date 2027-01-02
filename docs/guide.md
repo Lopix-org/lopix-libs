@@ -181,6 +181,32 @@ ask `kit.date_fits(&spec, &state)` before you use it. Give the keyboard to
 the calendar by its ID. See `arrival_panel` in the
 [browser example](../examples/browse.fsc).
 
+## Show an address and edit it in place
+
+An address bar draws its text while nobody types and turns into a field where it is
+pressed. `examples/address.fsc` is a whole program that does it. The field gets three
+things beyond a usual one:
+
+```ficsh
+kit.field_as(w,box,FieldSpec { key:kit.key(Id.Address,1),name:"Address",unseen:8,first_all:true },&b.address)
+```
+
+- `unseen` is a number of bytes at the start, here those of `https://`. They lie out of
+  sight when the field appears or gets a new value, and come into sight when the cursor
+  goes there. Copying and the screen reader always have the whole text. Such a field runs
+  from left to right in every window. Set `ltr` for an address without a hidden start.
+- `first_all` selects everything with the click that gives the field the keyboard. A drag
+  keeps what it chose.
+- `kit.hand_press(w,Id.Address,e)`, called when the drawn area hears `Down`, gives that
+  press to the field of the next picture, with its moves and its release.
+
+For a field that gets the keyboard from a shortcut, `kit.select_all(&b.address)` selects
+everything and leaves the beginning in sight.
+
+In `Context`, `kit.extend_menu_after(w,EditCommand.Paste,items)` puts items below the field's own
+Paste. `kit.paste_reason(w)` says why there is nothing to paste, or is null. Ask for `Context`
+with `context:true` in the field's specification.
+
 ## Draw a floating panel over a page
 
 Call `kit.floating_panel(w, id, name, box)` from the window's view function.

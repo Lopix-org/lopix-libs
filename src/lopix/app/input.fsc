@@ -19,6 +19,7 @@ import lopix.app.long_list as long_lists
 import lopix.app.menu as menu
 import lopix.app.panels as panels
 import lopix.app.parts as parts
+import lopix.app.presses as presses
 import lopix.app.rules as rules
 import lopix.app.scrolling as scrolling
 import lopix.app.stage as stages
@@ -33,6 +34,7 @@ import lopix.draw.canvas
 import lopix.draw.layer as layers
 import lopix.icons.cache as icons
 import lopix.ui.calendar
+import lopix.ui.clicks
 import lopix.ui.collection
 import lopix.ui.combo
 import lopix.ui.commands as strip
@@ -41,6 +43,7 @@ import lopix.ui.cue
 import lopix.ui.dialog as dialogs
 import lopix.ui.sample as samples
 import lopix.ui.edit
+import lopix.ui.edit_menu
 import lopix.ui.fields as fields
 import lopix.ui.layout
 import lopix.ui.menu as menus
@@ -226,6 +229,7 @@ fn follow(w: *kit.Window) {
     w.neighbour = ControlKey {}
     // A terminal or editor starts with the keyboard.
     if !valid_key(w.state.focus) && w.popup.kind == PopupKind.None && w.stack.count == 0 { first_area(w) }
+    presses.give(w)
     if w.reveal { w.reveal = false; parts.reveal(w,w.state.focus) }
     long_lists.follow(w)
     layouts.follow(w)
@@ -245,6 +249,7 @@ fn follow(w: *kit.Window) {
     area_focus(w)
     surface.follow_editor(w)
     stages.follow(w)
+    presses.follow(w)
 }
 fn first_area(w: *kit.Window) {
     let k = kit.picture(w)
@@ -373,15 +378,26 @@ fn want_menu(w: *kit.Window, anchor: ControlKey, pointer: bool, items: []const m
     copy_items(&t.memory,items,t.items)
 }
 // Adds items to the menu that was asked for just before, such as a field's own.
-fn extend_menu(w: *kit.Window, extra: []const menus.MenuItem) {
+fn extend_menu(w: *kit.Window, extra: []const menus.MenuItem) { insert_menu(w,w.want.items.len,extra) }
+// Directly after a command of the field, or at the end when the menu has no such row.
+fn extend_menu_after(w: *kit.Window, command: EditCommand, extra: []const menus.MenuItem) {
+    let t = &w.want
+    var own = t.anchor
+    own.part = 2+command as i64
+    var at = t.items.len
+    for i, item in t.items { if same_key(item.target,own) { at = i+1; break } }
+    insert_menu(w,at,extra)
+}
+fn insert_menu(w: *kit.Window, at: i64, extra: []const menus.MenuItem) {
     let t = &w.want
     if t.kind != PopupKind.Menu || extra.len == 0 { return }
     let n = t.items.len
     let raw = memory.memory_take(&t.memory,(n+extra.len)*sizeof(menus.MenuItem))
     if raw == null { return }
     let all = (raw as *menus.MenuItem)[..n+extra.len]
-    for i in 0..n { all[i] = t.items[i] }
-    copy_items_at(&t.memory,extra,all[n..],n)
+    for i in 0..at { all[i] = t.items[i] }
+    for i in at..n { all[i+extra.len] = t.items[i] }
+    copy_items_at(&t.memory,extra,all[at..at+extra.len],n)
     t.items = all
 }
 // Behind the row with this target of the menu that was asked for last.
@@ -723,6 +739,7 @@ fn event(w: *kit.Window, e: *const Event) {
     let pointer_kind = e.kind <= InputKind.Up
     if menu.feed(w,e) || dragging.feed(w,e) { return }
     if pointer_kind { w.drag.known = true; w.drag.rx = e.rx; w.drag.ry = e.ry }
+    if presses.keep(w,e) { return }
     if e.kind == InputKind.Down { w.drag.button = e.button } else if e.kind != InputKind.Move { w.drag.button = 0 }
     if e.kind == InputKind.Down || e.kind == InputKind.KeyDown { leaving.went_on(w) }
     let old = w.state
@@ -780,8 +797,7 @@ fn field_changed(w: *kit.Window, k: ControlKey) {
 
 fn count_click(w: *kit.Window, e: *const Event, target: ControlKey) {
     let d = &w.drag
-    let again = d.clicked != 0 && e.time >= d.clicked && e.time-d.clicked < 400 && same_key(target,d.target) &&
-        abs_i64(e.rx-d.cx) <= 5 && abs_i64(e.ry-d.cy) <= 5
+    let again = same_key(target,d.target) && click_again(d.clicked,e.time,e.rx-d.cx,e.ry-d.cy)
     if again { d.clicks += 1 } else { d.clicks = 1 }
     d.clicked = max_i64(1,e.time as i64) as u32
     d.target = target
@@ -837,8 +853,9 @@ fn pointer(w: *kit.Window, e: *const Event) {
         return
     }
     if p != null && p.kind == parts.Kind.Spin {
-        var f = fields.FieldEvent { kind:fields.FieldEventKind.Move,x:e.x,y:e.y,shift:(e.mods & strip.COMMAND_SHIFT) != 0 }
+        var f = fields.FieldEvent { kind:fields.FieldEventKind.Move,x:e.x,y:e.y,shift:(e.mods & strip.COMMAND_SHIFT) != 0,time:kit.now() }
         if down { f.kind = fields.FieldEventKind.Down }
+        if down && !busy { count_click(w,e,target); f.count = d.clicks }
         if e.kind == InputKind.Up { f.kind = fields.FieldEventKind.Up }
         let r = spin_pointer(parts.spin_of(p),p.edit,&w.state,nodes,f)
         if r.field.changed { parts.number_changed(w,p) }

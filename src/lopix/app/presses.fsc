@@ -1,0 +1,95 @@
+// A press that one control hands on to a field of the next picture, for a text that the
+// application draws itself until somebody writes in it. And the text of a field that moves
+// while the pointer is held beyond its edge.
+import std.math
+import lopix.app.input as input
+import lopix.app.kit as kit
+import lopix.app.parts as parts
+import lopix.app.rounds as rounds
+import lopix.app.surface as surface
+import lopix.ui.commands as strip
+import lopix.ui.fields as fields
+import lopix.ui.state
+
+// The timer of a field whose text moves. Not an id of an application.
+const FIELD_TIMER = 4611686018427387916
+const FIELD_MS = 16
+// The press and where the pointer was last, on the root. Up: the button is up already.
+struct Handed {
+    on: bool, field: ControlKey, from: ControlKey, x: i64, y: i64, shift: bool, count: i64, time: u32,
+    now_x: i64, now_y: i64, moved: bool, up: bool,
+}
+
+fn hand(w: *kit.Window, k: ControlKey, e: *const kit.AreaEvent) -> bool {
+    let d = &w.drag
+    if e.kind != kit.AreaKind.Down || e.button != 1 || !d.known { return false }
+    w.handed = Handed { on:true,field:k,from:w.state.capture,x:d.rx,y:d.ry,shift:(e.mods & strip.COMMAND_SHIFT) != 0,
+        count:e.count,time:e.time,now_x:d.rx,now_y:d.ry }
+    w.rebuild = true
+    return true
+}
+// What happens before the next picture belongs to the press. True when it is kept for the field.
+fn keep(w: *kit.Window, e: *const input.Event) -> bool {
+    let h = &w.handed
+    if !h.on || e.kind > InputKind.Up { return false }
+    if e.kind == InputKind.Move { h.now_x = e.rx; h.now_y = e.ry; h.moved = true; return true }
+    if e.button != 1 { return false }
+    if e.kind == InputKind.Up { h.now_x = e.rx; h.now_y = e.ry; h.up = true; return true }
+    // Once more, before there was a picture: this one counts.
+    input.count_click(w,e,w.drag.target)
+    *h = Handed { on:true,field:h.field,from:h.from,x:e.rx,y:e.ry,shift:(e.mods & strip.COMMAND_SHIFT) != 0,
+        count:w.drag.clicks,time:e.time,now_x:e.rx,now_y:e.ry }
+    return true
+}
+// The new picture is there. Without the field the press is over, and no other control gets it.
+fn give(w: *kit.Window) {
+    let h = w.handed
+    if !h.on { return }
+    w.handed = Handed {}
+    let p = parts.of(w,h.field)
+    let c = input.client(w)
+    if p == null || p.kind != parts.Kind.Field || w.popup.kind != input.PopupKind.None ||
+        input_target(&w.state,kit.nodes(w),h.field) < 0 {
+        if h.up && same_key(w.state.capture,h.from) { cancel_input(&w.state) }
+        if h.up { w.drag.button = 0 }
+        return
+    }
+    let over = parts.of(w,h.from)
+    if same_key(w.state.capture,h.from) { cancel_input(&w.state) }
+    if over != null && over.kind == parts.Kind.Area && same_key(w.state.hover,h.from) { input.area_send(w,over,kit.AreaEvent { kind:kit.AreaKind.Leave }) }
+    // A second click now goes on counting.
+    w.drag.target = h.field
+    w.drag.button = 0
+    surface.edit_now(w,h.field)
+    var f = fields.FieldEvent { kind:fields.FieldEventKind.Down,x:h.x-c.x,y:h.y-c.y,shift:h.shift,count:h.count,time:kit.now(),handed:true }
+    surface.field_turn(w,p,f,h.time)
+    f = fields.FieldEvent { kind:fields.FieldEventKind.Move,x:h.now_x-c.x,y:h.now_y-c.y,time:f.time }
+    if h.moved { surface.field_turn(w,p,f,h.time) }
+    f.kind = fields.FieldEventKind.Up
+    if h.up { surface.field_turn(w,p,f,h.time) }
+    w.rebuild = true
+}
+
+// ---- Beyond the edge ----
+
+fn held(w: *kit.Window) -> *parts.Part {
+    if !valid_key(w.state.capture) { return null }
+    let p = parts.of(w,w.state.capture)
+    if p == null || (p.kind != parts.Kind.Field && p.kind != parts.Kind.Spin) || !same_key(p.key,w.state.capture) { return null }
+    return p
+}
+fn frame(p: *const parts.Part) -> *const fields.FieldFrame {
+    if p.kind == parts.Kind.Spin { return &parts.spin_of(p).field }
+    return parts.field_of(p)
+}
+// After each picture: only while there is more text on that side does the timer run.
+fn follow(w: *kit.Window) {
+    let p = held(w)
+    if p != null && fields.field_moving(frame(p),p.edit) { rounds.soon(w,FIELD_TIMER,FIELD_MS) }
+}
+fn timer(w: *kit.Window, id: i64) -> bool {
+    if id != FIELD_TIMER { return false }
+    let p = held(w)
+    if p != null && fields.field_moving(frame(p),p.edit) { fields.field_reach(frame(p),p.edit,kit.now()); w.rebuild = true }
+    return true
+}
