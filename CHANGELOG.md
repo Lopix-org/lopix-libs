@@ -1,6 +1,6 @@
 # Lopix Libraries changes
 
-## Unreleased
+## 0.3.0
 
 `kit.open_card` and `kit.hanging_card` hang a card from a control. It tells something, never takes the keyboard and goes by itself. `kit.date_picker` asks for a day, a time, a month or a week. The [guide](docs/guide.md#show-a-card-that-goes-by-itself) explains both.
 
